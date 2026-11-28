@@ -149,7 +149,74 @@ fn a_math_collection_face_exports_searchable_equations() {
         })
         .unwrap();
     let pdf = lopdf::Document::load_mem(&bytes).unwrap();
-    assert_eq!(pdf.extract_text(&[1]).unwrap().trim(), "x");
+    let text = pdf.extract_text(&[1]).unwrap();
+    if text.trim() != "x" {
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/pdf-parity/math-collection-face");
+        if std::fs::create_dir_all(&output).is_ok() {
+            let _ = std::fs::write(output.join("equation.pdf"), &bytes);
+        }
+        report_collection_face(&output);
+    }
+    assert_eq!(text.trim(), "x");
+}
+
+#[cfg(target_os = "macos")]
+fn report_collection_face(output: &std::path::Path) {
+    use jade_painter::{FontProgram, Painter};
+    use jade_skia_painter::SkiaPainter;
+    use std::sync::Arc;
+    use ttf_parser::Face;
+
+    let bytes: Arc<[u8]> =
+        Arc::from(include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc").as_slice());
+    let Some(painter) = SkiaPainter::new_recording(96., 96.) else {
+        eprintln!("could not allocate diagnostic PDF surface");
+        return;
+    };
+    let Some(()) = painter.register_font_bytes_styled("Host Math", 400, false, &bytes, 1) else {
+        eprintln!("could not register math TTC face 1");
+        return;
+    };
+    let (_, _, native) = painter.registered_faces().pop().unwrap();
+    let face = Face::parse(&bytes, 1).unwrap();
+    let source = face.raw_face();
+    let changed_tables: Vec<_> = source
+        .table_records
+        .into_iter()
+        .filter_map(|record| {
+            let expected = source.table(record.tag)?;
+            let actual = native.copy_table_data(record.tag.0);
+            let same = actual.as_ref().is_some_and(|copy| {
+                let copy = copy.as_bytes();
+                if record.tag == ttf_parser::Tag::from_bytes(b"head") {
+                    copy.get(..8) == expected.get(..8) && copy.get(12..) == expected.get(12..)
+                } else {
+                    copy == expected
+                }
+            });
+            (!same).then_some((record.tag, expected.len(), actual.map(|copy| copy.len())))
+        })
+        .collect();
+    let glyph = face.glyph_index('x').unwrap().0;
+    let scale = 24. / f64::from(face.units_per_em());
+    let native_glyph = native.unichar_to_glyph('x' as i32);
+    let program = FontProgram {
+        bytes: Arc::clone(&bytes),
+        face_index: 1,
+    };
+    painter.set_font("24px 'Host Math'");
+    let accepted = painter
+        .try_fill_font_glyph("x", &program, glyph, scale, (12., 36.))
+        .unwrap();
+    let probe = SkiaPainter::encode_pdf(&[painter]).unwrap();
+    let text = lopdf::Document::load_mem(&probe).and_then(|pdf| pdf.extract_text(&[1]));
+    eprintln!(
+        "math TTC face 1: tables {}/{}, changed {changed_tables:?}, glyph {glyph}/{native_glyph}, direct glyph accepted {accepted}, direct PDF text {text:?}",
+        source.table_records.len(),
+        native.count_tables(),
+    );
+    let _ = std::fs::write(output.join("direct-ttc-probe.pdf"), &probe);
 }
 
 #[test]
