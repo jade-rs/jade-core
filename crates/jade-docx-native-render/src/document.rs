@@ -5,7 +5,7 @@
 //! an edit cheap. That sequence is not obvious and is easy to get wrong in ways
 //! that still produce a picture, so it lives here rather than in each caller.
 
-use crate::{FontEnvironment, SkiaRenderHost};
+use crate::{FontEnvironment, LoadedFont, SkiaRenderHost};
 use futures::executor::block_on;
 pub use jade_docx_editor::canvas_renderer::CaretAffinity;
 use jade_docx_editor::canvas_renderer::{CanvasRenderer, FieldShading, FullLayoutDebugSnapshot};
@@ -34,8 +34,10 @@ use jade_selection::{SelectionRange, TextPosition};
 use jade_skia_painter::SkiaPainter;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The renderer's form of a field clock reading.
@@ -85,19 +87,33 @@ impl From<&FaceSpec<'_>> for FontFace {
 /// Registers `faces`, passing over one that cannot be read — a damaged or
 /// unreadable installed font must not keep the document from opening — and
 /// failing only when none could be.
-fn register_faces(host: &mut SkiaRenderHost, faces: &[FontFace]) -> Result<(), String> {
+fn register_faces<'a>(
+    host: &mut SkiaRenderHost,
+    faces: &'a [FontFace],
+    files: &mut HashMap<&'a Path, std::io::Result<Arc<[u8]>>>,
+) -> Result<(), String> {
     let mut first_error = None;
     let mut registered = 0;
+    let mut fonts = HashMap::new();
     for face in faces {
-        match host.register_font_styled(
-            &face.family,
-            face.weight,
-            face.italic,
-            &face.path,
-            face.index,
-        ) {
+        let path = face.path.as_path();
+        let font = fonts.entry((path, face.index)).or_insert_with(|| {
+            let bytes = files
+                .entry(path)
+                .or_insert_with(|| std::fs::read(path).map(Arc::<[u8]>::from));
+            let program = bytes.as_ref().map_err(ToString::to_string)?;
+            LoadedFont::from_bytes(Arc::clone(program), face.index)
+        });
+        let result = match font {
+            Ok(font) => {
+                host.register_loaded_font(&face.family, face.weight, face.italic, font, false)
+            }
+            Err(error) => Err(error.clone()),
+        };
+        match result {
             Ok(()) => registered += 1,
             Err(error) => {
+                let error = format!("{}: {error}", face.path.display());
                 eprintln!("font {} skipped: {error}", face.family);
                 first_error.get_or_insert(error);
             }
@@ -269,8 +285,6 @@ pub struct NativeDocument {
     view_geometry: Option<jade_docx_editor::canvas_renderer::ViewGeometry>,
     /// アウトライン's indent for each paragraph, while it shows.
     outline_indents: Option<Rc<std::collections::HashMap<usize, f64>>>,
-    /// Configured and fallback math faces, retained across renderer rebuilds.
-    math_faces: Vec<FontFace>,
     /// The pages (0-based) a whole-document repaint draws at once: the ones a
     /// shell shows. `None` draws every page. See [`Self::set_paint_window`].
     paint_window: Option<std::ops::Range<usize>>,
@@ -335,17 +349,6 @@ thread_local! {
 #[doc(hidden)]
 pub fn roundtrip_xml_builds() -> usize {
     ROUNDTRIP_XML_BUILDS.with(std::cell::Cell::get)
-}
-
-/// Binds only the selected math faces, so each family uses its own MATH
-/// table and outlines instead of the renderer's fallback constants.
-fn register_math_faces(renderer: &mut CanvasRenderer<SkiaPainter>, faces: &[FontFace]) {
-    for face in faces {
-        let Ok(bytes) = std::fs::read(&face.path) else {
-            continue;
-        };
-        let _ = renderer.register_math_face(face.family.clone(), bytes, face.index);
-    }
 }
 
 fn math_faces_of(faces: &[FontFace], word_document: &WordDocument) -> Vec<FontFace> {
@@ -463,19 +466,28 @@ impl NativeDocument {
 
         let mut host = SkiaRenderHost::new(page_width, page_height)
             .ok_or_else(|| "could not allocate the raster surface".to_string())?;
-        let installed = register_faces(&mut host, faces);
+        let math_faces = math_faces_of(faces, &word_document);
+        // All aliases of an installed file and all selected math faces share
+        // the original bytes. Separate TTC indices still need separate faces.
+        let mut font_files = HashMap::new();
+        let installed = register_faces(&mut host, faces, &mut font_files);
         if host.register_embedded_fonts(&word_document) == 0 {
             installed?;
         }
         let fonts = host.font_environment();
-        let math_faces = math_faces_of(faces, &word_document);
         let pages = host.pages();
         let rendered_pages = host.rendered_pages();
         let pass_covers_whole_document = host.pass_covers_whole_document();
         let dark_paper = host.dark_paper();
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "renderer setup failed".to_string())?;
-        register_math_faces(&mut renderer, &math_faces);
+        for face in &math_faces {
+            if let Some(Ok(bytes)) = font_files.get(face.path.as_path()) {
+                let _ =
+                    renderer.register_math_face(face.family.clone(), Arc::clone(bytes), face.index);
+            }
+        }
+        drop(font_files);
         renderer.sync_word_document(&word_document);
 
         // The renderer defaults to letting a JS overlay draw the selection,
@@ -534,7 +546,6 @@ impl NativeDocument {
             field_datetime: None,
             field_codes: FieldCodeView::default(),
             field_shading: FieldShading::Never,
-            math_faces,
             view_geometry: None,
             outline_indents: None,
             paint_window: window,
@@ -813,7 +824,7 @@ impl NativeDocument {
             &document,
             (self.page_width, self.page_height),
             &self.fonts,
-            &self.math_faces,
+            &self.renderer,
             self.field_datetime,
             &self.options,
         )?;
@@ -826,7 +837,7 @@ impl NativeDocument {
         document: &WordDocument,
         page_size: (f64, f64),
         fonts: &FontEnvironment,
-        math_faces: &[FontFace],
+        source: &CanvasRenderer<SkiaPainter>,
         field_datetime: Option<FieldDateTime>,
         options: &Options,
     ) -> Result<CanvasRenderer<SkiaPainter>, String> {
@@ -836,7 +847,7 @@ impl NativeDocument {
             .ok_or_else(|| "could not allocate the table measurement surface".to_string())?;
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "table measurement setup failed".to_string())?;
-        register_math_faces(&mut renderer, math_faces);
+        renderer.copy_math_font_programs_from(source);
         renderer.sync_word_document(document);
         renderer.set_current_datetime(field_datetime.map(renderer_datetime));
         renderer.set_visible_page_range(Some(0..=0));
@@ -914,7 +925,7 @@ impl NativeDocument {
             let count = host.rendered_pages();
             let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
                 .map_err(|_| "PDF renderer setup failed".to_string())?;
-            register_math_faces(&mut renderer, &self.math_faces);
+            renderer.copy_math_font_programs_from(&self.renderer);
             renderer.sync_word_document(&self.word_document);
             if pdf_options.rendering == PdfRenderingMode::Vector {
                 renderer.set_page_export_mode(true);
@@ -1254,7 +1265,7 @@ impl NativeDocument {
         let dark_paper = host.dark_paper();
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "renderer setup failed".to_string())?;
-        register_math_faces(&mut renderer, &self.math_faces);
+        renderer.copy_math_font_programs_from(&self.renderer);
         renderer.sync_word_document(&self.word_document);
         renderer.set_use_selection_overlay(false);
         renderer.set_view_geometry(self.view_geometry);
@@ -3509,7 +3520,7 @@ impl NativeDocument {
                         document,
                         (this.page_width, this.page_height),
                         &this.fonts,
-                        &this.math_faces,
+                        &this.renderer,
                         this.field_datetime,
                         &this.options,
                     )
@@ -3904,5 +3915,49 @@ mod windows_pdf_paper_tests {
             assert!((actual.0 - expected.0).abs() < 1e-9);
             assert!((actual.1 - expected.1).abs() < 1e-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod font_registration_tests {
+    use super::*;
+    use jade_docx_editor::render_host::CanvasRenderHost;
+
+    #[test]
+    fn aliases_share_one_file_and_typeface() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+        let faces =
+            [("Alias First", 0), ("Alias Second", 0), ("Bad Index", 1)].map(|(family, index)| {
+                FontFace {
+                    family: family.into(),
+                    weight: 400,
+                    italic: false,
+                    path: path.clone(),
+                    index,
+                }
+            });
+        let mut host = SkiaRenderHost::new(300., 300.).unwrap();
+        let mut files = HashMap::new();
+        register_faces(&mut host, &faces, &mut files).unwrap();
+        assert_eq!(files.len(), 1);
+        drop(files);
+
+        let painted = host.faces.borrow();
+        assert_eq!(painted.len(), 2);
+        assert_eq!(painted[0].family, faces[0].family);
+        assert_eq!(painted[1].family, faces[1].family);
+        assert_eq!(
+            painted[0].typeface.unique_id(),
+            painted[1].typeface.unique_id()
+        );
+        drop(painted);
+
+        host.set_font("10pt 'Alias First'");
+        let first = host.measure_text_width("Selected 日本語").unwrap();
+        host.set_font("10pt 'Alias Second'");
+        let second = host.measure_text_width("Selected 日本語").unwrap();
+        assert!(first > 0.);
+        assert_eq!(first, second);
     }
 }

@@ -11114,7 +11114,7 @@ where
     pub fn register_math_face(
         &mut self,
         family: String,
-        bytes: Vec<u8>,
+        bytes: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
         face_index: u32,
     ) -> Result<(), jade_docx_layout::math_layout::styled::font::MathFontDataError> {
         use jade_docx_layout::math_layout::styled::font::MathFontData;
@@ -11125,6 +11125,23 @@ where
         let font = MathFontData::from_collection(family, bytes, face_index, 4096, 8192)?;
         Rc::make_mut(&mut self.math_fonts).insert(font.family().to_owned(), Rc::new(font));
         Ok(())
+    }
+
+    /// Reuse validated math programs when rebuilding or recording a document,
+    /// while starting this renderer with its own glyph-cache budgets.
+    #[cfg(feature = "opentype-math")]
+    pub fn copy_math_font_programs_from(&mut self, source: &Self) {
+        self.math_fonts = if source.math_fonts.is_empty() {
+            Rc::clone(&source.math_fonts)
+        } else {
+            Rc::new(
+                source
+                    .math_fonts
+                    .iter()
+                    .map(|(family, font)| (family.clone(), Rc::new(font.with_empty_cache())))
+                    .collect(),
+            )
+        };
     }
 
     #[cfg(feature = "opentype-math")]

@@ -41,12 +41,13 @@ pub use document::{
 use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
-use jade_docx_layout::shaping_measurer::{ShapingMeasurer, ShapingOptions};
+use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
 use jade_skia_painter::SkiaPainter;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
 /// One raster surface per page, plus the measurement the renderer needs before
@@ -108,6 +109,22 @@ pub struct SkiaRenderHost {
 pub(crate) struct FontEnvironment {
     measurer: Rc<ShapingMeasurer>,
     faces: Vec<HostFace>,
+}
+
+/// The same font program parsed for layout and painting.
+struct LoadedFont {
+    shaping: Rc<ShapingFont>,
+    typeface: jade_skia_painter::Typeface,
+}
+
+impl LoadedFont {
+    fn from_bytes(bytes: Arc<[u8]>, index: u32) -> Result<Self, String> {
+        let typeface = SkiaPainter::load_typeface(&bytes, index as usize)
+            .ok_or_else(|| "skia rejected the face".to_owned())?;
+        let shaping =
+            Rc::new(ShapingFont::from_bytes(bytes, index).map_err(|error| format!("{error:?}"))?);
+        Ok(Self { shaping, typeface })
+    }
 }
 
 #[derive(Clone)]
@@ -345,7 +362,8 @@ impl SkiaRenderHost {
     ) -> Result<(), String> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        self.register_font_program(family, weight, italic, &bytes, index, false)
+        LoadedFont::from_bytes(bytes.into(), index)
+            .and_then(|font| self.register_loaded_font(family, weight, italic, &font, false))
             .map_err(|error| format!("{}: {error}", path.display()))
     }
 
@@ -354,14 +372,16 @@ impl SkiaRenderHost {
         let mut registered = 0;
         for font in document.embedded_fonts() {
             let weight = if font.style.is_bold() { 700 } else { 400 };
-            match self.register_font_program(
-                &font.family,
-                weight,
-                font.style.is_italic(),
-                &font.data,
-                0,
-                true,
-            ) {
+            let result = LoadedFont::from_bytes(font.data.into(), 0).and_then(|loaded| {
+                self.register_loaded_font(
+                    &font.family,
+                    weight,
+                    font.style.is_italic(),
+                    &loaded,
+                    true,
+                )
+            });
+            match result {
                 Ok(()) => registered += 1,
                 Err(error) => eprintln!("embedded font {} skipped: {error}", font.family),
             }
@@ -369,17 +389,14 @@ impl SkiaRenderHost {
         registered
     }
 
-    fn register_font_program(
+    fn register_loaded_font(
         &mut self,
         family: &str,
         weight: u16,
         italic: bool,
-        bytes: &[u8],
-        index: u32,
+        font: &LoadedFont,
         document_font: bool,
     ) -> Result<(), String> {
-        let typeface = SkiaPainter::load_typeface(bytes, index as usize)
-            .ok_or_else(|| "skia rejected the face".to_owned())?;
         let style = if italic {
             RegisteredFontStyle::Italic
         } else {
@@ -387,17 +404,18 @@ impl SkiaRenderHost {
         };
         let measurer = Rc::get_mut(&mut self.measurer)
             .ok_or_else(|| "register fonts before sharing the font environment".to_owned())?;
-        if document_font {
-            measurer.register_document_font_bytes(family, weight, style, bytes)
-        } else {
-            measurer.register_font_bytes_with_collection_index(family, weight, style, bytes, index)
-        }
-        .map_err(|error| format!("{error:?}"))?;
+        measurer.register_shaping_font(
+            family,
+            weight,
+            style,
+            Rc::clone(&font.shaping),
+            document_font,
+        );
         let face = HostFace {
             family: family.to_owned(),
             weight,
             italic,
-            typeface,
+            typeface: font.typeface.clone(),
             document_font,
         };
         for page in self.pages.borrow().iter() {
