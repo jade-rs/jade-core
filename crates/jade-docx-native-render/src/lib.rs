@@ -318,11 +318,23 @@ impl SkiaRenderHost {
     ) -> Result<(), String> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        self.register_font_program(family, weight, italic, &bytes, index)
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    fn register_font_program(
+        &mut self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        bytes: &[u8],
+        index: u32,
+    ) -> Result<(), String> {
         // Every existing surface, and `new_surface` copies from the first, so a
         // page created later still knows the faces.
         for page in self.pages.borrow().iter() {
-            page.register_font_bytes_styled(family, weight, italic, &bytes, index as usize)
-                .ok_or_else(|| format!("{}: skia rejected the face", path.display()))?;
+            page.register_font_bytes_styled(family, weight, italic, bytes, index as usize)
+                .ok_or_else(|| "skia rejected the face".to_string())?;
         }
         // Taken back from the surface that just parsed them, so the bytes are
         // read and parsed exactly once.
@@ -343,8 +355,8 @@ impl SkiaRenderHost {
         };
         Rc::get_mut(&mut self.measurer)
             .ok_or_else(|| "register fonts before sharing the font environment".to_string())?
-            .register_font_bytes_with_collection_index(family, weight, style, &bytes, index)
-            .map_err(|err| format!("{}: {err:?}", path.display()))?;
+            .register_font_bytes_with_collection_index(family, weight, style, bytes, index)
+            .map_err(|err| format!("{err:?}"))?;
         Ok(())
     }
 

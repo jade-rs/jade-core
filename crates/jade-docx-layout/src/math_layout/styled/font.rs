@@ -214,7 +214,7 @@ impl MathFontData {
     /// faces through [`Self::new`].
     pub fn from_collection(
         family: String,
-        bytes: Vec<u8>,
+        bytes: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         face_index: u32,
         max_cached_glyphs: usize,
         max_outline_commands: usize,
@@ -223,10 +223,11 @@ impl MathFontData {
         if family.is_empty() {
             return Err(MathFontDataError::InvalidFamily);
         }
-        if bytes.len() > Self::MAX_BYTES * 4 {
+        if bytes.as_ref().len() > Self::MAX_BYTES * 4 {
             return Err(MathFontDataError::TooLarge);
         }
-        let font = OpenTypeMathFont::parse(&bytes, face_index).map_err(MathFontDataError::Font)?;
+        let font =
+            OpenTypeMathFont::parse(bytes.as_ref(), face_index).map_err(MathFontDataError::Font)?;
         if font.constants().script_scale(1).is_none() || font.constants().script_scale(2).is_none()
         {
             return Err(MathFontDataError::InvalidConstants);
@@ -241,6 +242,19 @@ impl MathFontData {
             layouts: std::cell::Cell::new(0),
         })
     }
+    /// Reuse the validated font program with an independent outline budget.
+    pub fn with_empty_cache(&self) -> Self {
+        Self {
+            family: self.family.clone(),
+            bytes: Arc::clone(&self.bytes),
+            face_index: self.face_index,
+            cache: Rc::default(),
+            max_cached_glyphs: self.max_cached_glyphs,
+            max_outline_commands: self.max_outline_commands,
+            layouts: std::cell::Cell::new(0),
+        }
+    }
+
     pub fn family(&self) -> &str {
         &self.family
     }

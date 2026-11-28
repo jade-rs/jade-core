@@ -55,8 +55,15 @@ const FRACTION: &str = "<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:d
 
 #[test]
 fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
-    use jade_docx_native_render::{FaceSpec, NativeDocument};
-    let math_path = common::repo_path("crates/jade-docx-layout/tests/fixtures/math-font.ttf");
+    use jade_docx_native_render::{FaceSpec, NativeDocument, PdfExportOptions, PdfRenderingMode};
+    let fixture = common::repo_path("crates/jade-docx-layout/tests/fixtures/math-font.ttf");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let math_path =
+        std::env::temp_dir().join(format!("jade-math-face-{}-{stamp}.ttf", std::process::id()));
+    std::fs::copy(&fixture, &math_path).unwrap();
     let text_path = common::repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
     let faces = [
         FaceSpec {
@@ -102,7 +109,24 @@ fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
             "custom outlines were used: {stats}"
         );
     };
+    let vector_pdf_content = |document: &NativeDocument| {
+        let bytes = document
+            .export_pdf_with_options(PdfExportOptions {
+                rendering: PdfRenderingMode::Vector,
+                ..PdfExportOptions::default()
+            })
+            .unwrap();
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        pdf.get_page_content(pdf.get_pages()[&1]).unwrap()
+    };
     assert_math_face(&document);
+    let math_stats = document.renderer().math_font_stats();
+    let before = vector_pdf_content(&document);
+    assert_eq!(document.renderer().math_font_stats(), math_stats);
+    // Exporting and rebuilding this open document must use its original font.
+    std::fs::remove_file(&math_path).unwrap();
+    assert_eq!(vector_pdf_content(&document), before);
+    assert_eq!(document.renderer().math_font_stats(), math_stats);
     document
         .apply_command(
             HeadlessCommand::SetPageOrientation { landscape: true },
@@ -113,8 +137,19 @@ fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
     assert_math_face(&document);
     assert!(document.export_pdf().unwrap().starts_with(b"%PDF-"));
     assert_math_face(&document);
-    let reopened =
-        NativeDocument::open(&document.export_docx().unwrap(), 816.0, 1056.0, &faces).unwrap();
+    let reopened_faces = faces.map(|mut face| {
+        if face.path == math_path {
+            face.path = &fixture;
+        }
+        face
+    });
+    let reopened = NativeDocument::open(
+        &document.export_docx().unwrap(),
+        816.0,
+        1056.0,
+        &reopened_faces,
+    )
+    .unwrap();
     assert_math_face(&reopened);
 }
 

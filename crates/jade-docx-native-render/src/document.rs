@@ -34,8 +34,10 @@ use jade_selection::{SelectionRange, TextPosition};
 use jade_skia_painter::SkiaPainter;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The renderer's form of a field clock reading.
@@ -85,19 +87,30 @@ impl From<&FaceSpec<'_>> for FontFace {
 /// Registers `faces`, passing over one that cannot be read — a damaged or
 /// unreadable installed font must not keep the document from opening — and
 /// failing only when none could be.
-fn register_faces(host: &mut SkiaRenderHost, faces: &[FontFace]) -> Result<(), String> {
+fn register_faces(
+    host: &mut SkiaRenderHost,
+    faces: &[FontFace],
+    math_files: &HashMap<&Path, std::io::Result<Arc<[u8]>>>,
+) -> Result<(), String> {
     let mut first_error = None;
     let mut registered = 0;
     for face in faces {
-        match host.register_font_styled(
-            &face.family,
-            face.weight,
-            face.italic,
-            &face.path,
-            face.index,
-        ) {
+        let program = match math_files.get(face.path.as_path()) {
+            Some(bytes) => bytes
+                .as_deref()
+                .map(Cow::Borrowed)
+                .map_err(ToString::to_string),
+            None => std::fs::read(&face.path)
+                .map(Cow::Owned)
+                .map_err(|err| err.to_string()),
+        };
+        let result = program.and_then(|program| {
+            host.register_font_program(&face.family, face.weight, face.italic, &program, face.index)
+        });
+        match result {
             Ok(()) => registered += 1,
             Err(error) => {
+                let error = format!("{}: {error}", face.path.display());
                 eprintln!("font {} skipped: {error}", face.family);
                 first_error.get_or_insert(error);
             }
@@ -269,8 +282,6 @@ pub struct NativeDocument {
     view_geometry: Option<jade_docx_editor::canvas_renderer::ViewGeometry>,
     /// アウトライン's indent for each paragraph, while it shows.
     outline_indents: Option<Rc<std::collections::HashMap<usize, f64>>>,
-    /// Configured and fallback math faces, retained across renderer rebuilds.
-    math_faces: Vec<FontFace>,
     /// The pages (0-based) a whole-document repaint draws at once: the ones a
     /// shell shows. `None` draws every page. See [`Self::set_paint_window`].
     paint_window: Option<std::ops::Range<usize>>,
@@ -335,17 +346,6 @@ thread_local! {
 #[doc(hidden)]
 pub fn roundtrip_xml_builds() -> usize {
     ROUNDTRIP_XML_BUILDS.with(std::cell::Cell::get)
-}
-
-/// Binds only the selected math faces, so each family uses its own MATH
-/// table and outlines instead of the renderer's fallback constants.
-fn register_math_faces(renderer: &mut CanvasRenderer<SkiaPainter>, faces: &[FontFace]) {
-    for face in faces {
-        let Ok(bytes) = std::fs::read(&face.path) else {
-            continue;
-        };
-        let _ = renderer.register_math_face(face.family.clone(), bytes, face.index);
-    }
 }
 
 fn math_faces_of(faces: &[FontFace], word_document: &WordDocument) -> Vec<FontFace> {
@@ -463,16 +463,29 @@ impl NativeDocument {
 
         let mut host = SkiaRenderHost::new(page_width, page_height)
             .ok_or_else(|| "could not allocate the raster surface".to_string())?;
-        register_faces(&mut host, faces)?;
-        let fonts = host.font_environment();
         let math_faces = math_faces_of(faces, &word_document);
+        // Selected math faces also participate in ordinary text shaping and
+        // painting. Read each of their files once, including a shared TTC.
+        let mut math_files = HashMap::new();
+        for face in &math_faces {
+            math_files
+                .entry(face.path.as_path())
+                .or_insert_with(|| std::fs::read(&face.path).map(Arc::<[u8]>::from));
+        }
+        register_faces(&mut host, faces, &math_files)?;
+        let fonts = host.font_environment();
         let pages = host.pages();
         let rendered_pages = host.rendered_pages();
         let pass_covers_whole_document = host.pass_covers_whole_document();
         let dark_paper = host.dark_paper();
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "renderer setup failed".to_string())?;
-        register_math_faces(&mut renderer, &math_faces);
+        for face in &math_faces {
+            if let Some(Ok(bytes)) = math_files.get(face.path.as_path()) {
+                let _ =
+                    renderer.register_math_face(face.family.clone(), Arc::clone(bytes), face.index);
+            }
+        }
         renderer.sync_word_document(&word_document);
 
         // The renderer defaults to letting a JS overlay draw the selection,
@@ -531,7 +544,6 @@ impl NativeDocument {
             field_datetime: None,
             field_codes: FieldCodeView::default(),
             field_shading: FieldShading::Never,
-            math_faces,
             view_geometry: None,
             outline_indents: None,
             paint_window: window,
@@ -810,7 +822,7 @@ impl NativeDocument {
             &document,
             (self.page_width, self.page_height),
             &self.fonts,
-            &self.math_faces,
+            &self.renderer,
             self.field_datetime,
             &self.options,
         )?;
@@ -823,7 +835,7 @@ impl NativeDocument {
         document: &WordDocument,
         page_size: (f64, f64),
         fonts: &FontEnvironment,
-        math_faces: &[FontFace],
+        source: &CanvasRenderer<SkiaPainter>,
         field_datetime: Option<FieldDateTime>,
         options: &Options,
     ) -> Result<CanvasRenderer<SkiaPainter>, String> {
@@ -833,7 +845,7 @@ impl NativeDocument {
             .ok_or_else(|| "could not allocate the table measurement surface".to_string())?;
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "table measurement setup failed".to_string())?;
-        register_math_faces(&mut renderer, math_faces);
+        renderer.copy_math_font_programs_from(source);
         renderer.sync_word_document(document);
         renderer.set_current_datetime(field_datetime.map(renderer_datetime));
         renderer.set_visible_page_range(Some(0..=0));
@@ -911,7 +923,7 @@ impl NativeDocument {
             let count = host.rendered_pages();
             let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
                 .map_err(|_| "PDF renderer setup failed".to_string())?;
-            register_math_faces(&mut renderer, &self.math_faces);
+            renderer.copy_math_font_programs_from(&self.renderer);
             renderer.sync_word_document(&self.word_document);
             if pdf_options.rendering == PdfRenderingMode::Vector {
                 renderer.set_page_export_mode(true);
@@ -1251,7 +1263,7 @@ impl NativeDocument {
         let dark_paper = host.dark_paper();
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "renderer setup failed".to_string())?;
-        register_math_faces(&mut renderer, &self.math_faces);
+        renderer.copy_math_font_programs_from(&self.renderer);
         renderer.sync_word_document(&self.word_document);
         renderer.set_use_selection_overlay(false);
         renderer.set_view_geometry(self.view_geometry);
@@ -3506,7 +3518,7 @@ impl NativeDocument {
                         document,
                         (this.page_width, this.page_height),
                         &this.fonts,
-                        &this.math_faces,
+                        &this.renderer,
                         this.field_datetime,
                         &this.options,
                     )
