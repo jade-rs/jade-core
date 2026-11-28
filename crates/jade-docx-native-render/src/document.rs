@@ -95,19 +95,24 @@ fn register_faces<'a>(
     let mut first_error = None;
     let mut registered = 0;
     let mut fonts = HashMap::new();
+    LoadedFont::prune_installed_fonts();
     for face in faces {
         let path = face.path.as_path();
         let font = fonts.entry((path, face.index)).or_insert_with(|| {
             let bytes = files
                 .entry(path)
                 .or_insert_with(|| std::fs::read(path).map(Arc::<[u8]>::from));
-            let program = bytes.as_ref().map_err(ToString::to_string)?;
-            LoadedFont::from_bytes(Arc::clone(program), face.index)
+            let program = bytes.as_mut().map_err(|error| error.to_string())?;
+            LoadedFont::from_installed_file(path, face.index, program)
         });
         let result = match font {
-            Ok(font) => {
-                host.register_loaded_font(&face.family, face.weight, face.italic, font, false)
-            }
+            Ok(font) => host.register_loaded_font(
+                &face.family,
+                face.weight,
+                face.italic,
+                Rc::clone(font),
+                false,
+            ),
             Err(error) => Err(error.clone()),
         };
         match result {
@@ -3924,6 +3929,31 @@ mod font_registration_tests {
     use jade_docx_editor::render_host::CanvasRenderHost;
 
     #[test]
+    fn installed_font_reuses_live_faces_and_reloads_changed_bytes() {
+        let path = Path::new("installed-font-reuse-probe.ttf");
+        let fonts =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fonts/Noto_Sans_JP/static");
+        let regular = std::fs::read(fonts.join("NotoSansJP-Regular.ttf")).unwrap();
+        let mut first_program = Arc::from(regular.as_slice());
+        let first = LoadedFont::from_installed_file(path, 0, &mut first_program).unwrap();
+
+        let mut matching_program = Arc::from(regular);
+        let matching = LoadedFont::from_installed_file(path, 0, &mut matching_program).unwrap();
+        assert!(Rc::ptr_eq(&first, &matching));
+        assert!(Arc::ptr_eq(&first_program, &matching_program));
+
+        let mut changed_program =
+            Arc::from(std::fs::read(fonts.join("NotoSansJP-Bold.ttf")).unwrap());
+        let changed = LoadedFont::from_installed_file(path, 0, &mut changed_program).unwrap();
+        assert!(!Rc::ptr_eq(&first, &changed));
+        assert_ne!(first.typeface.unique_id(), changed.typeface.unique_id());
+
+        let version = Rc::downgrade(&changed);
+        drop(changed);
+        assert!(version.upgrade().is_none());
+    }
+
+    #[test]
     fn aliases_share_one_file_and_typeface() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
@@ -3948,9 +3978,12 @@ mod font_registration_tests {
         assert_eq!(painted[0].family, faces[0].family);
         assert_eq!(painted[1].family, faces[1].family);
         assert_eq!(
-            painted[0].typeface.unique_id(),
-            painted[1].typeface.unique_id()
+            painted[0].font.typeface.unique_id(),
+            painted[1].font.typeface.unique_id()
         );
+        let mut other = SkiaRenderHost::new(300., 300.).unwrap();
+        register_faces(&mut other, &faces[..1], &mut HashMap::new()).unwrap();
+        assert!(Rc::ptr_eq(&painted[0].font, &other.faces.borrow()[0].font));
         drop(painted);
 
         host.set_font("10pt 'Alias First'");
