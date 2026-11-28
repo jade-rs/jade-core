@@ -2016,6 +2016,7 @@ fn sfnt_from_collection(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(directory);
     out.extend_from_slice(bytes.get(start..start + 12)?);
     out.resize(directory, 0);
+    let mut head = None;
     for table in 0..tables {
         let record = start + 12 + 16 * table;
         let offset = u32_at(record + 8)? as usize;
@@ -2024,14 +2025,36 @@ fn sfnt_from_collection(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
         let at = out.len();
         let entry = 12 + 16 * table;
         out[entry..entry + 8].copy_from_slice(&bytes[record..record + 8]);
-        out[entry + 8..entry + 12].copy_from_slice(&(at as u32).to_be_bytes());
+        out[entry + 8..entry + 12].copy_from_slice(&u32::try_from(at).ok()?.to_be_bytes());
         out[entry + 12..entry + 16].copy_from_slice(&(length as u32).to_be_bytes());
         out.extend_from_slice(data);
         while out.len() % 4 != 0 {
             out.push(0);
         }
+        if &out[entry..entry + 4] == b"head"
+            && (length < 12 || head.replace((entry, at, out.len())).is_some())
+        {
+            return None;
+        }
+    }
+
+    if let Some((entry, start, end)) = head {
+        // Rebuilding the directory changes the standalone font checksum.
+        // The head table's directory checksum is computed with this field zeroed.
+        out[start + 8..start + 12].fill(0);
+        let checksum = sfnt_checksum(&out[start..end]);
+        out[entry + 4..entry + 8].copy_from_slice(&checksum.to_be_bytes());
+        let adjustment = 0xB1B0AFBA_u32.wrapping_sub(sfnt_checksum(&out));
+        out[start + 8..start + 12].copy_from_slice(&adjustment.to_be_bytes());
     }
     Some(out)
+}
+
+/// Sums the big-endian words of a four-byte-padded SFNT table or font.
+fn sfnt_checksum(bytes: &[u8]) -> u32 {
+    bytes.chunks_exact(4).fold(0_u32, |sum, word| {
+        sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
+    })
 }
 
 /// A face for a CSS font shorthand: which registered face, at what px size,
@@ -2926,6 +2949,22 @@ mod print_target_tests {
         let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
         let size = media_size(&bytes);
         assert!((size.0 - 595.5).abs() < 0.001 && (size.1 - 842.1).abs() < 0.001);
+    }
+
+    #[test]
+    fn standalone_collection_faces_have_valid_checksums() {
+        let collection = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc");
+        for index in [0, 1] {
+            let bytes = sfnt_from_collection(collection, index).unwrap();
+            let sum = bytes.chunks_exact(4).fold(0_u32, |sum, word| {
+                sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
+            });
+            assert_eq!(sum, 0xB1B0AFBA, "standalone face {index}");
+            let extracted = rustybuzz::ttf_parser::Face::parse(&bytes, 0).unwrap();
+            let original = rustybuzz::ttf_parser::Face::parse(collection, index as u32).unwrap();
+            assert_eq!(extracted.glyph_index('x'), original.glyph_index('x'));
+            assert_eq!(extracted.units_per_em(), original.units_per_em());
+        }
     }
 
     #[test]
