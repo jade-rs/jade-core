@@ -88,6 +88,7 @@ fn main() -> Result<(), String> {
                 eprintln!("skipped {}: {error}", face.family);
             }
         }
+        host.register_embedded_fonts(&word_document);
     }
 
     // Taken before the host moves into the renderer, which owns it from then

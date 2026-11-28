@@ -2668,6 +2668,14 @@ impl WordDocument {
         Self::load_with_roundtrip_xml(data, options, false).await
     }
 
+    /// Read the usable embedded faces from the already loaded source package.
+    pub fn embedded_fonts(&self) -> Vec<jade_docx_reader::EmbeddedFont> {
+        self.package
+            .as_ref()
+            .map(jade_docx_reader::package_embedded_fonts)
+            .unwrap_or_default()
+    }
+
     async fn load_with_roundtrip_xml(
         data: &[u8],
         options: &Options,

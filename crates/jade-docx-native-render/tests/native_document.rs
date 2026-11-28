@@ -5,6 +5,8 @@
 //! sequence only a benchmark ever exercised.
 
 mod common;
+#[path = "native_document/embedded_fonts.rs"]
+mod embedded_fonts;
 
 use jade_docx_native_render::{FaceSpec, NativeDocument};
 use std::path::PathBuf;

@@ -463,7 +463,10 @@ impl NativeDocument {
 
         let mut host = SkiaRenderHost::new(page_width, page_height)
             .ok_or_else(|| "could not allocate the raster surface".to_string())?;
-        register_faces(&mut host, faces)?;
+        let installed = register_faces(&mut host, faces);
+        if host.register_embedded_fonts(&word_document) == 0 {
+            installed?;
+        }
         let fonts = host.font_environment();
         let math_faces = math_faces_of(faces, &word_document);
         let pages = host.pages();

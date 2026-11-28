@@ -107,6 +107,7 @@ struct RegisteredFace {
     family: String,
     weight: u16,
     style: RegisteredFontStyle,
+    document_font: bool,
     aptos_subset_metrics: Option<usize>,
     // SAFETY INVARIANT: `face` borrows `bytes`. Declared first so it is dropped
     // before the buffer it points into, and `bytes` is never mutated or
@@ -248,6 +249,7 @@ pub struct ShapingMeasurer {
     default_font_size_pt: f32,
     options: ShapingOptions,
     faces: Vec<RegisteredFace>,
+    has_document_fonts: bool,
     descriptor_cache: RefCell<HashMap<String, Rc<ResolvedStack>>>,
     uncovered: RefCell<BTreeSet<char>>,
 }
@@ -262,6 +264,7 @@ impl ShapingMeasurer {
             default_font_size_pt,
             options,
             faces: Vec::new(),
+            has_document_fonts: false,
             descriptor_cache: RefCell::new(HashMap::new()),
             uncovered: RefCell::new(BTreeSet::new()),
         }
@@ -317,6 +320,30 @@ impl ShapingMeasurer {
         bytes: &[u8],
         collection_index: u32,
     ) -> Result<(), Box<dyn Error>> {
+        self.register_font_with_source(family.into(), weight, style, bytes, collection_index, false)
+    }
+
+    /// Register a font embedded in the source document. It wins over an equal
+    /// installed face and can fall through to that face for characters outside the subset.
+    pub fn register_document_font_bytes(
+        &mut self,
+        family: impl Into<String>,
+        weight: u16,
+        style: RegisteredFontStyle,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        self.register_font_with_source(family.into(), weight, style, bytes, 0, true)
+    }
+
+    fn register_font_with_source(
+        &mut self,
+        family: String,
+        weight: u16,
+        style: RegisteredFontStyle,
+        bytes: &[u8],
+        collection_index: u32,
+        document_font: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let owned: Box<[u8]> = bytes.to_vec().into_boxed_slice();
         // SAFETY: the slice points into `owned`, which is heap-allocated and
         // moves into the `RegisteredFace` below without reallocating. The face
@@ -326,18 +353,19 @@ impl ShapingMeasurer {
         let face = Face::from_slice(borrowed, collection_index).ok_or_else(|| {
             format!("failed to parse font face (collection index {collection_index})")
         })?;
-        let family = family.into();
         let aptos_subset_metrics = aptos_short_shaping::subset_face(&face, &family, weight, style);
         self.faces.push(RegisteredFace {
             family,
             weight,
             style,
+            document_font,
             aptos_subset_metrics,
             face,
             _bytes: owned,
             shape_plans: RefCell::new(ShapePlanCache::default()),
             upright_advances: RefCell::new(HashMap::new()),
         });
+        self.has_document_fonts |= document_font;
         self.descriptor_cache.borrow_mut().clear();
         Ok(())
     }
@@ -491,11 +519,12 @@ impl ShapingMeasurer {
                 continue;
             };
             faces.push(primary);
-            if platform == crate::line_metrics::WordLayoutPlatform::Windows {
-                // Word can embed disjoint subsets of the same face: one has
-                // U+0020, another has A/g. Try those siblings before a different
-                // CSS family or global fallback supplies the missing character.
-                let selected = &self.faces[primary];
+            let selected = &self.faces[primary];
+            if selected.document_font
+                || platform == crate::line_metrics::WordLayoutPlatform::Windows
+            {
+                // Try the same family and style before another family. Word can
+                // embed disjoint subsets or omit characters the user adds later.
                 faces.extend(
                     self.faces
                         .iter()
@@ -530,7 +559,12 @@ impl ShapingMeasurer {
     /// Best registered face carrying `family`, scored on weight and style only —
     /// stack order is already handled by the caller.
     fn best_face_for_family(&self, family: &str, spec: &ParsedFontDescriptor) -> Option<usize> {
-        let mut best: Option<(usize, i32)> = None;
+        let document_family = self.has_document_fonts
+            && self
+                .faces
+                .iter()
+                .any(|face| face.document_font && face.family.eq_ignore_ascii_case(family));
+        let mut best = None;
         for (index, face) in self.faces.iter().enumerate() {
             if !face.family.eq_ignore_ascii_case(family) {
                 continue;
@@ -539,14 +573,21 @@ impl ShapingMeasurer {
             if spec.style == face.style {
                 score += 100;
             }
+            // Match the painter's style-first ordering for a document family.
+            let score = (
+                document_family && face.style == spec.style,
+                score,
+                face.document_font,
+            );
             if best.is_none_or(|(_, best_score)| {
                 score > best_score
                     || (score == best_score
-                        && crate::line_metrics::word_layout_platform()
-                            == crate::line_metrics::WordLayoutPlatform::Windows)
+                        && (face.document_font
+                            || crate::line_metrics::word_layout_platform()
+                                == crate::line_metrics::WordLayoutPlatform::Windows))
             }) {
-                // Windows matches Skia's last-registered real face over a
-                // same-style stand-in/reference subset. Mac keeps its first.
+                // Keep the existing platform tie-break for installed faces.
+                // Both backends use the same order for supplied document faces.
                 best = Some((index, score));
             }
         }
