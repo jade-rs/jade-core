@@ -210,6 +210,7 @@ struct RegisteredTypeface {
     weight: u16,
     italic: bool,
     typeface: Typeface,
+    document_font: bool,
 }
 
 struct TextSegment<'a> {
@@ -720,19 +721,28 @@ impl SkiaPainter {
         bytes: &[u8],
         index: usize,
     ) -> Option<()> {
-        #[cfg(target_os = "windows")]
-        let typeface = windows_typefaces::face(bytes, index)?;
-        #[cfg(not(target_os = "windows"))]
-        let typeface = if index == 0 {
-            with_font_mgr(|mgr| mgr.new_from_data(bytes, None))?
-        } else {
-            // CoreText's font manager reads only the first face of a
-            // collection, so the face asked for is cut out as a font of its own.
-            let single = sfnt_from_collection(bytes, index)?;
-            with_font_mgr(|mgr| mgr.new_from_data(&single, None))?
-        };
+        let typeface = Self::load_typeface(bytes, index)?;
         self.register_face_styled(family, weight, italic, typeface);
         Some(())
+    }
+
+    /// Parse a font once for registration on multiple surfaces.
+    pub fn load_typeface(bytes: &[u8], index: usize) -> Option<Typeface> {
+        #[cfg(target_os = "windows")]
+        {
+            windows_typefaces::face(bytes, index)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if index == 0 {
+                with_font_mgr(|mgr| mgr.new_from_data(bytes, None))
+            } else {
+                // CoreText reads only the first face of a collection. Give it
+                // the requested face as a standalone font.
+                let single = sfnt_from_collection(bytes, index)?;
+                with_font_mgr(|mgr| mgr.new_from_data(&single, None))
+            }
+        }
     }
 
     /// The faces registered here, ready to hand to another surface.
@@ -781,11 +791,34 @@ impl SkiaPainter {
         italic: bool,
         typeface: Typeface,
     ) {
+        self.register_face_with_source(family.into(), weight, italic, typeface, false);
+    }
+
+    /// Register a parsed embedded font with priority over an equal installed face.
+    pub fn register_document_face_styled(
+        &self,
+        family: impl Into<String>,
+        weight: u16,
+        italic: bool,
+        typeface: Typeface,
+    ) {
+        self.register_face_with_source(family.into(), weight, italic, typeface, true);
+    }
+
+    fn register_face_with_source(
+        &self,
+        family: String,
+        weight: u16,
+        italic: bool,
+        typeface: Typeface,
+        document_font: bool,
+    ) {
         self.shared.fonts.borrow_mut().push(RegisteredTypeface {
-            family: family.into(),
+            family,
             weight,
             italic,
             typeface,
+            document_font,
         });
     }
 
@@ -1918,25 +1951,41 @@ impl SkiaPainter {
             if name.is_empty() {
                 continue;
             }
-            // A face of the asked style beats any weight; then the nearest
-            // weight; then the face registered last, so a family's real faces
-            // registered over a stand-in for it are the ones drawn.
-            let best = fonts
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, entry)| entry.family.eq_ignore_ascii_case(name))
-                .min_by_key(|(_, entry)| {
-                    (entry.italic != italic, (entry.weight as i32 - weight).abs())
-                });
-            if let Some((index, entry)) = best {
-                if chain.iter().all(|resolved| resolved.index != index) {
-                    chain.push(ResolvedFont {
-                        index,
-                        size_px,
-                        synthetic_italic: italic && !entry.italic,
-                        synthetic_bold: weight >= 600 && entry.weight < 600,
-                    });
+            // Keep style and weight precedence, then prefer the document face
+            // to an installed face. Later registrations continue to break ties.
+            let matching = || {
+                fonts
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, entry)| entry.family.eq_ignore_ascii_case(name))
+            };
+            if let Some((primary, selected)) = matching().min_by_key(|(_, entry)| {
+                (
+                    entry.italic != italic,
+                    (entry.weight as i32 - weight).abs(),
+                    !entry.document_font,
+                )
+            }) {
+                let mut push = |index, entry: &RegisteredTypeface| {
+                    if chain.iter().all(|resolved| resolved.index != index) {
+                        chain.push(ResolvedFont {
+                            index,
+                            size_px,
+                            synthetic_italic: italic && !entry.italic,
+                            synthetic_bold: weight >= 600 && entry.weight < 600,
+                        });
+                    }
+                };
+                push(primary, selected);
+                if selected.document_font {
+                    for (index, entry) in matching().filter(|(index, entry)| {
+                        *index != primary
+                            && entry.italic == selected.italic
+                            && entry.weight == selected.weight
+                    }) {
+                        push(index, entry);
+                    }
                 }
             }
         }
