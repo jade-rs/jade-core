@@ -441,6 +441,25 @@ impl NativeDocument {
         )
     }
 
+    /// Use installed fonts from the loaded package, drawing only the pages
+    /// in `window` before returning. See [`Self::open_with_paint_window`].
+    pub fn open_with_system_fonts_and_paint_window(
+        docx_bytes: &[u8],
+        page_width: f64,
+        page_height: f64,
+        fallback: &[FontFace],
+        window: std::ops::Range<usize>,
+    ) -> Result<Self, String> {
+        Self::open_drawing(
+            docx_bytes,
+            page_width,
+            page_height,
+            fallback,
+            true,
+            Some(window),
+        )
+    }
+
     /// Opens the document, lays every page out once and draws those in
     /// `window` (every page when `None` or empty).
     fn open_drawing(

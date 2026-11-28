@@ -88,6 +88,53 @@ fn a_windowed_open_draws_the_window_and_the_rest_later_as_open_draws_them() {
 }
 
 #[test]
+fn installed_font_discovery_preserves_the_first_paint_window() {
+    use jade_docx_native_render::system_fonts::word_document_faces;
+
+    let bytes = std::fs::read(repo_path("public/fixtures/contract.docx")).unwrap();
+    let fallback = faces();
+    let selected = word_document_faces(&bytes, &fallback);
+    let open_window = 0..1;
+    let previous = NativeDocument::open_with_font_faces_and_paint_window(
+        &bytes,
+        816.0,
+        1056.0,
+        &selected,
+        open_window.clone(),
+    )
+    .unwrap();
+    let before = surface_document_renders();
+    let mut current = NativeDocument::open_with_system_fonts_and_paint_window(
+        &bytes,
+        816.0,
+        1056.0,
+        &fallback,
+        open_window,
+    )
+    .unwrap();
+    assert_eq!(surface_document_renders() - before, 1);
+
+    let pages = previous.page_count();
+    assert!(pages > 1);
+    assert_eq!(current.page_count(), pages);
+    assert_eq!(current.page_pixels(0), previous.page_pixels(0));
+    for page in 0..pages {
+        assert_eq!(current.is_page_stale(page), page > 0, "page {page}");
+    }
+
+    let full = NativeDocument::open_with_system_fonts(&bytes, 816.0, 1056.0, &fallback).unwrap();
+    assert!(current.paint_stale_pages(0..pages).unwrap());
+    assert!(!current.has_stale_pages());
+    for page in 0..pages {
+        assert_eq!(
+            current.page_pixels(page),
+            full.page_pixels(page),
+            "page {page}"
+        );
+    }
+}
+
+#[test]
 fn a_plain_open_also_walks_the_body_once() {
     let bytes = yokohama();
     let before = surface_document_renders();
