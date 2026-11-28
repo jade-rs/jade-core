@@ -76,8 +76,11 @@ fn main() -> Result<(), String> {
             host.register_font(alias, weight, bundled_font(file))?;
         }
     }
-    if real_fonts {
-        for face in jade_docx_native_render::system_fonts::word_document_faces(&bytes, &[]) {
+    let installed_faces = real_fonts.then(|| {
+        jade_docx_native_render::system_fonts::loaded_word_document_faces(&word_document, &[])
+    });
+    if let Some(faces) = &installed_faces {
+        for face in faces {
             if let Err(error) = host.register_font_styled(
                 &face.family,
                 face.weight,
@@ -97,10 +100,9 @@ fn main() -> Result<(), String> {
 
     let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
         .map_err(|_| "renderer setup failed".to_string())?;
-    if real_fonts {
-        let faces = jade_docx_native_render::system_fonts::word_document_faces(&bytes, &[]);
+    if let Some(faces) = &installed_faces {
         for face in jade_docx_native_render::system_fonts::math_faces_for(
-            &faces,
+            faces,
             document.math_properties.math_font.as_deref(),
         ) {
             if let Ok(font) = std::fs::read(&face.path) {

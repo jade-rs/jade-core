@@ -51,6 +51,32 @@ fn open_bytes(bytes: &[u8]) -> NativeDocument {
 }
 
 #[test]
+fn opening_with_system_fonts_keeps_the_archive_based_layout() {
+    use jade_docx_native_render::{system_fonts::word_document_faces, FontFace};
+
+    let source = std::fs::read(repo_path("public/fixtures/image-inline.docx")).unwrap();
+    let fallback = [FontFace {
+        family: "Noto Sans JP".into(),
+        weight: 400,
+        italic: false,
+        path: repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf"),
+        index: 0,
+    }];
+    let faces = word_document_faces(&source, &fallback);
+    let previous =
+        NativeDocument::open_with_font_faces(&source, PAGE_WIDTH_PX, PAGE_HEIGHT_PX, &faces)
+            .unwrap();
+    let current =
+        NativeDocument::open_with_system_fonts(&source, PAGE_WIDTH_PX, PAGE_HEIGHT_PX, &fallback)
+            .unwrap();
+    assert!(previous.page_count() > 0);
+    assert_eq!(current.page_count(), previous.page_count());
+    for index in 0..previous.page_count() {
+        assert!(current.page_pixels(index).unwrap() == previous.page_pixels(index).unwrap());
+    }
+}
+
+#[test]
 fn opening_paints_every_page() {
     let document = open_contract();
 

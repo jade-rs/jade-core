@@ -11,6 +11,7 @@
 //! Only an index of names is built up front; a face's file is read when a
 //! document asks for its family.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -467,10 +468,34 @@ impl FontLibrary {
 /// faces text falls back to when no installed face covers it — then the
 /// installed faces of every family the document may be drawn in.
 pub fn word_document_faces(package: &[u8], fallback: &[FontFace]) -> Vec<FontFace> {
-    let families = word_families(package);
+    select_word_faces(word_families(package), fallback)
+}
+
+/// Find the same fonts using XML already loaded for the Word model.
+pub fn loaded_word_document_faces(
+    document: &jade_docx_editor::word_document::WordDocument,
+    fallback: &[FontFace],
+) -> Vec<FontFace> {
+    select_word_faces(
+        word_families_with_fallbacks(loaded_families(document)),
+        fallback,
+    )
+}
+
+fn select_word_faces(families: BTreeSet<String>, fallback: &[FontFace]) -> Vec<FontFace> {
     let (installed, _missing) =
         FontLibrary::system().faces_for(families.iter().map(String::as_str));
     fallback.iter().cloned().chain(installed).collect()
+}
+
+fn loaded_families(document: &jade_docx_editor::word_document::WordDocument) -> BTreeSet<String> {
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let mut named = BTreeSet::new();
+    for (part, xml) in document.source_xml_parts() {
+        collect_xml_families(xml, part.ends_with("fontTable.xml"), windows, &mut named);
+    }
+    named
 }
 
 /// Every font family an Office package's parts name: Word's `w:rFonts`
@@ -478,36 +503,62 @@ pub fn word_document_faces(package: &[u8], fallback: &[FontFace]) -> Vec<FontFac
 /// theme's per-script list only for Japanese), and SpreadsheetML's font and
 /// rich-run names.
 pub fn families_named_in(package: &[u8]) -> BTreeSet<String> {
+    read_xml_font_families(package).unwrap_or_default()
+}
+
+/// Apply the normal ZIP limits, inflating only XML parts. A large picture or
+/// embedded font program has no family names for this XML-based query.
+fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<BTreeSet<String>> {
+    use jade_opc::package_limits::{open_checked_archive, read_part, PackageLoadLimits};
+
+    let limits = PackageLoadLimits::default();
+    let mut archive = open_checked_archive(package, limits)?;
     let mut named = BTreeSet::new();
-    let Ok(package) = jade_opc::OpcPackage::open(package) else {
-        return named;
-    };
-    for part in package.part_names() {
-        if !part.ends_with(".xml") {
-            continue;
-        }
-        if let Ok(Some(xml)) = package.part_str(part) {
-            font_names_in_xml(&xml, part.ends_with("fontTable.xml"), &mut named);
-            if part.ends_with("fontTable.xml")
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
-                if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(&xml) {
-                    named.extend(
-                        table
-                            .windows_fallback_names()
-                            .map(|(_, fallback)| fallback.to_string()),
-                    );
-                }
+    let mut total = 0;
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+
+    for index in 0..archive.len() {
+        let font_table = {
+            let part = archive.by_index_raw(index)?;
+            if part.is_dir() {
+                continue;
             }
+            let name = part.name()?;
+            if !name.ends_with(".xml") {
+                continue;
+            }
+            name.ends_with("fontTable.xml")
+        };
+        let bytes = read_part(archive.by_index(index)?, limits, &mut total)?;
+        let Ok(xml) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        collect_xml_families(xml, font_table, windows, &mut named);
+    }
+    Ok(named)
+}
+
+fn collect_xml_families(xml: &str, font_table: bool, windows: bool, named: &mut BTreeSet<String>) {
+    font_names_in_xml(xml, font_table, named);
+    if font_table && windows {
+        if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
+            named.extend(
+                table
+                    .windows_fallback_names()
+                    .map(|(_, fallback)| fallback.to_string()),
+            );
         }
     }
-    named
 }
 
 /// The families a Word document's text may be drawn in: those it names, and
 /// those jade's font resolution falls back to for each of them.
 pub fn word_families(package: &[u8]) -> BTreeSet<String> {
+    word_families_with_fallbacks(families_named_in(package))
+}
+
+fn word_families_with_fallbacks(mut named: BTreeSet<String>) -> BTreeSet<String> {
     use jade_docx_layout::font_resolver::{
         resolve_font_families, DEFAULT_COMPLEX_FONT_STACK, DEFAULT_EAST_ASIA_FONT_STACK,
         DEFAULT_LATIN_FONT_STACK,
@@ -515,7 +566,6 @@ pub fn word_families(package: &[u8]) -> BTreeSet<String> {
     use jade_docx_reader::document::{RunFonts, RunProperties};
     use std::rc::Rc;
 
-    let mut named = families_named_in(package);
     // An altChunk's HTML is set in Japanese Word's web font, which no part
     // of the package names.
     named.insert(jade_docx_editor::word_document::HTML_ALT_CHUNK_FONT.to_string());
@@ -613,8 +663,8 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
         for key in attributes {
             if let Some(value) = attribute(tag, key) {
                 let value = value.trim();
-                if !value.is_empty() && !value.starts_with('+') {
-                    out.insert(value.to_string());
+                if !value.is_empty() && !value.starts_with('+') && !out.contains(value) {
+                    out.insert(value.to_owned());
                 }
             }
         }
@@ -622,7 +672,7 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
 }
 
 /// The unescaped value of `key` (unprefixed or with any prefix) in a tag.
-fn attribute(tag: &str, key: &str) -> Option<String> {
+fn attribute<'a>(tag: &'a str, key: &str) -> Option<Cow<'a, str>> {
     let mut rest = tag;
     while let Some(at) = rest.find(key) {
         let before = rest[..at].chars().last();
@@ -646,13 +696,18 @@ fn attribute(tag: &str, key: &str) -> Option<String> {
     None
 }
 
-fn unescape_xml(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn unescape_xml(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 #[cfg(test)]
@@ -1111,7 +1166,8 @@ mod tests {
             r#"<w:rPr><w:rFonts w:ascii="Century" w:eastAsia="ＭＳ 明朝" w:hAnsi="+mj-lt"/></w:rPr>
                <a:latin typeface="Calibri"/><a:ea typeface=""/>
                <a:font script="Jpan" typeface="游ゴシック"/><a:font script="Arab" typeface="Times New Roman"/>
-               <font><name val="Yu Gothic"/></font><r><rPr><rFont val="Meiryo &amp; Co"/></rPr></r>"#,
+               <font><name val="Yu Gothic"/></font><r><rPr><rFont val="Meiryo &amp; Co"/></rPr></r>
+               <w:rFonts w:ascii=" Century " w:hAnsi="Century" w:cs="Meiryo &amp; Co"/>"#,
             false,
             &mut out,
         );
@@ -1135,6 +1191,70 @@ mod tests {
         assert!(out.is_empty());
         font_names_in_xml(r#"<w:font w:name="Cambria"/>"#, true, &mut out);
         assert!(out.contains("Cambria"));
+    }
+
+    #[test]
+    fn font_discovery_needs_only_xml_parts() {
+        use std::io::{Cursor, Write};
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        // Presentation and drawing parts may be relocated within the package.
+        zip.start_file("stories/relocated.xml", options).unwrap();
+        zip.write_all(
+            br#"<a:p><a:r><a:rPr><a:latin typeface="Relocated Font"/></a:rPr></a:r></a:p>"#,
+        )
+        .unwrap();
+        zip.start_file("word/media/unrelated.bin", options).unwrap();
+        let marker = b"unrelated binary payload";
+        zip.write_all(marker).unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+
+        // A media entry that fails its CRC check is irrelevant to this query.
+        let offset = bytes
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap();
+        bytes[offset] ^= 1;
+        assert!(jade_opc::OpcPackage::open(&bytes).is_err());
+        assert_eq!(
+            families_named_in(&bytes),
+            ["Relocated Font".to_owned()].into()
+        );
+    }
+
+    #[test]
+    fn loaded_story_and_theme_families_match_archive_discovery() {
+        use jade_docx_editor::{word_document::WordDocument, Options};
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous = word_layout_platform();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/fixtures");
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for fixture in [
+                "hello.docx",
+                "contract.docx",
+                "image-inline.docx",
+                "alt-chunk-html.docx",
+            ] {
+                let source = std::fs::read(root.join(fixture)).unwrap();
+                let document = futures::executor::block_on(WordDocument::load_for_initial_render(
+                    &source,
+                    &Options::default(),
+                ))
+                .unwrap();
+                assert_eq!(
+                    loaded_families(&document),
+                    families_named_in(&source),
+                    "{fixture}"
+                );
+            }
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]
