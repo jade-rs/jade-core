@@ -467,10 +467,34 @@ impl FontLibrary {
 /// faces text falls back to when no installed face covers it — then the
 /// installed faces of every family the document may be drawn in.
 pub fn word_document_faces(package: &[u8], fallback: &[FontFace]) -> Vec<FontFace> {
-    let families = word_families(package);
+    select_word_faces(word_families(package), fallback)
+}
+
+/// Find the same fonts using XML already loaded for the Word model.
+pub fn loaded_word_document_faces(
+    document: &jade_docx_editor::word_document::WordDocument,
+    fallback: &[FontFace],
+) -> Vec<FontFace> {
+    select_word_faces(
+        word_families_with_fallbacks(loaded_families(document)),
+        fallback,
+    )
+}
+
+fn select_word_faces(families: BTreeSet<String>, fallback: &[FontFace]) -> Vec<FontFace> {
     let (installed, _missing) =
         FontLibrary::system().faces_for(families.iter().map(String::as_str));
     fallback.iter().cloned().chain(installed).collect()
+}
+
+fn loaded_families(document: &jade_docx_editor::word_document::WordDocument) -> BTreeSet<String> {
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let mut named = BTreeSet::new();
+    for (part, xml) in document.source_xml_parts() {
+        collect_xml_families(xml, part.ends_with("fontTable.xml"), windows, &mut named);
+    }
+    named
 }
 
 /// Every font family an Office package's parts name: Word's `w:rFonts`
@@ -509,23 +533,31 @@ fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<BTreeSet<String>> 
         let Ok(xml) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        font_names_in_xml(xml, font_table, &mut named);
-        if font_table && windows {
-            if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
-                named.extend(
-                    table
-                        .windows_fallback_names()
-                        .map(|(_, fallback)| fallback.to_string()),
-                );
-            }
-        }
+        collect_xml_families(xml, font_table, windows, &mut named);
     }
     Ok(named)
+}
+
+fn collect_xml_families(xml: &str, font_table: bool, windows: bool, named: &mut BTreeSet<String>) {
+    font_names_in_xml(xml, font_table, named);
+    if font_table && windows {
+        if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
+            named.extend(
+                table
+                    .windows_fallback_names()
+                    .map(|(_, fallback)| fallback.to_string()),
+            );
+        }
+    }
 }
 
 /// The families a Word document's text may be drawn in: those it names, and
 /// those jade's font resolution falls back to for each of them.
 pub fn word_families(package: &[u8]) -> BTreeSet<String> {
+    word_families_with_fallbacks(families_named_in(package))
+}
+
+fn word_families_with_fallbacks(mut named: BTreeSet<String>) -> BTreeSet<String> {
     use jade_docx_layout::font_resolver::{
         resolve_font_families, DEFAULT_COMPLEX_FONT_STACK, DEFAULT_EAST_ASIA_FONT_STACK,
         DEFAULT_LATIN_FONT_STACK,
@@ -533,7 +565,6 @@ pub fn word_families(package: &[u8]) -> BTreeSet<String> {
     use jade_docx_reader::document::{RunFonts, RunProperties};
     use std::rc::Rc;
 
-    let mut named = families_named_in(package);
     // An altChunk's HTML is set in Japanese Word's web font, which no part
     // of the package names.
     named.insert(jade_docx_editor::word_document::HTML_ALT_CHUNK_FONT.to_string());
@@ -1184,6 +1215,39 @@ mod tests {
             families_named_in(&bytes),
             ["Relocated Font".to_owned()].into()
         );
+    }
+
+    #[test]
+    fn loaded_story_and_theme_families_match_archive_discovery() {
+        use jade_docx_editor::{word_document::WordDocument, Options};
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous = word_layout_platform();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/fixtures");
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for fixture in [
+                "hello.docx",
+                "contract.docx",
+                "image-inline.docx",
+                "alt-chunk-html.docx",
+            ] {
+                let source = std::fs::read(root.join(fixture)).unwrap();
+                let document = futures::executor::block_on(WordDocument::load_for_initial_render(
+                    &source,
+                    &Options::default(),
+                ))
+                .unwrap();
+                assert_eq!(
+                    loaded_families(&document),
+                    families_named_in(&source),
+                    "{fixture}"
+                );
+            }
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]

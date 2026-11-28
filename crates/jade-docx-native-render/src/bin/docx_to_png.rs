@@ -76,8 +76,9 @@ fn main() -> Result<(), String> {
             host.register_font(alias, weight, bundled_font(file))?;
         }
     }
-    let installed_faces =
-        real_fonts.then(|| jade_docx_native_render::system_fonts::word_document_faces(&bytes, &[]));
+    let installed_faces = real_fonts.then(|| {
+        jade_docx_native_render::system_fonts::loaded_word_document_faces(&word_document, &[])
+    });
     if let Some(faces) = &installed_faces {
         for face in faces {
             if let Err(error) = host.register_font_styled(

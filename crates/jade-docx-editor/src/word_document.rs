@@ -2641,6 +2641,19 @@ impl WordDocument {
         resolved
     }
 
+    /// Borrow UTF-8 XML from the source package, as stored when the document
+    /// was opened. This also lets a host inspect auxiliary stories and themes.
+    pub fn source_xml_parts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.package.iter().flat_map(|package| {
+            package.files.iter().filter_map(|(name, bytes)| {
+                if !name.ends_with(".xml") {
+                    return None;
+                }
+                Some((name.as_str(), std::str::from_utf8(bytes).ok()?))
+            })
+        })
+    }
+
     /// Loads a DOCX file from raw bytes, parses the primary document part, and
     /// eagerly resolves related numbering parts.
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(data_len = data.len())))]
