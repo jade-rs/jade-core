@@ -2052,8 +2052,8 @@ fn sfnt_from_collection(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
 
 /// Sums the big-endian words of a four-byte-padded SFNT table or font.
 fn sfnt_checksum(bytes: &[u8]) -> u32 {
-    bytes.chunks_exact(4).fold(0_u32, |sum, word| {
-        sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
+    bytes.as_chunks::<4>().0.iter().fold(0_u32, |sum, &word| {
+        sum.wrapping_add(u32::from_be_bytes(word))
     })
 }
 
@@ -2956,9 +2956,16 @@ mod print_target_tests {
         let collection = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc");
         for index in [0, 1] {
             let bytes = sfnt_from_collection(collection, index).unwrap();
-            let sum = bytes.chunks_exact(4).fold(0_u32, |sum, word| {
-                sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
-            });
+            let (words, remainder) = bytes.as_chunks::<4>();
+            assert!(
+                remainder.is_empty(),
+                "standalone face {index} is not four-byte aligned"
+            );
+            let sum = words
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes)
+                .fold(0, u32::wrapping_add);
             assert_eq!(sum, 0xB1B0AFBA, "standalone face {index}");
             let extracted = rustybuzz::ttf_parser::Face::parse(&bytes, 0).unwrap();
             let original = rustybuzz::ttf_parser::Face::parse(collection, index as u32).unwrap();
