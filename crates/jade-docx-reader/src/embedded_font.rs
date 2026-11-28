@@ -12,6 +12,7 @@
 
 use crate::common::OpenXmlPackage;
 use crate::font_table::{EmbeddedFontStyle, FontTablePart};
+use std::borrow::Cow;
 
 /// Number of leading font bytes the obfuscation covers (§17.8.1).
 const OBFUSCATED_PREFIX_LEN: usize = 32;
@@ -105,11 +106,15 @@ pub fn font_key_bytes(font_key: &str) -> Option<[u8; 16]> {
 /// Undoes (or applies — the transform is its own inverse) the §17.8.1
 /// obfuscation of an embedded font part.
 pub fn deobfuscate_font(part: &[u8], font_key: &str) -> Result<Vec<u8>, EmbeddedFontError> {
+    deobfuscate_part(Cow::Borrowed(part), font_key)
+}
+
+fn deobfuscate_part(part: Cow<'_, [u8]>, font_key: &str) -> Result<Vec<u8>, EmbeddedFontError> {
     let key = font_key_bytes(font_key).ok_or(EmbeddedFontError::InvalidFontKey)?;
     if part.len() < OBFUSCATED_PREFIX_LEN {
         return Err(EmbeddedFontError::Truncated);
     }
-    let mut font = part.to_vec();
+    let mut font = part.into_owned();
     for (index, byte) in font[..OBFUSCATED_PREFIX_LEN].iter_mut().enumerate() {
         *byte ^= key[index % key.len()];
     }
@@ -161,9 +166,13 @@ pub fn decode_embedded_font(
     part: &[u8],
     font_key: Option<&str>,
 ) -> Result<Vec<u8>, EmbeddedFontError> {
+    decode_part(Cow::Borrowed(part), font_key)
+}
+
+fn decode_part(part: Cow<'_, [u8]>, font_key: Option<&str>) -> Result<Vec<u8>, EmbeddedFontError> {
     let font = match font_key {
-        Some(key) => deobfuscate_font(part, key)?,
-        None => part.to_vec(),
+        Some(key) => deobfuscate_part(part, key)?,
+        None => part.into_owned(),
     };
     let permission = embedding_permission(&font).ok_or(EmbeddedFontError::NotAFont)?;
     if !permission.allows_use() {
@@ -212,7 +221,7 @@ fn embedded_fonts_from_parts(
             let Some(part) = read_part(&part_name) else {
                 continue;
             };
-            if let Ok(data) = decode_embedded_font(&part, reference.font_key.as_deref()) {
+            if let Ok(data) = decode_part(Cow::Owned(part), reference.font_key.as_deref()) {
                 fonts.push(EmbeddedFont {
                     family: declaration.name.clone(),
                     style: reference.style,
@@ -437,6 +446,31 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn extracted_font_keeps_the_owned_part_buffer() {
+        let regular = tiny_font(0x0008);
+        let restricted = tiny_font(0x0002);
+        for obfuscated in [false, true] {
+            let mut parts: HashMap<_, _> = embedded_font_parts(&regular, &restricted)
+                .into_iter()
+                .collect();
+            if !obfuscated {
+                let font_table = String::from_utf8(parts.remove("word/fontTable.xml").unwrap())
+                    .unwrap()
+                    .replacen(&format!(r#" w:fontKey="{KEY}""#), "", 1);
+                parts.insert("word/fontTable.xml".into(), font_table.into_bytes());
+                parts.insert("word/fonts/font1.odttf".into(), regular.clone());
+            }
+            let input_buffer = parts["word/fonts/font1.odttf"].as_ptr();
+            let fonts = embedded_fonts_from_package_parts(|name| parts.remove(name));
+            let [font] = fonts.as_slice() else {
+                panic!("expected only the usable regular face");
+            };
+            assert_eq!(font.data, regular);
+            assert_eq!(font.data.as_ptr(), input_buffer, "obfuscated={obfuscated}");
+        }
     }
 
     #[test]
