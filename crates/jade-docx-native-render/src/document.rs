@@ -105,7 +105,14 @@ fn register_faces(
                 .map_err(|err| err.to_string()),
         };
         let result = program.and_then(|program| {
-            host.register_font_program(&face.family, face.weight, face.italic, &program, face.index)
+            host.register_font_program(
+                &face.family,
+                face.weight,
+                face.italic,
+                &program,
+                face.index,
+                false,
+            )
         });
         match result {
             Ok(()) => registered += 1,
@@ -472,7 +479,10 @@ impl NativeDocument {
                 .entry(face.path.as_path())
                 .or_insert_with(|| std::fs::read(&face.path).map(Arc::<[u8]>::from));
         }
-        register_faces(&mut host, faces, &math_files)?;
+        let installed = register_faces(&mut host, faces, &math_files);
+        if host.register_embedded_fonts(&word_document) == 0 {
+            installed?;
+        }
         let fonts = host.font_environment();
         let pages = host.pages();
         let rendered_pages = host.rendered_pages();

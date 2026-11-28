@@ -39,6 +39,8 @@ pub use document::{
 };
 
 use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
+use jade_docx_editor::word_document::WordDocument;
+use jade_docx_layout::font_measurer::RegisteredFontStyle;
 use jade_docx_layout::shaping_measurer::{ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
 use jade_skia_painter::SkiaPainter;
@@ -81,7 +83,7 @@ pub struct SkiaRenderHost {
     /// Parsed faces kept so a page created mid-render can be given the same
     /// ones; a fresh Skia surface starts with none, and a page whose faces were
     /// missing would lay out correctly and then draw nothing.
-    faces: RefCell<Vec<(String, u16, bool, jade_skia_painter::Typeface)>>,
+    faces: RefCell<Vec<HostFace>>,
     /// How many times the renderer asked this host to measure, and how long
     /// that took in total. Rendering natively is measurement-heavy, and a
     /// repaint that is not getting cheaper is usually not spending its time in
@@ -105,7 +107,32 @@ pub struct SkiaRenderHost {
 #[derive(Clone)]
 pub(crate) struct FontEnvironment {
     measurer: Rc<ShapingMeasurer>,
-    faces: Vec<(String, u16, bool, jade_skia_painter::Typeface)>,
+    faces: Vec<HostFace>,
+}
+
+#[derive(Clone)]
+struct HostFace {
+    family: String,
+    weight: u16,
+    italic: bool,
+    typeface: jade_skia_painter::Typeface,
+    document_font: bool,
+}
+
+impl HostFace {
+    fn register_on(&self, painter: &SkiaPainter) {
+        let family = self.family.as_str();
+        if self.document_font {
+            painter.register_document_face_styled(
+                family,
+                self.weight,
+                self.italic,
+                self.typeface.clone(),
+            );
+        } else {
+            painter.register_face_styled(family, self.weight, self.italic, self.typeface.clone());
+        }
+    }
 }
 
 impl SkiaRenderHost {
@@ -154,8 +181,8 @@ impl SkiaRenderHost {
         raster_scale: f64,
     ) -> Option<Self> {
         let first = SkiaPainter::new_scaled(width, height, raster_scale)?;
-        for (family, weight, italic, face) in &fonts.faces {
-            first.register_face_styled(family, *weight, *italic, face.clone());
+        for face in &fonts.faces {
+            face.register_on(&first);
         }
         let mut host = Self::new(1.0, 1.0)?;
         host.pages = Rc::new(RefCell::new(vec![first]));
@@ -188,8 +215,8 @@ impl SkiaRenderHost {
             first.set_text_output_dpi(Some(600.0));
             first.set_preserve_clipped_pdf_text(true);
         }
-        for (family, weight, italic, face) in &fonts.faces {
-            first.register_face_styled(family, *weight, *italic, face.clone());
+        for face in &fonts.faces {
+            face.register_on(&first);
         }
         Some(Self {
             pages: Rc::new(RefCell::new(vec![first])),
@@ -268,8 +295,8 @@ impl SkiaRenderHost {
         // document that paginates mid-render creates surfaces on the hot path —
         // re-parsing megabytes of font file per page put half a repaint in
         // `memmove`. A `Typeface` is a refcounted handle, so this is a refcount.
-        for (family, weight, italic, typeface) in self.faces.borrow().iter() {
-            surface.register_face_styled(family.as_str(), *weight, *italic, typeface.clone());
+        for face in self.faces.borrow().iter() {
+            face.register_on(&surface);
         }
         Some(surface)
     }
@@ -318,8 +345,28 @@ impl SkiaRenderHost {
     ) -> Result<(), String> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        self.register_font_program(family, weight, italic, &bytes, index)
-            .map_err(|err| format!("{}: {err}", path.display()))
+        self.register_font_program(family, weight, italic, &bytes, index, false)
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Register the usable embedded fonts before laying out or drawing a document.
+    pub fn register_embedded_fonts(&mut self, document: &WordDocument) -> usize {
+        let mut registered = 0;
+        for font in document.embedded_fonts() {
+            let weight = if font.style.is_bold() { 700 } else { 400 };
+            match self.register_font_program(
+                &font.family,
+                weight,
+                font.style.is_italic(),
+                &font.data,
+                0,
+                true,
+            ) {
+                Ok(()) => registered += 1,
+                Err(error) => eprintln!("embedded font {} skipped: {error}", font.family),
+            }
+        }
+        registered
     }
 
     fn register_font_program(
@@ -329,34 +376,34 @@ impl SkiaRenderHost {
         italic: bool,
         bytes: &[u8],
         index: u32,
+        document_font: bool,
     ) -> Result<(), String> {
-        // Every existing surface, and `new_surface` copies from the first, so a
-        // page created later still knows the faces.
-        for page in self.pages.borrow().iter() {
-            page.register_font_bytes_styled(family, weight, italic, bytes, index as usize)
-                .ok_or_else(|| "skia rejected the face".to_string())?;
-        }
-        // Taken back from the surface that just parsed them, so the bytes are
-        // read and parsed exactly once.
-        let just_registered = self
-            .pages
-            .borrow()
-            .first()
-            .and_then(|page| page.registered_faces().pop());
-        if let Some((_, _, typeface)) = just_registered {
-            self.faces
-                .borrow_mut()
-                .push((family.to_string(), weight, italic, typeface));
-        }
+        let typeface = SkiaPainter::load_typeface(bytes, index as usize)
+            .ok_or_else(|| "skia rejected the face".to_owned())?;
         let style = if italic {
-            jade_docx_layout::font_measurer::RegisteredFontStyle::Italic
+            RegisteredFontStyle::Italic
         } else {
-            jade_docx_layout::font_measurer::RegisteredFontStyle::Normal
+            RegisteredFontStyle::Normal
         };
-        Rc::get_mut(&mut self.measurer)
-            .ok_or_else(|| "register fonts before sharing the font environment".to_string())?
-            .register_font_bytes_with_collection_index(family, weight, style, bytes, index)
-            .map_err(|err| format!("{err:?}"))?;
+        let measurer = Rc::get_mut(&mut self.measurer)
+            .ok_or_else(|| "register fonts before sharing the font environment".to_owned())?;
+        if document_font {
+            measurer.register_document_font_bytes(family, weight, style, bytes)
+        } else {
+            measurer.register_font_bytes_with_collection_index(family, weight, style, bytes, index)
+        }
+        .map_err(|error| format!("{error:?}"))?;
+        let face = HostFace {
+            family: family.to_owned(),
+            weight,
+            italic,
+            typeface,
+            document_font,
+        };
+        for page in self.pages.borrow().iter() {
+            face.register_on(page);
+        }
+        self.faces.borrow_mut().push(face);
         Ok(())
     }
 
