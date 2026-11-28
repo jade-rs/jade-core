@@ -393,7 +393,18 @@ impl NativeDocument {
         page_height: f64,
         faces: &[FontFace],
     ) -> Result<Self, String> {
-        Self::open_drawing(docx_bytes, page_width, page_height, faces, None)
+        Self::open_drawing(docx_bytes, page_width, page_height, faces, false, None)
+    }
+
+    /// Open using the supplied fallback faces and installed fonts named by
+    /// the document. Font discovery borrows XML from the loaded package.
+    pub fn open_with_system_fonts(
+        docx_bytes: &[u8],
+        page_width: f64,
+        page_height: f64,
+        fallback: &[FontFace],
+    ) -> Result<Self, String> {
+        Self::open_drawing(docx_bytes, page_width, page_height, fallback, true, None)
     }
 
     /// [`Self::open`] for a shell that shows `window` (0-based pages) first:
@@ -428,7 +439,33 @@ impl NativeDocument {
         faces: &[FontFace],
         window: std::ops::Range<usize>,
     ) -> Result<Self, String> {
-        Self::open_drawing(docx_bytes, page_width, page_height, faces, Some(window))
+        Self::open_drawing(
+            docx_bytes,
+            page_width,
+            page_height,
+            faces,
+            false,
+            Some(window),
+        )
+    }
+
+    /// Use installed fonts from the loaded package, drawing only the pages
+    /// in `window` before returning. See [`Self::open_with_paint_window`].
+    pub fn open_with_system_fonts_and_paint_window(
+        docx_bytes: &[u8],
+        page_width: f64,
+        page_height: f64,
+        fallback: &[FontFace],
+        window: std::ops::Range<usize>,
+    ) -> Result<Self, String> {
+        Self::open_drawing(
+            docx_bytes,
+            page_width,
+            page_height,
+            fallback,
+            true,
+            Some(window),
+        )
     }
 
     /// Opens the document, lays every page out once and draws those in
@@ -438,6 +475,7 @@ impl NativeDocument {
         page_width: f64,
         page_height: f64,
         faces: &[FontFace],
+        use_system_fonts: bool,
         window: Option<std::ops::Range<usize>>,
     ) -> Result<Self, String> {
         let window = window.filter(|window| !window.is_empty());
@@ -452,6 +490,9 @@ impl NativeDocument {
         let Some(document) = word_document.document.as_ref() else {
             return Err("no main document part".to_string());
         };
+        let discovered_faces = use_system_fonts
+            .then(|| crate::system_fonts::loaded_word_document_faces(&word_document, faces));
+        let faces = discovered_faces.as_deref().unwrap_or(faces);
         // Tracked changes as Word shows them: with their markup — insertions
         // coloured and underlined, deletions struck through — unless the
         // document was saved with a view that leaves them out.
