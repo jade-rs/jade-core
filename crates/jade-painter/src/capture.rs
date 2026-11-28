@@ -12,7 +12,9 @@
 //! (besides being recorded), because text measured during a capture must use
 //! the font the capture selected.
 
-use crate::{FontProgram, ImageRect, ImageSource, Painter, TextMetrics, TextStrokeJoin};
+use crate::{
+    FontProgram, ImageRect, ImageSource, OutlineText, Painter, TextMetrics, TextStrokeJoin,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -45,6 +47,7 @@ pub enum PaintOp {
     FillText(Rc<str>, f64, f64),
     FillTextWithShapingContext(Rc<str>, Rc<str>, f64, f64),
     FillUprightText(Rc<str>, f64, f64),
+    OutlineText(Rc<str>, OutlineText),
     /// [`Painter::try_fill_shaped_text`]: the text, its clusters (byte
     /// offset, x) and `y`; drawn a cluster at a time at replay when the
     /// painter cannot shape it.
@@ -166,6 +169,7 @@ pub fn replay<P: Painter>(
                 painter.fill_text_with_shaping_context(text, shaped_text, *x, *y)?;
             }
             PaintOp::FillUprightText(text, x, y) => painter.fill_upright_text(text, *x, *y)?,
+            PaintOp::OutlineText(text, metrics) => painter.record_outline_text(text, *metrics),
             PaintOp::FillShapedText(text, clusters, y) => {
                 if !painter.try_fill_shaped_text(text, clusters, *y)? {
                     for (index, (start, x)) in clusters.iter().enumerate() {
@@ -426,6 +430,16 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         }
         self.inner
             .try_fill_font_glyph(text, program, glyph, font_units_scale, origin)
+    }
+
+    fn supports_outline_text(&self) -> bool {
+        self.inner.supports_outline_text()
+    }
+
+    fn record_outline_text(&self, text: &str, metrics: OutlineText) {
+        if !self.record(|| PaintOp::OutlineText(Rc::from(text), metrics)) {
+            self.inner.record_outline_text(text, metrics);
+        }
     }
 
     /// Recorded whole, so the shaping (a ligature for its letters) happens

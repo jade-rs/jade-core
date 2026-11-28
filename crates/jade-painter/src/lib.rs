@@ -109,6 +109,17 @@ pub struct FontProgram {
     pub face_index: u32,
 }
 
+/// Metrics for text whose visible ink is painted as an outline. All values
+/// use the painter's coordinates, with the ink bounds relative to the baseline
+/// origin and ordered left, top, right, bottom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlineText {
+    pub origin: (f64, f64),
+    pub font_size: f64,
+    pub advance: f64,
+    pub ink_bounds: [f64; 4],
+}
+
 /// The 2D drawing operations `jade-docx-editor` performs.
 ///
 /// Painter state (transform, styles, clip) is a stack manipulated with
@@ -401,6 +412,14 @@ pub trait Painter {
     ) -> Result<bool, Self::Error> {
         Ok(false)
     }
+
+    /// Whether this surface can preserve text without painting additional ink.
+    fn supports_outline_text(&self) -> bool {
+        false
+    }
+
+    /// Keep the searchable text of an outline already drawn by the caller.
+    fn record_outline_text(&self, _text: &str, _metrics: OutlineText) {}
 
     /// Draws a run of single-code-unit glyphs at explicit x positions in one
     /// call, using the font already set.

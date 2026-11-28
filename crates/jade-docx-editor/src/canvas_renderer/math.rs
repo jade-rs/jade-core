@@ -437,6 +437,10 @@ impl OwnedMathPlan {
                             .set_fill_style_str(&owned_math_color(&glyph.color, automatic_color));
                         last_color = Some(glyph.color.as_str());
                     }
+                    let text = glyph
+                        .rendered_text
+                        .unwrap_or_else(|| &self.text[glyph.text_range.clone()]);
+                    let origin = (x + glyph.x, baseline + glyph.baseline);
                     if let Some(program) = prepared
                         .font_program
                         .as_ref()
@@ -453,9 +457,7 @@ impl OwnedMathPlan {
                             last_font = Some(font);
                         }
                         if painter.try_fill_font_glyph(
-                            glyph
-                                .rendered_text
-                                .unwrap_or_else(|| &self.text[glyph.text_range.clone()]),
+                            text,
                             program,
                             prepared.geometry.glyph_id,
                             word_windows_math_print_scale(
@@ -463,12 +465,12 @@ impl OwnedMathPlan {
                                 glyph.size_px,
                                 &glyph.family,
                             ),
-                            (x + glyph.x, baseline + glyph.baseline),
+                            origin,
                         )? {
                             continue;
                         }
                     }
-                    paint_math_outline(painter, prepared, x + glyph.x, baseline + glyph.baseline);
+                    paint_math_outline(painter, prepared, origin, text, glyph.size_px);
                     continue;
                 }
                 let font = (glyph.family.as_str(), glyph.size_px);
@@ -600,6 +602,8 @@ pub fn paint_boxed_math<P: Painter>(
                     painter.set_fill_style_str(&styled_color(glyph.style.color));
                     last_color = Some(glyph.style.color);
                 }
+                let text = glyph.display_text(&plan.text);
+                let origin = (x + glyph.x, baseline + glyph.baseline);
                 if let Some(program) = prepared
                     .font_program
                     .as_ref()
@@ -611,7 +615,7 @@ pub fn paint_boxed_math<P: Painter>(
                         last_font = Some(font);
                     }
                     if painter.try_fill_font_glyph(
-                        glyph.display_text(&plan.text),
+                        text,
                         program,
                         prepared.geometry.glyph_id,
                         word_windows_math_print_scale(
@@ -619,12 +623,12 @@ pub fn paint_boxed_math<P: Painter>(
                             glyph.style.size_px,
                             glyph.style.family,
                         ),
-                        (x + glyph.x, baseline + glyph.baseline),
+                        origin,
                     )? {
                         continue;
                     }
                 }
-                paint_math_outline(painter, prepared, x + glyph.x, baseline + glyph.baseline);
+                paint_math_outline(painter, prepared, origin, text, glyph.style.size_px);
                 continue;
             }
             let font = (glyph.style.family, glyph.style.size_px);
@@ -704,8 +708,9 @@ fn paint_math_shape<P: Painter>(
 fn paint_math_outline<P: Painter>(
     painter: &P,
     glyph: &jade_docx_layout::math_layout::styled::font::PreparedMathGlyph,
-    x: f64,
-    baseline: f64,
+    (x, baseline): (f64, f64),
+    text: &str,
+    font_size: f64,
 ) {
     use jade_docx_layout::math_layout::font::MathOutlineCommand::*;
     let px = |v: f32| x + f64::from(v) * glyph.scale;
@@ -723,6 +728,18 @@ fn paint_math_outline<P: Painter>(
         }
     }
     painter.fill();
+    if painter.supports_outline_text() {
+        let ink = glyph.geometry.ink_px;
+        painter.record_outline_text(
+            text,
+            jade_painter::OutlineText {
+                origin: (x, baseline),
+                font_size,
+                advance: glyph.geometry.advance_px,
+                ink_bounds: [ink.x_min, -ink.y_max, ink.x_max, -ink.y_min],
+            },
+        );
+    }
 }
 
 /// Shared font and paragraph rules for display equations in every story.

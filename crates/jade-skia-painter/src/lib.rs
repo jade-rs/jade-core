@@ -20,7 +20,7 @@
 //! The crate lives outside the workspace: it pulls Skia's prebuilt C++
 //! binaries, which should not land in everyone's `cargo test --all` builds.
 
-use jade_painter::{FontProgram, Painter, TextMetrics, TextStrokeJoin};
+use jade_painter::{FontProgram, OutlineText, Painter, TextMetrics, TextStrokeJoin};
 use lopdf::dictionary;
 use skia_safe::QuickReject;
 use skia_safe::RoundOut;
@@ -1159,16 +1159,11 @@ impl SkiaPainter {
         canvas: &Canvas,
         font: &Font,
         text: &str,
-        (x, y): (f32, f32),
+        origin: (f32, f32),
         editor_scale: Option<f64>,
         widths: pdf_text::Widths,
     ) {
         let (_, metrics) = font.metrics();
-        let [a, b, c, d, e, f] = canvas
-            .local_to_device_as_3x3()
-            .to_affine()
-            .expect("2D painter transform")
-            .map(|value| value / editor_scale.unwrap_or(1.0) as f32);
         self.shared
             .effect_text
             .borrow_mut()
@@ -1186,8 +1181,21 @@ impl SkiaPainter {
                 widths,
                 ascent: -metrics.ascent,
                 descent: metrics.descent,
-                transform: [a, b, c, d, a * x + c * y + e, b * x + d * y + f],
+                transform: Self::pdf_text_transform(canvas, origin, editor_scale),
             });
+    }
+
+    fn pdf_text_transform(
+        canvas: &Canvas,
+        (x, y): (f32, f32),
+        editor_scale: Option<f64>,
+    ) -> [f32; 6] {
+        let [a, b, c, d, e, f] = canvas
+            .local_to_device_as_3x3()
+            .to_affine()
+            .expect("2D painter transform")
+            .map(|value| value / editor_scale.unwrap_or(1.0) as f32);
+        [a, b, c, d, a * x + c * y + e, b * x + d * y + f]
     }
 
     /// The font file behind `typeface`, parsed once per face for the shaper.
@@ -2393,6 +2401,64 @@ impl Painter for SkiaPainter {
             None,
         );
         Ok(true)
+    }
+
+    fn supports_outline_text(&self) -> bool {
+        matches!(
+            &*self.shared.surface.borrow(),
+            PaintSurface::Recording { .. }
+        )
+    }
+
+    fn record_outline_text(&self, text: &str, metrics: OutlineText) {
+        let editor_scale = match &*self.shared.surface.borrow() {
+            PaintSurface::Recording { raster_scale, .. } => *raster_scale,
+            PaintSurface::Raster(_) => return,
+        };
+        if text.trim().is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        let origin = (metrics.origin.0 as f32, metrics.origin.1 as f32);
+        let size = metrics.font_size as f32;
+        let advance = metrics.advance as f32;
+        let [left, top, right, bottom] = metrics.ink_bounds.map(|value| value as f32);
+        let ascent = (-top).max(0.0);
+        let descent = bottom.max(0.0);
+        if size <= 0.0
+            || advance < 0.0
+            || left >= right
+            || top >= bottom
+            || ![origin.0, origin.1, size, advance, left, top, right, bottom]
+                .iter()
+                .all(|value| value.is_finite())
+            || ![advance, ascent, descent]
+                .iter()
+                .all(|value| (value / size * 1000.0).is_finite())
+        {
+            return;
+        }
+        let bounds = Rect::new(left, top, right, bottom).with_offset(origin);
+        self.with_canvas(|canvas| {
+            let transform = Self::pdf_text_transform(canvas, origin, editor_scale);
+            if !bounds.is_finite()
+                || canvas.quick_reject(&bounds)
+                || !transform.iter().all(|value| value.is_finite())
+            {
+                return;
+            }
+            self.shared
+                .effect_text
+                .borrow_mut()
+                .push(pdf_text::RecordedText {
+                    text: text.to_owned(),
+                    postscript_name: None,
+                    font_size: size,
+                    widths: pdf_text::Widths::Cluster(advance),
+                    ascent,
+                    descent,
+                    transform,
+                });
+        });
     }
 
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {

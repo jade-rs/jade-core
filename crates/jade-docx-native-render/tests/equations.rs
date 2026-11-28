@@ -118,6 +118,100 @@ fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
     assert_math_face(&reopened);
 }
 
+#[test]
+fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font() {
+    use jade_docx_editor::canvas_renderer::paint_styled_math;
+    use jade_docx_layout::math_layout::styled::font::MathFontData;
+    use jade_docx_layout::math_layout::styled::{MathTextStyle, MathVariant, StyledMathMeasure};
+    use jade_docx_layout::math_layout::MathMetrics;
+    use jade_docx_reader::parser::math::parse_math_paragraph;
+    use jade_painter::capture::{new_sink, replay, RoutedPainter};
+    use jade_skia_painter::SkiaPainter;
+
+    struct NoFallback;
+    impl StyledMathMeasure for NoFallback {
+        type Error = &'static str;
+        fn measure_glyph(
+            &self,
+            _text: &str,
+            _style: MathTextStyle<'_>,
+        ) -> Result<MathMetrics, Self::Error> {
+            Err("the test glyph must be prepared from the collection")
+        }
+    }
+
+    let font = MathFontData::from_collection(
+        "Host Math".into(),
+        include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc").to_vec(),
+        1,
+        16,
+        512,
+    )
+    .unwrap();
+    let math = parse_math_paragraph(format!(
+        r#"<m:oMath {M}><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:oMath>"#
+    ))
+    .unwrap();
+    let plan = font
+        .layout(
+            NoFallback,
+            &math,
+            MathTextStyle {
+                family: "Host Math",
+                size_px: 24.,
+                color: "000000",
+                variant: MathVariant::Plain,
+            },
+            false,
+        )
+        .unwrap();
+    assert!(plan.glyphs[0].font_glyph.is_some());
+    let other = std::fs::read(common::repo_path(
+        "fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf",
+    ))
+    .unwrap();
+
+    for (defer, editor) in [(false, false), (true, false), (false, true)] {
+        let painter = if editor {
+            SkiaPainter::new_editor_recording(96., 96., 1.).unwrap()
+        } else {
+            SkiaPainter::new_recording(96., 96.).unwrap()
+        };
+        painter
+            .register_font_bytes("Host Math", 400, &other)
+            .unwrap();
+        if defer {
+            let sink = new_sink();
+            paint_styled_math(
+                &RoutedPainter::new(painter.clone(), Some(sink.clone())),
+                &plan,
+                12.,
+                36.,
+            )
+            .unwrap();
+            replay(&sink.borrow(), &painter, |_| {}).unwrap();
+        } else {
+            paint_styled_math(&painter, &plan, 12., 36.).unwrap();
+        }
+        let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(
+            pdf.extract_text(&[1]).unwrap().trim(),
+            "x",
+            "defer={defer}, editor={editor}"
+        );
+        if !editor {
+            let content = pdf.get_page_content(pdf.get_pages()[&1]).unwrap();
+            let operators = lopdf::content::Content::decode(&content)
+                .unwrap()
+                .operations;
+            assert!(operators
+                .iter()
+                .any(|op| matches!(op.operator.as_str(), "f" | "f*")));
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_math_collection_face_exports_searchable_equations() {
