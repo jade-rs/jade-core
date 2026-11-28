@@ -119,6 +119,201 @@ fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
 }
 
 #[test]
+fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font() {
+    use jade_docx_editor::canvas_renderer::paint_styled_math;
+    use jade_docx_layout::math_layout::styled::font::MathFontData;
+    use jade_docx_layout::math_layout::styled::{MathTextStyle, MathVariant, StyledMathMeasure};
+    use jade_docx_layout::math_layout::MathMetrics;
+    use jade_docx_reader::parser::math::parse_math_paragraph;
+    use jade_painter::capture::{new_sink, replay, RoutedPainter};
+    use jade_skia_painter::SkiaPainter;
+
+    struct NoFallback;
+    impl StyledMathMeasure for NoFallback {
+        type Error = &'static str;
+        fn measure_glyph(
+            &self,
+            _text: &str,
+            _style: MathTextStyle<'_>,
+        ) -> Result<MathMetrics, Self::Error> {
+            Err("the test glyph must be prepared from the collection")
+        }
+    }
+
+    let font = MathFontData::from_collection(
+        "Host Math".into(),
+        include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc").to_vec(),
+        1,
+        16,
+        512,
+    )
+    .unwrap();
+    let math = parse_math_paragraph(format!(
+        r#"<m:oMath {M}><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:oMath>"#
+    ))
+    .unwrap();
+    let plan = font
+        .layout(
+            NoFallback,
+            &math,
+            MathTextStyle {
+                family: "Host Math",
+                size_px: 24.,
+                color: "000000",
+                variant: MathVariant::Plain,
+            },
+            false,
+        )
+        .unwrap();
+    assert!(plan.glyphs[0].font_glyph.is_some());
+    let other = std::fs::read(common::repo_path(
+        "fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf",
+    ))
+    .unwrap();
+
+    for (defer, editor) in [(false, false), (true, false), (false, true)] {
+        let painter = if editor {
+            SkiaPainter::new_editor_recording(96., 96., 1.).unwrap()
+        } else {
+            SkiaPainter::new_recording(96., 96.).unwrap()
+        };
+        painter
+            .register_font_bytes("Host Math", 400, &other)
+            .unwrap();
+        if defer {
+            let sink = new_sink();
+            paint_styled_math(
+                &RoutedPainter::new(painter.clone(), Some(sink.clone())),
+                &plan,
+                12.,
+                36.,
+            )
+            .unwrap();
+            replay(&sink.borrow(), &painter, |_| {}).unwrap();
+        } else {
+            paint_styled_math(&painter, &plan, 12., 36.).unwrap();
+        }
+        let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(
+            pdf.extract_text(&[1]).unwrap().trim(),
+            "x",
+            "defer={defer}, editor={editor}"
+        );
+        if !editor {
+            let content = pdf.get_page_content(pdf.get_pages()[&1]).unwrap();
+            let operators = lopdf::content::Content::decode(&content)
+                .unwrap()
+                .operations;
+            assert!(operators
+                .iter()
+                .any(|op| matches!(op.operator.as_str(), "f" | "f*")));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_math_collection_face_exports_searchable_equations() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+    use jade_docx_native_render::{FontFace, NativeDocument, PdfExportOptions, PdfRenderingMode};
+
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let bytes = docx_with_math_font(
+        r#"<w:p><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+        Some("Host Math"),
+    );
+    let document = NativeDocument::open_with_font_faces(
+        &bytes,
+        common::PAGE_WIDTH_PX,
+        common::PAGE_HEIGHT_PX,
+        &[FontFace {
+            family: "Host Math".into(),
+            weight: 400,
+            italic: false,
+            path: common::repo_path("crates/jade-docx-layout/tests/fixtures/math-font.ttc"),
+            index: 1,
+        }],
+    )
+    .unwrap();
+    let bytes = document
+        .export_pdf_with_options(PdfExportOptions {
+            rendering: PdfRenderingMode::Vector,
+            ..Default::default()
+        })
+        .unwrap();
+    let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+    let text = pdf.extract_text(&[1]).unwrap();
+    if text.trim() != "x" {
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/pdf-parity/math-collection-face");
+        if std::fs::create_dir_all(&output).is_ok() {
+            let _ = std::fs::write(output.join("equation.pdf"), &bytes);
+        }
+        report_collection_face(&output);
+    }
+    assert_eq!(text.trim(), "x");
+}
+
+#[cfg(target_os = "macos")]
+fn report_collection_face(output: &std::path::Path) {
+    use jade_painter::{FontProgram, Painter};
+    use jade_skia_painter::SkiaPainter;
+    use std::sync::Arc;
+    use ttf_parser::Face;
+
+    let bytes: Arc<[u8]> =
+        Arc::from(include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc").as_slice());
+    let Some(painter) = SkiaPainter::new_recording(96., 96.) else {
+        eprintln!("could not allocate diagnostic PDF surface");
+        return;
+    };
+    let Some(()) = painter.register_font_bytes_styled("Host Math", 400, false, &bytes, 1) else {
+        eprintln!("could not register math TTC face 1");
+        return;
+    };
+    let (_, _, native) = painter.registered_faces().pop().unwrap();
+    let face = Face::parse(&bytes, 1).unwrap();
+    let source = face.raw_face();
+    let changed_tables: Vec<_> = source
+        .table_records
+        .into_iter()
+        .filter_map(|record| {
+            let expected = source.table(record.tag)?;
+            let actual = native.copy_table_data(record.tag.0);
+            let same = actual.as_ref().is_some_and(|copy| {
+                let copy = copy.as_bytes();
+                if record.tag == ttf_parser::Tag::from_bytes(b"head") {
+                    copy.get(..8) == expected.get(..8) && copy.get(12..) == expected.get(12..)
+                } else {
+                    copy == expected
+                }
+            });
+            (!same).then_some((record.tag, expected.len(), actual.map(|copy| copy.len())))
+        })
+        .collect();
+    let glyph = face.glyph_index('x').unwrap().0;
+    let scale = 24. / f64::from(face.units_per_em());
+    let native_glyph = native.unichar_to_glyph('x' as i32);
+    let program = FontProgram {
+        bytes: Arc::clone(&bytes),
+        face_index: 1,
+    };
+    painter.set_font("24px 'Host Math'");
+    let accepted = painter
+        .try_fill_font_glyph("x", &program, glyph, scale, (12., 36.))
+        .unwrap();
+    let probe = SkiaPainter::encode_pdf(&[painter]).unwrap();
+    let text = lopdf::Document::load_mem(&probe).and_then(|pdf| pdf.extract_text(&[1]));
+    eprintln!(
+        "math TTC face 1: tables {}/{}, changed {changed_tables:?}, glyph {glyph}/{native_glyph}, direct glyph accepted {accepted}, direct PDF text {text:?}",
+        source.table_records.len(),
+        native.count_tables(),
+    );
+    let _ = std::fs::write(output.join("direct-ttc-probe.pdf"), &probe);
+}
+
+#[test]
 fn an_inline_equation_is_an_object_in_its_line_and_typing_after_it_works() {
     let body = format!(
         r#"<w:p><w:r><w:t xml:space="preserve">ab </w:t></w:r>{FRACTION}<w:r><w:t xml:space="preserve"> cd</w:t></w:r></w:p>"#

@@ -20,7 +20,7 @@
 //! The crate lives outside the workspace: it pulls Skia's prebuilt C++
 //! binaries, which should not land in everyone's `cargo test --all` builds.
 
-use jade_painter::{Painter, TextMetrics};
+use jade_painter::{FontProgram, OutlineText, Painter, TextMetrics, TextStrokeJoin};
 use lopdf::dictionary;
 use skia_safe::QuickReject;
 use skia_safe::RoundOut;
@@ -270,7 +270,7 @@ struct SharedSurface {
     /// Interior mutability so faces can be registered through a clone; the
     /// renderer only ever reads them.
     fonts: RefCell<Vec<RegisteredTypeface>>,
-    outline_text_programs: RefCell<HashMap<u32, std::sync::Arc<[u8]>>>,
+    outline_text_programs: RefCell<HashMap<u32, (FontProgram, bool)>>,
     images: RefCell<HashMap<String, skia_safe::Image>>,
     fill_text_calls: std::cell::Cell<u64>,
     effect_text: RefCell<Vec<pdf_text::RecordedText>>,
@@ -1192,16 +1192,11 @@ impl SkiaPainter {
         canvas: &Canvas,
         font: &Font,
         text: &str,
-        (x, y): (f32, f32),
+        origin: (f32, f32),
         editor_scale: Option<f64>,
         widths: pdf_text::Widths,
     ) {
         let (_, metrics) = font.metrics();
-        let [a, b, c, d, e, f] = canvas
-            .local_to_device_as_3x3()
-            .to_affine()
-            .expect("2D painter transform")
-            .map(|value| value / editor_scale.unwrap_or(1.0) as f32);
         self.shared
             .effect_text
             .borrow_mut()
@@ -1219,8 +1214,21 @@ impl SkiaPainter {
                 widths,
                 ascent: -metrics.ascent,
                 descent: metrics.descent,
-                transform: [a, b, c, d, a * x + c * y + e, b * x + d * y + f],
+                transform: Self::pdf_text_transform(canvas, origin, editor_scale),
             });
+    }
+
+    fn pdf_text_transform(
+        canvas: &Canvas,
+        (x, y): (f32, f32),
+        editor_scale: Option<f64>,
+    ) -> [f32; 6] {
+        let [a, b, c, d, e, f] = canvas
+            .local_to_device_as_3x3()
+            .to_affine()
+            .expect("2D painter transform")
+            .map(|value| value / editor_scale.unwrap_or(1.0) as f32);
+        [a, b, c, d, a * x + c * y + e, b * x + d * y + f]
     }
 
     /// The font file behind `typeface`, parsed once per face for the shaper.
@@ -1240,6 +1248,45 @@ impl SkiaPainter {
                 })
                 .clone()
         })
+    }
+
+    fn matches_font_program(typeface: &Typeface, program: &FontProgram) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::shaping_data(typeface).is_some_and(|data| {
+                data.1 == program.face_index && data.0.as_slice() == program.bytes.as_ref()
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use rustybuzz::ttf_parser::{RawFace, Tag};
+
+            let Ok(face) = RawFace::parse(&program.bytes, program.face_index) else {
+                return false;
+            };
+            // CoreText can expose a standalone face from a collection. Match
+            // its table contents independently of the SFNT directory offsets.
+            usize::from(face.table_records.len()) == typeface.count_tables()
+                && face.table_records.into_iter().all(|record| {
+                    let Some(expected) = face.table(record.tag) else {
+                        return false;
+                    };
+                    typeface
+                        .copy_table_data(record.tag.0)
+                        .is_some_and(|actual| {
+                            let actual = actual.as_bytes();
+                            if record.tag == Tag::from_bytes(b"head") {
+                                // checkSumAdjustment depends on the enclosing file.
+                                actual.len() >= 12
+                                    && expected.len() >= 12
+                                    && actual[..8] == expected[..8]
+                                    && actual[12..] == expected[12..]
+                            } else {
+                                actual == expected
+                            }
+                        })
+                })
+        }
     }
 
     /// [`Painter::try_fill_shaped_text`]: shapes `text` with the descriptor's
@@ -2026,6 +2073,7 @@ fn sfnt_from_collection(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(directory);
     out.extend_from_slice(bytes.get(start..start + 12)?);
     out.resize(directory, 0);
+    let mut head = None;
     for table in 0..tables {
         let record = start + 12 + 16 * table;
         let offset = u32_at(record + 8)? as usize;
@@ -2034,14 +2082,36 @@ fn sfnt_from_collection(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
         let at = out.len();
         let entry = 12 + 16 * table;
         out[entry..entry + 8].copy_from_slice(&bytes[record..record + 8]);
-        out[entry + 8..entry + 12].copy_from_slice(&(at as u32).to_be_bytes());
+        out[entry + 8..entry + 12].copy_from_slice(&u32::try_from(at).ok()?.to_be_bytes());
         out[entry + 12..entry + 16].copy_from_slice(&(length as u32).to_be_bytes());
         out.extend_from_slice(data);
         while out.len() % 4 != 0 {
             out.push(0);
         }
+        if &out[entry..entry + 4] == b"head"
+            && (length < 12 || head.replace((entry, at, out.len())).is_some())
+        {
+            return None;
+        }
+    }
+
+    if let Some((entry, start, end)) = head {
+        // Rebuilding the directory changes the standalone font checksum.
+        // The head table's directory checksum is computed with this field zeroed.
+        out[start + 8..start + 12].fill(0);
+        let checksum = sfnt_checksum(&out[start..end]);
+        out[entry + 4..entry + 8].copy_from_slice(&checksum.to_be_bytes());
+        let adjustment = 0xB1B0AFBA_u32.wrapping_sub(sfnt_checksum(&out));
+        out[start + 8..start + 12].copy_from_slice(&adjustment.to_be_bytes());
     }
     Some(out)
+}
+
+/// Sums the big-endian words of a four-byte-padded SFNT table or font.
+fn sfnt_checksum(bytes: &[u8]) -> u32 {
+    bytes.as_chunks::<4>().0.iter().fold(0_u32, |sum, &word| {
+        sum.wrapping_add(u32::from_be_bytes(word))
+    })
 }
 
 /// A face for a CSS font shorthand: which registered face, at what px size,
@@ -2320,18 +2390,16 @@ impl Painter for SkiaPainter {
     fn try_fill_font_glyph(
         &self,
         text: &str,
-        program: &std::sync::Arc<[u8]>,
+        program: &FontProgram,
         glyph: u16,
         font_units_scale: f64,
         origin: (f64, f64),
     ) -> Result<bool, Self::Error> {
-        if !matches!(
-            &*self.shared.surface.borrow(),
-            PaintSurface::Recording {
-                raster_scale: None,
-                ..
-            }
-        ) || text.chars().count() != 1
+        let mut chars = text.chars();
+        let Some(character) = chars.next().filter(|_| chars.next().is_none()) else {
+            return Ok(false);
+        };
+        if !self.supports_font_glyphs()
             || glyph == 0
             || !font_units_scale.is_finite()
             || font_units_scale <= 0.0
@@ -2342,31 +2410,35 @@ impl Painter for SkiaPainter {
         }
         let mut font = self.font();
         let typeface = font.typeface();
-        if font.str_to_glyphs_vec(text) != [glyph] {
+        if typeface.unichar_to_glyph(character as i32) != glyph {
             return Ok(false);
         }
-        let Some(data) = Self::shaping_data(&typeface) else {
-            return Ok(false);
-        };
         let id = typeface.unique_id();
         let mut verified = self.shared.outline_text_programs.borrow_mut();
-        let same_program = verified
-            .get(&id)
-            .is_some_and(|cached| std::sync::Arc::ptr_eq(cached, program));
-        if !same_program {
-            if data.1 != 0 || data.0.as_slice() != program.as_ref() {
-                return Ok(false);
+        let matches = match verified.get(&id) {
+            Some((cached, matches))
+                if cached.face_index == program.face_index
+                    && std::sync::Arc::ptr_eq(&cached.bytes, &program.bytes) =>
+            {
+                *matches
             }
-            if verified.len() >= 32 {
-                verified.clear();
+            _ => {
+                let matches = Self::matches_font_program(&typeface, program);
+                if verified.len() >= 32 {
+                    verified.clear();
+                }
+                verified.insert(id, (program.clone(), matches));
+                matches
             }
-            verified.insert(id, std::sync::Arc::clone(program));
-        }
+        };
         drop(verified);
-        let Some(face) = rustybuzz::Face::from_slice(program, 0) else {
+        if !matches {
+            return Ok(false);
+        }
+        let Some(units_per_em) = typeface.units_per_em() else {
             return Ok(false);
         };
-        font.set_size((font_units_scale * f64::from(face.units_per_em())) as f32);
+        font.set_size((font_units_scale * f64::from(units_per_em)) as f32);
         font.set_skew_x(0.0);
         font.set_embolden(false);
         self.draw_glyphs(
@@ -2378,6 +2450,64 @@ impl Painter for SkiaPainter {
             None,
         );
         Ok(true)
+    }
+
+    fn supports_outline_text(&self) -> bool {
+        matches!(
+            &*self.shared.surface.borrow(),
+            PaintSurface::Recording { .. }
+        )
+    }
+
+    fn record_outline_text(&self, text: &str, metrics: OutlineText) {
+        let editor_scale = match &*self.shared.surface.borrow() {
+            PaintSurface::Recording { raster_scale, .. } => *raster_scale,
+            PaintSurface::Raster(_) => return,
+        };
+        if text.trim().is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        let origin = (metrics.origin.0 as f32, metrics.origin.1 as f32);
+        let size = metrics.font_size as f32;
+        let advance = metrics.advance as f32;
+        let [left, top, right, bottom] = metrics.ink_bounds.map(|value| value as f32);
+        let ascent = (-top).max(0.0);
+        let descent = bottom.max(0.0);
+        if size <= 0.0
+            || advance < 0.0
+            || left >= right
+            || top >= bottom
+            || ![origin.0, origin.1, size, advance, left, top, right, bottom]
+                .iter()
+                .all(|value| value.is_finite())
+            || ![advance, ascent, descent]
+                .iter()
+                .all(|value| (value / size * 1000.0).is_finite())
+        {
+            return;
+        }
+        let bounds = Rect::new(left, top, right, bottom).with_offset(origin);
+        self.with_canvas(|canvas| {
+            let transform = Self::pdf_text_transform(canvas, origin, editor_scale);
+            if !bounds.is_finite()
+                || canvas.quick_reject(&bounds)
+                || !transform.iter().all(|value| value.is_finite())
+            {
+                return;
+            }
+            self.shared
+                .effect_text
+                .borrow_mut()
+                .push(pdf_text::RecordedText {
+                    text: text.to_owned(),
+                    postscript_name: None,
+                    font_size: size,
+                    widths: pdf_text::Widths::Cluster(advance),
+                    ascent,
+                    descent,
+                    transform,
+                });
+        });
     }
 
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
@@ -2430,11 +2560,20 @@ impl Painter for SkiaPainter {
         Ok(())
     }
 
-    fn stroke_text_as_path(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
+    fn stroke_text_as_path(
+        &self,
+        text: &str,
+        x: f64,
+        y: f64,
+        join: TextStrokeJoin,
+    ) -> Result<(), Self::Error> {
         let previous = self.shared.style.borrow().stroke_text_paths;
         self.shared.style.borrow_mut().stroke_text_paths = true;
         let mut paint = self.stroke_paint();
-        paint.set_stroke_join(skia_safe::paint::Join::Round);
+        paint.set_stroke_join(match join {
+            TextStrokeJoin::Miter => skia_safe::paint::Join::Miter,
+            TextStrokeJoin::Round => skia_safe::paint::Join::Round,
+        });
         self.draw_segments(text, x, y, &paint);
         self.shared.style.borrow_mut().stroke_text_paths = previous;
         Ok(())
@@ -2928,6 +3067,29 @@ mod print_target_tests {
     }
 
     #[test]
+    fn standalone_collection_faces_have_valid_checksums() {
+        let collection = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc");
+        for index in [0, 1] {
+            let bytes = sfnt_from_collection(collection, index).unwrap();
+            let (words, remainder) = bytes.as_chunks::<4>();
+            assert!(
+                remainder.is_empty(),
+                "standalone face {index} is not four-byte aligned"
+            );
+            let sum = words
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes)
+                .fold(0, u32::wrapping_add);
+            assert_eq!(sum, 0xB1B0AFBA, "standalone face {index}");
+            let extracted = rustybuzz::ttf_parser::Face::parse(&bytes, 0).unwrap();
+            let original = rustybuzz::ttf_parser::Face::parse(collection, index as u32).unwrap();
+            assert_eq!(extracted.glyph_index('x'), original.glyph_index('x'));
+            assert_eq!(extracted.units_per_em(), original.units_per_em());
+        }
+    }
+
+    #[test]
     fn invalid_pdf_paper_dimensions_are_rejected() {
         let painter = SkiaPainter::new_recording(8.0, 8.0).unwrap();
         for width in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
@@ -2963,7 +3125,14 @@ mod print_target_tests {
         let mut different = program.to_vec();
         let last = different.len() - 1;
         different[last] ^= 1;
-        let wrong: std::sync::Arc<[u8]> = different.into();
+        let wrong = FontProgram {
+            bytes: different.into(),
+            face_index: 0,
+        };
+        let program = FontProgram {
+            bytes: program,
+            face_index: 0,
+        };
         let direct = RoutedPainter::direct(painter.clone());
         assert!(!direct
             .try_fill_font_glyph("A", &wrong, glyph, scale, (12.0, 30.0))
