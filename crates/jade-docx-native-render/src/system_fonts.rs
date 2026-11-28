@@ -11,6 +11,7 @@
 //! Only an index of names is built up front; a face's file is read when a
 //! document asks for its family.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -662,8 +663,8 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
         for key in attributes {
             if let Some(value) = attribute(tag, key) {
                 let value = value.trim();
-                if !value.is_empty() && !value.starts_with('+') {
-                    out.insert(value.to_string());
+                if !value.is_empty() && !value.starts_with('+') && !out.contains(value) {
+                    out.insert(value.to_owned());
                 }
             }
         }
@@ -671,7 +672,7 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
 }
 
 /// The unescaped value of `key` (unprefixed or with any prefix) in a tag.
-fn attribute(tag: &str, key: &str) -> Option<String> {
+fn attribute<'a>(tag: &'a str, key: &str) -> Option<Cow<'a, str>> {
     let mut rest = tag;
     while let Some(at) = rest.find(key) {
         let before = rest[..at].chars().last();
@@ -695,13 +696,18 @@ fn attribute(tag: &str, key: &str) -> Option<String> {
     None
 }
 
-fn unescape_xml(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn unescape_xml(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 #[cfg(test)]
@@ -1160,7 +1166,8 @@ mod tests {
             r#"<w:rPr><w:rFonts w:ascii="Century" w:eastAsia="ＭＳ 明朝" w:hAnsi="+mj-lt"/></w:rPr>
                <a:latin typeface="Calibri"/><a:ea typeface=""/>
                <a:font script="Jpan" typeface="游ゴシック"/><a:font script="Arab" typeface="Times New Roman"/>
-               <font><name val="Yu Gothic"/></font><r><rPr><rFont val="Meiryo &amp; Co"/></rPr></r>"#,
+               <font><name val="Yu Gothic"/></font><r><rPr><rFont val="Meiryo &amp; Co"/></rPr></r>
+               <w:rFonts w:ascii=" Century " w:hAnsi="Century" w:cs="Meiryo &amp; Co"/>"#,
             false,
             &mut out,
         );
