@@ -478,31 +478,49 @@ pub fn word_document_faces(package: &[u8], fallback: &[FontFace]) -> Vec<FontFac
 /// theme's per-script list only for Japanese), and SpreadsheetML's font and
 /// rich-run names.
 pub fn families_named_in(package: &[u8]) -> BTreeSet<String> {
+    read_xml_font_families(package).unwrap_or_default()
+}
+
+/// Apply the normal ZIP limits, inflating only XML parts. A large picture or
+/// embedded font program has no family names for this XML-based query.
+fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<BTreeSet<String>> {
+    use jade_opc::package_limits::{open_checked_archive, read_part, PackageLoadLimits};
+
+    let limits = PackageLoadLimits::default();
+    let mut archive = open_checked_archive(package, limits)?;
     let mut named = BTreeSet::new();
-    let Ok(package) = jade_opc::OpcPackage::open(package) else {
-        return named;
-    };
-    for part in package.part_names() {
-        if !part.ends_with(".xml") {
+    let mut total = 0;
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+
+    for index in 0..archive.len() {
+        let font_table = {
+            let part = archive.by_index_raw(index)?;
+            if part.is_dir() {
+                continue;
+            }
+            let name = part.name()?;
+            if !name.ends_with(".xml") {
+                continue;
+            }
+            name.ends_with("fontTable.xml")
+        };
+        let bytes = read_part(archive.by_index(index)?, limits, &mut total)?;
+        let Ok(xml) = std::str::from_utf8(&bytes) else {
             continue;
-        }
-        if let Ok(Some(xml)) = package.part_str(part) {
-            font_names_in_xml(&xml, part.ends_with("fontTable.xml"), &mut named);
-            if part.ends_with("fontTable.xml")
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
-                if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(&xml) {
-                    named.extend(
-                        table
-                            .windows_fallback_names()
-                            .map(|(_, fallback)| fallback.to_string()),
-                    );
-                }
+        };
+        font_names_in_xml(xml, font_table, &mut named);
+        if font_table && windows {
+            if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
+                named.extend(
+                    table
+                        .windows_fallback_names()
+                        .map(|(_, fallback)| fallback.to_string()),
+                );
             }
         }
     }
-    named
+    Ok(named)
 }
 
 /// The families a Word document's text may be drawn in: those it names, and
@@ -1135,6 +1153,37 @@ mod tests {
         assert!(out.is_empty());
         font_names_in_xml(r#"<w:font w:name="Cambria"/>"#, true, &mut out);
         assert!(out.contains("Cambria"));
+    }
+
+    #[test]
+    fn font_discovery_needs_only_xml_parts() {
+        use std::io::{Cursor, Write};
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        // Presentation and drawing parts may be relocated within the package.
+        zip.start_file("stories/relocated.xml", options).unwrap();
+        zip.write_all(
+            br#"<a:p><a:r><a:rPr><a:latin typeface="Relocated Font"/></a:rPr></a:r></a:p>"#,
+        )
+        .unwrap();
+        zip.start_file("word/media/unrelated.bin", options).unwrap();
+        let marker = b"unrelated binary payload";
+        zip.write_all(marker).unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+
+        // A media entry that fails its CRC check is irrelevant to this query.
+        let offset = bytes
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap();
+        bytes[offset] ^= 1;
+        assert!(jade_opc::OpcPackage::open(&bytes).is_err());
+        assert_eq!(
+            families_named_in(&bytes),
+            ["Relocated Font".to_owned()].into()
+        );
     }
 
     #[test]
