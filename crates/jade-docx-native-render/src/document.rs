@@ -5,7 +5,7 @@
 //! an edit cheap. That sequence is not obvious and is easy to get wrong in ways
 //! that still produce a picture, so it lives here rather than in each caller.
 
-use crate::{FontEnvironment, SkiaRenderHost};
+use crate::{FontEnvironment, LoadedFont, SkiaRenderHost};
 use futures::executor::block_on;
 pub use jade_docx_editor::canvas_renderer::CaretAffinity;
 use jade_docx_editor::canvas_renderer::{CanvasRenderer, FieldShading, FullLayoutDebugSnapshot};
@@ -87,33 +87,29 @@ impl From<&FaceSpec<'_>> for FontFace {
 /// Registers `faces`, passing over one that cannot be read — a damaged or
 /// unreadable installed font must not keep the document from opening — and
 /// failing only when none could be.
-fn register_faces(
+fn register_faces<'a>(
     host: &mut SkiaRenderHost,
-    faces: &[FontFace],
-    math_files: &HashMap<&Path, std::io::Result<Arc<[u8]>>>,
+    faces: &'a [FontFace],
+    files: &mut HashMap<&'a Path, std::io::Result<Arc<[u8]>>>,
 ) -> Result<(), String> {
     let mut first_error = None;
     let mut registered = 0;
+    let mut fonts = HashMap::new();
     for face in faces {
-        let program = match math_files.get(face.path.as_path()) {
-            Some(bytes) => bytes
-                .as_deref()
-                .map(Cow::Borrowed)
-                .map_err(ToString::to_string),
-            None => std::fs::read(&face.path)
-                .map(Cow::Owned)
-                .map_err(|err| err.to_string()),
-        };
-        let result = program.and_then(|program| {
-            host.register_font_program(
-                &face.family,
-                face.weight,
-                face.italic,
-                &program,
-                face.index,
-                false,
-            )
+        let path = face.path.as_path();
+        let font = fonts.entry((path, face.index)).or_insert_with(|| {
+            let bytes = files
+                .entry(path)
+                .or_insert_with(|| std::fs::read(path).map(Arc::<[u8]>::from));
+            let program = bytes.as_ref().map_err(ToString::to_string)?;
+            LoadedFont::from_bytes(Arc::clone(program), face.index)
         });
+        let result = match font {
+            Ok(font) => {
+                host.register_loaded_font(&face.family, face.weight, face.italic, font, false)
+            }
+            Err(error) => Err(error.clone()),
+        };
         match result {
             Ok(()) => registered += 1,
             Err(error) => {
@@ -471,15 +467,10 @@ impl NativeDocument {
         let mut host = SkiaRenderHost::new(page_width, page_height)
             .ok_or_else(|| "could not allocate the raster surface".to_string())?;
         let math_faces = math_faces_of(faces, &word_document);
-        // Selected math faces also participate in ordinary text shaping and
-        // painting. Read each of their files once, including a shared TTC.
-        let mut math_files = HashMap::new();
-        for face in &math_faces {
-            math_files
-                .entry(face.path.as_path())
-                .or_insert_with(|| std::fs::read(&face.path).map(Arc::<[u8]>::from));
-        }
-        let installed = register_faces(&mut host, faces, &math_files);
+        // All aliases of an installed file and all selected math faces share
+        // the original bytes. Separate TTC indices still need separate faces.
+        let mut font_files = HashMap::new();
+        let installed = register_faces(&mut host, faces, &mut font_files);
         if host.register_embedded_fonts(&word_document) == 0 {
             installed?;
         }
@@ -491,11 +482,12 @@ impl NativeDocument {
         let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
             .map_err(|_| "renderer setup failed".to_string())?;
         for face in &math_faces {
-            if let Some(Ok(bytes)) = math_files.get(face.path.as_path()) {
+            if let Some(Ok(bytes)) = font_files.get(face.path.as_path()) {
                 let _ =
                     renderer.register_math_face(face.family.clone(), Arc::clone(bytes), face.index);
             }
         }
+        drop(font_files);
         renderer.sync_word_document(&word_document);
 
         // The renderer defaults to letting a JS overlay draw the selection,
@@ -3923,5 +3915,49 @@ mod windows_pdf_paper_tests {
             assert!((actual.0 - expected.0).abs() < 1e-9);
             assert!((actual.1 - expected.1).abs() < 1e-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod font_registration_tests {
+    use super::*;
+    use jade_docx_editor::render_host::CanvasRenderHost;
+
+    #[test]
+    fn aliases_share_one_file_and_typeface() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+        let faces =
+            [("Alias First", 0), ("Alias Second", 0), ("Bad Index", 1)].map(|(family, index)| {
+                FontFace {
+                    family: family.into(),
+                    weight: 400,
+                    italic: false,
+                    path: path.clone(),
+                    index,
+                }
+            });
+        let mut host = SkiaRenderHost::new(300., 300.).unwrap();
+        let mut files = HashMap::new();
+        register_faces(&mut host, &faces, &mut files).unwrap();
+        assert_eq!(files.len(), 1);
+        drop(files);
+
+        let painted = host.faces.borrow();
+        assert_eq!(painted.len(), 2);
+        assert_eq!(painted[0].family, faces[0].family);
+        assert_eq!(painted[1].family, faces[1].family);
+        assert_eq!(
+            painted[0].typeface.unique_id(),
+            painted[1].typeface.unique_id()
+        );
+        drop(painted);
+
+        host.set_font("10pt 'Alias First'");
+        let first = host.measure_text_width("Selected 日本語").unwrap();
+        host.set_font("10pt 'Alias Second'");
+        let second = host.measure_text_width("Selected 日本語").unwrap();
+        assert!(first > 0.);
+        assert_eq!(first, second);
     }
 }

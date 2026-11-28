@@ -38,6 +38,7 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "aptos_short_shaping.rs"]
@@ -103,18 +104,37 @@ impl Default for ShapingOptions {
     }
 }
 
+/// A parsed face and the immutable font program it borrows. Several
+/// registrations can share it while keeping independent style and plan caches.
+pub struct ShapingFont {
+    face: Face<'static>,
+    _bytes: Arc<[u8]>,
+}
+
+impl ShapingFont {
+    /// Parse one face of an immutable TrueType or OpenType font program.
+    pub fn from_bytes(bytes: Arc<[u8]>, collection_index: u32) -> Result<Self, Box<dyn Error>> {
+        // SAFETY: the backing allocation is immutable, and the Arc stored
+        // here outlives the face. The face is private and all callers borrow
+        // it through the owning font, so the inferred lifetime is contained.
+        let borrowed = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let face = Face::from_slice(borrowed, collection_index).ok_or_else(|| {
+            format!("failed to parse font face (collection index {collection_index})")
+        })?;
+        Ok(Self {
+            face,
+            _bytes: bytes,
+        })
+    }
+}
+
 struct RegisteredFace {
     family: String,
     weight: u16,
     style: RegisteredFontStyle,
     document_font: bool,
     aptos_subset_metrics: Option<usize>,
-    // SAFETY INVARIANT: `face` borrows `bytes`. Declared first so it is dropped
-    // before the buffer it points into, and `bytes` is never mutated or
-    // reallocated after construction, so the `'static` lifetime is never
-    // observable outside this struct.
-    face: Face<'static>,
-    _bytes: Box<[u8]>,
+    font: Rc<ShapingFont>,
     shape_plans: RefCell<ShapePlanCache>,
     // Cache design units, independently of descriptor size and pixel rounding.
     upright_advances: RefCell<HashMap<String, Option<u16>>>,
@@ -132,14 +152,15 @@ impl RegisteredFace {
             let shaped = self
                 .shape_plans
                 .borrow_mut()
-                .shape(&self.face, buffer, true, &[]);
+                .shape(&self.font.face, buffer, true, &[]);
             let [info] = shaped.glyph_infos() else {
                 return None;
             };
             if info.glyph_id == 0 {
                 return None;
             }
-            self.face
+            self.font
+                .face
                 .glyph_ver_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
                 .filter(|advance| *advance > 0)
         })();
@@ -293,13 +314,9 @@ impl ShapingMeasurer {
         collection_index: u32,
     ) -> Result<(), Box<dyn Error>> {
         let bytes = fs::read(path)?;
-        self.register_font_bytes_with_collection_index(
-            family,
-            weight,
-            style,
-            &bytes,
-            collection_index,
-        )
+        let font = Rc::new(ShapingFont::from_bytes(bytes.into(), collection_index)?);
+        self.register_shaping_font(family, weight, style, font, false);
+        Ok(())
     }
 
     pub fn register_font_bytes(
@@ -344,30 +361,36 @@ impl ShapingMeasurer {
         collection_index: u32,
         document_font: bool,
     ) -> Result<(), Box<dyn Error>> {
-        let owned: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-        // SAFETY: the slice points into `owned`, which is heap-allocated and
-        // moves into the `RegisteredFace` below without reallocating. The face
-        // is dropped before the buffer (field order), so it never outlives it.
-        let borrowed: &'static [u8] =
-            unsafe { std::slice::from_raw_parts(owned.as_ptr(), owned.len()) };
-        let face = Face::from_slice(borrowed, collection_index).ok_or_else(|| {
-            format!("failed to parse font face (collection index {collection_index})")
-        })?;
-        let aptos_subset_metrics = aptos_short_shaping::subset_face(&face, &family, weight, style);
+        let font = Rc::new(ShapingFont::from_bytes(Arc::from(bytes), collection_index)?);
+        self.register_shaping_font(family, weight, style, font, document_font);
+        Ok(())
+    }
+
+    /// Register a parsed font under a family and style. A document's own
+    /// faces take precedence over matching installed faces for covered glyphs.
+    pub fn register_shaping_font(
+        &mut self,
+        family: impl Into<String>,
+        weight: u16,
+        style: RegisteredFontStyle,
+        font: Rc<ShapingFont>,
+        document_font: bool,
+    ) {
+        let family = family.into();
+        let aptos_subset_metrics =
+            aptos_short_shaping::subset_face(&font.face, &family, weight, style);
         self.faces.push(RegisteredFace {
             family,
             weight,
             style,
             document_font,
             aptos_subset_metrics,
-            face,
-            _bytes: owned,
+            font,
             shape_plans: RefCell::new(ShapePlanCache::default()),
             upright_advances: RefCell::new(HashMap::new()),
         });
         self.has_document_fonts |= document_font;
         self.descriptor_cache.borrow_mut().clear();
-        Ok(())
     }
 
     /// Full line box height, matching the browser's
@@ -414,13 +437,14 @@ impl ShapingMeasurer {
                 continue;
             };
             let Some(bounds) = entry
+                .font
                 .face
                 .glyph_index(ch)
-                .and_then(|glyph| entry.face.glyph_bounding_box(glyph))
+                .and_then(|glyph| entry.font.face.glyph_bounding_box(glyph))
             else {
                 continue;
             };
-            let scale = size_px / f64::from(entry.face.units_per_em());
+            let scale = size_px / f64::from(entry.font.face.units_per_em());
             ascent = ascent.max(f64::from(bounds.y_max) * scale);
             descent = descent.max(-(f64::from(bounds.y_min) * scale));
         }
@@ -447,7 +471,7 @@ impl ShapingMeasurer {
         let entry = self.faces.get(self.face_for_char(&stack, ch))?;
         let advance = entry.upright_advance(text)?;
         let px = f64::from(advance) * self.font_size_px(stack.size_pt)
-            / f64::from(entry.face.units_per_em());
+            / f64::from(entry.font.face.units_per_em());
         (px.is_finite() && px > 0.0).then_some(px)
     }
 
@@ -496,7 +520,7 @@ impl ShapingMeasurer {
         let index = stack.faces.first().copied().unwrap_or(stack.fallback);
         self.faces
             .get(index)
-            .map(|entry| (&entry.face, stack.size_pt))
+            .map(|entry| (&entry.font.face, stack.size_pt))
     }
 
     fn resolve_stack(&self, descriptor: &str) -> Option<Rc<ResolvedStack>> {
@@ -633,7 +657,7 @@ impl ShapingMeasurer {
     fn covers(&self, index: usize, ch: char) -> bool {
         self.faces
             .get(index)
-            .and_then(|entry| entry.face.glyph_index(ch))
+            .and_then(|entry| entry.font.face.glyph_index(ch))
             .is_some_and(|glyph| glyph.0 != 0)
     }
 
@@ -705,7 +729,7 @@ fn shape_run(
     entry
         .shape_plans
         .borrow_mut()
-        .shape(&entry.face, buffer, kern_enabled, extra)
+        .shape(&entry.font.face, buffer, kern_enabled, extra)
 }
 
 /// Picks the face for one character: the first family in the stack that has a
@@ -740,7 +764,7 @@ impl ShapingMeasurer {
             .aptos_subset_metrics
             .and_then(|face| aptos_short_shaping::advance_units(face, text, kern_enabled, features))
         {
-            return f64::from(units) / f64::from(entry.face.units_per_em()) * size_px;
+            return f64::from(units) / f64::from(entry.font.face.units_per_em()) * size_px;
         }
         let shaped = shape_run(entry, text, kern_enabled, features);
         let units: i32 = shaped
@@ -748,7 +772,7 @@ impl ShapingMeasurer {
             .iter()
             .map(|position| position.x_advance)
             .sum();
-        f64::from(units) / f64::from(entry.face.units_per_em()) * size_px
+        f64::from(units) / f64::from(entry.font.face.units_per_em()) * size_px
     }
 
     /// Returns logical UTF-8 cluster starts and advances in pixels for an Arabic
@@ -768,7 +792,7 @@ impl ShapingMeasurer {
             return None;
         }
         let entry = self.faces.get(face_index)?;
-        let scale = self.font_size_px(stack.size_pt) / f64::from(entry.face.units_per_em());
+        let scale = self.font_size_px(stack.size_pt) / f64::from(entry.font.face.units_per_em());
         let shaped = shape_run(entry, text, true, &stack.features);
         let mut clusters = Vec::<(usize, f64)>::new();
         for (glyph, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
