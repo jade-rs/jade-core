@@ -703,6 +703,49 @@ impl ParagraphStyle {
         }
     }
 
+    /// Rebase text-relative wrap inputs after consuming an explicit break.
+    /// Run offsets and output selection still use the paragraph's full origin.
+    pub fn continuation_after_explicit_break(&self, consumed: &str) -> Self {
+        let mut style = self.clone();
+        style.leading_page_breaks = 0;
+        style.first_line_indent = 0.0;
+        style.first_line_available_adjustment = -style.continuation_available_adjustment;
+        style.manual_break_columns.clear();
+        let consumed_bytes = consumed.len();
+        style.advances.retain_mut(|advance| {
+            let Some(offset) = advance.offset.checked_sub(consumed_bytes) else {
+                return false;
+            };
+            advance.offset = offset;
+            true
+        });
+        style.automatic_note_separator_offset = style
+            .automatic_note_separator_offset
+            .and_then(|offset| offset.checked_sub(consumed_bytes));
+        style.inline_note_separator_offsets.retain_mut(|offset| {
+            let Some(local) = offset.checked_sub(consumed_bytes) else {
+                return false;
+            };
+            *offset = local;
+            true
+        });
+        if let Some(stops) = style.positional_tabs.take() {
+            let skipped = consumed.bytes().filter(|&byte| byte == b'\t').count();
+            style.positional_tabs = Some(
+                stops
+                    .iter()
+                    .filter_map(|stop| {
+                        Some(PositionalTabStop {
+                            ordinal: stop.ordinal.checked_sub(skipped)?,
+                            ..*stop
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        style
+    }
+
     fn manual_break_column_at(&self, offset: usize) -> ManualBreakColumn {
         let index = self
             .manual_break_columns
@@ -710,6 +753,34 @@ impl ParagraphStyle {
         index
             .checked_sub(1)
             .map_or_else(ManualBreakColumn::default, |i| self.manual_break_columns[i])
+    }
+
+    /// Finds an unplaced suffix whose explicit break reached a different frame
+    /// than the one used to wrap the suffix.
+    pub fn wrap_restart_after_break(
+        &self,
+        break_line: &WrappedLine,
+        text: &str,
+        base_offset: usize,
+        entry: (f64, f64),
+        actual: (f64, f64),
+    ) -> Option<usize> {
+        if !matches!(
+            break_line.break_kind,
+            LineBreakKind::Page | LineBreakKind::Column
+        ) {
+            return None;
+        }
+        let (_, offset) = break_line.break_range?;
+        let consumed = offset.checked_sub(base_offset)?;
+        let remaining = text.get(consumed..)?;
+        if consumed == 0 || remaining.is_empty() {
+            return None;
+        }
+        let planned = self.manual_break_column_at(offset);
+        let width_changed = (actual.1 - entry.1 - planned.width_change).abs() > 1e-6;
+        let origin_changed = (actual.0 - entry.0 - planned.x_shift).abs() > 1e-6;
+        (width_changed || (origin_changed && remaining.contains('\t'))).then_some(offset)
     }
 
     fn wrapped_line_column(&self, line: &WrappedLine) -> ManualBreakColumn {
@@ -3172,6 +3243,38 @@ pub struct RunStyle {
     pub revision: Option<RevisionMark>,
     pub hyperlink: Option<RunHyperlink>,
     pub inline_object: Option<InlineObject>,
+}
+
+/// Clips paragraph run styles to a text slice and rebases its first byte to
+/// zero. Text without an explicit run keeps a default style.
+pub fn run_styles_for_text_range(
+    run_styles: &[RunStyle],
+    chunk_start: usize,
+    chunk_end: usize,
+) -> Vec<RunStyle> {
+    let mut chunk_styles: Vec<RunStyle> = run_styles
+        .iter()
+        .filter(|style| style.end > chunk_start && style.start < chunk_end)
+        .map(|style| RunStyle {
+            start: style.start.max(chunk_start) - chunk_start,
+            end: style.end.min(chunk_end) - chunk_start,
+            properties: style.properties.clone(),
+            revision: style.revision.clone(),
+            hyperlink: style.hyperlink.clone(),
+            inline_object: style.inline_object,
+        })
+        .collect();
+    if chunk_styles.is_empty() {
+        chunk_styles.push(RunStyle {
+            start: 0,
+            end: chunk_end - chunk_start,
+            properties: None,
+            revision: None,
+            hyperlink: None,
+            inline_object: None,
+        });
+    }
+    chunk_styles
 }
 
 /// Repair producer-created run splits inside a grapheme only when every
