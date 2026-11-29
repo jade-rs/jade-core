@@ -288,7 +288,7 @@ impl TextMeasureResult {
 /// ## Implementation Details
 ///
 pub struct TextMeasureCache {
-    buckets: FxHashMap<u64, Vec<usize>>,
+    buckets: FxHashMap<u64, TextMeasureBucket>,
     nodes: Vec<Option<TextMeasureCacheNode>>,
     free_list: Vec<usize>,
     last_lookup_index: Option<usize>,
@@ -305,6 +305,45 @@ pub struct TextMeasureCache {
     /// Statistics for monitoring cache effectiveness
     hits: u64,
     misses: u64,
+}
+
+// Most hashes identify one entry. Reserve a dynamic array for actual collisions.
+enum TextMeasureBucket {
+    Single(usize),
+    Collisions(Vec<usize>),
+}
+
+impl TextMeasureBucket {
+    #[inline]
+    fn find(&self, predicate: impl Fn(usize) -> bool) -> Option<usize> {
+        match self {
+            Self::Single(index) => predicate(*index).then_some(*index),
+            Self::Collisions(indices) => indices.iter().copied().find(|&index| predicate(index)),
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Single(first) => *self = Self::Collisions(vec![*first, index]),
+            Self::Collisions(indices) => indices.push(index),
+        }
+    }
+
+    /// Returns true when the bucket has no entries left.
+    fn remove(&mut self, index: usize) -> bool {
+        match self {
+            Self::Single(first) => *first == index,
+            Self::Collisions(indices) => {
+                if let Some(position) = indices.iter().position(|&candidate| candidate == index) {
+                    indices.swap_remove(position);
+                }
+                if let [last] = indices.as_slice() {
+                    *self = Self::Single(*last);
+                }
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -628,7 +667,10 @@ impl TextMeasureCache {
             next: None,
         });
         self.attach_to_tail(index);
-        self.buckets.entry(hash).or_default().push(index);
+        self.buckets
+            .entry(hash)
+            .and_modify(|bucket| bucket.push(index))
+            .or_insert(TextMeasureBucket::Single(index));
         self.record_lookup_index(index);
         self.len += 1;
     }
@@ -722,7 +764,7 @@ impl TextMeasureCache {
     fn find_index_in_bucket(&self, hash: u64, font_id: u32, text: &str) -> Option<usize> {
         let text_len = text.len();
         self.buckets.get(&hash).and_then(|indices| {
-            indices.iter().copied().find(|&index| {
+            indices.find(|index| {
                 self.node(index)
                     .map(|node| {
                         // The interned id fully identifies the descriptor, so a
@@ -836,13 +878,12 @@ impl TextMeasureCache {
 
         self.detach(index);
 
-        if let Some(indices) = self.buckets.get_mut(&hash) {
-            if let Some(pos) = indices.iter().position(|&candidate| candidate == index) {
-                indices.swap_remove(pos);
-            }
-            if indices.is_empty() {
-                self.buckets.remove(&hash);
-            }
+        if self
+            .buckets
+            .get_mut(&hash)
+            .is_some_and(|bucket| bucket.remove(index))
+        {
+            self.buckets.remove(&hash);
         }
 
         self.nodes[index] = None;
@@ -2290,6 +2331,45 @@ mod tests {
     // ---- P1-1 / P1-3: font-descriptor interning + allocation-free lookups ----
 
     #[test]
+    fn colliding_measurements_survive_bucket_promotion_and_eviction() {
+        let font = "12pt Arial";
+        let mut cache = TextMeasureCache::new(2);
+        let first = TextMeasureCacheKey::new(font, "first");
+        let mut second = TextMeasureCacheKey::new(font, "second");
+        second.text_hash = first.text_hash;
+        let id = cache.intern_descriptor(font);
+        let bucket_hash = mix_font_id(id, first.text_hash);
+
+        cache.insert(first.clone(), TextMeasureResult::new(10.0));
+        cache.insert(second, TextMeasureResult::new(20.0));
+        assert!(matches!(
+            cache.buckets.get(&bucket_hash),
+            Some(TextMeasureBucket::Collisions(_))
+        ));
+        let first_index = cache
+            .find_index_in_bucket(bucket_hash, id, "first")
+            .unwrap();
+        let second_index = cache
+            .find_index_in_bucket(bucket_hash, id, "second")
+            .unwrap();
+        assert_ne!(first_index, second_index);
+        assert_eq!(cache.node(second_index).unwrap().result.width, 20.0);
+
+        // Keep the first measurement hot so insertion evicts its bucket peer.
+        assert_eq!(cache.get(&first).unwrap().width, 10.0);
+        cache.insert(
+            TextMeasureCacheKey::new(font, "third"),
+            TextMeasureResult::new(30.0),
+        );
+        assert!(matches!(
+            cache.buckets.get(&bucket_hash),
+            Some(TextMeasureBucket::Single(index)) if *index == first_index
+        ));
+        assert_eq!(cache.find_index_in_bucket(bucket_hash, id, "second"), None);
+        assert_eq!(cache.get(&first).unwrap().width, 10.0);
+    }
+
+    #[test]
     fn distinct_descriptors_same_text_never_collide() {
         // Two different descriptor strings with identical text must stay distinct
         // entries even though the bucket hash is now derived from an interned id.
@@ -2692,7 +2772,7 @@ mod tests {
         ) -> Option<TextMeasureResult> {
             let hash = TextMeasureCacheKey::lookup_hash(font_descriptor, text);
             if let Some(index) = cache.buckets.get(&hash).and_then(|indices| {
-                indices.iter().copied().find(|&index| {
+                indices.find(|index| {
                     cache
                         .node(index)
                         .map(|node| {
