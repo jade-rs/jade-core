@@ -9894,11 +9894,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     // An in-frame stop can shift left so the complete field
                     // fits. A stop at or beyond the edge keeps its own position.
                     let last_start = available - segment_width;
-                    if !windows_aligned || segment_width <= 0.0 || last_start < prefix {
+                    if !windows_aligned || segment_width <= 0.0 {
                         return (start, None);
                     }
                     if target < origin + available {
-                        return (start.min(last_start), None);
+                        let start = if last_start >= prefix {
+                            start.min(last_start)
+                        } else {
+                            start
+                        };
+                        return (start, None);
                     }
                     let field_end = origin + start + segment_width;
                     (start, (field_end > origin + available).then_some(field_end))
@@ -23771,6 +23776,44 @@ mod tests {
                     } else {
                         target - offset
                     };
+                    assert!((lines[0].tab_stops[0].end_x - expected).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_tabs_at_or_beyond_the_edge_keep_overlong_aligned_fields() {
+        let ctx = TestContext::new(10.0);
+        let text = "TAG\tOne two three four";
+        for compatibility_mode in [12, 14, 15] {
+            for (kind, offset) in [("right", 180.0), ("center", 90.0)] {
+                for position_pt in [90.0, 112.5] {
+                    let paragraph = ParagraphStyle {
+                        word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                        east_asian_rules: EastAsianLineBreakingRules {
+                            compatibility_mode: Some(compatibility_mode),
+                            ..EastAsianLineBreakingRules::default()
+                        },
+                        tab_stops: resolve_tab_stops(&[TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(position_pt),
+                            leader: None,
+                        }]),
+                        ..ParagraphStyle::default()
+                    };
+                    let lines = wrap_text_into_lines(
+                        &ctx,
+                        text,
+                        &[make_run(text)],
+                        0.0,
+                        &paragraph,
+                        0,
+                        120.0,
+                    )
+                    .unwrap();
+                    assert_eq!(lines.len(), 1, "{compatibility_mode} {kind} {position_pt}");
+                    let expected = (points_to_px(position_pt) - offset).max(30.0);
                     assert!((lines[0].tab_stops[0].end_x - expected).abs() < 0.001);
                 }
             }

@@ -42834,6 +42834,42 @@
     {
       "fixture": "word-windows-edge-unequal-column-flow-right-tab-at-or-beyond-edge-compat15",
       "docx_sha256": "0a0a3a67be8d312b5667a2d49c60c2fe9e889a7aa7e41d2cbe4722ae7dc2236a"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-center-long-tab-at-or-beyond-edge-compat12",
+      "docx_sha256": "ab4c9af66abc49a2b8d9bb96249b0c1ff710ae0ddb80bf8ada9a2cdbb70b6d8c"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-center-long-tab-at-or-beyond-edge-compat14",
+      "docx_sha256": "5e69e05ed84485113c2d34554f2c525f1c7f63b4e2dd492db7e57764acfd5bf5"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-center-long-tab-at-or-beyond-edge-compat15",
+      "docx_sha256": "1f180ef6cb14eeacccb9814d3782b6cfa11c0a2bbd9a846e8a6f50490c58908e"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-long-tab-at-or-beyond-edge-compat12",
+      "docx_sha256": "56ad1b35320753ca661c250aeb60278f38c7cf5b7ebe3c558e3815475300c9be"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-long-tab-at-or-beyond-edge-compat14",
+      "docx_sha256": "01ed822e69f7c6acf67af835599c1a77ac2070f3ea2f82cabca10302a1e360dc"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-long-tab-at-or-beyond-edge-compat15",
+      "docx_sha256": "cbf8a512b67a58064c4d60a759846e71570d1868415cdc95b63578c3d6437567"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-right-long-tab-at-or-beyond-edge-compat12",
+      "docx_sha256": "47a524057fed61dd5af831cf50a1aba619c4ea376397a38b1097b673f4615e93"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-right-long-tab-at-or-beyond-edge-compat14",
+      "docx_sha256": "1c44510fd067aa3137cc9389e94265fe6c463da84161e72f6c6a5fd51f7f61f0"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-right-long-tab-at-or-beyond-edge-compat15",
+      "docx_sha256": "f7cf12975ebb4174e009e4f39f4e8ec71e5d77c4ab4d58a04e9f0f1d6671921e"
     }
   ]
 }
