@@ -3,8 +3,8 @@
 //! put back into lines and the lines into paragraphs — their alignment,
 //! indents and headings worked out from where they sit — lists from their
 //! bullets and numbers, simple ruled tables from their rules, pictures
-//! where they are drawn, and what repeats at the top and bottom of every
-//! page taken as the header and footer.
+//! where they are drawn, and isolated text repeated on every page taken as
+//! the header and footer.
 //!
 //! A PDF has no paragraphs, only glyphs placed on pages; what comes back is
 //! Word's guess at the document they were drawn from, as Word's is.
@@ -1607,6 +1607,85 @@ impl FoundTable {
 
 // ---- the document ----------------------------------------------------------------------
 
+/// A running header or footer is separated from the body by a gap larger
+/// than ordinary line spacing. The outer tenth only limits the search.
+fn isolated_margin_lines(lines: &[Line], height: f64, top: bool) -> &[Line] {
+    let at = |offset| {
+        if top {
+            &lines[offset]
+        } else {
+            &lines[lines.len() - 1 - offset]
+        }
+    };
+    for offset in 0..lines.len().saturating_sub(1) {
+        let outer: &Line = at(offset);
+        let distance = if top { outer.y } else { height - outer.y };
+        if distance > height * 0.1 {
+            break;
+        }
+        let inner: &Line = at(offset + 1);
+        let gap = (outer.y - inner.y).abs();
+        if gap > 1.8 * outer.size.max(inner.size) {
+            return if top {
+                &lines[..=offset]
+            } else {
+                &lines[lines.len() - 1 - offset..]
+            };
+        }
+    }
+    &[]
+}
+
+/// A single Word story applies to every output page. Use it for an isolated
+/// band with the same content and position on every source page.
+fn shared_margin(
+    pages: &[PageContent],
+    page_lines: &[Vec<Line>],
+    page_tables: &[Vec<FoundTable>],
+    top: bool,
+) -> Vec<Block> {
+    if pages.len() < 2 {
+        return Vec::new();
+    }
+    let first = isolated_margin_lines(&page_lines[0], pages[0].height, top);
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let text: Vec<String> = first.iter().map(|line| line.text().trim().into()).collect();
+    let distance = |line: &Line, height| if top { line.y } else { height - line.y };
+    let repeats = pages
+        .iter()
+        .zip(page_lines)
+        .zip(page_tables)
+        .all(|((page, lines), tables)| {
+            let margin = isolated_margin_lines(lines, page.height, top);
+            margin.len() == first.len()
+                && margin
+                    .iter()
+                    .zip(first)
+                    .zip(&text)
+                    .all(|((line, model), text)| {
+                        line.text().trim() == text
+                            && (line.x0 - model.x0).abs() <= 2.0
+                            && (line.x1 - model.x1).abs() <= 2.0
+                            && (line.size - model.size).abs() <= 0.5
+                            && (distance(line, page.height) - distance(model, pages[0].height))
+                                .abs()
+                                <= 2.0
+                            && !tables.iter().any(|table| {
+                                table.contains(line.x0 + 1.0, line.y - line.size * 0.3)
+                            })
+                    })
+        });
+    if repeats {
+        text.into_iter()
+            .map(|line| Block::Paragraph(Paragraph::with_text(&line)))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Reads a PDF as a document.
 pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     let document =
@@ -1630,46 +1709,13 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             "the PDF has no text to convert (a scanned PDF needs text recognition)".to_string(),
         );
     }
-    // Repeated at the top or bottom of most pages: the header and footer.
-    let page_count = contents.len();
-    let normalize = |text: &str| -> String {
-        text.chars()
-            .map(|ch| if ch.is_ascii_digit() { '#' } else { ch })
-            .filter(|ch| !ch.is_whitespace())
-            .collect()
-    };
-    let mut repeated: HashMap<(bool, String), usize> = HashMap::new();
     let page_lines: Vec<Vec<Line>> = contents
         .iter()
         .map(|page| lines_of(page.text.clone()))
         .collect();
-    for (page, lines) in contents.iter().zip(&page_lines) {
-        let mut seen = std::collections::HashSet::new();
-        for line in lines {
-            let top = line.y < page.height * 0.1;
-            let bottom = line.y > page.height * 0.9;
-            if top || bottom {
-                let key = (top, normalize(&line.text()));
-                if seen.insert(key.clone()) {
-                    *repeated.entry(key).or_default() += 1;
-                }
-            }
-        }
-    }
-    let furniture = |line: &Line, height: f64| -> Option<bool> {
-        let top = line.y < height * 0.1;
-        let bottom = line.y > height * 0.9;
-        if !(top || bottom) || page_count < 2 {
-            return None;
-        }
-        let count = repeated
-            .get(&(top, normalize(&line.text())))
-            .copied()
-            .unwrap_or(0);
-        (count * 10 >= page_count * 6).then_some(top)
-    };
-    let mut header_text: Option<Paragraph> = None;
-    let mut footer_text: Option<Paragraph> = None;
+    let page_tables: Vec<_> = contents.iter().map(|page| tables_of(&page.rules)).collect();
+    let header = shared_margin(&contents, &page_lines, &page_tables, true);
+    let footer = shared_margin(&contents, &page_lines, &page_tables, false);
     let body_size = mode(
         contents
             .iter()
@@ -1680,37 +1726,17 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     .unwrap_or(10.5);
     let mut pages_for_flow: Vec<(Vec<Line>, f64, f64)> = Vec::new();
     let mut tables_by_page: Vec<Vec<(FoundTable, Table)>> = Vec::new();
-    for (page, lines) in contents.iter().zip(page_lines) {
-        let tables = tables_of(&page.rules);
-        let mut body_lines = Vec::new();
-        for line in lines {
-            match furniture(&line, page.height) {
-                Some(true) => {
-                    if header_text.is_none() {
-                        header_text = Some(Paragraph::with_text(line.text().trim()));
-                    }
-                }
-                Some(false) => {
-                    if footer_text.is_none()
-                        && !line
-                            .text()
-                            .trim()
-                            .chars()
-                            .all(|ch| ch.is_ascii_digit() || ch == '-' || ch.is_whitespace())
-                    {
-                        footer_text = Some(Paragraph::with_text(line.text().trim()));
-                    }
-                }
-                None => {
-                    if !tables
-                        .iter()
-                        .any(|table| table.contains(line.x0 + 1.0, line.y - line.size * 0.3))
-                    {
-                        body_lines.push(line);
-                    }
-                }
-            }
-        }
+    for ((page, mut lines), tables) in contents.iter().zip(page_lines).zip(page_tables) {
+        lines.truncate(lines.len() - footer.len());
+        let body_lines = lines
+            .into_iter()
+            .skip(header.len())
+            .filter(|line| {
+                !tables
+                    .iter()
+                    .any(|table| table.contains(line.x0 + 1.0, line.y - line.size * 0.3))
+            })
+            .collect();
         let built: Vec<(FoundTable, Table)> = tables
             .into_iter()
             .map(|table| {
@@ -1827,8 +1853,8 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         language,
         sections: vec![FlowSection {
             page,
-            header: header_text.map(Block::Paragraph).into_iter().collect(),
-            footer: footer_text.map(Block::Paragraph).into_iter().collect(),
+            header,
+            footer,
             blocks,
         }],
     })
