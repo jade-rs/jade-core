@@ -10537,6 +10537,16 @@ where
         }
         self.column_balance_page = Some(self.current_page_number);
         self.column_balance = None;
+        // The single-column height probe does not model authored column
+        // breaks. Leave their placement and natural overflow to body flow.
+        if rest.iter().filter_map(BodyElement::as_paragraph).any(|paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
+        }) {
+            return Ok(());
+        }
         let top = self.current_column_top();
         let used = (self.current_y - top).max(0.0);
         let room = (self.effective_body_bottom() - top).max(0.0) * columns as f64;
@@ -79047,6 +79057,92 @@ mod tests {
                 .all(|line| line.page == 0 && line.column_index == 1));
             assert!((actual[0].start_x - points_to_px(expected_left)).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn authored_breaks_keep_each_column_before_the_continuous_tail() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous_platform = word_layout_platform();
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            for count in [3usize, 4] {
+                let page_width = if count == 3 { 12240 } else { 16200 };
+                let geometry = format!(
+                    r#"<w:pgSz w:w="{page_width}" w:h="15840"/><w:pgMar w:left="1080" w:right="0" w:top="800" w:bottom="0"/>"#
+                );
+                let columns = (0..count)
+                    .map(|index| {
+                        if index + 1 == count {
+                            let width = page_width - 1080 - 3920 * index;
+                            format!(r#"<w:col w:w="{width}"/>"#)
+                        } else {
+                            r#"<w:col w:w="3495" w:space="425"/>"#.to_string()
+                        }
+                    })
+                    .collect::<String>();
+                let closing_columns = format!(
+                    r#"<w:sectPr>{geometry}<w:type w:val="continuous"/><w:cols w:num="{count}" w:equalWidth="0">{columns}</w:cols></w:sectPr>"#
+                );
+                let mut groups = String::new();
+                for column in 0..count {
+                    for row in 0..10 {
+                        let br = if column > 0 && row == 0 {
+                            r#"<w:br w:type="column"/>"#
+                        } else {
+                            ""
+                        };
+                        let section = if column + 1 == count && row == 9 {
+                            closing_columns.as_str()
+                        } else {
+                            ""
+                        };
+                        groups.push_str(&format!(
+                            r#"<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/>{section}</w:pPr><w:r>{br}<w:t>Column{column} Line{row:02}</w:t></w:r></w:p>"#
+                        ));
+                    }
+                }
+                let xml = format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body>
+                    <w:p><w:pPr><w:sectPr>{geometry}<w:cols w:num="1"/></w:sectPr></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>
+                    {groups}
+                    <w:p><w:r><w:t>Closing note</w:t></w:r></w:p>
+                    <w:sectPr>{geometry}<w:type w:val="continuous"/><w:cols w:num="1"/></w:sectPr>
+                    </w:body></w:document>"#
+                );
+                let document = jade_docx_reader::DocumentParser::new()
+                    .parse_document_xml(&xml)
+                    .unwrap();
+                let painter = jade_painter::recording::RecordingPainter::new();
+                let mut renderer =
+                    CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
+                renderer.render(&document, &Options::default()).unwrap();
+                let lines = renderer.layout_debug_lines();
+                let mut bottom = 0.0_f64;
+                for column in 0..count {
+                    let prefix = format!("Column{column} ");
+                    let group = lines
+                        .iter()
+                        .filter(|line| line.text.starts_with(&prefix))
+                        .collect::<Vec<_>>();
+                    assert_eq!(group.len(), 10, "{platform:?}, {count}, {column}");
+                    assert!(
+                        group.iter().all(|line| line.page == 0 && line.column_index == column),
+                        "{platform:?}, {count}, {column}: {group:?}"
+                    );
+                    for line in group {
+                        bottom = bottom.max(line.top + line.height);
+                    }
+                }
+                let closing = lines.iter().find(|line| line.text == "Closing note").unwrap();
+                assert_eq!(closing.page, 0, "{platform:?}, {count}");
+                assert!(closing.top + 0.01 >= bottom, "{platform:?}, {count}");
+            }
+        }
+        set_word_layout_platform(previous_platform);
     }
 
     #[test]
