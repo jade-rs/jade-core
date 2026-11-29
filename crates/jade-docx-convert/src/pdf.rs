@@ -924,7 +924,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
             .iter()
             .find_map(|id| document.get_dictionary(*id).ok())
     });
-    let content = document.get_page_content(page_id).unwrap_or_default();
+    let content = document.get_page_content(page_id);
     let mut interpreter = Interpreter {
         document,
         page_height: height,
@@ -1823,6 +1823,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_simple_font_uses_to_unicode_for_its_custom_glyph_codes() {
+        use lopdf::dictionary;
+
+        let mut document = Document::with_version("1.4");
+        let cmap = document.add_object(lopdf::Stream::new(
+            Dictionary::new(),
+            b"/CIDInit /ProcSet findresource begin
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<01> <65E5>
+<02> <672C>
+endbfchar
+endcmap
+"
+            .to_vec(),
+        ));
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![1.into(), Object::Name(b"A".to_vec()), Object::Name(b"B".to_vec())],
+            },
+            "ToUnicode" => cmap,
+        };
+        assert_eq!(font_info(&document, &font).decode(&[1, 2]), "日本");
+    }
 
     #[test]
     fn list_markers_are_recognised() {
