@@ -16,6 +16,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::flow::*;
 
+mod repeated_text;
+
 /// A run of text as the page draws it: its baseline's start in points from
 /// the page's top-left, its width, size and look.
 #[derive(Clone, Debug)]
@@ -975,24 +977,16 @@ fn is_cjk(ch: char) -> bool {
 fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
     // 影付き and 中抜き text is drawn twice, the copy a little off: one of
     // each is the text.
-    let mut kept: HashMap<String, Vec<(f64, f64, f64)>> = HashMap::new();
+    let mut kept: HashMap<String, repeated_text::Locations> = HashMap::new();
     let mut pieces: Vec<TextPiece> = pieces
         .into_iter()
         .filter(|piece| {
             if piece.text.trim().is_empty() {
                 return true;
             }
-            let near = piece.size.max(1.0) * 0.2;
-            let drawn = kept.entry(piece.text.clone()).or_default();
-            if drawn.iter().any(|&(x, y, size)| {
-                (size - piece.size).abs() < 0.5
-                    && (x - piece.x).abs() < near
-                    && (y - piece.y).abs() < near
-            }) {
-                return false;
-            }
-            drawn.push((piece.x, piece.y, piece.size));
-            true
+            kept.entry(piece.text.clone())
+                .or_default()
+                .retain(piece.x, piece.y, piece.size)
         })
         .collect();
     pieces.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
