@@ -248,3 +248,84 @@ fn a_word_for_mac_pdf_reads_shadowed_text_once() {
     );
     assert!(text.contains("Imprinted"), "{text:?}");
 }
+
+#[test]
+fn repeated_page_chrome_preserves_numbered_and_repeated_body_rows() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut pdf = Document::with_version("1.4");
+    let pages = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let mut kids = Vec::<Object>::new();
+    for number in 1..=3 {
+        let mut commands = String::new();
+        for (y, text) in [
+            (780, "Running title".into()),
+            (768, "Archive series".into()),
+            (735, format!("Invoice {number:04}")),
+            (724, "Common body row".into()),
+            (713, format!("Amount {number}.50")),
+            (560, "Continued narrative".into()),
+            (62, format!("Receipt {number:04}")),
+            (30, "Running footer".into()),
+            (18, "Public copy".into()),
+        ] {
+            use std::fmt::Write;
+            writeln!(commands, "BT /F1 10 Tf 1 0 0 1 40 {y} Tm ({text}) Tj ET").unwrap();
+        }
+        let contents = pdf.add_object(Stream::new(lopdf::Dictionary::new(), commands.into_bytes()));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "Contents" => contents,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        kids.push(page.into());
+    }
+    pdf.objects.insert(
+        pages,
+        dictionary! { "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids }.into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+    let docx = jade_docx_convert::write_docx(&document).unwrap();
+    let imported = jade_docx_convert::read_docx(&docx).unwrap();
+    let body = imported.plain_text();
+    for number in 1..=3 {
+        for row in [
+            format!("Invoice {number:04}"),
+            format!("Amount {number}.50"),
+            format!("Receipt {number:04}"),
+        ] {
+            assert!(body.contains(&row), "lost body row {row:?}: {body:?}");
+        }
+    }
+    assert_eq!(body.matches("Common body row").count(), 3);
+    let section = &imported.sections[0];
+    let paragraphs = |blocks: &[Block]| {
+        let mut result = Vec::new();
+        for block in blocks {
+            if let Block::Paragraph(paragraph) = block {
+                result.push(paragraph.text());
+            }
+        }
+        result
+    };
+    assert_eq!(
+        paragraphs(&section.header),
+        ["Running title", "Archive series"]
+    );
+    assert_eq!(
+        paragraphs(&section.footer),
+        ["Running footer", "Public copy"]
+    );
+}

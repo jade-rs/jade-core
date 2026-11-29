@@ -75,7 +75,7 @@ fn fractional_cell_clip_retains_searchable_text_without_changing_pixels() {
         }
         let png = raster.encode_png().unwrap();
         let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
-        let text = lopdf::Document::load_mem(&pdf)
+        let text = lopdf_text_reader::Document::load_mem(&pdf)
             .unwrap()
             .extract_text(&[1])
             .unwrap_or_default();

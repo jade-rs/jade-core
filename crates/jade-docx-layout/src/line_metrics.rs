@@ -28,25 +28,67 @@ pub(crate) fn word_windows_calibri_pair_kerning_px(
     windows_calibri_kern::pair_units(left, right).map(|units| unit_px * f64::from(units))
 }
 
-pub(crate) fn word_windows_dot_leader_advance_px(font_descriptor: &str) -> Option<f64> {
+pub(crate) fn word_windows_tab_leader_advance_px(
+    font_descriptor: &str,
+    leader: &str,
+) -> Option<f64> {
     let (size_pt, family) = split_font_descriptor(font_descriptor)?;
     let (bold, italic) = font_descriptor_style(font_descriptor);
-    if bold || italic || !size_pt.is_finite() || size_pt <= 0.0 {
+    if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
-    // Original PDF font programs: period hmtx / unitsPerEm. MS Mincho's
-    // 128/256 is represented here on the same 2048-unit scale.
-    let units = match family.trim_matches(['\'', '"']) {
-        "Arial" | "Century" => 569.0,
-        "Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho" => 559.0,
-        "MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho" => 1024.0,
+    // These Arial advances are shared by all four installed faces. Original
+    // Word PDFs use the same 600 dpi grid for each of these leader characters.
+    // MS Mincho's 128/256 period uses the equivalent 1024/2048 here.
+    let family = family.trim_matches(['\'', '"']);
+    let units = match (family, leader) {
+        ("Arial", ".") => 569.0,
+        ("Arial", "-" | "·") => 682.0,
+        ("Arial", "_") => 1139.0,
+        ("Century", ".") if !bold && !italic => 569.0,
+        ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", ".") if !bold && !italic => 559.0,
+        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", ".") if !bold && !italic => 1024.0,
         _ => return None,
     };
     // Windows Word realizes the requested em on its 600dpi drawing grid,
-    // then rounds the period advance on that grid. Rounding only the final
+    // then rounds the glyph advance on that grid. Rounding only the final
     // requested-size advance differs at 20pt (MS Mincho and Yu Mincho).
     let em = (f64::from(size_pt) * 600.0 / 72.0).round();
-    Some((em * units / 2048.0).round() * 96.0 / 600.0)
+    let advance = if family == "Arial" && leader == "_" && em == 71.0 {
+        // Word's 8.5 pt captures use 40 printer dots for the underscore in
+        // every Arial face. The outline advance rounds to 39 at this size.
+        40.0
+    } else {
+        (em * units / 2048.0).round()
+    };
+    Some(advance * 96.0 / 600.0)
+}
+
+/// Advance to an explicit decimal anchor after an unformatted Arial digit run.
+pub(crate) fn word_windows_arial_decimal_prefix_dots(
+    font_descriptor: &str,
+    digits: usize,
+) -> Option<f64> {
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    if family.trim_matches(['\'', '"']) != "Arial"
+        || font_descriptor_style(font_descriptor) != (false, false)
+    {
+        return None;
+    }
+    // 600 dpi Word print-layout measurements for one to twelve digits.
+    // Left and decimal stops with identical text isolate the anchor advance.
+    // The captured prefixes vary the digits and the text after the anchor.
+    let widths: [u16; 12] = match size_pt {
+        8.5 => [40, 79, 119, 158, 198, 237, 276, 316, 355, 395, 434, 473],
+        10.0 => [46, 92, 138, 185, 231, 277, 324, 370, 416, 463, 509, 555],
+        11.0 => [51, 102, 153, 204, 255, 306, 357, 408, 459, 510, 561, 612],
+        12.0 => [56, 112, 168, 223, 279, 335, 390, 446, 501, 557, 613, 668],
+        14.0 => [65, 130, 195, 260, 325, 390, 455, 520, 584, 649, 714, 779],
+        17.5 => [81, 162, 243, 324, 405, 486, 567, 648, 729, 810, 891, 972],
+        21.0 => [97, 194, 291, 388, 486, 583, 680, 778, 875, 972, 1070, 1167],
+        _ => return None,
+    };
+    widths.get(digits.checked_sub(1)?).copied().map(f64::from)
 }
 
 const WORD_DEFAULT_LINE_SPACING_MULTIPLIER: f32 = 1.15;
