@@ -945,16 +945,20 @@ impl<'a> Interpreter<'a, '_> {
                     }
                 })
                 .unwrap_or(IDENTITY);
-            let form_resources = stream
+            let own_resources = stream
                 .dict
                 .get_deref(b"Resources", self.document)
                 .ok()
-                .and_then(|o| o.as_dict().ok())
-                .or(resources);
+                .and_then(|o| o.as_dict().ok());
+            // Font names are scoped to the resources used for this draw.
+            // A form reusing its caller's resources also reuses that scope.
+            let (form_resources, resources_id) = match own_resources {
+                Some(resources) => (Some(resources), id.unwrap_or(resources_id)),
+                None => (resources, resources_id),
+            };
             if let Ok(content) = stream.get_plain_content() {
                 self.depth += 1;
                 let base = multiply(&matrix, &state.ctm);
-                let resources_id = id.unwrap_or(resources_id);
                 self.run(&content, form_resources, resources_id, base);
                 self.depth -= 1;
             }
@@ -2197,6 +2201,89 @@ endcmap
         assert_eq!(list_marker("(2) second"), Some(("(2) ".len(), true)));
         assert_eq!(list_marker("1.5 inches"), None);
         assert_eq!(list_marker("Hello"), None);
+    }
+
+    #[test]
+    fn nested_forms_use_the_inherited_font_scope_on_each_draw() {
+        use lopdf::{dictionary, Stream};
+
+        fn form(document: &mut Document, bytes: &[u8], resources: Option<Dictionary>) -> ObjectId {
+            let mut dictionary = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 320.into(), 130.into()],
+            };
+            if let Some(resources) = resources {
+                dictionary.set("Resources", resources);
+            }
+            document.add_object(Stream::new(dictionary, bytes.to_vec()))
+        }
+
+        let mut document = Document::with_version("1.4");
+        let leaf = form(
+            &mut document,
+            b"BT /F 12 Tf 30 100 Td (Inherited) Tj ET",
+            None,
+        );
+        let explicit_font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let explicit = form(
+            &mut document,
+            b"BT /F 12 Tf 30 80 Td (Explicit) Tj ET",
+            Some(dictionary! { "Font" => dictionary! { "F" => explicit_font } }),
+        );
+        let [first, second] = ["Courier", "Times-Roman"].map(|family| {
+            let font = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => family,
+            });
+            form(
+                &mut document,
+                b"/Leaf Do /Explicit Do",
+                Some(dictionary! {
+                    "Font" => dictionary! { "F" => font },
+                    "XObject" => dictionary! { "Leaf" => leaf, "Explicit" => explicit },
+                }),
+            )
+        });
+        let bytes = b"q 1 0 0 1 0 70 cm /A Do Q /B Do";
+        let contents = document.add_object(Stream::new(Dictionary::new(), bytes.to_vec()));
+        let pages = document.new_object_id();
+        let page = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 320.into(), 220.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "A" => first, "B" => second } },
+            "Contents" => contents,
+        });
+        document.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 }.into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut pdf = Vec::new();
+        document.save_to(&mut pdf).unwrap();
+
+        let flow = read_pdf(&pdf).unwrap();
+        let runs: Vec<_> = flow
+            .paragraphs()
+            .into_iter()
+            .flat_map(|paragraph| &paragraph.inlines)
+            .filter_map(|inline| match inline {
+                Inline::Text(text, format) => Some((text.trim(), format.font.as_deref().unwrap())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("Inherited", "Courier"),
+                ("Explicit", "Helvetica"),
+                ("Inherited", "Times"),
+                ("Explicit", "Helvetica"),
+            ]
+        );
     }
 
     #[test]
