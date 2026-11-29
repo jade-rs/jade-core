@@ -2141,15 +2141,13 @@ fn layout_table_lines<C: LineWrapContext>(
                             input.column_right_edge,
                         )?;
                         let mut visible_line_index_in_paragraph = 0usize;
-                        let mut previous_emitted_line_text: Option<String> = None;
                         for line in &wrapped {
-                            let line_text = line
+                            let mut line_text = line
                                 .segments
                                 .iter()
                                 .map(|segment| segment.text.as_str())
-                                .collect::<String>()
-                                .trim_end()
-                                .to_string();
+                                .collect::<String>();
+                            line_text.truncate(line_text.trim_end().len());
                             if !should_emit_word_oracle_line(&line_text) {
                                 continue;
                             }
@@ -2170,16 +2168,8 @@ fn layout_table_lines<C: LineWrapContext>(
                                 .map(|segment| segment.end)
                                 .or_else(|| line.break_range.map(|(_, end)| end))
                                 .unwrap_or(line_start);
-                            if line_text.graphemes(true).count() <= 1
-                                && previous_emitted_line_text
-                                    .as_deref()
-                                    .is_some_and(|previous| previous.ends_with(&line_text))
-                            {
-                                continue;
-                            }
                             let line_x =
                                 word_oracle_line_start_x(&input, visible_line_index_in_paragraph);
-                            let emitted_line_text = line_text.clone();
                             lines.push(LineInfo {
                                 index: lines.len(),
                                 paragraph_index,
@@ -2201,7 +2191,6 @@ fn layout_table_lines<C: LineWrapContext>(
                                 spans: text_spans_for_wrapped_line(line),
                                 hyperlinks: hyperlink_spans_for_wrapped_line(line),
                             });
-                            previous_emitted_line_text = Some(emitted_line_text);
                             visible_line_index_in_paragraph += 1;
                         }
                     }
@@ -2895,7 +2884,6 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
 
             let mut visible_line_index_in_paragraph = 0usize;
             let mut paragraph_ended_with_page_break = false;
-            let mut previous_emitted_line_text: Option<String> = None;
             let leading_page_breaks = input.paragraph_style.leading_page_breaks;
             let spacing_before = crate::line_metrics::collapsed_spacing_before(
                 input.spacing_before_px,
@@ -2957,12 +2945,12 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     continue;
                 }
 
-                let text: String = line
+                let mut line_text: String = line
                     .segments
                     .iter()
                     .map(|segment| segment.text.as_str())
                     .collect();
-                let line_text = text.trim_end().to_string();
+                line_text.truncate(line_text.trim_end().len());
                 let line_width = line
                     .clusters
                     .iter()
@@ -2988,16 +2976,10 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 let line_x = column_layout.left(current_column)
                     + (word_oracle_line_start_x(&input, indent_line_index) - content_left_x);
 
-                let emitted_line = should_emit_word_oracle_line(&line_text);
-                let duplicate_terminal_line = line_text.graphemes(true).count() <= 1
-                    && previous_emitted_line_text
-                        .as_deref()
-                        .is_some_and(|previous| previous.ends_with(&line_text));
-                if emitted_line && !duplicate_terminal_line {
+                if should_emit_word_oracle_line(&line_text) {
                     if !matches!(line.break_kind, crate::line_wrap::LineBreakKind::Page) {
                         paragraph_ended_with_page_break = false;
                     }
-                    let emitted_line_text = line_text.clone();
                     lines.push(LineInfo {
                         index: lines.len(),
                         paragraph_index,
@@ -3021,11 +3003,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                         spans: text_spans_for_wrapped_line(line),
                         hyperlinks: hyperlink_spans_for_wrapped_line(line),
                     });
-                    previous_emitted_line_text = Some(emitted_line_text);
                     visible_line_index_in_paragraph += 1;
-                }
-
-                if emitted_line && !duplicate_terminal_line {
                     current_y += line_height_px;
                 }
 
@@ -3078,28 +3056,19 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
         }
     }
 
-    let mut filtered_lines = Vec::with_capacity(lines.len());
-    for line in lines {
-        let duplicate_terminal_line = line.text.graphemes(true).count() <= 1
-            && filtered_lines.last().is_some_and(|previous: &LineInfo| {
-                previous.paragraph_index == line.paragraph_index
-                    && ((previous.text.graphemes(true).count() > 1
-                        && previous.text.ends_with(&line.text))
-                        || (line.y > previous.y && line.y - previous.y < previous.height * 0.5))
-            });
-        if duplicate_terminal_line {
-            continue;
+    // Each emitted row already represents a concrete source range and line
+    // box. Identical glyphs can occur in adjacent rows or separated columns.
+    if document.mirror_margins {
+        let shift = points_to_px(page_one_margins.right - page_one_margins.left);
+        for line in &mut lines {
+            if line.page.is_multiple_of(2) {
+                line.x += shift;
+            }
         }
-        let mut line = line;
-        if document.mirror_margins && line.page.is_multiple_of(2) {
-            line.x += points_to_px(page_one_margins.right - page_one_margins.left);
-        }
-        line.index = filtered_lines.len();
-        filtered_lines.push(line);
     }
 
     Ok(DocumentLineLayout {
-        lines: filtered_lines,
+        lines,
         page_width,
         page_height,
     })
@@ -5104,6 +5073,100 @@ mod tests {
         let pages = layout.get_lines().map(|line| line.page).collect::<Vec<_>>();
 
         assert_eq!(pages, vec![1, 1, 2]);
+    }
+
+    #[test]
+    fn distinct_source_lines_keep_equal_single_glyphs_across_columns() {
+        let repeated = "<w:t>日</w:t><w:br/>".repeat(5) + "<w:t>日</w:t>";
+        let docx = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+            <w:r>{repeated}</w:r></w:p><w:p><w:r><w:t>Tail</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="2" w:space="400"/></w:sectPr>
+            </w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&docx)
+            .unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(8.0)).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.text.as_str(), line.page))
+                .collect::<Vec<_>>(),
+            [
+                ("日", 1),
+                ("日", 1),
+                ("日", 1),
+                ("日", 1),
+                ("日", 1),
+                ("日", 1),
+                ("Tail", 1)
+            ]
+        );
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(line.index, index);
+        }
+        for pair in lines[..6].windows(2) {
+            assert!(pair[0].end < pair[1].start);
+        }
+        assert!(lines[5].x > lines[0].x && lines[5].x == lines[6].x);
+        assert!((lines[5].y - lines[0].y).abs() < 0.01);
+        assert!((lines[6].y - lines[5].y - points_to_px(10.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn distinct_source_lines_keep_equal_soft_wraps() {
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r><w:t>日日日</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="1150" w:h="4000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/></w:sectPr>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(20.0)).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["日", "日", "日"]
+        );
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+            assert!(pair[0].baseline < pair[1].baseline);
+        }
+    }
+
+    #[test]
+    fn distinct_source_lines_keep_a_table_cell_line_equal_to_a_previous_suffix() {
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>
+                <w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>
+                <w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+                <w:r><w:t>AB日</w:t><w:br/><w:t>日</w:t><w:br/><w:t>日</w:t></w:r></w:p>
+                </w:tc></w:tr></w:tbl></w:body></w:document>"#,
+            )
+            .unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(8.0)).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["AB日", "日", "日"]
+        );
+        for pair in lines.windows(2) {
+            assert!(pair[0].end < pair[1].start);
+            assert!((pair[1].y - pair[0].y - points_to_px(10.0)).abs() < 0.01);
+        }
     }
 
     #[test]
