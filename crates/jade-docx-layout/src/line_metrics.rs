@@ -40,7 +40,8 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     // These Arial advances are shared by all four installed faces. Original
     // Word PDFs use the same 600 dpi grid for each of these leader characters.
     // MS Mincho's 128/256 period uses the equivalent 1024/2048 here.
-    let units = match (family.trim_matches(['\'', '"']), leader) {
+    let family = family.trim_matches(['\'', '"']);
+    let units = match (family, leader) {
         ("Arial", ".") => 569.0,
         ("Arial", "-" | "·") => 682.0,
         ("Arial", "_") => 1139.0,
@@ -53,7 +54,14 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     // then rounds the glyph advance on that grid. Rounding only the final
     // requested-size advance differs at 20pt (MS Mincho and Yu Mincho).
     let em = (f64::from(size_pt) * 600.0 / 72.0).round();
-    Some((em * units / 2048.0).round() * 96.0 / 600.0)
+    let advance = if family == "Arial" && leader == "_" && em == 71.0 {
+        // Word's 8.5 pt captures use 40 printer dots for the underscore in
+        // every Arial face. The outline advance rounds to 39 at this size.
+        40.0
+    } else {
+        (em * units / 2048.0).round()
+    };
+    Some(advance * 96.0 / 600.0)
 }
 
 const WORD_DEFAULT_LINE_SPACING_MULTIPLIER: f32 = 1.15;

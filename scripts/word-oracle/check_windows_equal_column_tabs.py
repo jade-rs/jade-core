@@ -39,7 +39,7 @@ def check(output_directory, native_executable=None, system_fonts=False):
             CAPTURE_ROOT / name / f'word-{WORD_VERSION}.zip',
             digest, expected, output_directory, native_executable, system_fonts,
             native_options=('--without-page-image',),
-            page_size_tolerance=.05, require_pdf_reading_order=name != 'aligned-tab-leaders',
+            page_size_tolerance=.05, require_pdf_reading_order=True,
         )
 
 
