@@ -15,6 +15,8 @@ from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
 from generate_windows_tab_leader_cases import cases as tab_leader_cases
 from generate_windows_tab_leader_decimal_grid_cases import PREFIX as DECIMAL_LEADER_GRID_PREFIX
 from generate_windows_tab_leader_decimal_grid_cases import cases as decimal_leader_grid_cases
+from generate_windows_tab_leader_decimal_metric_cases import PREFIX as DECIMAL_METRIC_PREFIX
+from generate_windows_tab_leader_decimal_metric_cases import cases as decimal_metric_cases
 from generate_windows_tab_leader_variant_cases import PREFIX as LEADER_VARIANT_PREFIX
 from generate_windows_tab_leader_variant_cases import cases as tab_leader_variant_cases
 
@@ -41,6 +43,8 @@ CAPTURES = (
      LEADER_GRID_PREFIX, tuple(name for name, _, _ in tab_leader_grid_cases())),
     ('tab-leader-decimal-grid', '3a6c9f061ee6dff06d84410a4cb4f51ad7c8979323ed9b769d550cfb821b7b1a',
      DECIMAL_LEADER_GRID_PREFIX, tuple(name for name, _, _ in decimal_leader_grid_cases())),
+    ('tab-leader-decimal-metrics', '67a2a52ae13bc939a732d2cab566aaccf5a75e01a51c6641e6dad0f4a1fceaeb',
+     DECIMAL_METRIC_PREFIX, tuple(name for name, _, _ in decimal_metric_cases())),
 )
 
 

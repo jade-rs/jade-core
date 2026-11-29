@@ -10188,12 +10188,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 }
 
                 let gap_start = line_origin + current_width;
-                let gap_end = line_origin + desired_width;
-                let gap_width = (desired_width - previous_width).max(0.0);
+                let mut gap_end = line_origin + desired_width;
                 let explicit_decimal = alignment == TabAlignment::Decimal
                     && decimal_prefix_width != Some(segment_width);
                 let decimal_prefix_dots = if normal_windows_tabs
-                    && leader_kind != TabLeader::None
                     && explicit_decimal
                     && decimal_prefix_width
                         .is_some_and(|width| (target_x - gap_end - width).abs() < 1e-6)
@@ -10215,6 +10213,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     alignment,
                     decimal_prefix_dots,
                 });
+                if let Some(stop) = windows_tab.as_ref().filter(|stop| {
+                    stop.decimal_prefix_dots.is_some() && aligned_width >= segment_width
+                }) {
+                    let field_start = stop.printer_field_start(gap_end);
+                    if field_start > gap_start
+                        && field_start + segment_width <= line_origin + current_available
+                    {
+                        gap_end = field_start;
+                        desired_width = field_start - line_origin;
+                    }
+                }
+                let gap_width = (desired_width - previous_width).max(0.0);
                 if let Some(leader) = measure_tab_leader(
                     ctx,
                     paragraph_style,
@@ -12066,6 +12076,27 @@ struct WindowsTabLeaderStop {
     decimal_prefix_dots: Option<f64>,
 }
 
+impl WindowsTabLeaderStop {
+    fn printer_field_start(&self, gap_end: f64) -> f64 {
+        // Word separately rounds the column origin, tab position and field advance.
+        let dot = 96.0 / 600.0;
+        let margin_dots = (self.margin_x / dot).round();
+        // A 1/256 point intermediate preserves Word's tie direction when a
+        // twip position falls exactly halfway between dots.
+        let stop_pt = (self.target_x - self.margin_x) * (72.0 / 96.0);
+        let stop_pt = (stop_pt * 256.0).round() / 256.0;
+        let stop_dots = (stop_pt * 600.0 / 72.0).round();
+        let offset = (self.target_x - gap_end) / dot;
+        let field_dots = match self.alignment {
+            TabAlignment::Right => offset.round(),
+            TabAlignment::Decimal => self.decimal_prefix_dots.unwrap_or(offset.round()),
+            TabAlignment::Center => ((2.0 * offset).round() / 2.0).floor(),
+            TabAlignment::Left | TabAlignment::Bar => 0.0,
+        };
+        (margin_dots + stop_dots - field_dots) * dot
+    }
+}
+
 fn windows_decimal_tab_leader_prefix_dots<C: LineWrapContext>(
     ctx: &C,
     text: &str,
@@ -12160,25 +12191,7 @@ fn measure_tab_leader<C: LineWrapContext>(
         properties: properties.clone(),
         glyph_advance,
         glyph_positions: if windows_grid_advance.is_some() {
-            let fit_end = windows_tab.map_or(gap_end, |stop| {
-                // Word separately rounds the column origin, tab position
-                // and full field advance before fitting the final leader.
-                let dot = 96.0 / 600.0;
-                let margin_dots = (stop.margin_x / dot).round();
-                // A 1/256 point intermediate preserves Word's tie direction
-                // when a twip position falls exactly halfway between dots.
-                let stop_pt = (stop.target_x - stop.margin_x) * (72.0 / 96.0);
-                let stop_pt = (stop_pt * 256.0).round() / 256.0;
-                let stop_dots = (stop_pt * 600.0 / 72.0).round();
-                let offset = (stop.target_x - gap_end) / dot;
-                let field_dots = match stop.alignment {
-                    TabAlignment::Right => offset.round(),
-                    TabAlignment::Decimal => stop.decimal_prefix_dots.unwrap_or(offset.round()),
-                    TabAlignment::Center => ((2.0 * offset).round() / 2.0).floor(),
-                    TabAlignment::Left | TabAlignment::Bar => 0.0,
-                };
-                (margin_dots + stop_dots - field_dots) * dot
-            });
+            let fit_end = windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end));
             tab_leader_positions_with_tolerance(gap_start, fit_end, glyph_advance, true, 1e-6)
         } else {
             tab_leader_positions_with_grid(gap_start, gap_end, glyph_advance, mac_dot)
