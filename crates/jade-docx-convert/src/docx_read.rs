@@ -883,6 +883,21 @@ impl Reader<'_> {
         }
         let data = self.package.part(target)?.to_vec();
         let mut image = Image::new(data, description)?;
+        if let Some(transform) = element
+            .find("pic")
+            .and_then(|picture| picture.child("spPr"))
+            .and_then(|properties| properties.child("xfrm"))
+        {
+            let flip = |name| matches!(transform.attr(name), Some("1" | "true"));
+            image.transform = ImageTransform {
+                rotation: transform
+                    .attr("rot")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_default(),
+                flip_horizontal: flip("flipH"),
+                flip_vertical: flip("flipV"),
+            };
+        }
         if let Some(extent) = element.find("extent") {
             let size = |name: &str| {
                 extent

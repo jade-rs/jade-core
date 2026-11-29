@@ -41,6 +41,52 @@ struct PicturePiece {
     image: Image,
 }
 
+impl PicturePiece {
+    fn new(mut image: Image, matrix: Matrix, page_height: f64) -> Option<Self> {
+        let [a, b, c, d, e, f] = matrix;
+        let x = e + a.min(0.0) + c.min(0.0);
+        let y = f + b.max(0.0) + d.max(0.0);
+        let width = (e + a.max(0.0) + c.max(0.0)) - x;
+        let height = y - (f + b.min(0.0) + d.min(0.0));
+        if width <= 2.0 || height <= 2.0 || !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+
+        // The bitmap x and y axes in top-down display coordinates.
+        let (x_length, y_length) = (a.hypot(b), c.hypot(d));
+        let (x_axis, y_axis) = ((a / x_length, -b / x_length), (-c / y_length, d / y_length));
+        let dot = x_axis.0 * y_axis.0 + x_axis.1 * y_axis.1;
+        let mut size = (width, height);
+        // DrawingML pictures can rotate and flip, but cannot shear.
+        if dot.abs() <= 0.00001 {
+            let rotation = (-b).atan2(a).to_degrees();
+            let reflected = x_axis.0 * y_axis.1 - x_axis.1 * y_axis.0 < 0.0;
+            image.transform.rotation =
+                ((rotation * 60_000.0).round() as i32).rem_euclid(21_600_000);
+            if reflected {
+                if image.transform.rotation == 10_800_000 {
+                    image.transform.rotation = 0;
+                    image.transform.flip_horizontal = true;
+                } else {
+                    image.transform.flip_vertical = true;
+                }
+            }
+            if image.transform.rotation != 0 {
+                size = (x_length, y_length);
+            }
+        }
+        image.width = (size.0 * 12700.0) as u64;
+        image.height = (size.1 * 12700.0) as u64;
+        Some(Self {
+            x,
+            y: page_height - y,
+            width,
+            height,
+            image,
+        })
+    }
+}
+
 /// A rule: a line drawn, or a thin filled rectangle, horizontal or vertical.
 #[derive(Clone, Copy, Debug)]
 struct Rule {
@@ -797,19 +843,10 @@ impl<'a> Interpreter<'a> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            if let Some(image) = image_of(self.document, stream) {
-                let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
-                let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
-                let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-                if width > 2.0 && height > 2.0 {
-                    self.out.pictures.push(PicturePiece {
-                        x: x0.min(x1),
-                        y: self.page_height - y0.max(y1),
-                        width,
-                        height,
-                        image,
-                    });
-                }
+            if let Some(picture) = image_of(self.document, stream)
+                .and_then(|image| PicturePiece::new(image, state.ctm, self.page_height))
+            {
+                self.out.pictures.push(picture);
             }
         } else if subtype == b"Form" && self.depth < 6 {
             let matrix = stream
@@ -1838,8 +1875,6 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     for (page_index, page) in contents.iter().enumerate() {
         for picture in &page.pictures {
             let mut image = picture.image.clone();
-            image.width = (picture.width * 12700.0) as u64;
-            image.height = (picture.height * 12700.0) as u64;
             image.fit_width((text_width * 12700.0) as u64);
             let mut paragraph = Paragraph::default();
             let centre = picture.x + picture.width / 2.0;

@@ -284,6 +284,81 @@ fn the_displayed_crop_controls_page_dimensions_and_reflow() {
     assert!(page.top + page.bottom < page.height);
 }
 
+#[test]
+fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut pdf = Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let picture = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Width" => 2,
+            "Height" => 1,
+        },
+        vec![255, 0, 0, 0, 0, 255],
+    ));
+    let content = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"q 120 0 0 60 160 220 cm /I1 Do Q q 120 0 0 -60 160 420 cm /I1 Do Q".to_vec(),
+    ));
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "Resources" => dictionary! { "XObject" => dictionary! { "I1" => picture } },
+        "Contents" => content,
+    });
+    pdf.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Rotate" => 90,
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+    let docx = jade_docx_convert::write_docx(&imported).unwrap();
+    let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+    let images = |document: &FlowDocument| {
+        document
+            .paragraphs()
+            .into_iter()
+            .flat_map(|paragraph| &paragraph.inlines)
+            .filter_map(|inline| match inline {
+                Inline::Image(image) => Some(image.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let pictures = images(&reopened);
+    assert_eq!(pictures, images(&imported));
+    assert_eq!(pictures.len(), 2);
+    for (image, flipped) in pictures.iter().zip([false, true]) {
+        assert_eq!(
+            image.transform,
+            ImageTransform {
+                rotation: 5_400_000,
+                flip_horizontal: false,
+                flip_vertical: flipped,
+            }
+        );
+        // The displayed width is 60 pt, so the 120 pt shape axis fits.
+        assert_eq!((image.width, image.height), (1_524_000, 762_000));
+        assert_eq!(ImageFormat::pixel_size(&image.data), Some((2, 1)));
+    }
+}
+
 /// Word for Mac draws 影付き text twice, the copy a little off: it is read
 /// once, through the fonts' ToUnicode maps.
 #[test]

@@ -376,9 +376,18 @@ impl DocxWriter {
         self.parts
             .insert(format!("word/{name}"), image.data.clone());
         let id = self.relationship_for(part, &format!("{RELATIONSHIP}/image"), &name, false);
-        let mut image = image.clone();
         // Never wider than the text: Word shrinks a picture that would be.
-        image.fit_width(width as u64 * EMU_PER_TWIP);
+        let (w, h) = image.fitted_size(width as u64 * EMU_PER_TWIP);
+        let mut transform = String::new();
+        if image.transform.rotation != 0 {
+            let _ = write!(transform, r#" rot="{}""#, image.transform.rotation);
+        }
+        if image.transform.flip_horizontal {
+            transform.push_str(r#" flipH="1""#);
+        }
+        if image.transform.flip_vertical {
+            transform.push_str(r#" flipV="1""#);
+        }
         self.drawing_id += 1;
         let description = image
             .description
@@ -387,9 +396,7 @@ impl DocxWriter {
             .unwrap_or_default();
         let _ = write!(
             out,
-            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
-            w = image.width,
-            h = image.height,
+            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm{transform}><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
             doc = self.drawing_id,
             ext = image.format.extension(),
         );

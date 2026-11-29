@@ -305,11 +305,34 @@ impl CharFormat {
 pub struct Image {
     pub data: Vec<u8>,
     pub format: ImageFormat,
-    /// The displayed size, EMU.
+    /// The picture size before applying its transform, in EMU.
     pub width: u64,
     pub height: u64,
+    pub transform: ImageTransform,
     /// Alternative text.
     pub description: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageTransform {
+    /// Clockwise rotation in DrawingML units of 1/60,000 degree.
+    pub rotation: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+}
+
+impl ImageTransform {
+    fn bounding_width(self, width: u64, height: u64) -> u64 {
+        match self.rotation.rem_euclid(180 * 60_000) {
+            0 => width,
+            5_400_000 => height,
+            rotation => {
+                let angle = (f64::from(rotation) / 60_000.0).to_radians();
+                let (sin, cos) = angle.sin_cos();
+                (cos.abs() * width as f64 + sin.abs() * height as f64).ceil() as u64
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +453,7 @@ impl Image {
             format,
             width: width.max(1) as u64 * EMU_PER_PIXEL,
             height: height.max(1) as u64 * EMU_PER_PIXEL,
+            transform: ImageTransform::default(),
             description,
         })
     }
@@ -437,9 +461,18 @@ impl Image {
     /// Shrinks the picture, keeping its proportions, to no wider than
     /// `width` EMU.
     pub fn fit_width(&mut self, width: u64) {
-        if self.width > width && self.width > 0 {
-            self.height = self.height * width / self.width;
-            self.width = width;
+        (self.width, self.height) = self.fitted_size(width);
+    }
+
+    pub(crate) fn fitted_size(&self, width: u64) -> (u64, u64) {
+        let displayed_width = self.transform.bounding_width(self.width, self.height);
+        if displayed_width > width {
+            let scale = |extent| {
+                (u128::from(extent) * u128::from(width) / u128::from(displayed_width)) as u64
+            };
+            (scale(self.width), scale(self.height))
+        } else {
+            (self.width, self.height)
         }
     }
 }
