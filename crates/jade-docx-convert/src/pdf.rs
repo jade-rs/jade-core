@@ -17,6 +17,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::flow::*;
 
+mod repeated_text;
+
 /// A run of text as the page draws it: its baseline's start in points from
 /// the page's top-left, its width, size and look.
 #[derive(Clone, Debug)]
@@ -1045,7 +1047,7 @@ fn page_content(
             .iter()
             .find_map(|id| document.get_dictionary(*id).ok())
     });
-    let content = document.get_page_content(page_id).unwrap_or_default();
+    let content = document.get_page_content(page_id);
     let mut interpreter = Interpreter {
         document,
         page_height: height,
@@ -1165,24 +1167,16 @@ fn recover_ruby(pieces: Vec<TextPiece>) -> Vec<TextPiece> {
 fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
     // 影付き and 中抜き text is drawn twice, the copy a little off: one of
     // each is the text.
-    let mut kept: HashMap<String, Vec<(f64, f64, f64)>> = HashMap::new();
+    let mut kept: HashMap<String, repeated_text::Locations> = HashMap::new();
     let pieces: Vec<TextPiece> = pieces
         .into_iter()
         .filter(|piece| {
             if piece.text.trim().is_empty() {
                 return true;
             }
-            let near = piece.size.max(1.0) * 0.2;
-            let drawn = kept.entry(piece.text.clone()).or_default();
-            if drawn.iter().any(|&(x, y, size)| {
-                (size - piece.size).abs() < 0.5
-                    && (x - piece.x).abs() < near
-                    && (y - piece.y).abs() < near
-            }) {
-                return false;
-            }
-            drawn.push((piece.x, piece.y, piece.size));
-            true
+            kept.entry(piece.text.clone())
+                .or_default()
+                .retain(piece.x, piece.y, piece.size)
         })
         .collect();
     let mut pieces = recover_ruby(pieces);
@@ -2074,6 +2068,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_simple_font_uses_to_unicode_for_its_custom_glyph_codes() {
+        use lopdf::dictionary;
+
+        let mut document = Document::with_version("1.4");
+        let cmap = document.add_object(lopdf::Stream::new(
+            Dictionary::new(),
+            b"/CIDInit /ProcSet findresource begin
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<01> <65E5>
+<02> <672C>
+endbfchar
+endcmap
+"
+            .to_vec(),
+        ));
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![1.into(), Object::Name(b"A".to_vec()), Object::Name(b"B".to_vec())],
+            },
+            "ToUnicode" => cmap,
+        };
+        assert_eq!(font_info(&document, &font).decode(&[1, 2]), "日本");
+    }
 
     #[test]
     fn list_markers_are_recognised() {
