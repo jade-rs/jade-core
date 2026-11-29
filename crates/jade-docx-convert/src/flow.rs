@@ -162,7 +162,13 @@ impl PageSetup {
 
     /// The width text runs across, between the margins.
     pub fn text_width(&self) -> u32 {
-        self.width.saturating_sub(self.left + self.right).max(720)
+        self.body_width().max(720)
+    }
+
+    pub(crate) fn body_width(&self) -> u32 {
+        self.width
+            .saturating_sub(self.left)
+            .saturating_sub(self.right)
     }
 }
 

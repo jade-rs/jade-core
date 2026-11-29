@@ -507,6 +507,46 @@ fn a_tall_pdf_picture_fits_between_the_word_page_margins() {
 }
 
 #[test]
+fn pictures_on_narrow_labels_fit_the_physical_body_width() {
+    for (operations, width, height, pixels) in [
+        (
+            &b"q 28 0 0 10 1 16 cm /I1 Do Q"[..],
+            10.0,
+            10.0 / 2.8,
+            (2, 1),
+        ),
+        (
+            &b"q 0 -10 28 0 1 26 cm /I1 Do Q"[..],
+            10.0,
+            10.0 / 2.8,
+            (28, 10),
+        ),
+        (&b"q 0 20 -8 0 12 20 cm /I1 Do Q"[..], 8.0, 20.0, (8, 20)),
+        (&b"q 8 0 0 5 4 20 cm /I1 Do Q"[..], 8.0, 5.0, (2, 1)),
+        (&b"q 0 -5 8 0 4 27 cm /I1 Do Q"[..], 8.0, 5.0, (8, 5)),
+    ] {
+        let (mut pdf, _) = pdf_with_pictures(operations, [0, 0, 30, 100], 0);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&imported).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        let [Block::Paragraph(paragraph)] = reopened.sections[0].blocks.as_slice() else {
+            panic!("one picture paragraph");
+        };
+        let [Inline::Image(image)] = paragraph.inlines.as_slice() else {
+            panic!("one editable picture");
+        };
+        let page = reopened.sections[0].page;
+        assert_eq!(page.width - page.left - page.right, 200);
+        assert_eq!(image.transform, ImageTransform::default());
+        assert_eq!(image.width, (width * 12700.0) as u64);
+        assert_eq!(image.height, (height * 12700.0) as u64);
+        assert_eq!(ImageFormat::pixel_size(&image.data), Some(pixels));
+    }
+}
+
+#[test]
 fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
     use lopdf::Document;
 
