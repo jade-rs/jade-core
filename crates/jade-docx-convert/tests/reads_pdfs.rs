@@ -134,6 +134,26 @@ fn pictures_come_back() {
 }
 
 #[test]
+fn highly_compressible_rgb_images_keep_the_full_raster() {
+    let document = read("highly-compressible-rgb-image");
+    let pictures = document
+        .paragraphs()
+        .into_iter()
+        .flat_map(|paragraph| &paragraph.inlines)
+        .filter_map(|inline| match inline {
+            Inline::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].format, ImageFormat::Png);
+    assert_eq!(
+        ImageFormat::pixel_size(&pictures[0].data),
+        Some((816, 1056))
+    );
+}
+
+#[test]
 fn a_file_that_is_not_a_pdf_is_refused() {
     assert!(jade_docx_convert::pdf::read_pdf(b"%PDF-1.4 garbage").is_err());
 }
