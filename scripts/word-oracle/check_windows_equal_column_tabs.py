@@ -1,0 +1,39 @@
+"""Compare equal-width column tabs with the original Windows Word captures."""
+
+import argparse
+from pathlib import Path
+
+from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
+from generate_windows_equal_column_tab_cases import MODES, PREFIX
+
+
+CAPTURES = (
+    ('equal-column-authored-right-tabs', '45b09f67b04beb2bf3dd67e98672e0e814e941618afd151f614928e92db6ee44',
+     ('authored-right',)),
+)
+
+
+def check(output_directory, native_executable=None, system_fonts=False):
+    for name, digest, cases in CAPTURES:
+        expected = {
+            f'word-windows-edge-{PREFIX}{case}-compat{mode}'
+            for case in cases
+            for mode in MODES
+        }
+        check_capture(
+            CAPTURE_ROOT / name / f'word-{WORD_VERSION}.zip',
+            digest, expected, output_directory, native_executable, system_fonts,
+            native_options=('--without-page-image',),
+            page_size_tolerance=.05, require_pdf_reading_order=True,
+        )
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-directory', type=Path, required=True)
+    parser.add_argument('--native-executable', type=Path)
+    parser.add_argument('--system-fonts', action='store_true')
+    args = parser.parse_args()
+    check(args.output_directory.resolve(),
+          args.native_executable.resolve() if args.native_executable else None,
+          args.system_fonts)

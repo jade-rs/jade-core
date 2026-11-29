@@ -43038,6 +43038,18 @@
     {
       "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-split-run-compat15",
       "docx_sha256": "4edb2ac69a2d7cbecaa43c9f69173deb8b970a5a6db4e7c711bda9115e0eb742"
+    },
+    {
+      "fixture": "word-windows-edge-equal-column-tabs-authored-right-compat12",
+      "docx_sha256": "1dc31a5415fb4a04d359d233796868612c29b777698a019008e1aab0d9870b02"
+    },
+    {
+      "fixture": "word-windows-edge-equal-column-tabs-authored-right-compat14",
+      "docx_sha256": "774adbc4089ec0bea4cb1a900de95b0409719aaee56017c85085aa46443f7f95"
+    },
+    {
+      "fixture": "word-windows-edge-equal-column-tabs-authored-right-compat15",
+      "docx_sha256": "5c0afd4bc10d215d526dbc549bd44dc615387427085a4df979e08b46f2b5b6d6"
     }
   ]
 }
