@@ -1409,66 +1409,130 @@ fn cluster(values: &mut Vec<f64>, tolerance: f64) {
     *values = out;
 }
 
+const RULE_TOLERANCE: f64 = 2.0;
+
+fn rule_group_root(group: &mut [usize], mut index: usize) -> usize {
+    while group[index] != index {
+        group[index] = group[group[index]];
+        index = group[index];
+    }
+    index
+}
+
+fn group_table_rules(all: &[Rule], horizontal_count: usize) -> Vec<usize> {
+    let mut group: Vec<usize> = (0..all.len()).collect();
+    let mut join_if_touching = |i: usize, j: usize| {
+        let (a, b) = (&all[i], &all[j]);
+        let touches = if a.horizontal == b.horizontal {
+            (a.at - b.at).abs() < RULE_TOLERANCE
+                && a.from <= b.to + RULE_TOLERANCE
+                && b.from <= a.to + RULE_TOLERANCE
+        } else {
+            b.at >= a.from - RULE_TOLERANCE
+                && b.at <= a.to + RULE_TOLERANCE
+                && a.at >= b.from - RULE_TOLERANCE
+                && a.at <= b.to + RULE_TOLERANCE
+        };
+        if touches {
+            let (a, b) = (
+                rule_group_root(&mut group, i),
+                rule_group_root(&mut group, j),
+            );
+            group[a] = b;
+        }
+    };
+
+    // Small pages do less work by scanning directly. Keep the direct scan
+    // for nonfinite coordinates, where geometric range searches do not apply.
+    if all.len() < 64
+        || all
+            .iter()
+            .any(|rule| !rule.at.is_finite() || !rule.from.is_finite() || !rule.to.is_finite())
+    {
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                join_if_touching(i, j);
+            }
+        }
+        return group;
+    }
+
+    let mut horizontal: Vec<_> = (0..horizontal_count).collect();
+    let mut vertical: Vec<_> = (horizontal_count..all.len()).collect();
+    for parallel in [&mut horizontal, &mut vertical] {
+        parallel.sort_unstable_by(|&a, &b| all[a].at.total_cmp(&all[b].at).then(a.cmp(&b)));
+    }
+
+    let mut candidates = Vec::new();
+    for (i, rule) in all.iter().enumerate() {
+        let parallel = if rule.horizontal {
+            &horizontal
+        } else {
+            &vertical
+        };
+        let lower = parallel.partition_point(|&j| all[j].at - rule.at <= -RULE_TOLERANCE);
+        let upper = parallel.partition_point(|&j| all[j].at - rule.at < RULE_TOLERANCE);
+        let parallel = &parallel[lower..upper];
+        let crossing = if rule.horizontal {
+            let lower = vertical.partition_point(|&j| all[j].at < rule.from - RULE_TOLERANCE);
+            let upper = vertical.partition_point(|&j| all[j].at <= rule.to + RULE_TOLERANCE);
+            &vertical[lower..upper]
+        } else {
+            &[]
+        };
+        let in_input_order = |nearby: &[usize]| {
+            nearby
+                .first()
+                .zip(nearby.last())
+                .is_none_or(|(&a, &b)| all[a].at.total_cmp(&all[b].at).is_eq())
+        };
+        let parallel_ordered = in_input_order(parallel);
+        let crossing_ordered = in_input_order(crossing);
+        // When most of the remaining rules would need reordering, scan them.
+        if (!parallel_ordered || !crossing_ordered)
+            && parallel.len() + crossing.len() > (all.len() - i) / 2
+        {
+            for j in i + 1..all.len() {
+                join_if_touching(i, j);
+            }
+            continue;
+        }
+
+        // Union in the original order, with the horizontal rules first, so
+        // tables at the same height keep their prior ordering.
+        for (nearby, ordered) in [(parallel, parallel_ordered), (crossing, crossing_ordered)] {
+            if ordered {
+                let next = nearby.partition_point(|&j| j <= i);
+                for &j in &nearby[next..] {
+                    join_if_touching(i, j);
+                }
+            } else {
+                candidates.extend(nearby.iter().copied().filter(|&j| j > i));
+                candidates.sort_unstable();
+                for j in candidates.drain(..) {
+                    join_if_touching(i, j);
+                }
+            }
+        }
+    }
+    group
+}
+
 /// Ruled tables: rules that cross one another in a grid of at least two
 /// cells.
 fn tables_of(rules: &[Rule]) -> Vec<FoundTable> {
-    let horizontals: Vec<Rule> = rules
-        .iter()
-        .copied()
-        .filter(|rule| rule.horizontal)
-        .collect();
-    let verticals: Vec<Rule> = rules
-        .iter()
-        .copied()
-        .filter(|rule| !rule.horizontal)
-        .collect();
-    // Grouped by touching: a union of rules that meet.
-    let all: Vec<Rule> = horizontals
-        .iter()
-        .chain(verticals.iter())
-        .copied()
-        .collect();
-    let mut group: Vec<usize> = (0..all.len()).collect();
-    fn root(group: &mut [usize], mut index: usize) -> usize {
-        while group[index] != index {
-            group[index] = group[group[index]];
-            index = group[index];
-        }
-        index
+    // Preserve the input order within each axis for component ordering.
+    let mut all = Vec::with_capacity(rules.len());
+    all.extend(rules.iter().copied().filter(|rule| rule.horizontal));
+    let horizontal_count = all.len();
+    if horizontal_count < 2 || rules.len() - horizontal_count < 2 {
+        return Vec::new();
     }
-    let touches = |a: &Rule, b: &Rule| -> bool {
-        let tolerance = 2.0;
-        match (a.horizontal, b.horizontal) {
-            (true, false) => {
-                b.at >= a.from - tolerance
-                    && b.at <= a.to + tolerance
-                    && a.at >= b.from - tolerance
-                    && a.at <= b.to + tolerance
-            }
-            (false, true) => {
-                a.at >= b.from - tolerance
-                    && a.at <= b.to + tolerance
-                    && b.at >= a.from - tolerance
-                    && b.at <= a.to + tolerance
-            }
-            _ => {
-                (a.at - b.at).abs() < tolerance
-                    && a.from <= b.to + tolerance
-                    && b.from <= a.to + tolerance
-            }
-        }
-    };
-    for i in 0..all.len() {
-        for j in i + 1..all.len() {
-            if touches(&all[i], &all[j]) {
-                let (a, b) = (root(&mut group, i), root(&mut group, j));
-                group[a] = b;
-            }
-        }
-    }
+    all.extend(rules.iter().copied().filter(|rule| !rule.horizontal));
+    let mut group = group_table_rules(&all, horizontal_count);
     let mut groups: BTreeMap<usize, Vec<Rule>> = BTreeMap::new();
     for (index, rule) in all.iter().enumerate() {
-        let key = root(&mut group, index);
+        let key = rule_group_root(&mut group, index);
         groups.entry(key).or_default().push(*rule);
     }
     let mut out = Vec::new();
@@ -1491,13 +1555,20 @@ fn tables_of(rules: &[Rule]) -> Vec<FoundTable> {
         if (ys.len() - 1) * (xs.len() - 1) < 2 {
             continue;
         }
+        let (mut horizontals, mut verticals): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .filter(|rule| rule.at.is_finite())
+            .partition(|rule| rule.horizontal);
+        for axis in [&mut horizontals, &mut verticals] {
+            axis.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+        }
         out.push(FoundTable {
             top: ys[0],
             bottom: *ys.last().expect("two or more"),
             left: xs[0],
             right: *xs.last().expect("two or more"),
-            horizontals: rules.iter().copied().filter(|r| r.horizontal).collect(),
-            verticals: rules.iter().copied().filter(|r| !r.horizontal).collect(),
+            horizontals,
+            verticals,
             xs,
             ys,
         });
@@ -1520,9 +1591,11 @@ impl FoundTable {
         } else {
             &self.verticals
         };
-        rules.iter().any(|rule| {
-            (rule.at - at).abs() < 2.0 && rule.from <= from + 2.0 && rule.to >= to - 2.0
-        })
+        let lower = rules.partition_point(|rule| rule.at - at <= -RULE_TOLERANCE);
+        rules[lower..]
+            .iter()
+            .take_while(|rule| rule.at - at < RULE_TOLERANCE)
+            .any(|rule| rule.from <= from + RULE_TOLERANCE && rule.to >= to - RULE_TOLERANCE)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -1879,6 +1952,60 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn table_rule_index_preserves_touching_tolerances_and_table_order() {
+        let mut rules = Vec::new();
+        for left in [120.0, 20.0, 220.0] {
+            for y in [50.0, 70.0, 90.0] {
+                for _ in 0..4 {
+                    // A two-point gap still joins these parallel fragments.
+                    rules.push(Rule {
+                        horizontal: true,
+                        at: y,
+                        from: left + 2.0,
+                        to: left + 23.0,
+                    });
+                    rules.push(Rule {
+                        horizontal: true,
+                        at: y,
+                        from: left + 25.0,
+                        to: left + 48.0,
+                    });
+                }
+            }
+            // These ends are two points from the outer horizontal rules.
+            for x in [left, left + 25.0, left + 50.0] {
+                rules.push(Rule {
+                    horizontal: false,
+                    at: x,
+                    from: 52.0,
+                    to: 88.0,
+                });
+            }
+            // A parallel offset of exactly two points does not join.
+            rules.push(Rule {
+                horizontal: true,
+                at: 92.0,
+                from: left,
+                to: left + 50.0,
+            });
+        }
+        assert!(rules.len() >= 64);
+
+        let tables = tables_of(&rules);
+        assert_eq!(
+            tables.iter().map(|table| table.left).collect::<Vec<_>>(),
+            [120.0, 20.0, 220.0]
+        );
+        for table in tables {
+            assert_eq!(table.ys, [50.0, 70.0, 90.0]);
+            assert_eq!(table.xs, [table.left, table.left + 25.0, table.right]);
+            assert!(table.ruled(true, 70.0, table.left, table.left + 25.0));
+            assert!(!table.ruled(true, 72.0, table.left, table.left + 25.0));
+            assert!(!table.ruled(true, 70.0, table.left, table.right));
+        }
+    }
 
     #[test]
     fn pdf_fonts_keep_word_families_and_separate_style_suffixes() {
