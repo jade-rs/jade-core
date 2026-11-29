@@ -1317,9 +1317,15 @@ fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
 
 /// The most common value of `values`, rounded to `step`.
 fn mode(values: impl Iterator<Item = f64>, step: f64) -> Option<f64> {
+    weighted_mode(values.map(|value| (value, 1)), step)
+}
+
+fn weighted_mode(values: impl Iterator<Item = (f64, usize)>, step: f64) -> Option<f64> {
     let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
-    for value in values {
-        *counts.entry((value / step).round() as i64).or_default() += 1;
+    for (value, count) in values {
+        if count > 0 {
+            *counts.entry((value / step).round() as i64).or_default() += count;
+        }
     }
     counts
         .into_iter()
@@ -2013,11 +2019,11 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             "the PDF has no text to convert (a scanned PDF needs text recognition)".to_string(),
         );
     }
-    let body_size = mode(
+    let body_size = weighted_mode(
         contents
             .iter()
             .flat_map(|page| page.text.iter())
-            .flat_map(|piece| std::iter::repeat_n(piece.size, piece.text.chars().count().min(200))),
+            .map(|piece| (piece.size, piece.text.chars().count().min(200))),
         0.5,
     )
     .unwrap_or(10.5);
@@ -2358,6 +2364,13 @@ endcmap
             "ToUnicode" => cmap,
         };
         assert_eq!(font_info(&document, &font).decode(&[1, 2]), "日本");
+    }
+
+    #[test]
+    fn weighted_font_sizes_keep_rounded_votes_and_ignore_empty_runs() {
+        let sizes = [(10.0, 3), (11.9, 2), (12.1, 1), (24.0, 0)];
+        assert_eq!(weighted_mode(sizes.into_iter(), 0.5), Some(12.0));
+        assert_eq!(weighted_mode([(24.0, 0)].into_iter(), 0.5), None);
     }
 
     #[test]
