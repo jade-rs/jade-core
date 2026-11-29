@@ -27598,11 +27598,12 @@ where
             && paragraph_style.hyphenation.is_none()
             && paragraph_style.oracle_advance_px_by_text_offset.is_none()
             && matches!(paragraph_style.alignment.as_str(), "" | "left" | "start")
-            && self
-                .column_layout
-                .widths
-                .windows(2)
-                .any(|pair| (pair[0] - pair[1]).abs() > 1e-6)
+            && (has_tabs
+                || self
+                    .column_layout
+                    .widths
+                    .windows(2)
+                    .any(|pair| (pair[0] - pair[1]).abs() > 1e-6))
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
@@ -78945,6 +78946,7 @@ mod tests {
             })
             .collect::<String>();
         let two_columns = r#"<w:col w:w="1000" w:space="400"/><w:col w:w="3800"/>"#;
+        let equal_columns = r#"<w:col w:w="2400" w:space="400"/><w:col w:w="2400"/>"#;
         let three_columns = concat!(
             r#"<w:col w:w="1000" w:space="400"/><w:col w:w="1000" w:space="400"/>"#,
             r#"<w:col w:w="2400"/>"#
@@ -78966,6 +78968,7 @@ mod tests {
                 ),
                 ("", 1, &first, &tail_xml, 2, two_columns),
                 ("", 1, &first, &tabbed_xml, 2, two_columns),
+                ("", 1, &first, &tabbed_xml, 2, equal_columns),
                 ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns),
                 ("", 1, &first, &tail_xml, 3, three_columns),
                 ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns),
