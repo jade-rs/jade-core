@@ -843,6 +843,12 @@ impl ParagraphStyle {
     /// Absolute field positions, tabs, and forced breaks use their own
     /// placement rules. The width plan models advances after full lines.
     pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
+        !text.contains('\t') && self.allows_column_prefix_wrapping(text)
+    }
+
+    /// Ordinary column flow can measure a prefix at the current horizontal
+    /// origin, including tabs whose complete fields are in that prefix.
+    pub fn allows_column_prefix_wrapping(&self, text: &str) -> bool {
         self.word_grid_line_sizing.is_none()
             && self
                 .word_proportional_line_sizing
@@ -851,7 +857,6 @@ impl ParagraphStyle {
             && self.drop_cap.is_none()
             && self.advances.is_empty()
             && !text.contains([
-                '\t',
                 jade_docx_reader::COLUMN_BREAK_CHAR,
                 jade_docx_reader::PAGE_BREAK_CHAR,
             ])
@@ -877,6 +882,23 @@ impl ParagraphStyle {
         if self.bidi
             || self.hyphenation.is_some()
             || text.trim_matches(' ').is_empty()
+            || !runs
+                .iter()
+                .all(|other| other.inline_object.is_none() && other.properties == run.properties)
+            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return Ok(None);
+        }
+        self.column_run_font_box(ctx, run)
+    }
+
+    /// Latin font extents for ordinary column flow, before layout of a line.
+    pub fn column_run_font_box<C: LineWrapContext>(
+        &self,
+        ctx: &C,
+        run: &RunStyle,
+    ) -> Result<Option<(f64, f64)>, C::Error> {
+        if run.inline_object.is_some()
             || run.properties.as_ref().is_some_and(|props| {
                 props.baseline.is_some()
                     || props.text_position.is_some_and(|position| position != 0.0)
@@ -887,10 +909,6 @@ impl ParagraphStyle {
                     || props.east_asian_layout.is_some()
                     || props.fit_text.is_some()
             })
-            || !runs
-                .iter()
-                .all(|other| other.inline_object.is_none() && other.properties == run.properties)
-            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
         {
             return Ok(None);
         }

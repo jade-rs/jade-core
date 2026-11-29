@@ -27529,7 +27529,7 @@ where
             && self.paragraph_frame_column.is_none()
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
-        let plan_automatic_widths = rewrap_after_column_move
+        let can_measure_column_flow = rewrap_after_column_move
             && !self.rendering_page_footnotes
             && !keep_lines_enabled
             && !keep_next_enabled
@@ -27545,9 +27545,10 @@ where
             && pending_numbering.is_none()
             && !minimum_picture_line
             && object_line_extra_px.is_none()
-            && paragraph_style.allows_automatic_column_widths(text)
+            && paragraph_style.allows_column_prefix_wrapping(text)
             && run_styles.iter().all(|run| run.inline_object.is_none());
-        let pitch = if !plan_automatic_widths {
+        let has_tabs = can_measure_column_flow && text.contains('\t');
+        let pitch = if !can_measure_column_flow || has_tabs {
             None
         } else if paragraph_style.exact_line_spacing {
             Some(line_height)
@@ -27588,7 +27589,7 @@ where
             )
         });
         let bounded_prefix = if automatic_column_widths.is_none()
-            && plan_automatic_widths
+            && can_measure_column_flow
             && self.footnote_carry.is_none()
             && !starts_section
             && !paragraph_style.exact_line_spacing
@@ -27602,9 +27603,9 @@ where
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
-            && text
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b','))
+            && text.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b',' | b'\t')
+            })
             && run_styles.iter().all(|run| {
                 run.properties.as_ref().is_none_or(|props| {
                     props.border.is_none()
@@ -27620,15 +27621,7 @@ where
             let mut minimum_pitch = line_height;
             if paragraph_style.word_proportional_line_sizing.is_some() {
                 for run in run_styles {
-                    let Some(run_text) = text.get(run.start..run.end) else {
-                        minimum_pitch = 0.0;
-                        break;
-                    };
-                    let Some((ascent, descent)) = paragraph_style.uniform_column_font_box(
-                        self,
-                        run_text,
-                        std::slice::from_ref(run),
-                    )?
+                    let Some((ascent, descent)) = paragraph_style.column_run_font_box(self, run)?
                     else {
                         minimum_pitch = 0.0;
                         break;
@@ -27649,7 +27642,15 @@ where
             let mut capacity = 512;
             let mut prefix = None;
             while minimum_pitch > 0.0 && capacity < text.len() {
-                if let Some(end) = text[..capacity].rfind(' ') {
+                // Keep the separator after a complete tab field so its
+                // preceding stop sees the same end. The empty probe field
+                // at this separator stays in the discarded trailing lines.
+                let cutoff = if has_tabs {
+                    text[..capacity].rfind('\t').map(|offset| offset + 1)
+                } else {
+                    text[..capacity].rfind(' ')
+                };
+                if let Some(end) = cutoff {
                     let runs =
                         jade_docx_layout::line_wrap::run_styles_for_text_range(run_styles, 0, end);
                     let lines = self.wrap_text_into_lines_cached(
@@ -78921,16 +78922,32 @@ mod tests {
         let second = (100..200)
             .map(|index| format!("Beta{index:03} "))
             .collect::<String>();
+        let tail_xml = format!(r#"<w:t xml:space="preserve">{second}</w:t>"#);
+        let tabbed_xml = (100..200)
+            .step_by(5)
+            .map(|start| {
+                let words = (start..start + 5)
+                    .map(|index| format!("Beta{index:03} "))
+                    .collect::<String>();
+                format!(
+                    r#"<w:ptab w:relativeTo="margin" w:alignment="right"/><w:t xml:space="preserve">{words}</w:t>"#
+                )
+            })
+            .collect::<String>();
         for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
-            for (widow, first_column) in [(r#"<w:widowControl w:val="0"/>"#, 0), ("", 1)] {
+            for (widow, first_column, tail) in [
+                (r#"<w:widowControl w:val="0"/>"#, 0, &tail_xml),
+                ("", 1, &tail_xml),
+                ("", 1, &tabbed_xml),
+            ] {
                 let xml = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="320" w:lineRule="exact"/></w:pPr>
             <w:r><w:t>AA</w:t><w:br/><w:t>BB</w:t></w:r></w:p>
             <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
             <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
-            <w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">{second}</w:t></w:r></w:p>
+            <w:r><w:rPr><w:sz w:val="28"/></w:rPr>{tail}</w:r></w:p>
             <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
             <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="3800"/></w:cols></w:sectPr>
             </w:body></w:document>"#,
