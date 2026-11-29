@@ -12047,17 +12047,18 @@ fn measure_tab_leader<C: LineWrapContext>(
     let mac_dot = leader_kind == TabLeader::Dot
         && crate::line_metrics::word_layout_platform()
             == crate::line_metrics::WordLayoutPlatform::Mac;
-    let windows_dot_advance = (leader_kind == TabLeader::Dot
-        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+    let windows_grid_advance = (paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
         && style.text_scale_x == 1.0
         && style.letter_spacing_px == 0.0)
         .then(|| {
-            crate::line_metrics::word_windows_dot_leader_advance_px(
+            crate::line_metrics::word_windows_tab_leader_advance_px(
                 &style.font_descriptor_latin_ascii,
+                leader_kind.character(),
             )
         })
         .flatten();
-    let requested_advance = windows_dot_advance.or_else(|| {
+    let requested_advance = windows_grid_advance.or_else(|| {
         mac_dot
             .then(|| {
                 crate::line_metrics::word_ascii_metrics(&style.font_descriptor_latin_ascii)
@@ -12080,7 +12081,7 @@ fn measure_tab_leader<C: LineWrapContext>(
         leader: leader_kind,
         properties: properties.clone(),
         glyph_advance,
-        glyph_positions: if windows_dot_advance.is_some() {
+        glyph_positions: if windows_grid_advance.is_some() {
             // Windows ends on a complete grid advance. The
             // legacy 0.5px allowance adds a dot just past the
             // tab target at fractional twip boundaries.
