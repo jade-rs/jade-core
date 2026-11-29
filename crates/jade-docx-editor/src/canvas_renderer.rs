@@ -2946,51 +2946,21 @@ impl ColumnLayout {
     }
 
     fn from_section(columns: &SectionColumns, total_body_width: f64, margin_left: f64) -> Self {
-        let declared = columns
-            .count
-            .unwrap_or_else(|| columns.columns.len().max(1) as u32);
-        let count = declared.max(1) as usize;
-        let use_custom_widths = columns.equal_width == Some(false)
-            && columns.columns.len() >= count
-            && columns
-                .columns
-                .iter()
-                .take(count)
-                .all(|def| def.width.is_some());
-        let gap_count = count.saturating_sub(1);
-        let gaps = if use_custom_widths {
-            columns.columns[..gap_count]
-                .iter()
-                .map(|def| def.space.map(points_to_px).unwrap_or(0.0).max(0.0))
-                .collect()
-        } else {
-            vec![columns.space.map(points_to_px).unwrap_or(0.0).max(0.0); gap_count]
-        };
-        let available_for_columns = (total_body_width - gaps.iter().sum::<f64>()).max(1.0);
-
-        let widths = if use_custom_widths {
-            let collected: Vec<f64> = columns
-                .columns
-                .iter()
-                .take(count)
-                .map(|def| points_to_px(def.width.unwrap()).max(1.0))
-                .collect();
-            let total_declared: f64 = collected.iter().sum();
-            if total_declared > 0.0 {
-                // Both Word platforms retain explicitly authored unequal widths,
-                // even when their sum and gutters exceed the page body. Scaling
-                // them shifts later columns and changes table wrapping.
-                collected
-            } else {
-                vec![available_for_columns / count.max(1) as f64; count]
-            }
-        } else {
-            vec![available_for_columns / count.max(1) as f64; count]
-        };
-
-        let mut layout = Self::from_widths(widths, margin_left, &gaps);
-        layout.separator = count > 1 && columns.separator.unwrap_or(false);
-        layout
+        let (offsets, widths): (Vec<_>, Vec<_>) =
+            jade_docx_layout::section_columns::resolve_section_columns(
+                columns,
+                margin_left,
+                total_body_width,
+            )
+            .map(|frame| (frame.left, frame.width))
+            .unzip();
+        Self {
+            separator: widths.len() > 1 && columns.separator.unwrap_or(false),
+            widths,
+            offsets,
+            section_top: None,
+            flow_bottom: None,
+        }
     }
 
     fn from_widths(widths: Vec<f64>, margin_left: f64, gaps: &[f64]) -> Self {
@@ -24975,6 +24945,7 @@ where
             // references were renumbered on the page they moved to.
             let mut resume_from = note_resume_from.min(layout_text.len());
             let mut restarts = 0usize;
+            let mut first_line_positioned = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
             loop {
                 let resuming = resume_from > paragraph_offset;
@@ -25016,7 +24987,7 @@ where
                         .map(|(from, to)| (from.saturating_sub(start), to - start))
                         .collect();
                 }
-                self.render_text_line(
+                let retry_from = self.render_text_line(
                     paragraph_index,
                     if resuming {
                         resume_from
@@ -25050,6 +25021,7 @@ where
                     applied_spacing_before,
                     starts_section,
                     spacing_advanced_page,
+                    first_line_positioned,
                     section_consumes_final_break,
                     if numbering_consumed || resuming {
                         None
@@ -25091,6 +25063,20 @@ where
                         None
                     },
                 )?;
+                if let Some(offset) = retry_from {
+                    first_line_positioned = true;
+                    resume_from = offset;
+                    if let Some(numbering) = pending_numbering.as_mut() {
+                        numbering.number_x += self.current_column_x() - column_x;
+                    }
+                    self.sync_column_state(
+                        &mut x,
+                        &mut column_x,
+                        &mut column_width,
+                        &mut column_right,
+                    );
+                    continue;
+                }
                 let Some(restart) = self.paragraph_restart.take() else {
                     break;
                 };
@@ -25108,6 +25094,7 @@ where
                     &mut self.unplaced_footnote_refs,
                 );
                 resume_from = restart.offset;
+                first_line_positioned = false;
                 if restarts > MAX_FOOTNOTE_CONTINUATION_PAGES {
                     break;
                 }
@@ -27376,6 +27363,7 @@ where
         spacing_before: f64,
         starts_section: bool,
         spacing_advanced_page: bool,
+        first_line_positioned: bool,
         section_consumes_final_break: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
@@ -27384,7 +27372,7 @@ where
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-    ) -> Result<(), JsValue> {
+    ) -> Result<Option<usize>, JsValue> {
         // What the surface's font and fill are is not known here: a cached
         // paragraph replayed just before, or anything else drawn straight to
         // the surface, may have set its own. Trusting the trackers' last
@@ -27396,6 +27384,18 @@ where
         // next column before its lines are placed; it is carried there
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
+        let entry_width_to_check = (!first_line_positioned
+            && self.column_layout.count() > 1
+            && !self.pageless_mode
+            && !self.measuring_keep_next
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && paragraph_style.float_line_segments.is_empty()
+            && paragraph_style.drop_cap.is_none()
+            && (self.unplaced_footnote_owner != Some(paragraph_index)
+                || self.unplaced_footnote_refs.is_empty()))
+        .then(|| self.current_column_width());
         // Group measurement consumes line geometry, never editor-only marks.
         let show_formatting_marks = show_formatting_marks && !self.measuring_keep_next;
         let mut commands_out = commands_out;
@@ -27444,7 +27444,7 @@ where
                     &mut commands_out,
                 );
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                return result;
+                return result.map(|()| None);
             }
         }
 
@@ -27471,7 +27471,7 @@ where
 
         if lines.is_empty() {
             self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-            return Ok(());
+            return Ok(None);
         }
         let section_break_without_content =
             section_consumes_final_break && text == jade_docx_reader::PAGE_BREAK_STR;
@@ -27549,8 +27549,8 @@ where
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
         // on one page. This is stronger than widow/orphan control, so when it
         // forces a page advance we skip the widow split logic below.
-        let mut keep_lines_handled = false;
-        if keep_lines_enabled && !self.pageless_mode {
+        let mut keep_lines_handled = first_line_positioned;
+        if !keep_lines_handled && keep_lines_enabled && !self.pageless_mode {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             let full_body_height = (bottom_limit - self.effective_body_top()).max(0.0);
@@ -28819,7 +28819,9 @@ where
             // line without reserving a separate text band at the page foot.
             let section_only_mark =
                 defer_page_advance && prepared_segments.is_empty() && !has_inline_object;
-            if !section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3 {
+            if !(first_line_positioned && line_index == 0)
+                && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3)
+            {
                 self.ensure_space(fit_height)?;
             }
             if line_index < leading_page_breaks && self.current_page_number != page_before_space {
@@ -28827,6 +28829,19 @@ where
                 // the page. The natural advance also satisfies the break.
                 spacing_after_leading_breaks = spacing_before;
                 continue;
+            }
+            // The first line can move while reserving its vertical space.
+            // Its new column now determines wrapping before any text is painted.
+            if line_index == 0
+                && leading_page_breaks == 0
+                && entry_width_to_check.is_some_and(|entry_width| {
+                    (self.current_column_width() - entry_width).abs() > COLUMN_EPS
+                        || ((self.current_column_x() - entry_column_x).abs() > COLUMN_EPS
+                            && text.contains('\t'))
+                })
+            {
+                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                return Ok(Some(base_offset));
             }
             // A taller far-side segment that no longer fits moved to a new
             // page or column: it starts there like any line, and the old
@@ -30605,7 +30620,7 @@ where
         }
 
         self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-        Ok(())
+        Ok(None)
     }
 
     fn advance_after_empty_prepared_line(
@@ -78553,6 +78568,62 @@ mod tests {
             assert!((layout.start_x(2) - (96.0 + points_to_px(275.5))).abs() < 0.0001);
         }
         set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn a_paragraph_moved_at_the_column_foot_wraps_at_the_destination_width() {
+        for (rows, right_to_left, first_width, second_width) in [
+            (5, false, 600, 4200),
+            (6, false, 600, 4200),
+            (5, true, 600, 4200),
+            (5, false, 4200, 600),
+        ] {
+            let bidi = if right_to_left { "<w:bidi/>" } else { "" };
+            let expected_left = if right_to_left {
+                20.0
+            } else {
+                40.0 + first_width as f32 / 20.0
+            };
+            let earlier = (0..rows)
+                .map(|index| format!("<w:t>A{index}</w:t>"))
+                .collect::<Vec<_>>()
+                .join("<w:br/>");
+            let amount = "123456789012";
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                <w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r>{earlier}</w:r></w:p>
+                <w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>{amount}</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:equalWidth="0" w:space="400"><w:col w:w="{first_width}" w:space="400"/><w:col w:w="{second_width}"/></w:cols>{bidi}</w:sectPr>
+                </w:body></w:document>"#,
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let painter = jade_painter::recording::RecordingPainter::new();
+            let mut renderer =
+                CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+                    .expect("paged recording renderer");
+            renderer.render(&document, &Options::default()).unwrap();
+            let lines = renderer.layout_debug_lines();
+            let actual = lines
+                .iter()
+                .filter(|line| line.paragraph == 1)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<String>(),
+                amount
+            );
+            assert_eq!(actual.len() == 1, second_width == 4200, "rows={rows}");
+            assert!(actual
+                .iter()
+                .all(|line| line.page == 0 && line.column_index == 1));
+            assert!((actual[0].start_x - points_to_px(expected_left)).abs() < 0.01);
+        }
     }
 
     #[test]
