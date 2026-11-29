@@ -2715,22 +2715,67 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             deferred_section_page_break |= section_consumes_final_break;
             let section_break_without_content =
                 section_consumes_final_break && input.text == jade_docx_reader::PAGE_BREAK_STR;
+            let has_column_breaks = column_layout.len() > 1
+                && input
+                    .text
+                    .contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
+            let frame_at = |column| {
+                let frame = column_layout.frame(column);
+                (frame.left, frame.width)
+            };
             // Paragraph metrics were prepared relative to the first column.
-            // Apply those same indents in the column reached after spacing.
-            let wrap_in_column = |column| {
+            let wrap_at = |column,
+                           text: &str,
+                           runs: &[crate::line_wrap::RunStyle],
+                           style: &ParagraphStyle,
+                           offset| {
                 let frame = column_layout.frame(column);
                 wrap_text_into_lines(
                     context,
-                    &input.text,
-                    &input.run_styles,
+                    text,
+                    runs,
                     input.base_x + (frame.left - column_layout.left(0)),
-                    &input.paragraph_style,
-                    input.paragraph_index,
+                    style,
+                    offset,
                     input.column_right_edge + (frame.right() - column_layout.right(0)),
                 )
             };
-            let wrapped_column = current_column;
-            let mut wrapped = wrap_in_column(wrapped_column)?;
+            let mut wrapped_column = current_column;
+            if has_column_breaks {
+                input.paragraph_style.set_manual_break_columns(
+                    &input.text,
+                    input.paragraph_index,
+                    column_layout.len(),
+                    wrapped_column,
+                    frame_at,
+                );
+            }
+            let mut wrapped = wrap_at(
+                wrapped_column,
+                &input.text,
+                &input.run_styles,
+                &input.paragraph_style,
+                input.paragraph_index,
+            )?;
+            if !input.paragraph_style.manual_break_columns.is_empty()
+                && crate::line_wrap::WrappedLine::physical_height_px(
+                    &wrapped,
+                    &input.paragraph_style,
+                    input.line_height_px,
+                    None,
+                    None,
+                    None,
+                ) > content_bottom_y - current_y
+            {
+                input.paragraph_style.manual_break_columns.clear();
+                wrapped = wrap_at(
+                    wrapped_column,
+                    &input.text,
+                    &input.run_styles,
+                    &input.paragraph_style,
+                    input.paragraph_index,
+                )?;
+            }
 
             let mut force_break_before_line: Option<usize> = None;
             let mut line_heights = crate::line_wrap::WrappedLine::line_heights_px(
@@ -2872,17 +2917,60 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             let mut visible_line_index_in_paragraph = 0usize;
             let mut paragraph_ended_with_page_break = false;
             let mut previous_emitted_line_text: Option<String> = None;
-            let leading_page_breaks = input.paragraph_style.leading_page_breaks;
+            let mut leading_page_breaks = input.paragraph_style.leading_page_breaks;
             let spacing_before = crate::line_metrics::collapsed_spacing_before(
                 input.spacing_before_px,
                 preceding_spacing_after,
             );
             let mut spacing_after_leading_breaks = if section_start { spacing_before } else { 0.0 };
+            let mut continuation = None;
+            let mut consumed = 0;
             let mut next_line = 0;
             let mut first_line_positioned = false;
             while let Some(line) = wrapped.get(next_line) {
                 let wrapped_line_index = next_line;
                 next_line += 1;
+                if has_column_breaks && wrapped_line_index > 0 {
+                    let style = continuation.as_ref().unwrap_or(&input.paragraph_style);
+                    if let Some(offset) = style.wrap_restart_after_break(
+                        &wrapped[wrapped_line_index - 1],
+                        &input.text[consumed..],
+                        input.paragraph_index + consumed,
+                        frame_at(wrapped_column),
+                        frame_at(current_column),
+                    ) {
+                        consumed = offset - input.paragraph_index;
+                        wrapped_column = current_column;
+                        let tail = &input.text[consumed..];
+                        let runs = crate::line_wrap::run_styles_for_text_range(
+                            &input.run_styles,
+                            consumed,
+                            input.text.len(),
+                        );
+                        let mut style = input
+                            .paragraph_style
+                            .continuation_after_explicit_break(&input.text[..consumed]);
+                        style.set_manual_break_columns(
+                            tail,
+                            offset,
+                            column_layout.len(),
+                            wrapped_column,
+                            frame_at,
+                        );
+                        wrapped = wrap_at(wrapped_column, tail, &runs, &style, offset)?;
+                        line_heights = crate::line_wrap::WrappedLine::line_heights_px(
+                            &wrapped,
+                            &style,
+                            input.line_height_px,
+                        );
+                        leading_page_breaks = 0;
+                        force_break_before_line = None;
+                        continuation = Some(style);
+                        next_line = 0;
+                        first_line_positioned = false;
+                        continue;
+                    }
+                }
                 if leading_page_breaks != 0 {
                     if wrapped_line_index == 0 && page_before_spacing != current_page_0 {
                         current_y = content_top_y;
@@ -2942,21 +3030,43 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 }
 
                 // Keep rules and natural overflow can move the first line
-                // after wrapping. No source bytes have been placed yet.
+                // after wrapping. No source bytes of this slice have been placed.
                 if wrapped_line_index == 0
                     && leading_page_breaks == 0
                     && !first_line_positioned
                     && current_column != wrapped_column
                     && (column_layout.frame(current_column).width
                         != column_layout.frame(wrapped_column).width
-                        || input.text.contains('\t'))
+                        || input.text[consumed..].contains('\t'))
                 {
-                    wrapped = wrap_in_column(current_column)?;
+                    let offset = input.paragraph_index + consumed;
+                    let tail = &input.text[consumed..];
+                    let runs = crate::line_wrap::run_styles_for_text_range(
+                        &input.run_styles,
+                        consumed,
+                        input.text.len(),
+                    );
+                    let mut style = continuation
+                        .as_ref()
+                        .unwrap_or(&input.paragraph_style)
+                        .clone();
+                    wrapped_column = current_column;
+                    if has_column_breaks {
+                        style.set_manual_break_columns(
+                            tail,
+                            offset,
+                            column_layout.len(),
+                            wrapped_column,
+                            frame_at,
+                        );
+                    }
+                    wrapped = wrap_at(wrapped_column, tail, &runs, &style, offset)?;
                     line_heights = crate::line_wrap::WrappedLine::line_heights_px(
                         &wrapped,
-                        &input.paragraph_style,
+                        &style,
                         input.line_height_px,
                     );
+                    continuation = Some(style);
                     force_break_before_line = None;
                     first_line_positioned = true;
                     next_line = 0;
@@ -3035,13 +3145,25 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     current_y += line_height_px;
                 }
 
-                if matches!(line.break_kind, crate::line_wrap::LineBreakKind::Page) {
-                    if !section_advances {
-                        current_page_0 += 1;
-                        current_column = 0;
+                match line.break_kind {
+                    crate::line_wrap::LineBreakKind::Page => {
+                        if !section_advances {
+                            current_page_0 += 1;
+                            current_column = 0;
+                            current_y = content_top_y;
+                        }
+                        paragraph_ended_with_page_break = true;
+                    }
+                    crate::line_wrap::LineBreakKind::Column => {
+                        current_column += 1;
+                        if current_column == column_layout.len() {
+                            current_column = 0;
+                            current_page_0 += 1;
+                            paragraph_ended_with_page_break = true;
+                        }
                         current_y = content_top_y;
                     }
-                    paragraph_ended_with_page_break = true;
+                    _ => {}
                 }
             }
 
@@ -5234,6 +5356,78 @@ mod tests {
             assert!((line.x - points_to_px(expected_left)).abs() < 0.01);
             assert!((line.y - points_to_px(if rows == 5 { 20.0 } else { 30.0 })).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn explicit_column_break_uses_destination_frame_in_extracted_lines() {
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                 <w:p><w:r><w:t>ab</w:t><w:br w:type="column"/><w:t>123456789012345</w:t></w:r></w:p>
+                 <w:p><w:r><w:t>cd</w:t><w:br w:type="column"/><w:t>ef</w:t></w:r></w:p>
+                 <w:sectPr><w:pgSz w:w="6000" w:h="8000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                  <w:cols w:num="2" w:equalWidth="0" w:space="400"><w:col w:w="600" w:space="400"/><w:col w:w="4200"/></w:cols>
+                 </w:sectPr>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+        let context = FixedWidthContext::new(10.0);
+        let layout = layout_document_lines(&document, &context).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.text.as_str(), line.page))
+                .collect::<Vec<_>>(),
+            [("ab", 1), ("123456789012345", 1), ("cd", 1), ("ef", 2)]
+        );
+        for (line, x) in lines.iter().zip([20.0, 70.0, 70.0, 20.0]) {
+            assert!(
+                (line.x - points_to_px(x)).abs() < 0.01,
+                "{} at {}",
+                line.text,
+                line.x
+            );
+        }
+    }
+
+    #[test]
+    fn extracted_amount_after_automatic_and_explicit_column_breaks_uses_actual_width() {
+        let before = (0..5)
+            .map(|index| format!("<w:t>a{index}</w:t><w:br/>"))
+            .collect::<String>()
+            + "<w:t>a5</w:t>";
+        let amount = "123456789012345";
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+            <w:r>{before}<w:br w:type="column"/><w:t>{amount}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="3" w:space="300" w:equalWidth="0"><w:col w:w="600" w:space="300"/><w:col w:w="1600" w:space="300"/><w:col w:w="2400"/></w:cols>
+            </w:sectPr></w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let output = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let lines: Vec<_> = output.get_lines().collect();
+        assert!(lines
+            .iter()
+            .any(|line| line.text == "a5" && line.x > points_to_px(20.0)));
+        let amounts: Vec<_> = lines
+            .iter()
+            .filter(|line| line.text.bytes().all(|byte| byte.is_ascii_digit()))
+            .collect();
+        assert_eq!(
+            amounts
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            [amount]
+        );
+        assert_eq!(amounts[0].page, 1);
+        assert!((amounts[0].x - points_to_px(160.0)).abs() < 0.01);
     }
 
     #[test]
