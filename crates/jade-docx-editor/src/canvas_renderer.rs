@@ -10539,12 +10539,16 @@ where
         self.column_balance = None;
         // The single-column height probe does not model authored column
         // breaks. Leave their placement and natural overflow to body flow.
-        if rest.iter().filter_map(BodyElement::as_paragraph).any(|paragraph| {
-            paragraph
-                .runs
-                .iter()
-                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
-        }) {
+        if rest
+            .iter()
+            .filter_map(BodyElement::as_paragraph)
+            .any(|paragraph| {
+                paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
+            })
+        {
             return Ok(());
         }
         let top = self.current_column_top();
@@ -79130,14 +79134,19 @@ mod tests {
                         .collect::<Vec<_>>();
                     assert_eq!(group.len(), 10, "{platform:?}, {count}, {column}");
                     assert!(
-                        group.iter().all(|line| line.page == 0 && line.column_index == column),
+                        group
+                            .iter()
+                            .all(|line| line.page == 0 && line.column_index == column),
                         "{platform:?}, {count}, {column}: {group:?}"
                     );
                     for line in group {
                         bottom = bottom.max(line.top + line.height);
                     }
                 }
-                let closing = lines.iter().find(|line| line.text == "Closing note").unwrap();
+                let closing = lines
+                    .iter()
+                    .find(|line| line.text == "Closing note")
+                    .unwrap();
                 assert_eq!(closing.page, 0, "{platform:?}, {count}");
                 assert!(closing.top + 0.01 >= bottom, "{platform:?}, {count}");
             }
