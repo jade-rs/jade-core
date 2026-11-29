@@ -309,8 +309,18 @@ pub struct Image {
     pub width: u64,
     pub height: u64,
     pub transform: ImageTransform,
+    pub crop: ImageCrop,
     /// Alternative text.
     pub description: Option<String>,
+}
+
+/// Insets from the bitmap edges in thousandths of a percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageCrop {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -454,6 +464,7 @@ impl Image {
             width: width.max(1) as u64 * EMU_PER_PIXEL,
             height: height.max(1) as u64 * EMU_PER_PIXEL,
             transform: ImageTransform::default(),
+            crop: ImageCrop::default(),
             description,
         })
     }

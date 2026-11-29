@@ -883,8 +883,34 @@ impl Reader<'_> {
         }
         let data = self.package.part(target)?.to_vec();
         let mut image = Image::new(data, description)?;
-        if let Some(transform) = element
-            .find("pic")
+        let picture = element.find("pic");
+        if let Some(crop) = picture
+            .and_then(|picture| picture.child("blipFill"))
+            .and_then(|fill| fill.child("srcRect"))
+        {
+            let inset = |name| {
+                crop.attr(name)
+                    .map(str::trim)
+                    .and_then(|value| {
+                        if let Some(percent) = value.strip_suffix('%') {
+                            let percent = percent.parse::<f64>().ok()?;
+                            percent
+                                .is_finite()
+                                .then(|| (percent * 1000.0).round() as i32)
+                        } else {
+                            value.parse().ok()
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            image.crop = ImageCrop {
+                left: inset("l"),
+                top: inset("t"),
+                right: inset("r"),
+                bottom: inset("b"),
+            };
+        }
+        if let Some(transform) = picture
             .and_then(|picture| picture.child("spPr"))
             .and_then(|properties| properties.child("xfrm"))
         {

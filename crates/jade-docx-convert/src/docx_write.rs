@@ -388,6 +388,19 @@ impl DocxWriter {
         if image.transform.flip_vertical {
             transform.push_str(r#" flipV="1""#);
         }
+        let mut crop = String::new();
+        if image.crop != ImageCrop::default() {
+            let ImageCrop {
+                left,
+                top,
+                right,
+                bottom,
+            } = image.crop;
+            let _ = write!(
+                crop,
+                r#"<a:srcRect l="{left}" t="{top}" r="{right}" b="{bottom}"/>"#
+            );
+        }
         self.drawing_id += 1;
         let description = image
             .description
@@ -396,7 +409,7 @@ impl DocxWriter {
             .unwrap_or_default();
         let _ = write!(
             out,
-            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm{transform}><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
+            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/>{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm{transform}><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
             doc = self.drawing_id,
             ext = image.format.extension(),
         );

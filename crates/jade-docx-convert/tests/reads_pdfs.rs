@@ -324,12 +324,6 @@ fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
     );
     let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     pdf.trailer.set("Root", catalog);
-    let mut bytes = Vec::new();
-    pdf.save_to(&mut bytes).unwrap();
-
-    let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
-    let docx = jade_docx_convert::write_docx(&imported).unwrap();
-    let reopened = jade_docx_convert::read_docx(&docx).unwrap();
     let images = |document: &FlowDocument| {
         document
             .paragraphs()
@@ -341,8 +335,17 @@ fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
             })
             .collect::<Vec<_>>()
     };
-    let pictures = images(&reopened);
-    assert_eq!(pictures, images(&imported));
+    let roundtrip_images = |pdf: &mut Document| {
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&imported).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        let pictures = images(&reopened);
+        assert_eq!(pictures, images(&imported));
+        pictures
+    };
+    let pictures = roundtrip_images(&mut pdf);
     assert_eq!(pictures.len(), 2);
     for (image, flipped) in pictures.iter().zip([false, true]) {
         assert_eq!(
@@ -356,6 +359,26 @@ fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
         // The displayed width is 60 pt, so the 120 pt shape axis fits.
         assert_eq!((image.width, image.height), (1_524_000, 762_000));
         assert_eq!(ImageFormat::pixel_size(&image.data), Some((2, 1)));
+    }
+
+    pdf.get_dictionary_mut(pages).unwrap().set(
+        "CropBox",
+        vec![190.into(), 245.into(), 600.into(), 395.into()],
+    );
+    let cropped = roundtrip_images(&mut pdf);
+    assert_eq!(cropped.len(), pictures.len());
+    for (image, original) in cropped.iter().zip(&pictures) {
+        assert_eq!(image.data, original.data);
+        assert_eq!(image.transform, original.transform);
+        assert_eq!(
+            image.crop,
+            ImageCrop {
+                left: 25_000,
+                bottom: 41_667,
+                ..ImageCrop::default()
+            }
+        );
+        assert_eq!((image.width, image.height), (1_143_000, 444_500));
     }
 }
 

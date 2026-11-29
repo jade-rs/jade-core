@@ -39,6 +39,7 @@ struct PicturePiece {
     width: f64,
     height: f64,
     image: Image,
+    axis_aligned: bool,
 }
 
 impl PicturePiece {
@@ -82,8 +83,69 @@ impl PicturePiece {
             y: page_height - y,
             width,
             height,
+            axis_aligned: dot.abs() <= 0.00001 && image.transform.rotation % 5_400_000 == 0,
             image,
         })
+    }
+
+    fn clip_to_page(&mut self, page_width: f64, page_height: f64) -> bool {
+        let right = self.x + self.width;
+        let bottom = self.y + self.height;
+        let visible_left = self.x.max(0.0);
+        let visible_top = self.y.max(0.0);
+        let visible_right = right.min(page_width);
+        let visible_bottom = bottom.min(page_height);
+        if visible_left >= visible_right || visible_top >= visible_bottom {
+            return false;
+        }
+        // A rectangular source crop requires the bitmap edges to be parallel
+        // to the page axes.
+        if !self.axis_aligned
+            || (visible_left == self.x
+                && visible_top == self.y
+                && visible_right == right
+                && visible_bottom == bottom)
+        {
+            return true;
+        }
+
+        let inset = |distance: f64, extent: f64| {
+            ((distance / extent * 100_000.0).round() as i32).min(99_999)
+        };
+        let mut edges = [
+            inset(visible_left - self.x, self.width),
+            inset(visible_top - self.y, self.height),
+            inset(right - visible_right, self.width),
+            inset(bottom - visible_bottom, self.height),
+        ];
+        // Map displayed edges back to the bitmap before its rotation and flips.
+        let turns = (self.image.transform.rotation / 5_400_000) as usize;
+        edges.rotate_left(turns);
+        if self.image.transform.flip_horizontal {
+            edges.swap(0, 2);
+        }
+        if self.image.transform.flip_vertical {
+            edges.swap(1, 3);
+        }
+        let [left, top, right, bottom] = edges;
+        self.image.crop = ImageCrop {
+            left,
+            top,
+            right: right.min(99_999 - left),
+            bottom: bottom.min(99_999 - top),
+        };
+        self.x = visible_left;
+        self.y = visible_top;
+        self.width = visible_right - visible_left;
+        self.height = visible_bottom - visible_top;
+        let (width, height) = if turns.is_multiple_of(2) {
+            (self.width, self.height)
+        } else {
+            (self.height, self.width)
+        };
+        self.image.width = ((width * 12700.0) as u64).max(1);
+        self.image.height = ((height * 12700.0) as u64).max(1);
+        true
     }
 }
 
@@ -117,12 +179,8 @@ impl PageContent {
                 && piece.y + piece.size > 0.0
                 && piece.y - piece.size < height
         });
-        self.pictures.retain(|picture| {
-            picture.x + picture.width > 0.0
-                && picture.x < width
-                && picture.y + picture.height > 0.0
-                && picture.y < height
-        });
+        self.pictures
+            .retain_mut(|picture| picture.clip_to_page(width, height));
         self.rules.retain_mut(|rule| {
             let (along, across) = if rule.horizontal {
                 (width, height)
