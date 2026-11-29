@@ -12828,6 +12828,15 @@ where
             leader_tag.hash(&mut hasher);
         }
 
+        if let Some(stops) = &paragraph_style.positional_tabs {
+            for stop in stops.iter() {
+                stop.ordinal.hash(&mut hasher);
+                std::mem::discriminant(&stop.alignment).hash(&mut hasher);
+                std::mem::discriminant(&stop.leader).hash(&mut hasher);
+                stop.relative_to_indent.hash(&mut hasher);
+            }
+        }
+
         let rules = &paragraph_style.east_asian_rules;
         rules.use_east_asian_layout.hash(&mut hasher);
         rules.kinsoku.hash(&mut hasher);
@@ -12882,7 +12891,7 @@ where
     ) -> Result<Rc<[WrappedLine]>, JsValue> {
         let content_hash = Self::compute_wrap_content_hash(text, run_styles);
         let style_hash = Self::compute_wrap_style_hash(paragraph_style);
-        let cache_key = ParagraphWrapCacheKey::new(
+        let mut cache_key = ParagraphWrapCacheKey::new(
             content_hash,
             base_x,
             column_right_edge,
@@ -12890,6 +12899,8 @@ where
             paragraph_style.right_indent,
             style_hash,
         );
+
+        cache_key.base_offset = base_offset;
 
         // Try to get from cache
         {
@@ -24980,6 +24991,7 @@ where
             // references were renumbered on the page they moved to.
             let mut resume_from = note_resume_from.min(layout_text.len());
             let mut restarts = 0usize;
+            let mut after_column_break = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
             loop {
                 let resuming = resume_from > paragraph_offset;
@@ -24994,7 +25006,7 @@ where
                 let (text, styles): (&str, Cow<'_, [RunStyle]>) = if resuming {
                     (
                         &layout_text[resume_from..],
-                        Cow::Owned(Self::text_box_chunk_run_styles(
+                        Cow::Owned(jade_docx_layout::line_wrap::run_styles_for_text_range(
                             &run_styles,
                             resume_from,
                             layout_text.len(),
@@ -25002,6 +25014,14 @@ where
                     )
                 } else {
                     (&layout_text, Cow::Borrowed(&run_styles))
+                };
+                let column_continuation_style;
+                let wrap_style = if after_column_break {
+                    column_continuation_style = paragraph_style
+                        .continuation_after_explicit_break(&layout_text[..resume_from]);
+                    &column_continuation_style
+                } else {
+                    &paragraph_style
                 };
                 self.pending_change_marks = (paragraph_index, Vec::new());
                 if revision_view.change_bar.is_some() {
@@ -25018,10 +25038,16 @@ where
                         .chain(dropped_change_offsets.iter().map(|&at| (at, at)))
                         .chain(format_change_ranges.iter().copied())
                         .filter(|&(_, end)| end >= start)
-                        .map(|(from, to)| (from.saturating_sub(start), to - start))
+                        .map(|(from, to)| {
+                            if after_column_break {
+                                (from, to)
+                            } else {
+                                (from.saturating_sub(start), to - start)
+                            }
+                        })
                         .collect();
                 }
-                self.render_text_line(
+                let continue_at = self.render_text_line(
                     paragraph_index,
                     if resuming {
                         resume_from
@@ -25030,7 +25056,7 @@ where
                     },
                     text,
                     x,
-                    &paragraph_style,
+                    wrap_style,
                     paragraph_mark_font_box,
                     object_line_extra_px,
                     minimum_picture_line,
@@ -25048,13 +25074,17 @@ where
                     current_direction,
                     widow_control_enabled,
                     suppress_line_numbers,
-                    keep_lines_enabled,
-                    keep_next_enabled,
+                    keep_lines_enabled && !after_column_break,
+                    keep_next_enabled && !after_column_break,
                     top_leading_share,
                     exact_line_baseline_share,
-                    applied_spacing_before,
-                    starts_section,
-                    spacing_advanced_page,
+                    if after_column_break {
+                        0.0
+                    } else {
+                        applied_spacing_before
+                    },
+                    starts_section && !after_column_break,
+                    spacing_advanced_page && !after_column_break,
                     section_consumes_final_break,
                     if numbering_consumed || resuming {
                         None
@@ -25096,6 +25126,17 @@ where
                         None
                     },
                 )?;
+                if let Some(offset) = continue_at {
+                    resume_from = offset;
+                    after_column_break = true;
+                    self.sync_column_state(
+                        &mut x,
+                        &mut column_x,
+                        &mut column_width,
+                        &mut column_right,
+                    );
+                    continue;
+                }
                 let Some(restart) = self.paragraph_restart.take() else {
                     break;
                 };
@@ -26093,7 +26134,7 @@ where
                 .and_then(|props| props.indent.as_ref());
             let mut start_offset = 0usize;
             for (chunk_index, chunk) in text.split_inclusive('\n').enumerate() {
-                let chunk_styles = Self::text_box_chunk_run_styles(
+                let chunk_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
                     &run_styles,
                     start_offset,
                     start_offset + chunk.len(),
@@ -27389,7 +27430,7 @@ where
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-    ) -> Result<(), JsValue> {
+    ) -> Result<Option<usize>, JsValue> {
         // What the surface's font and fill are is not known here: a cached
         // paragraph replayed just before, or anything else drawn straight to
         // the surface, may have set its own. Trusting the trackers' last
@@ -27401,6 +27442,7 @@ where
         // next column before its lines are placed; it is carried there
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
+        let entry_column_width = self.current_column_width();
         // Group measurement consumes line geometry, never editor-only marks.
         let show_formatting_marks = show_formatting_marks && !self.measuring_keep_next;
         let mut commands_out = commands_out;
@@ -27449,7 +27491,7 @@ where
                     &mut commands_out,
                 );
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                return result;
+                return result.map(|()| None);
             }
         }
 
@@ -27527,7 +27569,7 @@ where
 
         if lines.is_empty() {
             self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-            return Ok(());
+            return Ok(None);
         }
         let section_break_without_content =
             section_consumes_final_break && text == jade_docx_reader::PAGE_BREAK_STR;
@@ -28374,6 +28416,21 @@ where
             });
         let mut spacing_after_leading_breaks = if starts_section { spacing_before } else { 0.0 };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
+            if plan_break_columns && line_index > 0 && paragraph_style.drop_cap.is_none() {
+                if let Some(offset) = paragraph_style.wrap_restart_after_break(
+                    &lines[line_index - 1],
+                    text,
+                    base_offset,
+                    (entry_column_x, entry_column_width),
+                    (self.current_column_x(), self.current_column_width()),
+                ) {
+                    // The explicit break advanced to a different physical
+                    // frame. Keep the lines already committed there and
+                    // rewrap only the untouched logical suffix.
+                    self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                    return Ok(Some(offset));
+                }
+            }
             if leading_page_breaks != 0 && line_index == 0 && spacing_advanced_page {
                 // Spacing already took the first break to the next page.
                 // Keep that advance and transfer the space to the text.
@@ -30661,7 +30718,7 @@ where
         }
 
         self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-        Ok(())
+        Ok(None)
     }
 
     fn advance_after_empty_prepared_line(
@@ -34408,40 +34465,6 @@ where
         ))
     }
 
-    /// Rebases paragraph run styles onto one `\n`-delimited chunk, which is
-    /// the unit the text-box wrap loop feeds to `wrap_text_into_lines`. A
-    /// chunk no style covers falls back to the default style so an unstyled
-    /// caption still lays out.
-    fn text_box_chunk_run_styles(
-        run_styles: &[RunStyle],
-        chunk_start: usize,
-        chunk_end: usize,
-    ) -> Vec<RunStyle> {
-        let mut chunk_styles: Vec<RunStyle> = run_styles
-            .iter()
-            .filter(|style| style.end > chunk_start && style.start < chunk_end)
-            .map(|style| RunStyle {
-                start: style.start.max(chunk_start) - chunk_start,
-                end: style.end.min(chunk_end) - chunk_start,
-                properties: style.properties.clone(),
-                revision: style.revision.clone(),
-                hyperlink: style.hyperlink.clone(),
-                inline_object: style.inline_object,
-            })
-            .collect();
-        if chunk_styles.is_empty() {
-            chunk_styles.push(RunStyle {
-                start: 0,
-                end: chunk_end - chunk_start,
-                properties: None,
-                revision: None,
-                hyperlink: None,
-                inline_object: None,
-            });
-        }
-        chunk_styles
-    }
-
     /// Text-box lines consume the shared requested-face font box and spacing
     /// plan. Missing metric inputs retain the scaled 12pt fallback.
     fn text_box_line_metrics(
@@ -34868,7 +34891,7 @@ where
         let mut line_count = 0;
         let mut start_offset = 0usize;
         for (chunk_index, chunk) in text.split_inclusive('\n').enumerate() {
-            let chunk_styles = Self::text_box_chunk_run_styles(
+            let chunk_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
                 run_styles,
                 start_offset,
                 start_offset + chunk.len(),
@@ -35145,7 +35168,7 @@ where
         // テキストボックス内の段落は本文と同じ `wrap_text_into_lines` を経由して折り返す。
         // こうすることでグリフ単位の幅計測とカーソル位置計算を SelectionManager と共有できる。
         for (chunk_index, chunk) in text.split_inclusive('\n').enumerate() {
-            let chunk_styles = Self::text_box_chunk_run_styles(
+            let chunk_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
                 run_styles,
                 start_offset,
                 start_offset + chunk.len(),
@@ -59198,7 +59221,7 @@ mod tests {
         ];
 
         // Second line of "abc\ndefghi": bytes 4..10, all bold.
-        let second = <CanvasRenderer>::text_box_chunk_run_styles(&styles, 4, 10);
+        let second = jade_docx_layout::line_wrap::run_styles_for_text_range(&styles, 4, 10);
         assert_eq!(second.len(), 1);
         assert_eq!((second[0].start, second[0].end), (0, 6));
         assert_eq!(
@@ -59207,7 +59230,7 @@ mod tests {
         );
 
         // A chunk straddling both runs keeps each run's share.
-        let straddling = <CanvasRenderer>::text_box_chunk_run_styles(&styles, 2, 6);
+        let straddling = jade_docx_layout::line_wrap::run_styles_for_text_range(&styles, 2, 6);
         assert_eq!(
             straddling
                 .iter()
@@ -59217,7 +59240,7 @@ mod tests {
         );
 
         // Nothing covers the chunk: the default style stands in.
-        let uncovered = <CanvasRenderer>::text_box_chunk_run_styles(&[], 0, 5);
+        let uncovered = jade_docx_layout::line_wrap::run_styles_for_text_range(&[], 0, 5);
         assert_eq!((uncovered[0].start, uncovered[0].end), (0, 5));
         assert!(uncovered[0].properties.is_none());
     }
@@ -65098,6 +65121,22 @@ mod tests {
 
         renderer.drop_document_cache();
         assert_ne!(renderer.paragraph_content_hash_cached(&paragraph), before);
+    }
+
+    #[test]
+    fn paragraph_wrap_cache_uses_the_logical_origin_of_the_slice() {
+        let (renderer, _) = recording_renderer();
+        let text = "same content";
+        let runs = jade_docx_layout::line_wrap::run_styles_for_text_range(&[], 0, text.len());
+        let style = ParagraphStyle::default();
+        for offset in [12, 5, 12] {
+            let lines = renderer
+                .wrap_text_into_lines_cached(text, &runs, 0.0, &style, offset, 400.0)
+                .unwrap();
+            assert_eq!(lines[0].segments[0].start, offset);
+            assert_eq!(lines[0].segments.last().unwrap().end, offset + text.len());
+        }
+        assert_eq!(renderer.paragraph_wrap_cache_stats().hits, 1);
     }
 
     #[test]
@@ -78729,6 +78768,83 @@ mod tests {
                 .map(|line| (&line.text, line.page, line.column_index))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn explicit_column_break_after_automatic_flow_rewraps_at_the_actual_destination() {
+        let before = "<w:t>a</w:t><w:br/>".repeat(5) + "<w:t>a</w:t>";
+        let amount = "123456789012345";
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+            <w:r>{before}<w:br w:type="column"/><w:t>{amount}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="3" w:equalWidth="0"><w:col w:w="600" w:space="300"/><w:col w:w="1600" w:space="300"/><w:col w:w="2400"/></w:cols></w:sectPr>
+            </w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+            .expect("paged recording renderer");
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+        assert!(lines
+            .iter()
+            .any(|line| line.column_index == 1 && line.text == "a"));
+        let amounts: Vec<_> = lines
+            .iter()
+            .filter(|line| {
+                !line.text.is_empty() && line.text.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map(|line| (line.text.as_str(), line.page, line.column_index))
+            .collect();
+        assert_eq!(amounts, [(amount, 0, 2)]);
+    }
+
+    #[test]
+    fn explicit_column_rewrap_keeps_the_destination_tab_ordinal_and_selection_offsets() {
+        let before = "<w:ptab w:relativeTo=\"margin\" w:alignment=\"left\"/><w:t>a0</w:t><w:br/>"
+            .to_owned()
+            + &"<w:t>a</w:t><w:br/>".repeat(4)
+            + "<w:t>a5</w:t>";
+        let amount = "12345678";
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+            <w:r>{before}<w:br w:type="column"/><w:t>Item</w:t>
+            <w:ptab w:relativeTo="margin" w:alignment="right" w:leader="dot"/><w:t>{amount}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="3" w:equalWidth="0"><w:col w:w="600" w:space="300"/><w:col w:w="1600" w:space="300"/><w:col w:w="2400"/></w:cols>
+            </w:sectPr>
+            </w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+            .expect("paged recording renderer");
+        for _ in 0..2 {
+            renderer.render(&document, &Options::default()).unwrap();
+            let lines = renderer.layout_debug_lines();
+            let line = lines
+                .iter()
+                .find(|line| line.text.ends_with(amount))
+                .unwrap();
+            assert_eq!((line.page, line.column_index), (0, 2));
+            let number = line.fragments.last().unwrap();
+            let tab = &line.tab_stops[0];
+            assert!(tab.start_x > points_to_px(160.0));
+            assert!((tab.end_x - number.x).abs() < 0.01);
+            assert!((number.x + number.width - points_to_px(280.0)).abs() < 0.01);
+            assert_eq!(line.tab_leaders.len(), 1);
+            assert_eq!(number.start, tab.end_offset);
+            let start = line.text.len() - amount.len();
+            assert_eq!(number.start, line.start + start);
+            assert_eq!(number.end, line.end);
+        }
     }
 
     #[test]
