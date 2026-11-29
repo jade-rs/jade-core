@@ -45,8 +45,9 @@ use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOp
 use jade_painter::{Painter, TextMetrics};
 use jade_skia_painter::SkiaPainter;
 use std::cell::{Cell, RefCell};
-use std::path::Path;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
@@ -111,8 +112,17 @@ pub(crate) struct FontEnvironment {
     faces: Vec<HostFace>,
 }
 
+type InstalledFonts = HashMap<PathBuf, HashMap<u32, Weak<LoadedFont>>>;
+
+thread_local! {
+    // Live native documents keep their own handles. The index does not keep
+    // font programs or typefaces alive after the last document closes.
+    static INSTALLED_FONTS: RefCell<InstalledFonts> = RefCell::new(HashMap::new());
+}
+
 /// The same font program parsed for layout and painting.
 struct LoadedFont {
+    program: Arc<[u8]>,
     shaping: Rc<ShapingFont>,
     typeface: jade_skia_painter::Typeface,
 }
@@ -121,9 +131,51 @@ impl LoadedFont {
     fn from_bytes(bytes: Arc<[u8]>, index: u32) -> Result<Self, String> {
         let typeface = SkiaPainter::load_typeface(&bytes, index as usize)
             .ok_or_else(|| "skia rejected the face".to_owned())?;
-        let shaping =
-            Rc::new(ShapingFont::from_bytes(bytes, index).map_err(|error| format!("{error:?}"))?);
-        Ok(Self { shaping, typeface })
+        let shaping = Rc::new(
+            ShapingFont::from_bytes(Arc::clone(&bytes), index)
+                .map_err(|error| format!("{error:?}"))?,
+        );
+        Ok(Self {
+            program: bytes,
+            shaping,
+            typeface,
+        })
+    }
+
+    fn from_installed_file(
+        path: &Path,
+        index: u32,
+        program: &mut Arc<[u8]>,
+    ) -> Result<Rc<Self>, String> {
+        let cached = INSTALLED_FONTS.with(|fonts| {
+            fonts
+                .borrow()
+                .get(path)
+                .and_then(|faces| faces.get(&index))
+                .and_then(Weak::upgrade)
+        });
+        if let Some(font) = cached.filter(|font| font.program.as_ref() == program.as_ref()) {
+            *program = Arc::clone(&font.program);
+            return Ok(font);
+        }
+        let font = Rc::new(Self::from_bytes(Arc::clone(program), index)?);
+        INSTALLED_FONTS.with(|fonts| {
+            fonts
+                .borrow_mut()
+                .entry(path.to_owned())
+                .or_default()
+                .insert(index, Rc::downgrade(&font));
+        });
+        Ok(font)
+    }
+
+    fn prune_installed_fonts() {
+        INSTALLED_FONTS.with(|fonts| {
+            fonts.borrow_mut().retain(|_, faces| {
+                faces.retain(|_, font| font.strong_count() > 0);
+                !faces.is_empty()
+            });
+        });
     }
 }
 
@@ -132,7 +184,7 @@ struct HostFace {
     family: String,
     weight: u16,
     italic: bool,
-    typeface: jade_skia_painter::Typeface,
+    font: Rc<LoadedFont>,
     document_font: bool,
 }
 
@@ -144,10 +196,15 @@ impl HostFace {
                 family,
                 self.weight,
                 self.italic,
-                self.typeface.clone(),
+                self.font.typeface.clone(),
             );
         } else {
-            painter.register_face_styled(family, self.weight, self.italic, self.typeface.clone());
+            painter.register_face_styled(
+                family,
+                self.weight,
+                self.italic,
+                self.font.typeface.clone(),
+            );
         }
     }
 }
@@ -363,7 +420,9 @@ impl SkiaRenderHost {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
         LoadedFont::from_bytes(bytes.into(), index)
-            .and_then(|font| self.register_loaded_font(family, weight, italic, &font, false))
+            .and_then(|font| {
+                self.register_loaded_font(family, weight, italic, Rc::new(font), false)
+            })
             .map_err(|error| format!("{}: {error}", path.display()))
     }
 
@@ -377,7 +436,7 @@ impl SkiaRenderHost {
                     &font.family,
                     weight,
                     font.style.is_italic(),
-                    &loaded,
+                    Rc::new(loaded),
                     true,
                 )
             });
@@ -394,7 +453,7 @@ impl SkiaRenderHost {
         family: &str,
         weight: u16,
         italic: bool,
-        font: &LoadedFont,
+        font: Rc<LoadedFont>,
         document_font: bool,
     ) -> Result<(), String> {
         let style = if italic {
@@ -415,7 +474,7 @@ impl SkiaRenderHost {
             family: family.to_owned(),
             weight,
             italic,
-            typeface: font.typeface.clone(),
+            font,
             document_font,
         };
         for page in self.pages.borrow().iter() {
