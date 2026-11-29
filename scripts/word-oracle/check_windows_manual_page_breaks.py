@@ -482,7 +482,8 @@ def pdf_page_sizes(path):
 
 
 def check_capture(capture_path, capture_hash, remaining, output_dir,
-                  native_executable, system_fonts, native_options):
+                  native_executable, system_fonts, native_options, *,
+                  page_size_tolerance=0.0, require_pdf_reading_order=False):
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
     failures = []
     fixtures = pages = glyphs = 0
@@ -573,7 +574,12 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 require(native_pdf.read_bytes() != pdf_bytes, f'{name}: Word self-comparison')
                 painted = pdf_origins(native_pdf)
                 page_sizes = pdf_page_sizes(word_pdf)
-                require(page_sizes == pdf_page_sizes(native_pdf),
+                native_sizes = pdf_page_sizes(native_pdf)
+                require(len(page_sizes) == len(native_sizes) and all(
+                    abs(word_w - native_w) <= page_size_tolerance
+                    and abs(word_h - native_h) <= page_size_tolerance
+                    for (word_w, word_h), (native_w, native_h) in zip(page_sizes, native_sizes)
+                ),
                         f'{name}: vector PDF page sizes differ from Word')
                 # The snapshot stores list labels in a separate collection.
                 # Match its complete glyph set by page and origin. The vector
@@ -599,7 +605,7 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                     # Body text and floating content are painted separately.
                     # Preserve every glyph's position and page on both surfaces.
                     compare(screen, snapshot, f'{name} Word print layout')
-                else:
+                if not check_screen or require_pdf_reading_order:
                     assert_pending_pdf_text(word, painted, f'{name} vector PDF')
                 compare(word, painted, f'{name} vector PDF')
                 if name in FLOATING_RULE_CASES or check_spaced_borders:

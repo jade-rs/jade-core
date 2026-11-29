@@ -9542,6 +9542,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
+    let windows_latin_opening_punctuation = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && !paragraph_style.enable_line_break_rules;
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
@@ -10609,6 +10612,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 is_whitespace,
                 paragraph_style.forbids_line_start(metric_grapheme),
                 paragraph_style.forbids_line_end(metric_grapheme)
+                    || (windows_latin_opening_punctuation && is_ascii_opening_bracket(grapheme))
                     || paragraph_style.forbids_break_between(metric_grapheme, next_grapheme),
                 cluster_layout,
             );
@@ -13267,6 +13271,8 @@ fn prevent_mid_word_breaks(
                 .is_some_and(|c| is_latin_word_grapheme(&c.text));
         let next_starts_latin_word = !next_line.clusters.is_empty()
             && (is_latin_word_cluster(next_line, 0)
+                || (next_line.clusters[0].forbid_line_end
+                    && is_ascii_opening_bracket(&next_line.clusters[0].text))
                 || closes_latin_word(prev_line, next_line)
                 || windows_internal_latin_hyphen);
         if !next_starts_latin_word {
@@ -13465,7 +13471,10 @@ fn has_preceding_latin_break_opportunity(line: &WrappedLine) -> bool {
         }
         // Opening punctuation carries the following word's boundary context.
         // Reuse its existing prohibition instead of introducing a character set.
-        if saw_trailing_latin && cluster.forbid_line_end {
+        if cluster.forbid_line_end
+            && (saw_trailing_latin || is_ascii_opening_bracket(&cluster.text))
+        {
+            saw_trailing_latin = true;
             continue;
         }
         // UAX #14 permits an internal Latin hyphen opportunity (LB21),
@@ -13479,6 +13488,10 @@ fn has_preceding_latin_break_opportunity(line: &WrappedLine) -> bool {
                     && is_latin_word_grapheme(&line.clusters[index - 1].text)));
     }
     false
+}
+
+fn is_ascii_opening_bracket(text: &str) -> bool {
+    matches!(text, "(" | "[" | "{")
 }
 
 /// Completes a Latin word move after width repair detached its final cluster.
@@ -27506,6 +27519,46 @@ mod tests {
                         .last()
                         .is_some_and(|cluster| cluster.forbid_line_end)
             }));
+        }
+    }
+
+    #[test]
+    fn windows_latin_brackets_wrap_with_the_following_word() {
+        let ctx = TestContext::new(10.0);
+        let style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        for wrapped in ["(Word)", "[Word]", "{Word}", "((Word))"] {
+            let text = format!("Alpha {wrapped} Omega");
+            for available in [74.0, 104.0, 114.0] {
+                let bracket_end = 7;
+                let runs = [
+                    RunStyle {
+                        end: bracket_end,
+                        ..make_run(&text)
+                    },
+                    RunStyle {
+                        start: bracket_end,
+                        properties: Some(Rc::new(RunProperties {
+                            bold: Some(true),
+                            ..RunProperties::default()
+                        })),
+                        ..make_run(&text)
+                    },
+                ];
+                let lines =
+                    wrap_text_into_lines(&ctx, &text, &runs, 0.0, &style, 0, available).unwrap();
+                let infos = collect_line_infos(&lines);
+                assert_eq!(infos[0].text, "Alpha ", "{wrapped} at {available}");
+                assert_eq!(
+                    infos
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<String>(),
+                    text,
+                );
+            }
         }
     }
 
