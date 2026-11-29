@@ -27604,7 +27604,11 @@ where
             && line_height > 0.0
             && text.len() > 512
             && text.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b',' | b'\t')
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b' ' | b'.' | b',' | b':' | b';' | b'?' | b'(' | b')' | b'\t'
+                    )
             })
             && run_styles.iter().all(|run| {
                 run.properties.as_ref().is_none_or(|props| {
@@ -78919,6 +78923,9 @@ mod tests {
         let first = (0..100)
             .map(|index| format!("Alpha{index:03} "))
             .collect::<String>();
+        let punctuated_first = (0..100)
+            .map(|index| format!("Alpha: (entry{index:03})? "))
+            .collect::<String>();
         let second = (100..200)
             .map(|index| format!("Beta{index:03} "))
             .collect::<String>();
@@ -78936,10 +78943,11 @@ mod tests {
             .collect::<String>();
         for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
-            for (widow, first_column, tail) in [
-                (r#"<w:widowControl w:val="0"/>"#, 0, &tail_xml),
-                ("", 1, &tail_xml),
-                ("", 1, &tabbed_xml),
+            for (widow, first_column, first, tail) in [
+                (r#"<w:widowControl w:val="0"/>"#, 0, &first, &tail_xml),
+                ("", 1, &first, &tail_xml),
+                ("", 1, &first, &tabbed_xml),
+                ("", 1, &punctuated_first, &tabbed_xml),
             ] {
                 let xml = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
