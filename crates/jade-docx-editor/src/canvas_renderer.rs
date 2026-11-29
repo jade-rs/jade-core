@@ -78970,9 +78970,25 @@ mod tests {
                 ("", 1, &first, &tail_xml, 2, two_columns, "auto"),
                 ("", 1, &first, &tabbed_xml, 2, two_columns, "auto"),
                 ("", 1, &first, &tabbed_xml, 2, equal_columns, "auto"),
-                ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    2,
+                    two_columns,
+                    "auto",
+                ),
                 ("", 1, &first, &tail_xml, 3, three_columns, "auto"),
-                ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    4,
+                    four_columns,
+                    "auto",
+                ),
                 ("", 1, &first, &tabbed_xml, 2, two_columns, "exact"),
                 (
                     r#"<w:widowControl w:val="0"/>"#,
@@ -79016,7 +79032,10 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected);
                 assert_eq!(lines[0].page, 0);
-                assert_eq!(lines[0].column_index, first_column, "{platform:?} {spacing_rule}");
+                assert_eq!(
+                    lines[0].column_index, first_column,
+                    "{platform:?} {spacing_rule}"
+                );
                 assert!((0..count).all(|column| lines
                     .iter()
                     .any(|line| line.page > 0 && line.column_index == column)));
