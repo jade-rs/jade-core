@@ -186,7 +186,7 @@ pub(crate) fn append(
         }
         commands.push_str("ET\nQ\n");
     }
-    let mut content = pdf.get_page_content(page_id).map_err(|e| e.to_string())?;
+    let mut content = pdf.get_page_content(page_id);
     content.extend(commands.into_bytes());
     let stream = pdf.add_object(Stream::new(lopdf::Dictionary::new(), content));
     let page = pdf
