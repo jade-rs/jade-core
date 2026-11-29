@@ -1,26 +1,29 @@
-"""Compare equal-width column tabs with the original Windows Word captures."""
+"""Compare aligned tab fields with the original Windows Word captures."""
 
 import argparse
 from pathlib import Path
 
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from generate_windows_equal_column_tab_cases import MODES, PREFIX
+from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
 
 
 CAPTURES = (
     ('equal-column-authored-right-tabs', '45b09f67b04beb2bf3dd67e98672e0e814e941618afd151f614928e92db6ee44',
-     ('authored-right',)),
+     PREFIX, ('authored-right',)),
     ('equal-column-positional-tabs', '29d26a20080a81b55925b9381865d0ee2272c91f5a0ac5316d2d33dc0fa4acee',
-     ('positional-right-margin', 'positional-center-margin', 'positional-right-indent')),
+     PREFIX, ('positional-right-margin', 'positional-center-margin', 'positional-right-indent')),
     ('equal-column-authored-center-decimal-tabs', '228724cf622cd43a0467e3c917386e24b7dd83e262c66eb32d6ed32d7a34feb4',
-     ('authored-center', 'authored-decimal')),
+     PREFIX, ('authored-center', 'authored-decimal')),
+    ('leading-aligned-tabs', 'c4de2a77f3966059f7b9b5f9ef4f10f539e18d3184d46bd3c582cb9531510ae9',
+     LEADING_PREFIX, ('center-2800', 'positional-center-1800', 'positional-right-2240')),
 )
 
 
 def check(output_directory, native_executable=None, system_fonts=False):
-    for name, digest, cases in CAPTURES:
+    for name, digest, prefix, cases in CAPTURES:
         expected = {
-            f'word-windows-edge-{PREFIX}{case}-compat{mode}'
+            f'word-windows-edge-{prefix}{case}-compat{mode}'
             for case in cases
             for mode in MODES
         }

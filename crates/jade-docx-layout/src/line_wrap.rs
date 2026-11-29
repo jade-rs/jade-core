@@ -9911,6 +9911,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         },
                         width: Some(0.0),
                         with_space: 0.0,
+                        glyph_width: 0.0,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -9949,6 +9950,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let move_tab_and_field = fitting_width == Some(0.0)
                     && (alignment != TabAlignment::Decimal || continuation.is_some());
                 let aligned_width = fitting_width
+                    .map(|width| {
+                        // With no preceding text, Word aligns the emergency
+                        // fragment of a word too long for the entire line.
+                        if width == 0.0 && current_width <= f64::EPSILON {
+                            fitting_prefix.as_ref().map_or(0.0, |fit| fit.glyph_width)
+                        } else {
+                            width
+                        }
+                    })
                     .filter(|width| *width > 0.0)
                     .unwrap_or(segment_width);
                 let decimal_prefix_width = decimal_prefix_width.map(|prefix| {
@@ -9971,7 +9981,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         if width < segment_width {
                             // A decimal stop without a number in the fitting
                             // part aligns through the space at the break.
-                            prefix.min(fitting_prefix.as_ref().map_or(width, |fit| fit.with_space))
+                            prefix.min(
+                                fitting_prefix
+                                    .as_ref()
+                                    .map_or(width, |fit| fit.with_space.max(width)),
+                            )
                         } else {
                             prefix
                         }
@@ -12145,6 +12159,7 @@ struct TabFieldPrefix {
     /// use the ordinary wrapping policy.
     width: Option<f64>,
     with_space: f64,
+    glyph_width: f64,
     continuation: Option<TabFieldLine>,
 }
 
@@ -12388,6 +12403,10 @@ fn measure_tab_segment<C: LineWrapContext>(
                 )
             });
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                let end = width + advance + fitted_gap;
+                if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
+                    prefix.glyph_width = end;
+                }
                 if !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
                     prefix.width = None;
                 } else if prefix.width.is_some()
@@ -12402,7 +12421,6 @@ fn measure_tab_segment<C: LineWrapContext>(
                     }
                 }
                 if let Some(line) = prefix.continuation.as_mut() {
-                    let end = width + advance + fitted_gap;
                     if end <= line.capacity + WRAP_FIT_TOLERANCE_PX {
                         line.width = end;
                     }
