@@ -930,13 +930,7 @@ impl ParagraphStyle {
         let offset = if line_index == 0 {
             base_offset
         } else {
-            // Clusters and segments can be in visual order.
-            line.clusters
-                .iter()
-                .map(|cluster| cluster.start)
-                .chain(line.segments.iter().map(|segment| segment.start))
-                .chain(line.break_range.map(|(start, _)| start))
-                .min()?
+            line.first_source_offset()?
         };
         self.wrap_restart_at(offset, text, base_offset, entry, actual)
     }
@@ -4829,6 +4823,16 @@ pub struct LineHyphen {
 }
 
 impl WrappedLine {
+    /// First logical byte even when the clusters and segments are in visual order.
+    pub fn first_source_offset(&self) -> Option<usize> {
+        self.clusters
+            .iter()
+            .map(|cluster| cluster.start)
+            .chain(self.segments.iter().map(|segment| segment.start))
+            .chain(self.break_range.map(|(start, _)| start))
+            .min()
+    }
+
     /// Whether line fitting had to break inside a Latin word or number.
     pub fn splits_latin_word_before(&self, text: &str, next: &Self) -> bool {
         self.break_kind == LineBreakKind::Soft

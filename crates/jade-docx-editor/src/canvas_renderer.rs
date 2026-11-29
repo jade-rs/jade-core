@@ -27587,8 +27587,103 @@ where
                     .take(self.column_layout.count()),
             )
         });
+        let bounded_prefix = if automatic_column_widths.is_none()
+            && plan_automatic_widths
+            && !widow_control_enabled
+            && !starts_section
+            && !paragraph_style.exact_line_spacing
+            && !paragraph_style.bidi
+            && line_height_neutral_ranges.is_empty()
+            && paragraph_style.hyphenation.is_none()
+            && paragraph_style.oracle_advance_px_by_text_offset.is_none()
+            && matches!(paragraph_style.alignment.as_str(), "" | "left" | "start")
+            && self.column_layout.count() == 2
+            && (self.column_layout.width(0) - self.column_layout.width(1)).abs() > 1e-6
+            && line_height.is_finite()
+            && line_height > 0.0
+            && text.len() > 512
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b','))
+            && run_styles.iter().all(|run| {
+                run.properties.as_ref().is_none_or(|props| {
+                    props.border.is_none()
+                        && props.ruby.is_none()
+                        && props.fit_text.is_none()
+                        && props.east_asian_layout.is_none()
+                        && props.rtl != Some(true)
+                })
+            }) {
+            // Proportional paragraphs can use a shorter pitch on lines that
+            // exclude the tallest run. Bound by the smallest measured font
+            // box; paragraph marks and mixed glyphs can only increase it.
+            let mut minimum_pitch = line_height;
+            if paragraph_style.word_proportional_line_sizing.is_some() {
+                for run in run_styles {
+                    let Some(run_text) = text.get(run.start..run.end) else {
+                        minimum_pitch = 0.0;
+                        break;
+                    };
+                    let Some((ascent, descent)) = paragraph_style.uniform_column_font_box(
+                        self,
+                        run_text,
+                        std::slice::from_ref(run),
+                    )?
+                    else {
+                        minimum_pitch = 0.0;
+                        break;
+                    };
+                    minimum_pitch = minimum_pitch.min(ascent + descent);
+                }
+            }
+            let remaining = (self.effective_body_bottom() - self.current_y).max(0.0);
+            let full_lines = ((remaining + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
+                / minimum_pitch)
+                .floor() as usize;
+            // Include the line that tests overflow and spare lines after it
+            // so width and kerning repair never sees the artificial text end.
+            let required = full_lines
+                .saturating_add(usize::from(first_line_positioned))
+                .saturating_add(4);
+            let mut capacity = 512;
+            let mut prefix = None;
+            while minimum_pitch > 0.0 && capacity < text.len() {
+                if let Some(end) = text[..capacity].rfind(' ') {
+                    let runs =
+                        jade_docx_layout::line_wrap::run_styles_for_text_range(run_styles, 0, end);
+                    let lines = self.wrap_text_into_lines_cached(
+                        &text[..end],
+                        &runs,
+                        base_x,
+                        paragraph_style,
+                        base_offset,
+                        column_right_edge,
+                    )?;
+                    if lines.len() >= required {
+                        // Rewrap before the two trailing probe lines if actual
+                        // placement has not already reached another column.
+                        let restart_line = lines.len() - 2;
+                        if let Some(offset) = lines[restart_line]
+                            .first_source_offset()
+                            .filter(|&offset| offset > base_offset)
+                        {
+                            prefix = Some((lines, restart_line, offset));
+                            break;
+                        }
+                    }
+                }
+                capacity = capacity.saturating_mul(2);
+            }
+            prefix
+        } else {
+            None
+        };
+        let mut prefix_restart = None;
         let mut column_style;
-        let (paragraph_style, lines) = if let Some(plan) = automatic_column_widths {
+        let (paragraph_style, lines) = if let Some((lines, restart_line, offset)) = bounded_prefix {
+            prefix_restart = Some((restart_line, offset));
+            (paragraph_style, lines)
+        } else if let Some(plan) = automatic_column_widths {
             column_style = paragraph_style.clone();
             column_style.automatic_column_widths = Some(plan);
             (&column_style, wrap(&column_style)?)
@@ -28482,6 +28577,13 @@ where
             });
         let mut spacing_after_leading_breaks = if starts_section { spacing_before } else { 0.0 };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
+            if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
+                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                return Ok(Some(ColumnWrapRestart {
+                    offset,
+                    first_line_positioned: false,
+                }));
+            }
             if plan_break_columns && line_index > 0 && paragraph_style.drop_cap.is_none() {
                 if let Some(offset) = paragraph_style.wrap_restart_after_break(
                     &lines[line_index - 1],
@@ -78801,6 +78903,48 @@ mod tests {
             assert_eq!(after[0].start, 15);
             assert_eq!(after.last().unwrap().end, 15 + amount.len());
         }
+    }
+
+    #[test]
+    fn bounded_mixed_font_column_flow_keeps_the_entire_source() {
+        let first = (0..100)
+            .map(|index| format!("Alpha{index:03} "))
+            .collect::<String>();
+        let second = (100..200)
+            .map(|index| format!("Beta{index:03} "))
+            .collect::<String>();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+            <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
+            <w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">{second}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="3800"/></w:cols></w:sectPr>
+            </w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer =
+            CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+
+        let actual: String = lines
+            .iter()
+            .flat_map(|line| line.text.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let expected: String = first
+            .chars()
+            .chain(second.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(lines
+            .iter()
+            .any(|line| line.page > 0 && line.column_index == 1));
     }
 
     #[test]
