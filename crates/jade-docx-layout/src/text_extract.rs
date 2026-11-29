@@ -1176,6 +1176,14 @@ fn build_paragraph_input<C: LineWrapContext>(
         .or(inherited_bidi)
         .unwrap_or(false);
     if let Some(props) = paragraph.properties.as_ref() {
+        paragraph_style.exact_line_spacing = matches!(
+            props
+                .spacing
+                .as_ref()
+                .and_then(|spacing| spacing.line_rule.as_deref()),
+            Some("exact" | "exactly")
+        );
+        paragraph_style.text_alignment = props.text_alignment.clone();
         if let Some(alignment) = &props.alignment {
             paragraph_style.alignment = alignment.to_string();
         }
@@ -1742,6 +1750,21 @@ fn wrapped_line_baseline_offset(line: &crate::line_wrap::WrappedLine, line_heigh
         .clamp(0.0, line_height.max(0.0))
 }
 
+fn horizontal_line_baseline_offset(
+    line: &crate::line_wrap::WrappedLine,
+    style: &ParagraphStyle,
+    line_height: f64,
+) -> f64 {
+    // Word anchors text on an exact-height line at four fifths of the pitch,
+    // even when adjacent lines use different sizes.
+    if style.exact_line_spacing
+        && matches!(style.text_alignment.as_deref(), None | Some("auto" | "baseline"))
+    {
+        return line_height * 0.8;
+    }
+    wrapped_line_baseline_offset(line, line_height)
+}
+
 fn hyperlink_spans_for_wrapped_line(
     line: &crate::line_wrap::WrappedLine,
 ) -> Vec<LineHyperlinkSpan> {
@@ -2139,6 +2162,9 @@ fn layout_table_lines<C: LineWrapContext>(
                                 .unwrap_or(line_start);
                             let line_x =
                                 word_oracle_line_start_x(&input, visible_line_index_in_paragraph);
+                            let line_y = row_top
+                                + padding_top
+                                + visible_line_index_in_paragraph as f64 * input.line_height_px;
                             lines.push(LineInfo {
                                 index: lines.len(),
                                 paragraph_index,
@@ -2148,13 +2174,11 @@ fn layout_table_lines<C: LineWrapContext>(
                                 start: line_start,
                                 end: line_end,
                                 x: line_x,
-                                y: row_top
-                                    + padding_top
-                                    + visible_line_index_in_paragraph as f64 * input.line_height_px,
-                                baseline: row_top
-                                    + padding_top
-                                    + visible_line_index_in_paragraph as f64 * input.line_height_px
-                                    + wrapped_line_baseline_offset(line, input.line_height_px),
+                                y: line_y,
+                                baseline: line_y
+                                    + horizontal_line_baseline_offset(
+                                        line, &input.paragraph_style, input.line_height_px,
+                                    ),
                                 width: line_width,
                                 height: input.line_height_px,
                                 spans: text_spans_for_wrapped_line(line),
@@ -3137,8 +3161,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                         x: line_x,
                         y: current_y,
                         baseline: current_y
-                            + wrapped_line_baseline_offset(line, line_height_px)
-                            + if input.paragraph_style.word_grid_line_sizing.is_some() {
+                            + horizontal_line_baseline_offset(line, style, line_height_px)
+                            + if style.word_grid_line_sizing.is_some() {
                                 line.font_box_px()
                                     .map_or(0.0, |(a, d)| (line_height_px - a - d).max(0.0) * 0.5)
                             } else {
@@ -3951,6 +3975,14 @@ mod tests {
             fn measure_text(&self, text: &str, _: &str) -> Result<f64, ()> {
                 Ok(text.chars().count() as f64 * 5.0)
             }
+            fn measure_font_vertical_metrics(
+                &self,
+                descriptor: &str,
+            ) -> Result<Option<(f64, f64)>, ()> {
+                Ok(crate::line_metrics::word_font_vertical_metrics_px(
+                    descriptor,
+                ))
+            }
         }
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let xml = r#"
@@ -3982,10 +4014,30 @@ mod tests {
         let exact_document = DocumentParser::new()
             .parse_document_xml(&exact_xml)
             .unwrap();
-        let exact = layout_document_lines(&exact_document, &FaceContext).unwrap();
-        assert!(exact
-            .get_lines()
-            .all(|line| (line.height * 0.75 - 20.0).abs() < 0.001));
+        let cell_xml = exact_xml
+            .replace(
+                "<w:body>",
+                "<w:body><w:tbl><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr><w:tc>",
+            )
+            .replace("</w:p>", "</w:p></w:tc></w:tr></w:tbl>");
+        let cell_document = DocumentParser::new().parse_document_xml(&cell_xml).unwrap();
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for document in [&exact_document, &cell_document] {
+                let exact = layout_document_lines(document, &FaceContext).unwrap();
+                assert_eq!(exact.len(), 3);
+                for line in exact.get_lines() {
+                    assert!((line.height * 0.75 - 20.0).abs() < 0.001);
+                    let baseline_pt = (line.baseline - line.y) * 0.75;
+                    assert!(
+                        (baseline_pt - 16.0).abs() < 0.001,
+                        "{platform:?} {}: baseline {baseline_pt} pt",
+                        line.text
+                    );
+                }
+            }
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let unknown_xml = xml.replace("Noto Sans", "Unknown Sans");
         let unknown_document = DocumentParser::new()
             .parse_document_xml(&unknown_xml)
