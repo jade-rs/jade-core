@@ -226,6 +226,22 @@ impl Paragraph {
         out
     }
 
+    /// The last character of the plain-text view, without building the full string.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn last_text_char(&self) -> Option<char> {
+        fn last_char(inlines: &[Inline]) -> Option<char> {
+            inlines.iter().rev().find_map(|inline| match inline {
+                Inline::Text(text, _) => text.chars().next_back(),
+                Inline::Tab => Some('\t'),
+                Inline::LineBreak => Some('\n'),
+                Inline::PageBreak => Some('\u{c}'),
+                Inline::Image(_) => None,
+                Inline::Ruby(ruby) => last_char(&ruby.base),
+            })
+        }
+        last_char(&self.inlines)
+    }
+
     /// Adds text in `format`, joined to the run before when that run is
     /// formatted the same.
     pub fn push_text(&mut self, text: &str, format: &CharFormat) {

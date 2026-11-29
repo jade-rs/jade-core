@@ -1346,7 +1346,7 @@ fn paragraphs_of(
         .collect();
     heading_sizes.sort_by(|a, b| b.total_cmp(a));
     heading_sizes.dedup();
-    let mut previous: Option<Line> = None;
+    let mut previous: Option<&Line> = None;
     // Each paragraph's lines' left and right ends, to tell its alignment.
     let mut geometry: Vec<Vec<(f64, f64)>> = Vec::new();
     for (page_index, (lines, _, _)) in pages.iter().enumerate() {
@@ -1364,7 +1364,7 @@ fn paragraphs_of(
             } else {
                 line.y - lines[index - 1].y
             };
-            let starts_new = match &previous {
+            let starts_new = match previous {
                 None => true,
                 Some(prev) => {
                     let prev_full = prev.x1 > right - (width * 0.12).max(prev.size * 3.0);
@@ -1412,18 +1412,16 @@ fn paragraphs_of(
                 // A second line says where the paragraph's left edge is.
                 let first = paragraph.indent_first_line;
                 let indent = ((line.x0 - left) * 20.0).round() as i32;
-                if paragraph
-                    .inlines
-                    .iter()
-                    .all(|inline| !matches!(inline, Inline::LineBreak))
-                    && paragraph.indent_left == 0
-                {
+                if paragraph.indent_left == 0 {
                     paragraph.indent_left = indent.max(0);
                     paragraph.indent_first_line = first - indent;
                 }
                 // Continued: the line break was the page's, not the text's.
-                let last_char = paragraph.text().chars().last();
-                let next_char = line.text().chars().next();
+                let last_char = paragraph.last_text_char();
+                let next_char = line
+                    .pieces
+                    .iter()
+                    .find_map(|piece| piece.text.chars().next());
                 let joins = last_char.is_some_and(|ch| is_cjk(ch) || ch == '-')
                     || next_char.is_some_and(is_cjk);
                 if !joins {
@@ -1441,15 +1439,16 @@ fn paragraphs_of(
                 0
             };
             for piece in &line.pieces {
-                let count = piece.text.chars().count();
-                let text: String = piece.text.chars().skip(skip).collect();
-                skip = skip.saturating_sub(count);
-                piece.append_to(paragraph, &text, body_size);
+                let mut chars = piece.text.chars();
+                if skip != 0 {
+                    skip -= chars.by_ref().take(skip).count();
+                }
+                piece.append_to(paragraph, chars.as_str(), body_size);
             }
             if let Some(lines) = geometry.last_mut() {
                 lines.push((line.x0, line.x1));
             }
-            previous = Some(line.clone());
+            previous = Some(line);
         }
     }
     // Alignment, from where the lines sit: clear of both margins by the same
@@ -2233,5 +2232,62 @@ endcmap
             (repeated.x, repeated.width, repeated.height),
             (15.0, 30.0, 35.0)
         );
+    }
+
+    #[test]
+    fn continued_paragraph_keeps_list_format_and_language_joining_rules() {
+        let line = |y, pieces: &[&str]| Line {
+            x0: 40.0,
+            x1: 520.0,
+            y,
+            size: 10.0,
+            pieces: pieces
+                .iter()
+                .map(|&text| TextPiece {
+                    x: 40.0,
+                    y,
+                    width: 480.0,
+                    drawn_width: 480.0,
+                    size: 10.0,
+                    text: text.into(),
+                    font: "Helvetica".into(),
+                    bold: false,
+                    italic: false,
+                    color: None,
+                    reading: None,
+                })
+                .collect(),
+        };
+        let pages = [
+            (
+                vec![
+                    line(100.0, &["1", ") 東京へ"]),
+                    line(112.0, &["English mis-"]),
+                ],
+                600.0,
+                800.0,
+            ),
+            (
+                vec![
+                    line(100.0, &["take"]),
+                    line(112.0, &["and"]),
+                    line(124.0, &["かな"]),
+                ],
+                600.0,
+                800.0,
+            ),
+        ];
+        let paragraphs = paragraphs_of(&pages, 10.0, (40.0, 520.0));
+        let [(_, paragraph, _)] = paragraphs.as_slice() else {
+            panic!("expected one paragraph");
+        };
+        assert_eq!(
+            paragraph.list,
+            Some(ListItem {
+                ordered: true,
+                level: 0
+            })
+        );
+        assert_eq!(paragraph.text(), "東京へEnglish mis-take andかな");
     }
 }
