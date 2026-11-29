@@ -9872,26 +9872,40 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let (mut target_x, alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
 
-                let fallback_tab_width = |alignment| {
+                let aligned_tab_start = |target, origin, prefix, available, alignment| {
                     // Windows Word keeps an aligned field next to the preceding
                     // text when honoring its stop would push it back over that text.
-                    let can_collapse = windows_authored_tabs
+                    let windows_aligned = windows_authored_tabs
                         && paragraph_style.float_line_segments.is_empty()
                         && matches!(
                             alignment,
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                         );
-                    (!can_collapse).then_some(paragraph_style.default_tab_width)
+                    let start = tab_segment_start_width(
+                        target,
+                        origin,
+                        prefix,
+                        segment_width,
+                        decimal_prefix_width,
+                        alignment,
+                        (!windows_aligned).then_some(paragraph_style.default_tab_width),
+                    );
+                    // An in-frame stop can shift left so the complete field
+                    // fits. A stop at or beyond the edge keeps its own position.
+                    let last_start = available - segment_width;
+                    if windows_aligned && target < origin + available && last_start >= prefix {
+                        start.min(last_start)
+                    } else {
+                        start
+                    }
                 };
                 let mut previous_width = current_width;
-                let mut desired_width = tab_segment_start_width(
+                let mut desired_width = aligned_tab_start(
                     target_x,
                     line_origin,
                     current_width,
-                    segment_width,
-                    decimal_prefix_width,
+                    current_available,
                     alignment,
-                    fallback_tab_width(alignment),
                 );
 
                 // Word keeps the text following a tab together when the
@@ -9941,14 +9955,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         + next_line_indent;
                     let (next_target_x, next_alignment, next_leader_kind) =
                         tab_target(next_line_origin, next_line_origin, next_line_index);
-                    let next_desired_width = tab_segment_start_width(
+                    let next_desired_width = aligned_tab_start(
                         next_target_x,
                         next_line_origin,
                         0.0,
-                        segment_width,
-                        decimal_prefix_width,
+                        next_available,
                         next_alignment,
-                        fallback_tab_width(next_alignment),
                     );
                     let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
 
@@ -23707,6 +23719,34 @@ mod tests {
                     let expected = (points_to_px(position_pt) - anchor_offset).max(tab.start_x);
                     assert!((tab.end_x - expected).abs() < 0.001, "{kind} {position_pt}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_aligned_tabs_fit_inside_the_line_when_the_stop_is_inside() {
+        let ctx = TestContext::new(10.0);
+        let text = "TAG\t123.4";
+        for compatibility_mode in [12, 14, 15] {
+            for kind in ["center", "decimal"] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        compatibility_mode: Some(compatibility_mode),
+                        ..EastAsianLineBreakingRules::default()
+                    },
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(81.0),
+                        leader: None,
+                    }]),
+                    ..ParagraphStyle::default()
+                };
+                let lines =
+                    wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0)
+                        .unwrap();
+                assert_eq!(lines.len(), 1, "{compatibility_mode} {kind}");
+                assert!((lines[0].tab_stops[0].end_x - 70.0).abs() < 0.001);
             }
         }
     }
