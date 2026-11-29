@@ -64,6 +64,33 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     Some(advance * 96.0 / 600.0)
 }
 
+/// Advance to an explicit decimal anchor after an unformatted Arial digit run.
+pub(crate) fn word_windows_arial_decimal_prefix_dots(
+    font_descriptor: &str,
+    digits: usize,
+) -> Option<f64> {
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    if family.trim_matches(['\'', '"']) != "Arial"
+        || font_descriptor_style(font_descriptor) != (false, false)
+    {
+        return None;
+    }
+    // 600 dpi Word print-layout measurements for one to twelve digits.
+    // Left and decimal stops with identical text isolate the anchor advance.
+    // The captured prefixes vary the digits and the text after the anchor.
+    let widths: [u16; 12] = match size_pt {
+        8.5 => [40, 79, 119, 158, 198, 237, 276, 316, 355, 395, 434, 473],
+        10.0 => [46, 92, 138, 185, 231, 277, 324, 370, 416, 463, 509, 555],
+        11.0 => [51, 102, 153, 204, 255, 306, 357, 408, 459, 510, 561, 612],
+        12.0 => [56, 112, 168, 223, 279, 335, 390, 446, 501, 557, 613, 668],
+        14.0 => [65, 130, 195, 260, 325, 390, 455, 520, 584, 649, 714, 779],
+        17.5 => [81, 162, 243, 324, 405, 486, 567, 648, 729, 810, 891, 972],
+        21.0 => [97, 194, 291, 388, 486, 583, 680, 778, 875, 972, 1070, 1167],
+        _ => return None,
+    };
+    widths.get(digits.checked_sub(1)?).copied().map(f64::from)
+}
+
 const WORD_DEFAULT_LINE_SPACING_MULTIPLIER: f32 = 1.15;
 
 /// Per-line sizing for Mac paragraphs snapped to an active line grid.

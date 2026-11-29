@@ -43722,6 +43722,54 @@
     {
       "fixture": "word-windows-edge-tab-leader-alignment-grid-decimal-middledot-compat15",
       "docx_sha256": "6e9279bb1a22fc314d8e82381e2aa6481b9da10f1d991ac613e3b91672f50f56"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-dot-compat12",
+      "docx_sha256": "72196a10605487da6f93481220fd3158b52cf08ed1718d184703edaae157c7c7"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-hyphen-compat12",
+      "docx_sha256": "f13ba142e728959070b6732172a35458b182851f035afe57064fe89a3d13075f"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-underscore-compat12",
+      "docx_sha256": "b248bce429a922e6f6bce6a59c4db7565274b62820667fe9ebf5523668eaa132"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-middledot-compat12",
+      "docx_sha256": "188cd8b905d639a39bd3720ef7ea5872a6e80e1bb1b2b60391a21bfc110703b3"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-dot-compat14",
+      "docx_sha256": "b68260f217d9b37a526632c9443e88ad01f27bebc89daab976e60a06b6be0273"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-hyphen-compat14",
+      "docx_sha256": "c494dd46db5563bc7abff24ab645e6f3d6003bf329ed1a869264b31d94c03911"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-underscore-compat14",
+      "docx_sha256": "0817425f41e9f5afcb3ba7ee90aeadb0575911756d475420decb1a9bd51e2246"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-middledot-compat14",
+      "docx_sha256": "5ff1e90c76985e31fffb221a3dbf214a6f10e336c9b156a869d132426b1f9116"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-dot-compat15",
+      "docx_sha256": "daa6d6e4e32aebc799a91ccb99009edf737bae40c8ca05cb72f7048f9ab32387"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-hyphen-compat15",
+      "docx_sha256": "080ad3da074fdd6254bd693cc81d5007ec5561a5e993c1eb4657ed471a3f93af"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-underscore-compat15",
+      "docx_sha256": "527cc396fb82593b847004fe16483882809d0debc99e85621cbc6d7e331f2323"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-decimal-grid-middledot-compat15",
+      "docx_sha256": "1a920a62bab7ab9216a096c3ec3b81bc64b673f5c58ddc90afa50398cfc14206"
     }
   ]
 }
