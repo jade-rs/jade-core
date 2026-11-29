@@ -116,10 +116,27 @@ def wrapped_decimal_tab_cases():
     }
 
 
+def unbroken_decimal_tab_cases():
+    stops = (600, 900, 1600, 1799)
+    fields = {
+        'late-point': '12345.6712345.6712345.67',
+        'early-point': '1.23456789012345678901234567890',
+        'integer': '123456789012345678901234',
+        'integer-with-suffix': '123456789012345678901234 words',
+    }
+    return {
+        name: fixture
+        for example, field in fields.items()
+        for name, fixture in aligned_tab_cases(
+            (('decimal', field),), stops, f'{example}-unbroken-tab-inside-edge',
+        ).items()
+    }
+
+
 if __name__ == '__main__':
     fixture_cases = (
         cases() | aligned_edge_cases() | aligned_overhang_cases() | long_aligned_overhang_cases()
-        | wrapped_aligned_tab_cases() | wrapped_decimal_tab_cases()
+        | wrapped_aligned_tab_cases() | wrapped_decimal_tab_cases() | unbroken_decimal_tab_cases()
     )
     for mode in MODES:
         for name, (widths, body) in fixture_cases.items():

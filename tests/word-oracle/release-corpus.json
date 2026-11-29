@@ -42954,6 +42954,54 @@
     {
       "fixture": "word-windows-edge-unequal-column-flow-decimal-numbers-tab-inside-edge-compat15",
       "docx_sha256": "7aea433b741bf040844a2e2a50a606ebc6a33c94038977936d4bddb09c7a21a0"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-early-point-unbroken-tab-inside-edge-compat12",
+      "docx_sha256": "de5adcdeacc90526e3499e6015619cb81f06e09abcaa504b3fab6a459082452c"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-early-point-unbroken-tab-inside-edge-compat14",
+      "docx_sha256": "fdd1ee771107293f55cc5b09915471225405f829dc9b4fcb6003a8179a2e53bd"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-early-point-unbroken-tab-inside-edge-compat15",
+      "docx_sha256": "227cf24bab194de7d3b227a24c5b068db5f5a22bd29c8f142de2d9dac7b825e9"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-unbroken-tab-inside-edge-compat12",
+      "docx_sha256": "ecd5703b1c9930770a03066703f6c8788f1bde0e55fade427815c9d0e130bb16"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-unbroken-tab-inside-edge-compat14",
+      "docx_sha256": "dabf1f355cb71c6674a5a32383b9c0249e772c3b066f0f414ddd4b3f04b6c9df"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-unbroken-tab-inside-edge-compat15",
+      "docx_sha256": "3c14d6e7775b089ecaa0425738a1f5a795996f6e490c81e8be8b4a64b605ec80"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-late-point-unbroken-tab-inside-edge-compat12",
+      "docx_sha256": "13510fe5f8b91656ee10d7ce5cfbdffa3ff5c99de79d24c3705833f893ca87f6"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-late-point-unbroken-tab-inside-edge-compat14",
+      "docx_sha256": "3b6b987e4c182d5e23e678759ce783b60390fad2749da4159de37ebad5c2192a"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-late-point-unbroken-tab-inside-edge-compat15",
+      "docx_sha256": "f313d2c23495dcc4d9f607c2073611eddc7ae7f31d1d379c5252d7e375173516"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-with-suffix-unbroken-tab-inside-edge-compat12",
+      "docx_sha256": "8209ec35e85b2185e49010c23c747f06df0d8f0d72a8c6d81d8ceacd1946cb12"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-with-suffix-unbroken-tab-inside-edge-compat14",
+      "docx_sha256": "c57b230eadd51e0e508856546d00fc7e581e4b2219fdf9f792df8dcbfa061549"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-with-suffix-unbroken-tab-inside-edge-compat15",
+      "docx_sha256": "0e15cd18dbea174e98f86229c4a79d83dee9b80ecd3989b3283e1e2aa0ec1227"
     }
   ]
 }
