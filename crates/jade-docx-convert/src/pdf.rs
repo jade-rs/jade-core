@@ -1824,6 +1824,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_markers_are_recognised() {
+        assert_eq!(list_marker("• item"), Some(("• ".len(), false)));
+        assert_eq!(list_marker("1. first"), Some(("1. ".len(), true)));
+        assert_eq!(list_marker("(2) second"), Some(("(2) ".len(), true)));
+        assert_eq!(list_marker("1.5 inches"), None);
+        assert_eq!(list_marker("Hello"), None);
+    }
+
+    #[test]
+    fn a_png_is_written_that_decodes() {
+        let png = png(2, 1, 3, &[255, 0, 0, 0, 255, 0]);
+        assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
+        assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+    }
+
+    #[test]
     fn continued_paragraph_keeps_list_format_and_language_joining_rules() {
         let line = |y, pieces: &[&str]| Line {
             x0: 40.0,
@@ -1876,21 +1892,5 @@ mod tests {
             })
         );
         assert_eq!(paragraph.text(), "東京へEnglish mis-take andかな");
-    }
-
-    #[test]
-    fn list_markers_are_recognised() {
-        assert_eq!(list_marker("• item"), Some(("• ".len(), false)));
-        assert_eq!(list_marker("1. first"), Some(("1. ".len(), true)));
-        assert_eq!(list_marker("(2) second"), Some(("(2) ".len(), true)));
-        assert_eq!(list_marker("1.5 inches"), None);
-        assert_eq!(list_marker("Hello"), None);
-    }
-
-    #[test]
-    fn a_png_is_written_that_decodes() {
-        let png = png(2, 1, 3, &[255, 0, 0, 0, 255, 0]);
-        assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
     }
 }
