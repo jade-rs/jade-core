@@ -703,9 +703,9 @@ impl ParagraphStyle {
         }
     }
 
-    /// Rebase text-relative wrap inputs after consuming an explicit break.
+    /// Rebase text-relative wrap inputs after some lines have been placed.
     /// Run offsets and output selection still use the paragraph's full origin.
-    pub fn continuation_after_explicit_break(&self, consumed: &str) -> Self {
+    pub fn continuation_after_break(&self, consumed: &str) -> Self {
         let mut style = self.clone();
         style.leading_page_breaks = 0;
         style.first_line_indent = 0.0;
@@ -772,9 +772,46 @@ impl ParagraphStyle {
             return None;
         }
         let (_, offset) = break_line.break_range?;
-        let consumed = offset.checked_sub(base_offset)?;
-        let remaining = text.get(consumed..)?;
-        if consumed == 0 || remaining.is_empty() {
+        (offset > base_offset)
+            .then(|| self.wrap_restart_at(offset, text, base_offset, entry, actual))
+            .flatten()
+    }
+
+    /// Returns the logical start of an unplaced line that moved to a
+    /// different frame than the one used to wrap it.
+    pub fn wrap_restart_for_line(
+        &self,
+        line: &WrappedLine,
+        first_line: bool,
+        text: &str,
+        base_offset: usize,
+        entry: (f64, f64),
+        actual: (f64, f64),
+    ) -> Option<usize> {
+        let offset = if first_line {
+            base_offset
+        } else {
+            // Clusters and segments can be in visual order.
+            line.clusters
+                .iter()
+                .map(|cluster| cluster.start)
+                .chain(line.segments.iter().map(|segment| segment.start))
+                .chain(line.break_range.map(|(start, _)| start))
+                .min()?
+        };
+        self.wrap_restart_at(offset, text, base_offset, entry, actual)
+    }
+
+    fn wrap_restart_at(
+        &self,
+        offset: usize,
+        text: &str,
+        base_offset: usize,
+        entry: (f64, f64),
+        actual: (f64, f64),
+    ) -> Option<usize> {
+        let remaining = text.get(offset.checked_sub(base_offset)?..)?;
+        if remaining.is_empty() {
             return None;
         }
         let planned = self.manual_break_column_at(offset);

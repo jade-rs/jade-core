@@ -2272,6 +2272,11 @@ mod retained_hyperlinks_tests {
     }
 }
 
+struct ColumnWrapRestart {
+    offset: usize,
+    first_line_positioned: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PendingNumberingRender {
     paragraph_index: usize,
@@ -24962,7 +24967,7 @@ where
             let mut resume_from = note_resume_from.min(layout_text.len());
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
-            let mut after_column_break = false;
+            let mut continuing_in_column = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
             loop {
                 let resuming = resume_from > paragraph_offset;
@@ -24987,9 +24992,9 @@ where
                     (&layout_text, Cow::Borrowed(&run_styles))
                 };
                 let column_continuation_style;
-                let wrap_style = if after_column_break {
-                    column_continuation_style = paragraph_style
-                        .continuation_after_explicit_break(&layout_text[..resume_from]);
+                let wrap_style = if continuing_in_column {
+                    column_continuation_style =
+                        paragraph_style.continuation_after_break(&layout_text[..resume_from]);
                     &column_continuation_style
                 } else {
                     &paragraph_style
@@ -25010,7 +25015,7 @@ where
                         .chain(format_change_ranges.iter().copied())
                         .filter(|&(_, end)| end >= start)
                         .map(|(from, to)| {
-                            if after_column_break {
+                            if continuing_in_column {
                                 (from, to)
                             } else {
                                 (from.saturating_sub(start), to - start)
@@ -25050,17 +25055,17 @@ where
                     current_direction,
                     widow_control_enabled,
                     suppress_line_numbers,
-                    keep_lines_enabled && !after_column_break,
-                    keep_next_enabled && !after_column_break,
+                    keep_lines_enabled && !continuing_in_column,
+                    keep_next_enabled && !continuing_in_column,
                     top_leading_share,
                     exact_line_baseline_share,
-                    if after_column_break {
+                    if continuing_in_column {
                         0.0
                     } else {
                         applied_spacing_before
                     },
-                    starts_section && !after_column_break,
-                    spacing_advanced_page && !after_column_break,
+                    starts_section && !continuing_in_column,
+                    spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
                     if numbering_consumed || resuming {
@@ -25103,16 +25108,15 @@ where
                         None
                     },
                 )?;
-                if let Some(offset) = continue_at {
-                    first_line_positioned = offset == slice_origin;
-                    if first_line_positioned {
+                if let Some(restart) = continue_at {
+                    first_line_positioned = restart.first_line_positioned;
+                    if restart.offset == slice_origin && !resuming {
                         if let Some(numbering) = pending_numbering.as_mut() {
                             numbering.number_x += self.current_column_x() - column_x;
                         }
-                    } else {
-                        after_column_break = true;
                     }
-                    resume_from = offset;
+                    continuing_in_column |= restart.offset != slice_origin;
+                    resume_from = restart.offset;
                     self.sync_column_state(
                         &mut x,
                         &mut column_x,
@@ -27416,7 +27420,7 @@ where
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-    ) -> Result<Option<usize>, JsValue> {
+    ) -> Result<Option<ColumnWrapRestart>, JsValue> {
         // What the surface's font and fill are is not known here: a cached
         // paragraph replayed just before, or anything else drawn straight to
         // the surface, may have set its own. Trusting the trackers' last
@@ -27429,8 +27433,7 @@ where
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
-        let entry_width_to_check = (!first_line_positioned
-            && self.column_layout.count() > 1
+        let rewrap_after_column_move = self.column_layout.count() > 1
             && !self.pageless_mode
             && !self.measuring_keep_next
             && !self.rendering_header_footer_story
@@ -27439,8 +27442,7 @@ where
             && paragraph_style.float_line_segments.is_empty()
             && paragraph_style.drop_cap.is_none()
             && (self.unplaced_footnote_owner != Some(paragraph_index)
-                || self.unplaced_footnote_refs.is_empty()))
-        .then_some(entry_column_width);
+                || self.unplaced_footnote_refs.is_empty());
         // Group measurement consumes line geometry, never editor-only marks.
         let show_formatting_marks = show_formatting_marks && !self.measuring_keep_next;
         let mut commands_out = commands_out;
@@ -28426,7 +28428,10 @@ where
                     // frame. Keep the lines already committed there and
                     // rewrap only the untouched logical suffix.
                     self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                    return Ok(Some(offset));
+                    return Ok(Some(ColumnWrapRestart {
+                        offset,
+                        first_line_positioned: false,
+                    }));
                 }
             }
             if leading_page_breaks != 0 && line_index == 0 && spacing_advanced_page {
@@ -28942,18 +28947,37 @@ where
                 spacing_after_leading_breaks = spacing_before;
                 continue;
             }
-            // The first line can move while reserving its vertical space.
-            // Its new column now determines wrapping before any text is painted.
-            if line_index == 0
+            // Keep rules or natural overflow can move an unpainted line.
+            // Wrap its logical suffix in the frame that will actually paint it.
+            if rewrap_after_column_move
                 && leading_page_breaks == 0
-                && entry_width_to_check.is_some_and(|entry_width| {
-                    (self.current_column_width() - entry_width).abs() > COLUMN_EPS
-                        || ((self.current_column_x() - entry_column_x).abs() > COLUMN_EPS
-                            && text.contains('\t'))
-                })
+                && !(first_line_positioned && line_index == 0)
             {
-                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                return Ok(Some(base_offset));
+                let actual_x = self.current_column_x();
+                let actual_width = self.current_column_width();
+                let previous_x = if line_index == 0 {
+                    entry_column_x
+                } else {
+                    column_origin_x
+                };
+                let frame_moved = (actual_x - previous_x).abs() > COLUMN_EPS
+                    || (line_index == 0 && (actual_width - entry_column_width).abs() > COLUMN_EPS);
+                if frame_moved {
+                    if let Some(offset) = paragraph_style.wrap_restart_for_line(
+                        wrapped_line,
+                        line_index == 0,
+                        text,
+                        base_offset,
+                        (entry_column_x, entry_column_width),
+                        (actual_x, actual_width),
+                    ) {
+                        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                        return Ok(Some(ColumnWrapRestart {
+                            offset,
+                            first_line_positioned: true,
+                        }));
+                    }
+                }
             }
             // A taller far-side segment that no longer fits moved to a new
             // page or column: it starts there like any line, and the old
@@ -78662,6 +78686,58 @@ mod tests {
             assert!((layout.start_x(2) - (96.0 + points_to_px(275.5))).abs() < 0.0001);
         }
         set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn automatic_column_continuation_rewraps_only_unplaced_text() {
+        for (first_width, second_width) in [(600, 4200), (4200, 600)] {
+            let before = (0..5)
+                .map(|index| format!("<w:t>A{index}</w:t><w:br/>"))
+                .collect::<String>();
+            let amount = "123456789012";
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+                <w:r>{before}<w:t>{amount}</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:equalWidth="0"><w:col w:w="{first_width}" w:space="400"/><w:col w:w="{second_width}"/></w:cols></w:sectPr>
+                </w:body></w:document>"#,
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let painter = jade_painter::recording::RecordingPainter::new();
+            let mut renderer =
+                CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+                    .expect("paged recording renderer");
+            renderer.render(&document, &Options::default()).unwrap();
+            let lines = renderer.layout_debug_lines();
+            assert_eq!(
+                lines[..5]
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["A0", "A1", "A2", "A3", "A4"]
+            );
+            let after = &lines[5..];
+            assert_eq!(
+                after
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<String>(),
+                amount
+            );
+            assert_eq!(after.len() == 1, second_width == 4200, "{second_width}");
+            assert!(after
+                .iter()
+                .all(|line| line.page == 0 && line.column_index == 1));
+            assert!(
+                (after[0].start_x - points_to_px(40.0 + first_width as f32 / 20.0)).abs() < 0.01
+            );
+            assert!((after[0].top - lines[0].top).abs() < 0.01);
+            assert_eq!(after[0].start, 15);
+            assert_eq!(after.last().unwrap().end, 15 + amount.len());
+        }
     }
 
     #[test]
