@@ -840,14 +840,15 @@ impl ParagraphStyle {
             .flatten()
     }
 
-    /// Tab origins and forced page/column controls use their own placement
-    /// rules. An automatic width plan only models advances after full lines.
+    /// Absolute field positions, tabs, and forced breaks use their own
+    /// placement rules. The width plan models advances after full lines.
     pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
         self.exact_line_spacing
             && self.word_grid_line_sizing.is_none()
             && self.word_proportional_line_sizing.is_none()
             && self.float_line_segments.is_empty()
             && self.drop_cap.is_none()
+            && self.advances.is_empty()
             && !text.contains([
                 '\t',
                 jade_docx_reader::COLUMN_BREAK_CHAR,
@@ -1064,11 +1065,12 @@ impl ParagraphStyle {
     }
 
     fn available_width_for_line(&self, base_available: f64, line_index: usize) -> f64 {
-        let base_available = self.line_base_width(base_available, line_index)
+        let base_available = base_available
             + self
                 .automatic_column_widths
                 .as_ref()
                 .map_or(0.0, |plan| plan.width_change(line_index));
+        let base_available = self.line_base_width(base_available, line_index);
         let first_content_line = line_index == self.leading_page_breaks;
         let adjustment = if first_content_line {
             -self.first_line_available_adjustment
