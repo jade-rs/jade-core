@@ -9859,11 +9859,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let capacity = current_available - current_width;
                 let mut fitting_prefix = (normal_windows_tabs
                     && current_width > 0.0
-                    && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                    && matches!(
+                        alignment,
+                        TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                    )
                     && target_x < line_origin + current_available)
                     .then_some(TabFieldPrefix {
                         capacity,
                         width: Some(0.0),
+                        with_space: 0.0,
                     });
                 let (segment_width, decimal_prefix_width) = measure_tab_segment(
                     ctx,
@@ -9877,8 +9881,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     fitting_prefix.as_mut(),
                 )?;
                 let fitting_width = fitting_prefix
+                    .as_ref()
                     .filter(|_| segment_width > capacity)
-                    .and_then(|prefix| prefix.width);
+                    .and_then(|prefix| prefix.width)
+                    .filter(|width| *width > 0.0 || alignment != TabAlignment::Decimal);
                 let break_after_tab = fitting_width == Some(0.0);
                 let aligned_width = fitting_width.unwrap_or(segment_width);
                 let decimal_prefix_width = decimal_prefix_width.map(|prefix| {
@@ -9896,12 +9902,21 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             alignment,
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                         );
+                    let decimal_anchor = decimal_prefix_width.map(|prefix| {
+                        if width < segment_width {
+                            // A decimal stop without a number in the fitting
+                            // part aligns through the space at the break.
+                            prefix.min(fitting_prefix.as_ref().map_or(width, |fit| fit.with_space))
+                        } else {
+                            prefix
+                        }
+                    });
                     let start = tab_segment_start_width(
                         target,
                         origin,
                         prefix,
                         width,
-                        decimal_prefix_width,
+                        decimal_anchor,
                         alignment,
                         (!windows_aligned).then_some(paragraph_style.default_tab_width),
                     );
@@ -12025,6 +12040,7 @@ struct TabFieldPrefix {
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
     /// use the ordinary wrapping policy.
     width: Option<f64>,
+    with_space: f64,
 }
 
 /// Measures the width of the text that follows a tab character until the next break.
@@ -12180,17 +12196,6 @@ fn measure_tab_segment<C: LineWrapContext>(
             let (font_desc, font_desc_hash, font_desc_id) =
                 style.descriptor_key_for_grapheme(grapheme, script);
             let grapheme_start_abs = base_offset + run_start_aligned + rel_offset;
-            if let Some(prefix) = fitting_prefix.as_deref_mut() {
-                if !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-                    prefix.width = None;
-                } else if prefix.width.is_some()
-                    && grapheme == " "
-                    && state.prev_grapheme.as_deref() != Some(" ")
-                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
-                {
-                    prefix.width = Some(width);
-                }
-            }
             // Windows Word stops at the first point or the first nonnumeric
             // character after a digit (except grouping commas). Thus 12 EUR
             // anchors before its space, and 12/34.56 before its slash, even
@@ -12254,6 +12259,18 @@ fn measure_tab_segment<C: LineWrapContext>(
                     computed.advance.adjusted_glyph_width,
                 )
             });
+            if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                if !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                    prefix.width = None;
+                } else if prefix.width.is_some()
+                    && grapheme == " "
+                    && state.prev_grapheme.as_deref() != Some(" ")
+                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
+                {
+                    prefix.width = Some(width);
+                    prefix.with_space = width + advance + fitted_gap;
+                }
+            }
             width += advance + fitted_gap;
             if digit && !numeric_prefix_ended {
                 numeric_prefix_width = Some(width);
@@ -23914,6 +23931,36 @@ mod tests {
                     assert_eq!(infos[0].text.trim_end(), first_line, "{kind} {text}");
                     assert!((lines[0].tab_stops[0].end_x - start).abs() < 0.001);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_decimal_tab_uses_the_words_that_fit_before_wrapping() {
+        let ctx = TestContext::new(10.0);
+        for compatibility_mode in [12, 14, 15] {
+            for (text, first_line, start) in [
+                ("TAG\t123.4 words continue", "TAG123.4", 70.0),
+                ("TAG\tLetters and words", "TAGLetters", 30.0),
+            ] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        compatibility_mode: Some(compatibility_mode),
+                        ..EastAsianLineBreakingRules::default()
+                    },
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some("decimal".into()),
+                        position: Some(81.0),
+                        leader: None,
+                    }]),
+                    ..ParagraphStyle::default()
+                };
+                let lines =
+                    wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0)
+                        .unwrap();
+                assert_eq!(collect_line_infos(&lines)[0].text.trim_end(), first_line);
+                assert!((lines[0].tab_stops[0].end_x - start).abs() < 0.001);
             }
         }
     }
