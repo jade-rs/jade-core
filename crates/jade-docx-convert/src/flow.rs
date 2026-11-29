@@ -478,14 +478,26 @@ impl Image {
     pub(crate) fn fitted_size(&self, width: u64) -> (u64, u64) {
         let displayed_width = self.transform.bounding_width(self.width, self.height);
         if displayed_width > width {
-            let scale = |extent| {
-                (u128::from(extent) * u128::from(width) / u128::from(displayed_width)) as u64
-            };
-            (scale(self.width), scale(self.height))
+            scaled_picture_size((self.width, self.height), displayed_width, width)
         } else {
             (self.width, self.height)
         }
     }
+
+    /// Leaves room for both the inline extent and the rotated picture. Check
+    /// the size the DOCX writer will use after its own width limit.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn fitted_page_size(&self, page_width: u64, page_height: u64) -> Option<(u64, u64)> {
+        let (width, height) = self.fitted_size(page_width);
+        let display_height = self.transform.bounding_width(height, width).max(height);
+        (display_height > page_height)
+            .then(|| scaled_picture_size((width, height), display_height, page_height))
+    }
+}
+
+fn scaled_picture_size((width, height): (u64, u64), extent: u64, limit: u64) -> (u64, u64) {
+    let scale = |axis| (u128::from(axis) * u128::from(limit) / u128::from(extent)) as u64;
+    (scale(width), scale(height))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

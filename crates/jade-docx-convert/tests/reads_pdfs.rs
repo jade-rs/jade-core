@@ -303,8 +303,11 @@ fn the_displayed_crop_controls_page_dimensions_and_reflow() {
     assert!(page.top + page.bottom < page.height);
 }
 
-#[test]
-fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
+fn pdf_with_pictures(
+    operations: &[u8],
+    media_box: [i64; 4],
+    rotation: i64,
+) -> (lopdf::Document, lopdf::ObjectId) {
     use lopdf::{dictionary, Document, Object, Stream};
 
     let mut pdf = Document::with_version("1.5");
@@ -320,10 +323,7 @@ fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
         },
         vec![255, 0, 0, 0, 0, 255],
     ));
-    let content = pdf.add_object(Stream::new(
-        dictionary! {},
-        b"q 120 0 0 60 160 220 cm /I1 Do Q q 120 0 0 -60 160 420 cm /I1 Do Q".to_vec(),
-    ));
+    let content = pdf.add_object(Stream::new(dictionary! {}, operations.to_vec()));
     let page = pdf.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages,
@@ -336,13 +336,59 @@ fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
             "Type" => "Pages",
             "Kids" => vec![Object::Reference(page)],
             "Count" => 1,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-            "Rotate" => 90,
+            "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
+            "Rotate" => rotation,
         }
         .into(),
     );
     let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     pdf.trailer.set("Root", catalog);
+    (pdf, pages)
+}
+
+#[test]
+fn a_tall_pdf_picture_fits_between_the_word_page_margins() {
+    for (operations, rotated) in [
+        (&b"q 40 0 0 78 60 10 cm /I1 Do Q"[..], false),
+        (&b"q 0 -78 40 0 60 88 cm /I1 Do Q"[..], true),
+    ] {
+        let (mut pdf, _) = pdf_with_pictures(operations, [0, 0, 300, 100], 0);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&imported).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        let [Block::Paragraph(paragraph)] = reopened.sections[0].blocks.as_slice() else {
+            panic!("one picture paragraph");
+        };
+        let [Inline::Image(image)] = paragraph.inlines.as_slice() else {
+            panic!("one editable picture");
+        };
+        assert_eq!(image.transform, ImageTransform::default());
+        let page = reopened.sections[0].page;
+        let available = u64::from(page.height - page.top - page.bottom) * EMU_PER_TWIP;
+        assert_eq!(image.height, available - EMU_PER_TWIP);
+        assert!((image.height as f64 / image.width as f64 - 78.0 / 40.0).abs() < 0.0001);
+        if rotated {
+            let pixels = image::load_from_memory(&image.data).unwrap().into_rgb8();
+            assert_eq!(pixels.dimensions(), (40, 78));
+            assert_eq!(pixels.get_pixel(20, 15).0, [255, 0, 0]);
+            assert_eq!(pixels.get_pixel(20, 65).0, [0, 0, 255]);
+        } else {
+            assert_eq!(ImageFormat::pixel_size(&image.data), Some((2, 1)));
+        }
+    }
+}
+
+#[test]
+fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
+    use lopdf::Document;
+
+    let (mut pdf, pages) = pdf_with_pictures(
+        b"q 120 0 0 60 160 220 cm /I1 Do Q q 120 0 0 -60 160 420 cm /I1 Do Q",
+        [0, 0, 612, 792],
+        90,
+    );
     let images = |document: &FlowDocument| {
         document
             .paragraphs()

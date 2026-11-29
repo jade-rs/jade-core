@@ -108,7 +108,7 @@ impl PicturePiece {
             y: page_height - y,
             width,
             height,
-            bitmap_to_page: (!perpendicular || transform.rotation % 5_400_000 != 0).then_some([
+            bitmap_to_page: (!perpendicular || transform.rotation % 10_800_000 != 0).then_some([
                 a,
                 -b,
                 -c,
@@ -144,7 +144,10 @@ impl PicturePiece {
         }
         // DrawingML pictures cannot shear, and their crops are rectangular
         // in the bitmap's own coordinates.
-        if let Some(matrix) = self.bitmap_to_page {
+        if let Some(matrix) = self
+            .bitmap_to_page
+            .filter(|_| self.sheared || self.transform.rotation % 5_400_000 != 0)
+        {
             let Some(bounds) = picture_clip::visible_bounds(&matrix, page_width, page_height)
             else {
                 return false;
@@ -204,6 +207,36 @@ impl PicturePiece {
             ((height * 12700.0) as u64).max(1),
         );
         true
+    }
+
+    fn into_flow_image(self, text_width: u64, body_width: u64, body_height: u64) -> Image {
+        let mut image = Rc::unwrap_or_clone(self.image);
+        (image.width, image.height) = self.shape_size;
+        image.transform = self.transform;
+        image.crop = self.crop;
+        image.fit_width(text_width);
+        let Some(size) = image.fitted_page_size(body_width, body_height) else {
+            return image;
+        };
+
+        // Word renderers can position a rotated inline picture differently
+        // from the box it occupies. Project it upright before fitting it to
+        // a page that cannot accommodate the original box.
+        let bounds = [self.x, self.y, self.x + self.width, self.y + self.height];
+        let projected = self
+            .bitmap_to_page
+            .and_then(|matrix| picture_clip::rasterize(&image, &matrix, bounds));
+        let Some(mut upright) = projected else {
+            (image.width, image.height) = size;
+            return image;
+        };
+        upright.width = (self.width * 12700.0) as u64;
+        upright.height = (self.height * 12700.0) as u64;
+        upright.fit_width(text_width);
+        if let Some(size) = upright.fitted_page_size(body_width, body_height) {
+            (upright.width, upright.height) = size;
+        }
+        upright
     }
 }
 
@@ -2024,38 +2057,6 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             .unwrap_or(left + 100.0)
             .max(left + 100.0)
     };
-    let paragraphs = paragraphs_of(&pages_for_flow, body_size, (left, right));
-    // Paragraphs, tables and pictures in page order, by where they start.
-    let mut placed: Vec<(usize, f64, Block)> = paragraphs
-        .into_iter()
-        .map(|(page, paragraph, y)| (page, y, Block::Paragraph(paragraph)))
-        .collect();
-    for (page, tables) in tables_by_page.into_iter().enumerate() {
-        for (found, table) in tables {
-            placed.push((page, found.top, Block::Table(table)));
-        }
-    }
-    let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter_mut().enumerate() {
-        for picture in page.pictures.drain(..) {
-            let mut image = Rc::unwrap_or_clone(picture.image);
-            (image.width, image.height) = picture.shape_size;
-            image.transform = picture.transform;
-            image.crop = picture.crop;
-            image.fit_width((text_width * 12700.0) as u64);
-            let mut paragraph = Paragraph::default();
-            let centre = picture.x + picture.width / 2.0;
-            if (centre - (left + right) / 2.0).abs() < text_width * 0.1
-                && picture.width < text_width * 0.9
-            {
-                paragraph.alignment = Some(Alignment::Center);
-            }
-            paragraph.inlines.push(Inline::Image(image));
-            placed.push((page_index, picture.y, Block::Paragraph(paragraph)));
-        }
-    }
-    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let blocks: Vec<Block> = placed.into_iter().map(|(_, _, block)| block).collect();
     let first = &contents[0];
     let top = pages_for_flow
         .first()
@@ -2073,6 +2074,45 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         header: twips(36.0),
         footer: twips(36.0),
     };
+    let body_width = u64::from(page.text_width()) * EMU_PER_TWIP;
+    // Inline layout can round up an image that reaches the last twip.
+    let body_height = page
+        .height
+        .saturating_sub(page.top)
+        .saturating_sub(page.bottom)
+        .saturating_sub(1)
+        .max(1);
+    let body_height = u64::from(body_height) * EMU_PER_TWIP;
+    let paragraphs = paragraphs_of(&pages_for_flow, body_size, (left, right));
+    // Paragraphs, tables and pictures in page order, by where they start.
+    let mut placed: Vec<(usize, f64, Block)> = paragraphs
+        .into_iter()
+        .map(|(page, paragraph, y)| (page, y, Block::Paragraph(paragraph)))
+        .collect();
+    for (page, tables) in tables_by_page.into_iter().enumerate() {
+        for (found, table) in tables {
+            placed.push((page, found.top, Block::Table(table)));
+        }
+    }
+    let text_width = (right - left).max(72.0);
+    let picture_width = (text_width * 12700.0) as u64;
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut paragraph = Paragraph::default();
+            let centre = picture.x + picture.width / 2.0;
+            if (centre - (left + right) / 2.0).abs() < text_width * 0.1
+                && picture.width < text_width * 0.9
+            {
+                paragraph.alignment = Some(Alignment::Center);
+            }
+            let y = picture.y;
+            let image = picture.into_flow_image(picture_width, body_width, body_height);
+            paragraph.inlines.push(Inline::Image(image));
+            placed.push((page_index, y, Block::Paragraph(paragraph)));
+        }
+    }
+    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let blocks: Vec<Block> = placed.into_iter().map(|(_, _, block)| block).collect();
     let language = blocks
         .iter()
         .take(50)
