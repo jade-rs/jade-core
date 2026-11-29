@@ -312,7 +312,7 @@ pub struct Image {
     pub description: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ImageFormat {
     Png,
     Jpeg,

@@ -2,7 +2,7 @@
 //! editor opens a converted file as it opens any Word document.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use crate::flow::*;
@@ -97,6 +97,8 @@ struct DocxWriter<'document> {
     relationships: Vec<(String, String, String, bool)>,
     /// Parts besides the main ones: name → bytes.
     parts: BTreeMap<String, Cow<'document, [u8]>>,
+    /// The first drawing number for each distinct picture payload.
+    picture_parts: HashMap<(ImageFormat, &'document [u8]), usize>,
     /// Relationships of the header and footer parts, by part.
     story_relationships: BTreeMap<String, Vec<(String, String, String, bool)>>,
     overrides: Vec<(String, String)>,
@@ -382,9 +384,18 @@ impl<'document> DocxWriter<'document> {
     fn image(&mut self, image: &'document Image, width: u32, out: &mut String, part: &str) {
         self.images += 1;
         let number = self.images;
-        let name = format!("media/image{number}.{}", image.format.extension());
-        self.parts
-            .insert(format!("word/{name}"), Cow::Borrowed(&image.data));
+        let ext = image.format.extension();
+        let media_number = *self
+            .picture_parts
+            .entry((image.format, &image.data))
+            .or_insert_with(|| {
+                self.parts.insert(
+                    format!("word/media/image{number}.{ext}"),
+                    Cow::Borrowed(&image.data),
+                );
+                number
+            });
+        let name = format!("media/image{media_number}.{ext}");
         let id = self.relationship_for(part, &format!("{RELATIONSHIP}/image"), &name, false);
         // Never wider than the text: Word shrinks a picture that would be.
         let (w, h) = image.fitted_size(width as u64 * EMU_PER_TWIP);
@@ -398,7 +409,6 @@ impl<'document> DocxWriter<'document> {
             out,
             r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
             doc = self.drawing_id,
-            ext = image.format.extension(),
         );
     }
 
