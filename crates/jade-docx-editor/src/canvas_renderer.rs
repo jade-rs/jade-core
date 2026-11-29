@@ -28819,9 +28819,10 @@ where
             // line without reserving a separate text band at the page foot.
             let section_only_mark =
                 defer_page_advance && prepared_segments.is_empty() && !has_inline_object;
-            if !(first_line_positioned && line_index == 0)
-                && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3)
-            {
+            let already_positioned = first_line_positioned && line_index == 0;
+            let needs_vertical_space =
+                !section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3;
+            if !already_positioned && needs_vertical_space {
                 self.ensure_space(fit_height)?;
             }
             if line_index < leading_page_breaks && self.current_page_number != page_before_space {

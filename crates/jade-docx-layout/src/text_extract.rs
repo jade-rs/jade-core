@@ -2920,11 +2920,11 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     && line
                         .break_range
                         .is_some_and(|(_, end)| end == input.text.len());
-                if !(first_line_positioned && wrapped_line_index == 0)
-                    && (!section_advances
-                        || !line.segments.is_empty()
-                        || current_y >= content_bottom_y - EPS)
-                {
+                let already_positioned = first_line_positioned && wrapped_line_index == 0;
+                let needs_vertical_space = !section_advances
+                    || !line.segments.is_empty()
+                    || current_y >= content_bottom_y - EPS;
+                if !already_positioned && needs_vertical_space {
                     ensure_vertical_space_in_columns(
                         &mut current_y,
                         &mut current_page_0,
