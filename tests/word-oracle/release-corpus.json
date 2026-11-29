@@ -43146,6 +43146,54 @@
     {
       "fixture": "word-windows-edge-leading-aligned-tab-positional-right-2240-compat15",
       "docx_sha256": "d477db4c71b2cdf866724b6d4127af788adda9e9416ba920ed89f5775518014f"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-center-then-right-compat12",
+      "docx_sha256": "13b4e39dfc2fc32eaa5a795ae2ab661d45be976eabe4c5b697fae27957986fb7"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-center-then-right-compat14",
+      "docx_sha256": "5daac28f1d48b2c2e51b89276e8a8596de924deeabd3fb6f654c7d8d348a25bc"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-center-then-right-compat15",
+      "docx_sha256": "2e8a7363c17d2cceb9a2a968d97d625e2130e4c2a7979f6ac1609a0988b76b5e"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-left-then-decimal-compat12",
+      "docx_sha256": "6ad8eec2a68afcc50246de15daf596b9a21b1457daefda76a05bc0e1965bfeec"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-left-then-decimal-compat14",
+      "docx_sha256": "d1894eead6ee142cc91fa21c3431a525554d05520e60121a54dafdbb0d765463"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-left-then-decimal-compat15",
+      "docx_sha256": "74d38d287ba5150ba9859681e03b602bdf29565841c860af4bdca2a0826da6f0"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-margin-right-with-indent-compat12",
+      "docx_sha256": "e0986213c815796bb5ff9ee1e3c5d3542118a6c32aa915e4f40b9ebba1f1d403"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-margin-right-with-indent-compat14",
+      "docx_sha256": "becee7e46d8061d52c3e2eae776e8635caf59012ce3442a8b471129fd9ed1ba3"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-margin-right-with-indent-compat15",
+      "docx_sha256": "585024b375cf6c58b99359dc2783c9de87bc85cc669786667c2516c0865d5498"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-right-then-indent-center-compat12",
+      "docx_sha256": "b29ae6729ed1fd71f8487bfae2b5c12c5da261c95df8118f6f27ec5cf4fd0baa"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-right-then-indent-center-compat14",
+      "docx_sha256": "534e3476fef9a451900b4454ec886c698db50d27163fd8313323d710d13388d7"
+    },
+    {
+      "fixture": "word-windows-edge-tab-anchor-right-then-indent-center-compat15",
+      "docx_sha256": "09229107eb3b263e92c7d190d23005fb03365b8e1397716d84474ad24448e8c3"
     }
   ]
 }
