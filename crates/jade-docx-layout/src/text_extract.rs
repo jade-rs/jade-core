@@ -2729,21 +2729,32 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     input.column_right_edge + (frame.right() - column_layout.right(0)),
                 )
             };
-            let plan_widths = |column, y, style: &ParagraphStyle, text: &str| {
+            let plan_widths = |column, y, style: &ParagraphStyle, text: &str, runs: &[RunStyle]| {
                 if column_layout.len() < 2 || !style.allows_automatic_column_widths(text) {
-                    return None;
+                    return Ok(None);
                 }
-                crate::line_wrap::AutomaticColumnWidths::new(
+                let pitch = match style.word_proportional_line_sizing {
+                    Some(sizing) if !style.exact_line_spacing => {
+                        let Some((ascent, descent)) =
+                            style.uniform_column_font_box(context, text, runs)?
+                        else {
+                            return Ok(None);
+                        };
+                        sizing.line_height_px(Some(ascent + descent), input.line_height_px)
+                    }
+                    _ => input.line_height_px,
+                };
+                Ok(crate::line_wrap::AutomaticColumnWidths::new(
                     content_bottom_y - y,
                     content_bottom_y - content_top_y,
-                    input.line_height_px,
+                    pitch,
                     EPS,
                     (0..column_layout.len()).map(|index| {
                         column_layout
                             .frame((column + index) % column_layout.len())
                             .width
                     }),
-                )
+                ))
             };
             let mut wrapped_column = current_column;
             if !paragraph_keeps_next(paragraph, styles) {
@@ -2752,7 +2763,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     current_y,
                     &input.paragraph_style,
                     &input.text,
-                );
+                    &input.run_styles,
+                )?;
             }
             if has_column_breaks {
                 input.paragraph_style.set_manual_break_columns(
@@ -2958,7 +2970,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             .continuation_after_break(&input.text[..consumed])
                     };
                     style.automatic_column_widths =
-                        plan_widths(wrapped_column, current_y, &style, tail);
+                        plan_widths(wrapped_column, current_y, &style, tail, &runs)?;
                     if has_column_breaks {
                         style.set_manual_break_columns(
                             tail,

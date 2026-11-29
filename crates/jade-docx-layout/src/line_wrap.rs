@@ -843,9 +843,10 @@ impl ParagraphStyle {
     /// Absolute field positions, tabs, and forced breaks use their own
     /// placement rules. The width plan models advances after full lines.
     pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
-        self.exact_line_spacing
-            && self.word_grid_line_sizing.is_none()
-            && self.word_proportional_line_sizing.is_none()
+        self.word_grid_line_sizing.is_none()
+            && self
+                .word_proportional_line_sizing
+                .is_none_or(|sizing| sizing.multiple() <= 1.0)
             && self.float_line_segments.is_empty()
             && self.drop_cap.is_none()
             && self.advances.is_empty()
@@ -859,6 +860,54 @@ impl ParagraphStyle {
                 && self.enable_line_break_rules
                 && is_justified_alignment(&self.alignment)
                 && text.contains('\n'))
+    }
+
+    /// Unbroken, uniformly styled ASCII text uses one vertical font box on
+    /// every wrapped line. Mixed fonts, raised runs, and synthesized hyphens can
+    /// make the pitch depend on which glyphs fit in each column.
+    pub fn uniform_column_font_box<C: LineWrapContext>(
+        &self,
+        ctx: &C,
+        text: &str,
+        runs: &[RunStyle],
+    ) -> Result<Option<(f64, f64)>, C::Error> {
+        let Some(run) = runs.first() else {
+            return Ok(None);
+        };
+        if self.bidi
+            || self.hyphenation.is_some()
+            || text.trim_matches(' ').is_empty()
+            || run.properties.as_ref().is_some_and(|props| {
+                props.baseline.is_some()
+                    || props.text_position.is_some_and(|position| position != 0.0)
+                    || props.small_caps == Some(true)
+                    || props.rtl == Some(true)
+                    || props.border.is_some()
+                    || props.ruby.is_some()
+                    || props.east_asian_layout.is_some()
+                    || props.fit_text.is_some()
+            })
+            || !runs
+                .iter()
+                .all(|other| other.inline_object.is_none() && other.properties == run.properties)
+            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return Ok(None);
+        }
+        let resolved = ctx.resolve_run_style_rc(run.properties.as_ref())?;
+        let descriptor = &resolved.font_descriptor_latin_ascii;
+        let metrics = if self.word_east_asian_font_line_box {
+            crate::line_metrics::word_font_vertical_metrics_px(descriptor)
+        } else {
+            None
+        };
+        let metrics = match metrics {
+            Some(metrics) => Some(metrics),
+            None => ctx.measure_font_vertical_metrics(descriptor)?,
+        };
+        Ok(metrics.filter(|(ascent, descent)| {
+            ascent.is_finite() && descent.is_finite() && *ascent > 0.0 && *descent >= 0.0
+        }))
     }
 
     /// Returns the logical start of an unplaced line that moved to a
@@ -14489,6 +14538,44 @@ mod tests {
         assert!(
             AutomaticColumnWidths::new(0.0, 36.0, 12.0, 0.001, [120.0, 120.0].into_iter(),)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn uniform_column_font_box_requires_one_font_and_no_break_controls() {
+        let context = KerningAwareContext::new(true);
+        let style = ParagraphStyle::default();
+        let run = |start, end, properties| RunStyle {
+            start,
+            end,
+            properties,
+            revision: None,
+            hyperlink: None,
+            inline_object: None,
+        };
+        let same = [run(0, 2, None), run(2, 4, None)];
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A VA", &same),
+            Ok(Some((8.0, 2.0)))
+        );
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A\tVA", &same),
+            Ok(None)
+        );
+        let mixed = [
+            run(0, 2, None),
+            run(
+                2,
+                4,
+                Some(Rc::new(RunProperties {
+                    font_size: Some(24.0),
+                    ..RunProperties::default()
+                })),
+            ),
+        ];
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A VA", &mixed),
+            Ok(None)
         );
     }
 

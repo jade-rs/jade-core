@@ -27547,24 +27547,46 @@ where
             && object_line_extra_px.is_none()
             && paragraph_style.allows_automatic_column_widths(text)
             && run_styles.iter().all(|run| run.inline_object.is_none());
-        let automatic_column_widths = plan_automatic_widths
-            .then(|| {
-                let bottom = self.effective_body_bottom();
-                jade_docx_layout::line_wrap::AutomaticColumnWidths::new(
-                    bottom - self.current_y,
-                    bottom - self.current_column_top(),
-                    line_height,
-                    jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
-                    self.column_layout
-                        .widths
-                        .iter()
-                        .copied()
-                        .cycle()
-                        .skip(self.column_index)
-                        .take(self.column_layout.count()),
-                )
-            })
-            .flatten();
+        let pitch = if !plan_automatic_widths {
+            None
+        } else if paragraph_style.exact_line_spacing {
+            Some(line_height)
+        } else if line_height_neutral_ranges.is_empty() {
+            paragraph_style
+                .uniform_column_font_box(self, text, run_styles)?
+                .filter(|&(ascent, descent)| {
+                    paragraph_mark_font_box.is_none_or(|(mark_ascent, mark_descent)| {
+                        mark_ascent <= ascent && mark_descent <= descent
+                    })
+                })
+                .map(|(ascent, descent)| {
+                    let content_height = (ascent + descent).max(1.0);
+                    paragraph_style
+                        .word_proportional_line_sizing
+                        .map_or(line_height, |sizing| {
+                            sizing.line_height_px(Some(content_height), line_height)
+                        })
+                        .max(content_height)
+                })
+        } else {
+            None
+        };
+        let automatic_column_widths = pitch.and_then(|pitch| {
+            let bottom = self.effective_body_bottom();
+            jade_docx_layout::line_wrap::AutomaticColumnWidths::new(
+                bottom - self.current_y,
+                bottom - self.current_column_top(),
+                pitch,
+                jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
+                self.column_layout
+                    .widths
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .skip(self.column_index)
+                    .take(self.column_layout.count()),
+            )
+        });
         let mut column_style;
         let (paragraph_style, lines) = if let Some(plan) = automatic_column_widths {
             column_style = paragraph_style.clone();
