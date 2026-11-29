@@ -11,7 +11,7 @@ use crate::line_wrap::{
     apply_paragraph_indent_with_char_unit, layout_text_vertically, merge_east_asian_rules,
     prepare_drop_cap_layout, resolve_indent_first_line_pt, resolve_indent_left_pt,
     resolve_tab_stops, wrap_text_into_lines, EastAsianLineBreakingRules, LineWrapContext,
-    ParagraphStyle, RunStyle, DEFAULT_INDENT_CHAR_UNIT_PT,
+    ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
     parity_page_advances, resolve_page_margins, resolve_section_transition,
@@ -1609,6 +1609,86 @@ fn ensure_vertical_space_in_columns(
     }
 }
 
+/// Qualifies the whole paragraph once before building bounded continuations.
+fn can_bound_column_text(text: &str, runs: &[RunStyle], style: &ParagraphStyle) -> bool {
+    style.allows_column_prefix_wrapping(text)
+        && !style.bidi
+        && style.hyphenation.is_none()
+        && style.oracle_advance_px_by_text_offset.is_none()
+        && matches!(style.alignment.as_str(), "" | "left" | "start")
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b' ' | b'.' | b',' | b':' | b';' | b'?' | b'(' | b')' | b'\t'
+                )
+        })
+        && runs.iter().all(|run| {
+            run.inline_object.is_none()
+                && run.properties.as_ref().is_none_or(|props| {
+                    props.border.is_none()
+                        && props.ruby.is_none()
+                        && props.fit_text.is_none()
+                        && props.east_asian_layout.is_none()
+                        && props.rtl != Some(true)
+                })
+        })
+}
+
+/// Measures enough complete words or tab fields to place the continuation in
+/// its current frame. The last two probe lines can depend on the artificial
+/// paragraph end and are wrapped again before they are emitted.
+fn wrap_column_prefix<E>(
+    text: &str,
+    runs: &[RunStyle],
+    style: &ParagraphStyle,
+    has_tabs: bool,
+    line_height: f64,
+    remaining: f64,
+    mut wrap: impl FnMut(&str, &[RunStyle]) -> Result<Vec<WrappedLine>, E>,
+) -> Result<Option<(Vec<WrappedLine>, usize)>, E> {
+    const INITIAL_BYTES: usize = 512;
+    const PROBE_LINES: usize = 2;
+    if text.len() <= INITIAL_BYTES || style.automatic_column_widths.is_some() {
+        return Ok(None);
+    }
+    let has_tabs = has_tabs && text.contains('\t');
+    let mut capacity = INITIAL_BYTES;
+    let mut measured_end = 0;
+    while capacity < text.len() {
+        // End after a complete tab field, or after the last complete word.
+        let end = if has_tabs {
+            text[..capacity].rfind('\t').map(|offset| offset + 1)
+        } else {
+            text[..capacity].rfind(' ')
+        };
+        capacity = capacity.saturating_mul(2);
+        let Some(end) = end.filter(|&end| end > measured_end) else {
+            continue;
+        };
+        measured_end = end;
+        let prefix_runs = crate::line_wrap::run_styles_for_text_range(runs, 0, end);
+        let mut lines = wrap(&text[..end], &prefix_runs)?;
+        let stable_count = lines.len().saturating_sub(PROBE_LINES);
+        let occupied: f64 = lines[..stable_count]
+            .iter()
+            .filter(|line| line.segments.iter().any(|s| !s.text.trim_end().is_empty()))
+            .map(|line| line.line_height_px(style, line_height))
+            .sum();
+        if occupied <= remaining + EPS {
+            continue;
+        }
+        if let Some(resume) = lines
+            .get(stable_count)
+            .and_then(WrappedLine::first_source_offset)
+        {
+            lines.truncate(stable_count);
+            return Ok(Some((lines, resume)));
+        }
+    }
+    Ok(None)
+}
+
 /// Returns whether a wrapped line should appear in the Word oracle trace.
 ///
 /// Word COM oracle traces are built from visible character positions, so a
@@ -2981,6 +3061,16 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             let mut next_line = 0;
             let mut first_line_positioned = false;
             let mut restart = None;
+            let mut prefix_end = None;
+            let has_tabs = column_layout.len() > 1 && input.text.contains('\t');
+            let can_bound_continuation = !has_column_breaks
+                && column_layout.len() > 1
+                && (has_tabs
+                    || (1..column_layout.len()).any(|column| {
+                        (column_layout.frame(column).width - column_layout.frame(0).width).abs()
+                            > 1e-6
+                    }))
+                && can_bound_column_text(&input.text, &input.run_styles, &input.paragraph_style);
             loop {
                 if let Some((offset, positioned)) = restart.take() {
                     consumed = offset - input.paragraph_index;
@@ -3009,7 +3099,29 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             frame_at,
                         );
                     }
-                    wrapped = wrap_at(wrapped_column, tail, &runs, &style, offset)?;
+                    let mut wrap_tail = |text: &str, runs: &[RunStyle]| {
+                        wrap_at(wrapped_column, text, runs, &style, offset)
+                    };
+                    let prefix = if can_bound_continuation {
+                        wrap_column_prefix(
+                            tail,
+                            &runs,
+                            &style,
+                            has_tabs,
+                            input.line_height_px,
+                            (content_bottom_y - current_y).max(0.0),
+                            &mut wrap_tail,
+                        )?
+                    } else {
+                        None
+                    };
+                    (wrapped, prefix_end) = if let Some((lines, resume)) =
+                        prefix.filter(|(_, resume)| *resume > offset)
+                    {
+                        (lines, Some(resume))
+                    } else {
+                        (wrap_tail(tail, &runs)?, None)
+                    };
                     line_heights = crate::line_wrap::WrappedLine::line_heights_px(
                         &wrapped,
                         &style,
@@ -3022,6 +3134,10 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     first_line_positioned = positioned;
                 }
                 let Some(line) = wrapped.get(next_line) else {
+                    if let Some(offset) = prefix_end.take() {
+                        restart = Some((offset, false));
+                        continue;
+                    }
                     break;
                 };
                 let wrapped_line_index = next_line;
@@ -3828,12 +3944,14 @@ mod tests {
     struct FixedWidthContext {
         width_per_grapheme: f64,
         style: ResolvedRunStyle,
+        measurements: std::cell::Cell<usize>,
     }
 
     impl FixedWidthContext {
         fn new(width_per_grapheme: f64) -> Self {
             Self {
                 width_per_grapheme,
+                measurements: std::cell::Cell::new(0),
                 style: ResolvedRunStyle::new(
                     Rc::<str>::from("12pt Test"),
                     Rc::<str>::from("12pt Test"),
@@ -3859,6 +3977,7 @@ mod tests {
         }
 
         fn measure_text(&self, text: &str, _font_descriptor: &str) -> Result<f64, Self::Error> {
+            self.measurements.set(self.measurements.get() + 1);
             Ok(text.graphemes(true).count() as f64 * self.width_per_grapheme)
         }
     }
@@ -5554,6 +5673,51 @@ mod tests {
             assert_eq!(line.page, 1);
             assert!((line.x - points_to_px(expected_left)).abs() < 0.01);
             assert!((line.y - points_to_px(if rows == 5 { 20.0 } else { 30.0 })).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn tab_fields_in_column_continuations_have_bounded_measurement_work() {
+        let measurements = |count, tab: &str| {
+            let expected = (0..count)
+                .map(|index| format!("Token{index:04}"))
+                .collect::<Vec<_>>();
+            let fields = expected
+                .iter()
+                .map(|text| format!(r#"<w:r>{tab}<w:t xml:space="preserve">{text} </w:t></w:r>"#))
+                .collect::<String>();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+                {fields}</w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="3600"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:space="400"/></w:sectPr>
+                </w:body></w:document>"#,
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let context = FixedWidthContext::new(8.0);
+            let layout = layout_document_lines(&document, &context).unwrap();
+            let actual = layout
+                .get_lines()
+                .flat_map(|line| line.text.split_ascii_whitespace())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{tab}");
+            assert!(layout.get_lines().any(|line| line.page > 1));
+            context.measurements.get()
+        };
+
+        for tab in [
+            r#"<w:tab/>"#,
+            r#"<w:ptab w:relativeTo="margin" w:alignment="right"/>"#,
+        ] {
+            let short = measurements(400, tab);
+            let long = measurements(800, tab);
+            assert!(
+                long < short * 3,
+                "{tab}: {short} measurements grew to {long}"
+            );
         }
     }
 

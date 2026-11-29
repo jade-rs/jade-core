@@ -7,8 +7,16 @@ from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_c
 from generate_windows_equal_column_tab_cases import MODES, PREFIX
 from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
 from generate_windows_tab_anchor_cases import PREFIX as ANCHOR_PREFIX
+from generate_windows_tab_leader_alignment_grid_cases import PREFIX as LEADER_GRID_PREFIX
+from generate_windows_tab_leader_alignment_grid_cases import cases as tab_leader_grid_cases
+from generate_windows_tab_leader_boundary_cases import PREFIX as LEADER_BOUNDARY_PREFIX
+from generate_windows_tab_leader_boundary_cases import cases as tab_leader_boundary_cases
 from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
 from generate_windows_tab_leader_cases import cases as tab_leader_cases
+from generate_windows_tab_leader_decimal_grid_cases import PREFIX as DECIMAL_LEADER_GRID_PREFIX
+from generate_windows_tab_leader_decimal_grid_cases import cases as decimal_leader_grid_cases
+from generate_windows_tab_leader_decimal_metric_cases import PREFIX as DECIMAL_METRIC_PREFIX
+from generate_windows_tab_leader_decimal_metric_cases import cases as decimal_metric_cases
 from generate_windows_tab_leader_variant_cases import PREFIX as LEADER_VARIANT_PREFIX
 from generate_windows_tab_leader_variant_cases import cases as tab_leader_variant_cases
 
@@ -29,6 +37,14 @@ CAPTURES = (
      LEADER_PREFIX, tuple(name for name, _ in tab_leader_cases())),
     ('tab-leader-variants', '7dac70e6e4cde265b935f4878bd979f4d2d905cba3989cf937101a42ffb50791',
      LEADER_VARIANT_PREFIX, tuple(name for name, _, _ in tab_leader_variant_cases())),
+    ('tab-leader-gap-boundaries', 'ea9cb68ee3a82a7a4b2475700f358f1d546ec84b29e4850038fec3d788ff9e97',
+     LEADER_BOUNDARY_PREFIX, tuple(name for name, _, _ in tab_leader_boundary_cases())),
+    ('tab-leader-alignment-grid', '835311cfbde5824208482db6531a57dd38bc6d4b2118a7fa1ee3b8f85f511ea4',
+     LEADER_GRID_PREFIX, tuple(name for name, _, _ in tab_leader_grid_cases())),
+    ('tab-leader-decimal-grid', '3a6c9f061ee6dff06d84410a4cb4f51ad7c8979323ed9b769d550cfb821b7b1a',
+     DECIMAL_LEADER_GRID_PREFIX, tuple(name for name, _, _ in decimal_leader_grid_cases())),
+    ('tab-leader-decimal-metrics', '67a2a52ae13bc939a732d2cab566aaccf5a75e01a51c6641e6dad0f4a1fceaeb',
+     DECIMAL_METRIC_PREFIX, tuple(name for name, _, _ in decimal_metric_cases())),
 )
 
 

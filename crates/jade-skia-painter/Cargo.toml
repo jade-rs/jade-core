@@ -8,10 +8,13 @@ publish = false
 [dependencies]
 jade-painter = { path = "../jade-painter" }
 skia-safe = { version = "0.87", features = ["svg", "webp"] }
-lopdf = { version = "=0.39.0", default-features = false }
+# Use the linear-time object parser for the Skia export rewrite.
+lopdf = { version = "=0.47.0", default-features = false, features = ["rayon"] }
 # Shapes runs that ask for OpenType features (Word's ligatures, figure styles).
 rustybuzz = "0.20"
 unicode-segmentation = "1.10"
 
 [dev-dependencies]
 jade-docx-editor = { path = "../jade-docx-editor" }
+# Verify generated text with the reader used by Word PDF import.
+lopdf-text-reader = { package = "lopdf", version = "=0.39.0", default-features = false }

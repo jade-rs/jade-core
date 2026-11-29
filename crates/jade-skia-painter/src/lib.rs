@@ -589,7 +589,7 @@ impl SkiaPainter {
                 .map_err(|err| err.to_string())?;
             let transform = format!("q\n1 0 0 1 0 {} cm\n", height - f64::from(old_height));
             let mut content = transform.into_bytes();
-            content.extend(pdf.get_page_content(id).map_err(|err| err.to_string())?);
+            content.extend(pdf.get_page_content(id));
             content.extend(b"\nQ\n");
             let stream = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), content));
             let page = pdf
@@ -3150,7 +3150,7 @@ mod print_target_tests {
             .try_fill_font_glyph("A", &program, glyph, scale, (12.0, 30.0))
             .unwrap());
         let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
-        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let pdf = lopdf_text_reader::Document::load_mem(&bytes).unwrap();
         assert_eq!(pdf.extract_text(&[1]).unwrap().trim(), "A");
     }
 
