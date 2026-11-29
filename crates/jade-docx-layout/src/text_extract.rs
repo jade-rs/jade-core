@@ -2729,7 +2729,31 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     input.column_right_edge + (frame.right() - column_layout.right(0)),
                 )
             };
+            let plan_widths = |column, y, style: &ParagraphStyle, text: &str| {
+                if column_layout.len() < 2 || !style.allows_automatic_column_widths(text) {
+                    return None;
+                }
+                crate::line_wrap::AutomaticColumnWidths::new(
+                    content_bottom_y - y,
+                    content_bottom_y - content_top_y,
+                    input.line_height_px,
+                    EPS,
+                    (0..column_layout.len()).map(|index| {
+                        column_layout
+                            .frame((column + index) % column_layout.len())
+                            .width
+                    }),
+                )
+            };
             let mut wrapped_column = current_column;
+            if !paragraph_keeps_next(paragraph, styles) {
+                input.paragraph_style.automatic_column_widths = plan_widths(
+                    wrapped_column,
+                    current_y,
+                    &input.paragraph_style,
+                    &input.text,
+                );
+            }
             if has_column_breaks {
                 input.paragraph_style.set_manual_break_columns(
                     &input.text,
@@ -2933,6 +2957,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             .paragraph_style
                             .continuation_after_break(&input.text[..consumed])
                     };
+                    style.automatic_column_widths =
+                        plan_widths(wrapped_column, current_y, &style, tail);
                     if has_column_breaks {
                         style.set_manual_break_columns(
                             tail,
@@ -3036,13 +3062,13 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 } else {
                     column_before_line
                 };
-                if current_column != previous_column
+                if (style.automatic_column_widths.is_some() || current_column != previous_column)
                     && leading_page_breaks == 0
-                    && !(first_line_positioned && wrapped_line_index == 0)
+                    && !already_positioned
                 {
                     if let Some(offset) = style.wrap_restart_for_line(
                         line,
-                        wrapped_line_index == 0,
+                        wrapped_line_index,
                         &input.text[consumed..],
                         input.paragraph_index + consumed,
                         frame_at(wrapped_column),

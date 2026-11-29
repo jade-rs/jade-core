@@ -12772,6 +12772,10 @@ where
             column.x_shift.to_bits().hash(&mut hasher);
             column.width_change.to_bits().hash(&mut hasher);
         }
+        if let Some(plan) = &paragraph_style.automatic_column_widths {
+            true.hash(&mut hasher);
+            plan.hash_geometry(&mut hasher);
+        }
         for segment in &paragraph_style.float_line_segments {
             segment.start_x.to_bits().hash(&mut hasher);
             segment.width.to_bits().hash(&mut hasher);
@@ -27525,8 +27529,48 @@ where
             && self.paragraph_frame_column.is_none()
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
+        let plan_automatic_widths = rewrap_after_column_move
+            && !self.rendering_page_footnotes
+            && !keep_lines_enabled
+            && !keep_next_enabled
+            && !self.current_paragraph_keep_next
+            && self.keep_next_tail_pending.is_none()
+            && self.section_mark_flow_page.is_none()
+            && self.column_balance.is_none()
+            && self
+                .column_layout
+                .section_top
+                .is_none_or(|(page, _)| page != self.current_page_number)
+            && self.footnote_reserve_px == 0.0
+            && pending_numbering.is_none()
+            && !minimum_picture_line
+            && object_line_extra_px.is_none()
+            && paragraph_style.allows_automatic_column_widths(text)
+            && run_styles.iter().all(|run| run.inline_object.is_none());
+        let automatic_column_widths = plan_automatic_widths
+            .then(|| {
+                let bottom = self.effective_body_bottom();
+                jade_docx_layout::line_wrap::AutomaticColumnWidths::new(
+                    bottom - self.current_y,
+                    bottom - self.current_column_top(),
+                    line_height,
+                    jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
+                    self.column_layout
+                        .widths
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .skip(self.column_index)
+                        .take(self.column_layout.count()),
+                )
+            })
+            .flatten();
         let mut column_style;
-        let (paragraph_style, lines) = if plan_break_columns {
+        let (paragraph_style, lines) = if let Some(plan) = automatic_column_widths {
+            column_style = paragraph_style.clone();
+            column_style.automatic_column_widths = Some(plan);
+            (&column_style, wrap(&column_style)?)
+        } else if plan_break_columns {
             column_style = paragraph_style.clone();
             column_style.set_manual_break_columns(
                 text,
@@ -28949,10 +28993,7 @@ where
             }
             // Keep rules or natural overflow can move an unpainted line.
             // Wrap its logical suffix in the frame that will actually paint it.
-            if rewrap_after_column_move
-                && leading_page_breaks == 0
-                && !(first_line_positioned && line_index == 0)
-            {
+            if rewrap_after_column_move && leading_page_breaks == 0 && !already_positioned {
                 let actual_x = self.current_column_x();
                 let actual_width = self.current_column_width();
                 let previous_x = if line_index == 0 {
@@ -28962,10 +29003,10 @@ where
                 };
                 let frame_moved = (actual_x - previous_x).abs() > COLUMN_EPS
                     || (line_index == 0 && (actual_width - entry_column_width).abs() > COLUMN_EPS);
-                if frame_moved {
+                if paragraph_style.automatic_column_widths.is_some() || frame_moved {
                     if let Some(offset) = paragraph_style.wrap_restart_for_line(
                         wrapped_line,
-                        line_index == 0,
+                        line_index,
                         text,
                         base_offset,
                         (entry_column_x, entry_column_width),

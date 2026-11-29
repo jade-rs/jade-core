@@ -221,6 +221,8 @@ pub struct ParagraphStyle {
     /// Geometry changes at the byte offsets immediately after explicit
     /// column or page breaks. Positions are relative to the entry column.
     pub manual_break_columns: Vec<ManualBreakColumn>,
+    /// Width for each physical line when column heights and pitch are fixed.
+    pub automatic_column_widths: Option<AutomaticColumnWidths>,
     /// Fit the text to the advances used by the table's AutoFit minimum.
     pub fit_on_glyph_advances: bool,
     pub first_line_available_adjustment: f64,
@@ -303,6 +305,65 @@ pub struct ManualBreakColumn {
     pub width_change: f64,
 }
 
+/// Widths of physical columns reached by a fixed-pitch paragraph. The first
+/// frame can already be partly occupied. Later frames share the full height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutomaticColumnWidths {
+    first_frame_lines: usize,
+    full_frame_lines: usize,
+    width_changes: Rc<[f64]>,
+}
+
+impl AutomaticColumnWidths {
+    pub fn new(
+        remaining: f64,
+        full_height: f64,
+        pitch: f64,
+        epsilon: f64,
+        mut widths: impl Iterator<Item = f64> + Clone,
+    ) -> Option<Self> {
+        if ![remaining, full_height, pitch]
+            .into_iter()
+            .all(f64::is_finite)
+            || pitch <= 0.0
+            || full_height + epsilon < pitch
+        {
+            return None;
+        }
+        let entry = widths.next()?;
+        if widths.clone().all(|width| (width - entry).abs() <= 1e-6) {
+            return None;
+        }
+        let width_changes = std::iter::once(0.0)
+            .chain(widths.map(|width| width - entry))
+            .collect();
+        let lines_that_fit = |height: f64| ((height + epsilon) / pitch).floor() as usize;
+        Some(Self {
+            first_frame_lines: lines_that_fit(remaining),
+            full_frame_lines: lines_that_fit(full_height),
+            width_changes,
+        })
+    }
+
+    fn width_change(&self, line_index: usize) -> f64 {
+        let Some(after_first) = line_index.checked_sub(self.first_frame_lines) else {
+            return 0.0;
+        };
+        let column = 1 + after_first / self.full_frame_lines;
+        self.width_changes[column % self.width_changes.len()]
+    }
+
+    pub fn hash_geometry(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.first_frame_lines.hash(state);
+        self.full_frame_lines.hash(state);
+        self.width_changes.len().hash(state);
+        for shift in self.width_changes.iter() {
+            shift.to_bits().hash(state);
+        }
+    }
+}
+
 /// Word's automatic hyphenation as one paragraph applies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParagraphHyphenation {
@@ -353,6 +414,7 @@ impl Default for ParagraphStyle {
             leading_page_breaks: 0,
             ignore_page_and_column_breaks: false,
             manual_break_columns: Vec::new(),
+            automatic_column_widths: None,
             fit_on_glyph_advances: false,
             first_line_available_adjustment: 0.0,
             continuation_available_adjustment: 0.0,
@@ -711,6 +773,7 @@ impl ParagraphStyle {
         style.first_line_indent = 0.0;
         style.first_line_available_adjustment = -style.continuation_available_adjustment;
         style.manual_break_columns.clear();
+        style.automatic_column_widths = None;
         let consumed_bytes = consumed.len();
         style.advances.retain_mut(|advance| {
             let Some(offset) = advance.offset.checked_sub(consumed_bytes) else {
@@ -777,18 +840,44 @@ impl ParagraphStyle {
             .flatten()
     }
 
+    /// Tab origins and forced page/column controls use their own placement
+    /// rules. An automatic width plan only models advances after full lines.
+    pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
+        self.exact_line_spacing
+            && self.word_grid_line_sizing.is_none()
+            && self.word_proportional_line_sizing.is_none()
+            && self.float_line_segments.is_empty()
+            && self.drop_cap.is_none()
+            && !text.contains([
+                '\t',
+                jade_docx_reader::COLUMN_BREAK_CHAR,
+                jade_docx_reader::PAGE_BREAK_CHAR,
+            ])
+            && !(self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && self.expand_lines_ending_in_breaks
+                && self.enable_line_break_rules
+                && is_justified_alignment(&self.alignment)
+                && text.contains('\n'))
+    }
+
     /// Returns the logical start of an unplaced line that moved to a
     /// different frame than the one used to wrap it.
     pub fn wrap_restart_for_line(
         &self,
         line: &WrappedLine,
-        first_line: bool,
+        line_index: usize,
         text: &str,
         base_offset: usize,
-        entry: (f64, f64),
+        mut entry: (f64, f64),
         actual: (f64, f64),
     ) -> Option<usize> {
-        let offset = if first_line {
+        if let Some(plan) = &self.automatic_column_widths {
+            entry.1 += plan.width_change(line_index);
+            if (actual.1 - entry.1).abs() <= 1e-6 {
+                return None;
+            }
+        }
+        let offset = if line_index == 0 {
             base_offset
         } else {
             // Clusters and segments can be in visual order.
@@ -975,7 +1064,11 @@ impl ParagraphStyle {
     }
 
     fn available_width_for_line(&self, base_available: f64, line_index: usize) -> f64 {
-        let base_available = self.line_base_width(base_available, line_index);
+        let base_available = self.line_base_width(base_available, line_index)
+            + self
+                .automatic_column_widths
+                .as_ref()
+                .map_or(0.0, |plan| plan.width_change(line_index));
         let first_content_line = line_index == self.leading_page_breaks;
         let adjustment = if first_content_line {
             -self.first_line_available_adjustment
@@ -14369,6 +14462,33 @@ mod float_exclusion_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fixed_pitch_widths_follow_partial_columns_and_full_frame_cycles() {
+        let make = |remaining| {
+            AutomaticColumnWidths::new(
+                remaining,
+                36.0,
+                12.0,
+                0.001,
+                [120.0, 60.0, 180.0].into_iter(),
+            )
+            .unwrap()
+        };
+        let plan = make(23.9995);
+        let changes = (0..12)
+            .map(|line| plan.width_change(line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changes,
+            [0.0, 0.0, -60.0, -60.0, -60.0, 60.0, 60.0, 60.0, 0.0, 0.0, 0.0, -60.0],
+        );
+        assert_eq!(make(11.998).width_change(0), -60.0);
+        assert!(
+            AutomaticColumnWidths::new(0.0, 36.0, 12.0, 0.001, [120.0, 120.0].into_iter(),)
+                .is_none()
+        );
+    }
 
     #[test]
     fn characters_skipped_before_the_bidi_lookup_never_reorder() {
