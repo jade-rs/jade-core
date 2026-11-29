@@ -300,10 +300,10 @@ impl CharFormat {
     }
 }
 
-/// A picture, its bytes as they were stored.
+/// A picture, with its stored bytes shared by copies of the drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<Vec<u8>>,
     pub format: ImageFormat,
     /// The displayed size, EMU.
     pub width: u64,
@@ -426,7 +426,7 @@ impl Image {
         let format = ImageFormat::sniff(&data)?;
         let (width, height) = ImageFormat::pixel_size(&data).unwrap_or((96, 96));
         Some(Self {
-            data,
+            data: std::sync::Arc::new(data),
             format,
             width: width.max(1) as u64 * EMU_PER_PIXEL,
             height: height.max(1) as u64 * EMU_PER_PIXEL,

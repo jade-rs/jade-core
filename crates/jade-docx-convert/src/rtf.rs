@@ -2172,7 +2172,7 @@ mod tests {
                 _ => None,
             })
             .expect("the picture came back");
-        assert_eq!(image.data, png);
+        assert_eq!(image.data.as_slice(), png);
         let table = read.sections[0]
             .blocks
             .iter()

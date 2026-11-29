@@ -1343,7 +1343,8 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
                 out.push_str("<br style=\"break-before: page; page-break-before: always\">")
             }
             Inline::Image(image) => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(image.data.as_slice());
                 let _ = write!(
                     out,
                     "<img src=\"data:{};base64,{encoded}\" width=\"{}\" height=\"{}\" alt=\"{}\">",
@@ -1717,7 +1718,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(image.data, png);
+        assert_eq!(image.data.as_slice(), png);
         assert_eq!(image.description.as_deref(), Some("a picture"));
         let table = read
             .blocks()

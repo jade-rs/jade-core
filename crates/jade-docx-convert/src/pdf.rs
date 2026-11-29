@@ -1896,10 +1896,12 @@ mod tests {
         };
         let first_image = document.add_object(Stream::new(image_dict.clone(), vec![10]));
         let second_image = document.add_object(Stream::new(image_dict, vec![20]));
+        let pages_id = document.new_object_id();
         let mut add_page = |image: ObjectId, content: &[u8]| {
             let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
             document.add_object(dictionary! {
                 "Type" => "Page",
+                "Parent" => pages_id,
                 "Resources" => dictionary! { "XObject" => dictionary! { "Im" => image } },
                 "Contents" => content,
             })
@@ -1907,6 +1909,17 @@ mod tests {
         let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
         let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
         let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        document.objects.insert(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(first), Object::Reference(repeated), Object::Reference(different)],
+                "Count" => 3,
+            }
+            .into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
         let mut images = HashMap::new();
         let first = page_content(&document, first, &mut images);
         let repeated = page_content(&document, repeated, &mut images);
@@ -1922,5 +1935,24 @@ mod tests {
             (repeated.x, repeated.width, repeated.height),
             (15.0, 30.0, 35.0)
         );
+
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let flow = read_pdf(&bytes).unwrap();
+        let pictures: Vec<_> = flow
+            .paragraphs()
+            .into_iter()
+            .flat_map(|p| &p.inlines)
+            .filter_map(|inline| match inline {
+                Inline::Image(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        let [first, repeated, different] = pictures.as_slice() else {
+            panic!("three editable pictures");
+        };
+        assert!(std::sync::Arc::ptr_eq(&first.data, &repeated.data));
+        assert_ne!(first.width, repeated.width);
+        assert_ne!(first.data, different.data);
     }
 }
