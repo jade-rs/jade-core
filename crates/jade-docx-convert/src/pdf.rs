@@ -1121,11 +1121,12 @@ fn is_ruby(before: &TextPiece, base: &TextPiece, guide: &TextPiece, after: &Text
         && gap.contains(&(after.x - right))
         && (base.x - slack..=base.x + base.drawn_width + slack).contains(&guide_center)
         && !base.font.is_empty()
-        && base.font == guide.font
+        && !guide.font.is_empty()
         && base.color == guide.color)
     {
         return false;
     }
+    let same_family = base.font == guide.font;
     let base = base.text.as_str();
     let guide = guide.text.trim();
     if base.is_empty() || guide.is_empty() {
@@ -1134,7 +1135,8 @@ fn is_ruby(before: &TextPiece, base: &TextPiece, guide: &TextPiece, after: &Text
     let kanji = |ch: char| matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '々');
     let kana = |ch: char| matches!(ch, '\u{3041}'..='\u{309e}' | '\u{30a1}'..='\u{30fa}' | 'ー');
     (base.chars().all(kanji) && guide.chars().all(kana))
-        || (base.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || (same_family
+            && base.bytes().all(|byte| byte.is_ascii_alphabetic())
             && guide.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
