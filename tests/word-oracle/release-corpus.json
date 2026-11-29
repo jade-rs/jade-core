@@ -43494,6 +43494,90 @@
     {
       "fixture": "word-windows-edge-tab-leader-variants-two-authored-compat15",
       "docx_sha256": "2144b1e0e49e5b3dd22d4f0bca0fbc0fa78ac82d5438dd6b183317302dfe49cf"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-dot-compat12",
+      "docx_sha256": "8d91446082cf806a0ffa21b6de5d7fbb0f7fd2dfc89188b409a6a7dfdff2c31f"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-dot-compat14",
+      "docx_sha256": "b113333be3d6d8600f2da001dc3b73e32da801b12d4fe954973f0b23e5e70341"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-dot-compat15",
+      "docx_sha256": "be3d417e9bce6e5f89100edcb3f7673b1a060fa5d7c9b68dbc02145f61940a48"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-hyphen-compat12",
+      "docx_sha256": "73b977c694db57b29b3bf4144ec3e606c1248f6e1a3e3cb0f5a27af96bd637f0"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-hyphen-compat14",
+      "docx_sha256": "00c39304bf14923f2ab8012907541a3561ef5a96a3cb0fb1e66612fb26aada74"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-hyphen-compat15",
+      "docx_sha256": "a8a1f1daed741fc9547c1a4da3753be6bbb7906fd60dccee765520b0632955bd"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-middledot-compat12",
+      "docx_sha256": "9648bf2374dc21a01da8ed49ae15538ea799156659dfb1afd3583d79bc942db0"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-middledot-compat14",
+      "docx_sha256": "c38d87d838dcc4a2db760883729a5c28081848e0472bb3822dea3e7827b3962c"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-middledot-compat15",
+      "docx_sha256": "278ddf7245f1e876efee12fc4bd60a9398c5cb5264cfa07480c9d79b6499c7c0"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-positional-pair-compat12",
+      "docx_sha256": "d10e726d88bff0ac0e061429b9dca83c0a6af31b1bf54e5f247fe20a09fcd2b9"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-positional-pair-compat14",
+      "docx_sha256": "9a9de9c5ce6dfc6e2c9999726987d84fa742a8736799c4ba4604a6506a745574"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-positional-pair-compat15",
+      "docx_sha256": "aebe63f1fba52bcebbb0913fa0382cd3b5ed8cebab48cbc259f50318469cce7f"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-underscore-compat12",
+      "docx_sha256": "723064e8421a73ad8be6b64163f25cfeae328590f895d10e6a61d7701d039ac8"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-underscore-compat14",
+      "docx_sha256": "652dd6ea96a2710e51f8fab3a4f99b0132b76706b0130f9deb6c212d5c352c70"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-underscore-compat15",
+      "docx_sha256": "d5918662d100f9d65147961c2e36b7dd10867f3e3f1c5079e9fb19e870275439"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-hyphen-compat12",
+      "docx_sha256": "537cdd2fda6b9406824adc3f62e3cb5e1a2b491ba50494d2e73e7bc1ec5181b0"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-hyphen-compat14",
+      "docx_sha256": "eeb63466221a31b22d9d9c30cda5e2ebfcc2d6c0a4d392e8ce4206e7ea21f520"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-hyphen-compat15",
+      "docx_sha256": "b03cc22821abb92e635e5637208fc5f597e66d7f0b6539fe9cadb4380faa65bc"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-middledot-compat12",
+      "docx_sha256": "83eb0f9d14fe7b4b6e6f9a28df12dbae503aefce716ff1654dc0ab92ddf6b7d3"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-middledot-compat14",
+      "docx_sha256": "1dffb329db0694ec4154fd10ec341c5dd4d5635eebc548000df74bc8885222bf"
+    },
+    {
+      "fixture": "word-windows-edge-tab-leader-boundary-interior-middledot-compat15",
+      "docx_sha256": "2de0b5fa52957f7f097147b4deb04fdd0a4dbf3271afa17af5d53d4a0e548dfb"
     }
   ]
 }
