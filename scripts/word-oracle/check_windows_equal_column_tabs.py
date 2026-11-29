@@ -13,6 +13,8 @@ from generate_windows_tab_leader_boundary_cases import PREFIX as LEADER_BOUNDARY
 from generate_windows_tab_leader_boundary_cases import cases as tab_leader_boundary_cases
 from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
 from generate_windows_tab_leader_cases import cases as tab_leader_cases
+from generate_windows_tab_leader_decimal_grid_cases import PREFIX as DECIMAL_LEADER_GRID_PREFIX
+from generate_windows_tab_leader_decimal_grid_cases import cases as decimal_leader_grid_cases
 from generate_windows_tab_leader_variant_cases import PREFIX as LEADER_VARIANT_PREFIX
 from generate_windows_tab_leader_variant_cases import cases as tab_leader_variant_cases
 
@@ -37,6 +39,8 @@ CAPTURES = (
      LEADER_BOUNDARY_PREFIX, tuple(name for name, _, _ in tab_leader_boundary_cases())),
     ('tab-leader-alignment-grid', '835311cfbde5824208482db6531a57dd38bc6d4b2118a7fa1ee3b8f85f511ea4',
      LEADER_GRID_PREFIX, tuple(name for name, _, _ in tab_leader_grid_cases())),
+    ('tab-leader-decimal-grid', '3a6c9f061ee6dff06d84410a4cb4f51ad7c8979323ed9b769d550cfb821b7b1a',
+     DECIMAL_LEADER_GRID_PREFIX, tuple(name for name, _, _ in decimal_leader_grid_cases())),
 )
 
 
