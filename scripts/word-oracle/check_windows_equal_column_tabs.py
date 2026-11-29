@@ -9,6 +9,8 @@ from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
 from generate_windows_tab_anchor_cases import PREFIX as ANCHOR_PREFIX
 from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
 from generate_windows_tab_leader_cases import cases as tab_leader_cases
+from generate_windows_tab_leader_variant_cases import PREFIX as LEADER_VARIANT_PREFIX
+from generate_windows_tab_leader_variant_cases import cases as tab_leader_variant_cases
 
 
 CAPTURES = (
@@ -25,6 +27,8 @@ CAPTURES = (
                      'margin-right-with-indent')),
     ('aligned-tab-leaders', '07cac64a7c2309840223154d853b58a053bdf735b123c84e7966234b49d924c7',
      LEADER_PREFIX, tuple(name for name, _ in tab_leader_cases())),
+    ('tab-leader-variants', '7dac70e6e4cde265b935f4878bd979f4d2d905cba3989cf937101a42ffb50791',
+     LEADER_VARIANT_PREFIX, tuple(name for name, _, _ in tab_leader_variant_cases())),
 )
 
 
