@@ -209,31 +209,48 @@ impl PicturePiece {
         true
     }
 
-    fn into_flow_image(self, text_width: u64, body_width: u64, body_height: u64) -> Image {
+    fn into_flow_image(
+        self,
+        text_width: u64,
+        writer_width: u64,
+        body_height: u64,
+        narrow_body_width: Option<u64>,
+    ) -> Image {
         let mut image = Rc::unwrap_or_clone(self.image);
         (image.width, image.height) = self.shape_size;
         image.transform = self.transform;
         image.crop = self.crop;
-        image.fit_width(text_width);
-        let Some(size) = image.fitted_page_size(body_width, body_height) else {
-            return image;
-        };
+        let picture_width = text_width.min(narrow_body_width.unwrap_or(text_width));
+        image.fit_width(picture_width);
+        let fit_size = image.fitted_page_size(writer_width, body_height);
 
         // Word renderers can position a rotated inline picture differently
         // from the box it occupies. Project it upright before fitting it to
         // a page that cannot accommodate the original box.
-        let bounds = [self.x, self.y, self.x + self.width, self.y + self.height];
+        let needs_width_projection = narrow_body_width.is_some_and(|width| {
+            let inline_width = self.shape_size.0;
+            let displayed_width = (self.width * 12700.0) as u64;
+            // The displayed bounds can grow past the inline frame's edge.
+            inline_width.max(displayed_width) > width
+                || displayed_width > inline_width.saturating_add(EMU_PER_TWIP)
+        });
         let projected = self
             .bitmap_to_page
-            .and_then(|matrix| picture_clip::rasterize(&image, &matrix, bounds));
+            .filter(|_| fit_size.is_some() || needs_width_projection)
+            .and_then(|matrix| {
+                let bounds = [self.x, self.y, self.x + self.width, self.y + self.height];
+                picture_clip::rasterize(&image, &matrix, bounds)
+            });
         let Some(mut upright) = projected else {
-            (image.width, image.height) = size;
+            if let Some(size) = fit_size {
+                (image.width, image.height) = size;
+            }
             return image;
         };
         upright.width = (self.width * 12700.0) as u64;
         upright.height = (self.height * 12700.0) as u64;
-        upright.fit_width(text_width);
-        if let Some(size) = upright.fitted_page_size(body_width, body_height) {
+        upright.fit_width(picture_width);
+        if let Some(size) = upright.fitted_page_size(writer_width, body_height) {
             (upright.width, upright.height) = size;
         }
         upright
@@ -2074,7 +2091,12 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         header: twips(36.0),
         footer: twips(36.0),
     };
-    let body_width = u64::from(page.text_width()) * EMU_PER_TWIP;
+    let word_width = page.text_width();
+    let body_width = page.body_width();
+    // The text writer uses a minimum width that can exceed a label's body.
+    let narrow_body_width =
+        (body_width < word_width).then(|| u64::from(body_width.max(1)) * EMU_PER_TWIP);
+    let writer_width = u64::from(word_width) * EMU_PER_TWIP;
     // Inline layout can round up an image that reaches the last twip.
     let body_height = page
         .height
@@ -2106,7 +2128,12 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
                 paragraph.alignment = Some(Alignment::Center);
             }
             let y = picture.y;
-            let image = picture.into_flow_image(picture_width, body_width, body_height);
+            let image = picture.into_flow_image(
+                picture_width,
+                writer_width,
+                body_height,
+                narrow_body_width,
+            );
             paragraph.inlines.push(Inline::Image(image));
             placed.push((page_index, y, Block::Paragraph(paragraph)));
         }
