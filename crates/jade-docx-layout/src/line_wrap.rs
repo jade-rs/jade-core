@@ -221,6 +221,8 @@ pub struct ParagraphStyle {
     /// Geometry changes at the byte offsets immediately after explicit
     /// column or page breaks. Positions are relative to the entry column.
     pub manual_break_columns: Vec<ManualBreakColumn>,
+    /// Width for each physical line when column heights and pitch are fixed.
+    pub automatic_column_widths: Option<AutomaticColumnWidths>,
     /// Fit the text to the advances used by the table's AutoFit minimum.
     pub fit_on_glyph_advances: bool,
     pub first_line_available_adjustment: f64,
@@ -303,6 +305,65 @@ pub struct ManualBreakColumn {
     pub width_change: f64,
 }
 
+/// Widths of physical columns reached by a fixed-pitch paragraph. The first
+/// frame can already be partly occupied. Later frames share the full height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutomaticColumnWidths {
+    first_frame_lines: usize,
+    full_frame_lines: usize,
+    width_changes: Rc<[f64]>,
+}
+
+impl AutomaticColumnWidths {
+    pub fn new(
+        remaining: f64,
+        full_height: f64,
+        pitch: f64,
+        epsilon: f64,
+        mut widths: impl Iterator<Item = f64> + Clone,
+    ) -> Option<Self> {
+        if ![remaining, full_height, pitch]
+            .into_iter()
+            .all(f64::is_finite)
+            || pitch <= 0.0
+            || full_height + epsilon < pitch
+        {
+            return None;
+        }
+        let entry = widths.next()?;
+        if widths.clone().all(|width| (width - entry).abs() <= 1e-6) {
+            return None;
+        }
+        let width_changes = std::iter::once(0.0)
+            .chain(widths.map(|width| width - entry))
+            .collect();
+        let lines_that_fit = |height: f64| ((height + epsilon) / pitch).floor() as usize;
+        Some(Self {
+            first_frame_lines: lines_that_fit(remaining),
+            full_frame_lines: lines_that_fit(full_height),
+            width_changes,
+        })
+    }
+
+    fn width_change(&self, line_index: usize) -> f64 {
+        let Some(after_first) = line_index.checked_sub(self.first_frame_lines) else {
+            return 0.0;
+        };
+        let column = 1 + after_first / self.full_frame_lines;
+        self.width_changes[column % self.width_changes.len()]
+    }
+
+    pub fn hash_geometry(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.first_frame_lines.hash(state);
+        self.full_frame_lines.hash(state);
+        self.width_changes.len().hash(state);
+        for shift in self.width_changes.iter() {
+            shift.to_bits().hash(state);
+        }
+    }
+}
+
 /// Word's automatic hyphenation as one paragraph applies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParagraphHyphenation {
@@ -353,6 +414,7 @@ impl Default for ParagraphStyle {
             leading_page_breaks: 0,
             ignore_page_and_column_breaks: false,
             manual_break_columns: Vec::new(),
+            automatic_column_widths: None,
             fit_on_glyph_advances: false,
             first_line_available_adjustment: 0.0,
             continuation_available_adjustment: 0.0,
@@ -703,14 +765,15 @@ impl ParagraphStyle {
         }
     }
 
-    /// Rebase text-relative wrap inputs after consuming an explicit break.
+    /// Rebase text-relative wrap inputs after some lines have been placed.
     /// Run offsets and output selection still use the paragraph's full origin.
-    pub fn continuation_after_explicit_break(&self, consumed: &str) -> Self {
+    pub fn continuation_after_break(&self, consumed: &str) -> Self {
         let mut style = self.clone();
         style.leading_page_breaks = 0;
         style.first_line_indent = 0.0;
         style.first_line_available_adjustment = -style.continuation_available_adjustment;
         style.manual_break_columns.clear();
+        style.automatic_column_widths = None;
         let consumed_bytes = consumed.len();
         style.advances.retain_mut(|advance| {
             let Some(offset) = advance.offset.checked_sub(consumed_bytes) else {
@@ -772,9 +835,116 @@ impl ParagraphStyle {
             return None;
         }
         let (_, offset) = break_line.break_range?;
-        let consumed = offset.checked_sub(base_offset)?;
-        let remaining = text.get(consumed..)?;
-        if consumed == 0 || remaining.is_empty() {
+        (offset > base_offset)
+            .then(|| self.wrap_restart_at(offset, text, base_offset, entry, actual))
+            .flatten()
+    }
+
+    /// Absolute field positions, tabs, and forced breaks use their own
+    /// placement rules. The width plan models advances after full lines.
+    pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
+        self.word_grid_line_sizing.is_none()
+            && self
+                .word_proportional_line_sizing
+                .is_none_or(|sizing| sizing.multiple() <= 1.0)
+            && self.float_line_segments.is_empty()
+            && self.drop_cap.is_none()
+            && self.advances.is_empty()
+            && !text.contains([
+                '\t',
+                jade_docx_reader::COLUMN_BREAK_CHAR,
+                jade_docx_reader::PAGE_BREAK_CHAR,
+            ])
+            && !(self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && self.expand_lines_ending_in_breaks
+                && self.enable_line_break_rules
+                && is_justified_alignment(&self.alignment)
+                && text.contains('\n'))
+    }
+
+    /// Unbroken, uniformly styled ASCII text uses one vertical font box on
+    /// every wrapped line. Mixed fonts, raised runs, and synthesized hyphens can
+    /// make the pitch depend on which glyphs fit in each column.
+    pub fn uniform_column_font_box<C: LineWrapContext>(
+        &self,
+        ctx: &C,
+        text: &str,
+        runs: &[RunStyle],
+    ) -> Result<Option<(f64, f64)>, C::Error> {
+        let Some(run) = runs.first() else {
+            return Ok(None);
+        };
+        if self.bidi
+            || self.hyphenation.is_some()
+            || text.trim_matches(' ').is_empty()
+            || run.properties.as_ref().is_some_and(|props| {
+                props.baseline.is_some()
+                    || props.text_position.is_some_and(|position| position != 0.0)
+                    || props.small_caps == Some(true)
+                    || props.rtl == Some(true)
+                    || props.border.is_some()
+                    || props.ruby.is_some()
+                    || props.east_asian_layout.is_some()
+                    || props.fit_text.is_some()
+            })
+            || !runs
+                .iter()
+                .all(|other| other.inline_object.is_none() && other.properties == run.properties)
+            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return Ok(None);
+        }
+        let resolved = ctx.resolve_run_style_rc(run.properties.as_ref())?;
+        let descriptor = &resolved.font_descriptor_latin_ascii;
+        let metrics = if self.word_east_asian_font_line_box {
+            crate::line_metrics::word_font_vertical_metrics_px(descriptor)
+        } else {
+            None
+        };
+        let metrics = match metrics {
+            Some(metrics) => Some(metrics),
+            None => ctx.measure_font_vertical_metrics(descriptor)?,
+        };
+        Ok(metrics.filter(|(ascent, descent)| {
+            ascent.is_finite() && descent.is_finite() && *ascent > 0.0 && *descent >= 0.0
+        }))
+    }
+
+    /// Returns the logical start of an unplaced line that moved to a
+    /// different frame than the one used to wrap it.
+    pub fn wrap_restart_for_line(
+        &self,
+        line: &WrappedLine,
+        line_index: usize,
+        text: &str,
+        base_offset: usize,
+        mut entry: (f64, f64),
+        actual: (f64, f64),
+    ) -> Option<usize> {
+        if let Some(plan) = &self.automatic_column_widths {
+            entry.1 += plan.width_change(line_index);
+            if (actual.1 - entry.1).abs() <= 1e-6 {
+                return None;
+            }
+        }
+        let offset = if line_index == 0 {
+            base_offset
+        } else {
+            line.first_source_offset()?
+        };
+        self.wrap_restart_at(offset, text, base_offset, entry, actual)
+    }
+
+    fn wrap_restart_at(
+        &self,
+        offset: usize,
+        text: &str,
+        base_offset: usize,
+        entry: (f64, f64),
+        actual: (f64, f64),
+    ) -> Option<usize> {
+        let remaining = text.get(offset.checked_sub(base_offset)?..)?;
+        if remaining.is_empty() {
             return None;
         }
         let planned = self.manual_break_column_at(offset);
@@ -938,6 +1108,11 @@ impl ParagraphStyle {
     }
 
     fn available_width_for_line(&self, base_available: f64, line_index: usize) -> f64 {
+        let base_available = base_available
+            + self
+                .automatic_column_widths
+                .as_ref()
+                .map_or(0.0, |plan| plan.width_change(line_index));
         let base_available = self.line_base_width(base_available, line_index);
         let first_content_line = line_index == self.leading_page_breaks;
         let adjustment = if first_content_line {
@@ -4648,6 +4823,16 @@ pub struct LineHyphen {
 }
 
 impl WrappedLine {
+    /// First logical byte even when the clusters and segments are in visual order.
+    pub fn first_source_offset(&self) -> Option<usize> {
+        self.clusters
+            .iter()
+            .map(|cluster| cluster.start)
+            .chain(self.segments.iter().map(|segment| segment.start))
+            .chain(self.break_range.map(|(start, _)| start))
+            .min()
+    }
+
     /// Whether line fitting had to break inside a Latin word or number.
     pub fn splits_latin_word_before(&self, text: &str, next: &Self) -> bool {
         self.break_kind == LineBreakKind::Soft
@@ -14332,6 +14517,71 @@ mod float_exclusion_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fixed_pitch_widths_follow_partial_columns_and_full_frame_cycles() {
+        let make = |remaining| {
+            AutomaticColumnWidths::new(
+                remaining,
+                36.0,
+                12.0,
+                0.001,
+                [120.0, 60.0, 180.0].into_iter(),
+            )
+            .unwrap()
+        };
+        let plan = make(23.9995);
+        let changes = (0..12)
+            .map(|line| plan.width_change(line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changes,
+            [0.0, 0.0, -60.0, -60.0, -60.0, 60.0, 60.0, 60.0, 0.0, 0.0, 0.0, -60.0],
+        );
+        assert_eq!(make(11.998).width_change(0), -60.0);
+        assert!(
+            AutomaticColumnWidths::new(0.0, 36.0, 12.0, 0.001, [120.0, 120.0].into_iter(),)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn uniform_column_font_box_requires_one_font_and_no_break_controls() {
+        let context = KerningAwareContext::new(true);
+        let style = ParagraphStyle::default();
+        let run = |start, end, properties| RunStyle {
+            start,
+            end,
+            properties,
+            revision: None,
+            hyperlink: None,
+            inline_object: None,
+        };
+        let same = [run(0, 2, None), run(2, 4, None)];
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A VA", &same),
+            Ok(Some((8.0, 2.0)))
+        );
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A\tVA", &same),
+            Ok(None)
+        );
+        let mixed = [
+            run(0, 2, None),
+            run(
+                2,
+                4,
+                Some(Rc::new(RunProperties {
+                    font_size: Some(24.0),
+                    ..RunProperties::default()
+                })),
+            ),
+        ];
+        assert_eq!(
+            style.uniform_column_font_box(&context, "A VA", &mixed),
+            Ok(None)
+        );
+    }
 
     #[test]
     fn characters_skipped_before_the_bidi_lookup_never_reorder() {

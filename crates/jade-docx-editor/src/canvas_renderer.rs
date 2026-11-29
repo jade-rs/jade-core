@@ -2272,6 +2272,11 @@ mod retained_hyperlinks_tests {
     }
 }
 
+struct ColumnWrapRestart {
+    offset: usize,
+    first_line_positioned: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PendingNumberingRender {
     paragraph_index: usize,
@@ -12769,6 +12774,10 @@ where
             column.from_offset.hash(&mut hasher);
             column.x_shift.to_bits().hash(&mut hasher);
             column.width_change.to_bits().hash(&mut hasher);
+        }
+        if let Some(plan) = &paragraph_style.automatic_column_widths {
+            true.hash(&mut hasher);
+            plan.hash_geometry(&mut hasher);
         }
         for segment in &paragraph_style.float_line_segments {
             segment.start_x.to_bits().hash(&mut hasher);
@@ -24965,7 +24974,7 @@ where
             let mut resume_from = note_resume_from.min(layout_text.len());
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
-            let mut after_column_break = false;
+            let mut continuing_in_column = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
             loop {
                 let resuming = resume_from > paragraph_offset;
@@ -24990,9 +24999,9 @@ where
                     (&layout_text, Cow::Borrowed(&run_styles))
                 };
                 let column_continuation_style;
-                let wrap_style = if after_column_break {
-                    column_continuation_style = paragraph_style
-                        .continuation_after_explicit_break(&layout_text[..resume_from]);
+                let wrap_style = if continuing_in_column {
+                    column_continuation_style =
+                        paragraph_style.continuation_after_break(&layout_text[..resume_from]);
                     &column_continuation_style
                 } else {
                     &paragraph_style
@@ -25013,7 +25022,7 @@ where
                         .chain(format_change_ranges.iter().copied())
                         .filter(|&(_, end)| end >= start)
                         .map(|(from, to)| {
-                            if after_column_break {
+                            if continuing_in_column {
                                 (from, to)
                             } else {
                                 (from.saturating_sub(start), to - start)
@@ -25053,17 +25062,17 @@ where
                     current_direction,
                     widow_control_enabled,
                     suppress_line_numbers,
-                    keep_lines_enabled && !after_column_break,
-                    keep_next_enabled && !after_column_break,
+                    keep_lines_enabled && !continuing_in_column,
+                    keep_next_enabled && !continuing_in_column,
                     top_leading_share,
                     exact_line_baseline_share,
-                    if after_column_break {
+                    if continuing_in_column {
                         0.0
                     } else {
                         applied_spacing_before
                     },
-                    starts_section && !after_column_break,
-                    spacing_advanced_page && !after_column_break,
+                    starts_section && !continuing_in_column,
+                    spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
                     if numbering_consumed || resuming {
@@ -25106,16 +25115,15 @@ where
                         None
                     },
                 )?;
-                if let Some(offset) = continue_at {
-                    first_line_positioned = offset == slice_origin;
-                    if first_line_positioned {
+                if let Some(restart) = continue_at {
+                    first_line_positioned = restart.first_line_positioned;
+                    if restart.offset == slice_origin && !resuming {
                         if let Some(numbering) = pending_numbering.as_mut() {
                             numbering.number_x += self.current_column_x() - column_x;
                         }
-                    } else {
-                        after_column_break = true;
                     }
-                    resume_from = offset;
+                    continuing_in_column |= restart.offset != slice_origin;
+                    resume_from = restart.offset;
                     self.sync_column_state(
                         &mut x,
                         &mut column_x,
@@ -27419,7 +27427,7 @@ where
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-    ) -> Result<Option<usize>, JsValue> {
+    ) -> Result<Option<ColumnWrapRestart>, JsValue> {
         // What the surface's font and fill are is not known here: a cached
         // paragraph replayed just before, or anything else drawn straight to
         // the surface, may have set its own. Trusting the trackers' last
@@ -27432,8 +27440,7 @@ where
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
-        let entry_width_to_check = (!first_line_positioned
-            && self.column_layout.count() > 1
+        let rewrap_after_column_move = self.column_layout.count() > 1
             && !self.pageless_mode
             && !self.measuring_keep_next
             && !self.rendering_header_footer_story
@@ -27442,8 +27449,7 @@ where
             && paragraph_style.float_line_segments.is_empty()
             && paragraph_style.drop_cap.is_none()
             && (self.unplaced_footnote_owner != Some(paragraph_index)
-                || self.unplaced_footnote_refs.is_empty()))
-        .then_some(entry_column_width);
+                || self.unplaced_footnote_refs.is_empty());
         // Group measurement consumes line geometry, never editor-only marks.
         let show_formatting_marks = show_formatting_marks && !self.measuring_keep_next;
         let mut commands_out = commands_out;
@@ -27526,8 +27532,166 @@ where
             && self.paragraph_frame_column.is_none()
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
+        let plan_automatic_widths = rewrap_after_column_move
+            && !self.rendering_page_footnotes
+            && !keep_lines_enabled
+            && !keep_next_enabled
+            && !self.current_paragraph_keep_next
+            && self.keep_next_tail_pending.is_none()
+            && self.section_mark_flow_page.is_none()
+            && self.column_balance.is_none()
+            && self
+                .column_layout
+                .section_top
+                .is_none_or(|(page, _)| page != self.current_page_number)
+            && self.footnote_reserve_px == 0.0
+            && pending_numbering.is_none()
+            && !minimum_picture_line
+            && object_line_extra_px.is_none()
+            && paragraph_style.allows_automatic_column_widths(text)
+            && run_styles.iter().all(|run| run.inline_object.is_none());
+        let pitch = if !plan_automatic_widths {
+            None
+        } else if paragraph_style.exact_line_spacing {
+            Some(line_height)
+        } else if line_height_neutral_ranges.is_empty() {
+            paragraph_style
+                .uniform_column_font_box(self, text, run_styles)?
+                .filter(|&(ascent, descent)| {
+                    paragraph_mark_font_box.is_none_or(|(mark_ascent, mark_descent)| {
+                        mark_ascent <= ascent && mark_descent <= descent
+                    })
+                })
+                .map(|(ascent, descent)| {
+                    let content_height = (ascent + descent).max(1.0);
+                    paragraph_style
+                        .word_proportional_line_sizing
+                        .map_or(line_height, |sizing| {
+                            sizing.line_height_px(Some(content_height), line_height)
+                        })
+                        .max(content_height)
+                })
+        } else {
+            None
+        };
+        let automatic_column_widths = pitch.and_then(|pitch| {
+            let bottom = self.effective_body_bottom();
+            jade_docx_layout::line_wrap::AutomaticColumnWidths::new(
+                bottom - self.current_y,
+                bottom - self.current_column_top(),
+                pitch,
+                jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
+                self.column_layout
+                    .widths
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .skip(self.column_index)
+                    .take(self.column_layout.count()),
+            )
+        });
+        let bounded_prefix = if automatic_column_widths.is_none()
+            && plan_automatic_widths
+            && self.footnote_carry.is_none()
+            && !starts_section
+            && !paragraph_style.exact_line_spacing
+            && !paragraph_style.bidi
+            && line_height_neutral_ranges.is_empty()
+            && paragraph_style.hyphenation.is_none()
+            && paragraph_style.oracle_advance_px_by_text_offset.is_none()
+            && matches!(paragraph_style.alignment.as_str(), "" | "left" | "start")
+            && self.column_layout.count() == 2
+            && (self.column_layout.width(0) - self.column_layout.width(1)).abs() > 1e-6
+            && line_height.is_finite()
+            && line_height > 0.0
+            && text.len() > 512
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'.' | b','))
+            && run_styles.iter().all(|run| {
+                run.properties.as_ref().is_none_or(|props| {
+                    props.border.is_none()
+                        && props.ruby.is_none()
+                        && props.fit_text.is_none()
+                        && props.east_asian_layout.is_none()
+                        && props.rtl != Some(true)
+                })
+            }) {
+            // Proportional paragraphs can use a shorter pitch on lines that
+            // exclude the tallest run. Bound by the smallest measured font
+            // box; paragraph marks and mixed glyphs can only increase it.
+            let mut minimum_pitch = line_height;
+            if paragraph_style.word_proportional_line_sizing.is_some() {
+                for run in run_styles {
+                    let Some(run_text) = text.get(run.start..run.end) else {
+                        minimum_pitch = 0.0;
+                        break;
+                    };
+                    let Some((ascent, descent)) = paragraph_style.uniform_column_font_box(
+                        self,
+                        run_text,
+                        std::slice::from_ref(run),
+                    )?
+                    else {
+                        minimum_pitch = 0.0;
+                        break;
+                    };
+                    minimum_pitch = minimum_pitch.min(ascent + descent);
+                }
+            }
+            let remaining = (self.effective_body_bottom() - self.current_y).max(0.0);
+            let full_lines = ((remaining + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
+                / minimum_pitch)
+                .floor() as usize;
+            // Keep the overflow line, two more body lines, and two
+            // disposable lines for wrap and kerning repair. A final widow
+            // can then only move a line after this frame's overflow.
+            let required = full_lines
+                .saturating_add(usize::from(first_line_positioned))
+                .saturating_add(5);
+            let mut capacity = 512;
+            let mut prefix = None;
+            while minimum_pitch > 0.0 && capacity < text.len() {
+                if let Some(end) = text[..capacity].rfind(' ') {
+                    let runs =
+                        jade_docx_layout::line_wrap::run_styles_for_text_range(run_styles, 0, end);
+                    let lines = self.wrap_text_into_lines_cached(
+                        &text[..end],
+                        &runs,
+                        base_x,
+                        paragraph_style,
+                        base_offset,
+                        column_right_edge,
+                    )?;
+                    if lines.len() >= required {
+                        // Rewrap before the two trailing probe lines if actual
+                        // placement has not already reached another column.
+                        let restart_line = lines.len() - 2;
+                        if let Some(offset) = lines[restart_line]
+                            .first_source_offset()
+                            .filter(|&offset| offset > base_offset)
+                        {
+                            prefix = Some((lines, restart_line, offset));
+                            break;
+                        }
+                    }
+                }
+                capacity = capacity.saturating_mul(2);
+            }
+            prefix
+        } else {
+            None
+        };
+        let mut prefix_restart = None;
         let mut column_style;
-        let (paragraph_style, lines) = if plan_break_columns {
+        let (paragraph_style, lines) = if let Some((lines, restart_line, offset)) = bounded_prefix {
+            prefix_restart = Some((restart_line, offset));
+            (paragraph_style, lines)
+        } else if let Some(plan) = automatic_column_widths {
+            column_style = paragraph_style.clone();
+            column_style.automatic_column_widths = Some(plan);
+            (&column_style, wrap(&column_style)?)
+        } else if plan_break_columns {
             column_style = paragraph_style.clone();
             column_style.set_manual_break_columns(
                 text,
@@ -27793,8 +27957,10 @@ where
             // A paragraph longer than the rest of this page can leave its last
             // line alone after a later page too: Word for Mac moves the line
             // before it along (word-mac-grid-tall-face). Word for Windows has
-            // not been traced for this.
-            if force_break_before_line.is_none()
+            // not been traced for this. When measuring a prefix, defer
+            // the last-line check until the frame where the end is known.
+            if prefix_restart.is_none()
+                && force_break_before_line.is_none()
                 && lines_fit < band_count
                 && paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -28417,6 +28583,13 @@ where
             });
         let mut spacing_after_leading_breaks = if starts_section { spacing_before } else { 0.0 };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
+            if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
+                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                return Ok(Some(ColumnWrapRestart {
+                    offset,
+                    first_line_positioned: false,
+                }));
+            }
             if plan_break_columns && line_index > 0 && paragraph_style.drop_cap.is_none() {
                 if let Some(offset) = paragraph_style.wrap_restart_after_break(
                     &lines[line_index - 1],
@@ -28429,7 +28602,10 @@ where
                     // frame. Keep the lines already committed there and
                     // rewrap only the untouched logical suffix.
                     self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                    return Ok(Some(offset));
+                    return Ok(Some(ColumnWrapRestart {
+                        offset,
+                        first_line_positioned: false,
+                    }));
                 }
             }
             if leading_page_breaks != 0 && line_index == 0 && spacing_advanced_page {
@@ -28945,18 +29121,34 @@ where
                 spacing_after_leading_breaks = spacing_before;
                 continue;
             }
-            // The first line can move while reserving its vertical space.
-            // Its new column now determines wrapping before any text is painted.
-            if line_index == 0
-                && leading_page_breaks == 0
-                && entry_width_to_check.is_some_and(|entry_width| {
-                    (self.current_column_width() - entry_width).abs() > COLUMN_EPS
-                        || ((self.current_column_x() - entry_column_x).abs() > COLUMN_EPS
-                            && text.contains('\t'))
-                })
-            {
-                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                return Ok(Some(base_offset));
+            // Keep rules or natural overflow can move an unpainted line.
+            // Wrap its logical suffix in the frame that will actually paint it.
+            if rewrap_after_column_move && leading_page_breaks == 0 && !already_positioned {
+                let actual_x = self.current_column_x();
+                let actual_width = self.current_column_width();
+                let previous_x = if line_index == 0 {
+                    entry_column_x
+                } else {
+                    column_origin_x
+                };
+                let frame_moved = (actual_x - previous_x).abs() > COLUMN_EPS
+                    || (line_index == 0 && (actual_width - entry_column_width).abs() > COLUMN_EPS);
+                if paragraph_style.automatic_column_widths.is_some() || frame_moved {
+                    if let Some(offset) = paragraph_style.wrap_restart_for_line(
+                        wrapped_line,
+                        line_index,
+                        text,
+                        base_offset,
+                        (entry_column_x, entry_column_width),
+                        (actual_x, actual_width),
+                    ) {
+                        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                        return Ok(Some(ColumnWrapRestart {
+                            offset,
+                            first_line_positioned: true,
+                        }));
+                    }
+                }
             }
             // A taller far-side segment that no longer fits moved to a new
             // page or column: it starts there like any line, and the old
@@ -78673,6 +78865,115 @@ mod tests {
             assert!((layout.start_x(2) - (96.0 + points_to_px(275.5))).abs() < 0.0001);
         }
         set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn automatic_column_continuation_rewraps_only_unplaced_text() {
+        for (first_width, second_width) in [(600, 4200), (4200, 600)] {
+            let before = (0..5)
+                .map(|index| format!("<w:t>A{index}</w:t><w:br/>"))
+                .collect::<String>();
+            let amount = "123456789012";
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+                <w:r>{before}<w:t>{amount}</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:equalWidth="0"><w:col w:w="{first_width}" w:space="400"/><w:col w:w="{second_width}"/></w:cols></w:sectPr>
+                </w:body></w:document>"#,
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let painter = jade_painter::recording::RecordingPainter::new();
+            let mut renderer =
+                CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+                    .expect("paged recording renderer");
+            renderer.render(&document, &Options::default()).unwrap();
+            let lines = renderer.layout_debug_lines();
+            assert_eq!(
+                lines[..5]
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["A0", "A1", "A2", "A3", "A4"]
+            );
+            let after = &lines[5..];
+            assert_eq!(
+                after
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<String>(),
+                amount
+            );
+            assert_eq!(after.len() == 1, second_width == 4200, "{second_width}");
+            assert!(after
+                .iter()
+                .all(|line| line.page == 0 && line.column_index == 1));
+            assert!(
+                (after[0].start_x - points_to_px(40.0 + first_width as f32 / 20.0)).abs() < 0.01
+            );
+            assert!((after[0].top - lines[0].top).abs() < 0.01);
+            assert_eq!(after[0].start, 15);
+            assert_eq!(after.last().unwrap().end, 15 + amount.len());
+        }
+    }
+
+    #[test]
+    fn bounded_mixed_font_column_flow_keeps_the_entire_source() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous_platform = word_layout_platform();
+        let first = (0..100)
+            .map(|index| format!("Alpha{index:03} "))
+            .collect::<String>();
+        let second = (100..200)
+            .map(|index| format!("Beta{index:03} "))
+            .collect::<String>();
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            for (widow, first_column) in [(r#"<w:widowControl w:val="0"/>"#, 0), ("", 1)] {
+                let xml = format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="320" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>AA</w:t><w:br/><w:t>BB</w:t></w:r></w:p>
+            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+            <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
+            <w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">{second}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="3800"/></w:cols></w:sectPr>
+            </w:body></w:document>"#,
+                );
+                let document = jade_docx_reader::DocumentParser::new()
+                    .parse_document_xml(&xml)
+                    .unwrap();
+                let painter = jade_painter::recording::RecordingPainter::new();
+                let mut renderer =
+                    CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
+                renderer.render(&document, &Options::default()).unwrap();
+                let lines = renderer.layout_debug_lines_for_paragraphs(&[1]);
+
+                let actual: String = lines
+                    .iter()
+                    .flat_map(|line| line.text.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                let expected: String = first
+                    .chars()
+                    .chain(second.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                assert_eq!(actual, expected);
+                assert_eq!(lines[0].page, 0);
+                assert_eq!(lines[0].column_index, first_column, "{platform:?}");
+                assert!(lines
+                    .iter()
+                    .any(|line| line.page > 0 && line.column_index == 1));
+            }
+        }
+        set_word_layout_platform(previous_platform);
     }
 
     #[test]
