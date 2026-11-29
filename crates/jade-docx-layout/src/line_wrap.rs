@@ -9564,19 +9564,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         && paragraph_style.float_line_segments.is_empty()
         && text.contains('\t')
         && (positional_tab_stops.is_some_and(|(stops, _)| {
-            stops.iter().any(|stop| {
-                matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center)
-            })
-        })
-            || paragraph_style
-                .tab_stops
+            stops
                 .iter()
-                .any(|stop| {
-                    matches!(
-                        stop.alignment,
-                        TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
-                    )
-                }));
+                .any(|stop| matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center))
+        }) || paragraph_style.tab_stops.iter().any(|stop| {
+            matches!(
+                stop.alignment,
+                TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+            )
+        }));
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -9851,9 +9847,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && positional.is_none();
                 let legacy_float_tabs = paragraph_style.uses_legacy_windows_float_tab_grid();
                 let legacy_tabs = paragraph_style.uses_legacy_windows_tab_stops();
-                let windows_authored_tabs = windows_tabs
-                    && positional.is_none()
-                    && !paragraph_style.tab_stops.is_empty();
+                let windows_authored_tabs =
+                    windows_tabs && positional.is_none() && !paragraph_style.tab_stops.is_empty();
                 let tab_target =
                     |cursor_x: f64, line_origin: f64, line_index: usize| match &positional {
                         Some(stop) => positional_tab_target(
@@ -9984,67 +9979,69 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         prefix
                     }
                 });
-                let aligned_tab_start = |target, origin, prefix, available, alignment, width: f64| {
-                    // Windows Word keeps an aligned field next to the preceding
-                    // text when honoring its stop would push it back over that text.
-                    let windows_aligned = normal_windows_tabs
-                        && matches!(
-                            alignment,
-                            TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
-                        )
-                        && (positional.is_none() || fits_stop_in_frame(target, origin + available));
-                    let visible_width = if windows_aligned
-                        && width >= segment_width
-                        && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
-                    {
-                        (width
-                            - fitting_prefix
-                                .as_ref()
-                                .map_or(0.0, |fit| fit.trailing_space_before_tab))
-                        .max(0.0)
-                    } else {
-                        width
-                    };
-                    let decimal_anchor = decimal_prefix_width.map(|prefix| {
-                        if width < segment_width {
-                            // A decimal stop without a number in the fitting
-                            // part aligns through the space at the break.
-                            prefix.min(
-                                fitting_prefix
-                                    .as_ref()
-                                    .map_or(width, |fit| fit.with_space.max(width)),
+                let aligned_tab_start =
+                    |target, origin, prefix, available, alignment, width: f64| {
+                        // Windows Word keeps an aligned field next to the preceding
+                        // text when honoring its stop would push it back over that text.
+                        let windows_aligned = normal_windows_tabs
+                            && matches!(
+                                alignment,
+                                TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                             )
+                            && (positional.is_none()
+                                || fits_stop_in_frame(target, origin + available));
+                        let visible_width = if windows_aligned
+                            && width >= segment_width
+                            && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                        {
+                            (width
+                                - fitting_prefix
+                                    .as_ref()
+                                    .map_or(0.0, |fit| fit.trailing_space_before_tab))
+                            .max(0.0)
                         } else {
-                            prefix
-                        }
-                    });
-                    let start = tab_segment_start_width(
-                        target,
-                        origin,
-                        prefix,
-                        visible_width,
-                        decimal_anchor,
-                        alignment,
-                        (!windows_aligned && !windows_position_tab)
-                            .then_some(paragraph_style.default_tab_width),
-                    );
-                    // An in-frame stop can shift left so the complete field
-                    // fits. A stop at or beyond the edge keeps its own position.
-                    let last_start = available - visible_width;
-                    if !windows_aligned || width <= 0.0 {
-                        return (start, None);
-                    }
-                    if fits_stop_in_frame(target, origin + available) {
-                        let start = if last_start >= prefix {
-                            start.min(last_start)
-                        } else {
-                            start
+                            width
                         };
-                        return (start, None);
-                    }
-                    let field_end = origin + start + width;
-                    (start, (field_end > origin + available).then_some(field_end))
-                };
+                        let decimal_anchor = decimal_prefix_width.map(|prefix| {
+                            if width < segment_width {
+                                // A decimal stop without a number in the fitting
+                                // part aligns through the space at the break.
+                                prefix.min(
+                                    fitting_prefix
+                                        .as_ref()
+                                        .map_or(width, |fit| fit.with_space.max(width)),
+                                )
+                            } else {
+                                prefix
+                            }
+                        });
+                        let start = tab_segment_start_width(
+                            target,
+                            origin,
+                            prefix,
+                            visible_width,
+                            decimal_anchor,
+                            alignment,
+                            (!windows_aligned && !windows_position_tab)
+                                .then_some(paragraph_style.default_tab_width),
+                        );
+                        // An in-frame stop can shift left so the complete field
+                        // fits. A stop at or beyond the edge keeps its own position.
+                        let last_start = available - visible_width;
+                        if !windows_aligned || width <= 0.0 {
+                            return (start, None);
+                        }
+                        if fits_stop_in_frame(target, origin + available) {
+                            let start = if last_start >= prefix {
+                                start.min(last_start)
+                            } else {
+                                start
+                            };
+                            return (start, None);
+                        }
+                        let field_end = origin + start + width;
+                        (start, (field_end > origin + available).then_some(field_end))
+                    };
                 let mut previous_width = current_width;
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
@@ -10085,9 +10082,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             tab.end_offset == grapheme_start_abs
                                 && paragraph_style.is_authored_tab_target(tab_base, tab.end_x)
                         }));
-                let move_left_position_tab = windows_position_tab
-                    && alignment == TabAlignment::Left
-                    && target_x <= cursor_x;
+                let move_left_position_tab =
+                    windows_position_tab && alignment == TabAlignment::Left && target_x <= cursor_x;
                 if current_width > 0.0
                     && (move_left_position_tab
                         || move_tab_and_field
