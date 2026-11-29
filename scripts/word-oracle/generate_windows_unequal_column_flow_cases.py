@@ -89,9 +89,21 @@ def long_aligned_overhang_cases():
     )
 
 
+def wrapped_aligned_tab_cases():
+    stops = (900, 1280, 1600, 1799)
+    phrase = 'Field value before another part'
+    unbroken = 'ABCDEFGHIJKLMNOPQRST AV'
+    return aligned_tab_cases(
+        (('right', phrase), ('center', phrase)), stops, 'long-tab-inside-edge',
+    ) | aligned_tab_cases(
+        (('right', unbroken), ('center', unbroken)), stops, 'unbroken-tab-inside-edge',
+    )
+
+
 if __name__ == '__main__':
     fixture_cases = (
         cases() | aligned_edge_cases() | aligned_overhang_cases() | long_aligned_overhang_cases()
+        | wrapped_aligned_tab_cases()
     )
     for mode in MODES:
         for name, (widths, body) in fixture_cases.items():
