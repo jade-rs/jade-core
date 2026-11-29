@@ -1610,7 +1610,10 @@ fn can_bound_column_text(text: &str, runs: &[RunStyle], style: &ParagraphStyle) 
         && matches!(style.alignment.as_str(), "" | "left" | "start")
         && text.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
-                || matches!(byte, b' ' | b'.' | b',' | b':' | b';' | b'?' | b'(' | b')' | b'\t')
+                || matches!(
+                    byte,
+                    b' ' | b'.' | b',' | b':' | b';' | b'?' | b'(' | b')' | b'\t'
+                )
         })
         && runs.iter().all(|run| {
             run.inline_object.is_none()
@@ -1667,7 +1670,10 @@ fn wrap_column_prefix<E>(
         if occupied <= remaining + EPS {
             continue;
         }
-        if let Some(resume) = lines.get(stable_count).and_then(WrappedLine::first_source_offset) {
+        if let Some(resume) = lines
+            .get(stable_count)
+            .and_then(WrappedLine::first_source_offset)
+        {
             lines.truncate(stable_count);
             return Ok(Some((lines, resume)));
         }
@@ -5621,11 +5627,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let fields = expected
                 .iter()
-                .map(|text| {
-                    format!(
-                        r#"<w:r>{tab}<w:t xml:space="preserve">{text} </w:t></w:r>"#
-                    )
-                })
+                .map(|text| format!(r#"<w:r>{tab}<w:t xml:space="preserve">{text} </w:t></w:r>"#))
                 .collect::<String>();
             let xml = format!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -5655,7 +5657,10 @@ mod tests {
         ] {
             let short = measurements(400, tab);
             let long = measurements(800, tab);
-            assert!(long < short * 3, "{tab}: {short} measurements grew to {long}");
+            assert!(
+                long < short * 3,
+                "{tab}: {short} measurements grew to {long}"
+            );
         }
     }
 
