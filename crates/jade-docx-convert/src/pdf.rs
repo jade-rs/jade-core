@@ -9,7 +9,7 @@
 //! A PDF has no paragraphs, only glyphs placed on pages; what comes back is
 //! Word's guess at the document they were drawn from, as Word's is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use lopdf::content::Content;
@@ -17,6 +17,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::flow::*;
 
+mod picture_clip;
 mod repeated_text;
 mod vertical;
 
@@ -102,6 +103,188 @@ struct PicturePiece {
     width: f64,
     height: f64,
     image: Rc<Image>,
+    shape_size: (u64, u64),
+    transform: ImageTransform,
+    crop: ImageCrop,
+    /// Top-down bitmap coordinates mapped into the displayed page.
+    bitmap_to_page: Option<Matrix>,
+    sheared: bool,
+}
+
+impl PicturePiece {
+    fn new(
+        matrix: Matrix,
+        page_height: f64,
+        image: impl FnOnce() -> Option<Rc<Image>>,
+    ) -> Option<Self> {
+        let [a, b, c, d, e, f] = matrix;
+        let x = e + a.min(0.0) + c.min(0.0);
+        let y = f + b.max(0.0) + d.max(0.0);
+        let width = (e + a.max(0.0) + c.max(0.0)) - x;
+        let height = y - (f + b.min(0.0) + d.min(0.0));
+        if width <= 2.0 || height <= 2.0 || !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+
+        // The bitmap x and y axes in top-down display coordinates.
+        let (x_length, y_length) = (a.hypot(b), c.hypot(d));
+        let (x_axis, y_axis) = ((a / x_length, -b / x_length), (-c / y_length, d / y_length));
+        let dot = x_axis.0 * y_axis.0 + x_axis.1 * y_axis.1;
+        let perpendicular = dot.abs() <= 0.00001;
+        let mut size = (width, height);
+        let mut transform = ImageTransform::default();
+        // DrawingML pictures can rotate and flip, but cannot shear.
+        if perpendicular {
+            let rotation = (-b).atan2(a).to_degrees();
+            let reflected = x_axis.0 * y_axis.1 - x_axis.1 * y_axis.0 < 0.0;
+            transform.rotation = ((rotation * 60_000.0).round() as i32).rem_euclid(21_600_000);
+            if reflected {
+                if transform.rotation == 10_800_000 {
+                    transform.rotation = 0;
+                    transform.flip_horizontal = true;
+                } else {
+                    transform.flip_vertical = true;
+                }
+            }
+            if transform.rotation != 0 {
+                size = (x_length, y_length);
+            }
+        }
+        Some(Self {
+            x,
+            y: page_height - y,
+            width,
+            height,
+            bitmap_to_page: (!perpendicular || transform.rotation % 10_800_000 != 0).then_some([
+                a,
+                -b,
+                -c,
+                d,
+                e + c,
+                page_height - f - d,
+            ]),
+            sheared: !perpendicular,
+            image: image()?,
+            shape_size: ((size.0 * 12700.0) as u64, (size.1 * 12700.0) as u64),
+            transform,
+            crop: ImageCrop::default(),
+        })
+    }
+
+    fn clip_to_page(&mut self, page_width: f64, page_height: f64) -> bool {
+        let right = self.x + self.width;
+        let bottom = self.y + self.height;
+        let visible_left = self.x.max(0.0);
+        let visible_top = self.y.max(0.0);
+        let visible_right = right.min(page_width);
+        let visible_bottom = bottom.min(page_height);
+        if visible_left >= visible_right || visible_top >= visible_bottom {
+            return false;
+        }
+        if !self.sheared
+            && visible_left == self.x
+            && visible_top == self.y
+            && visible_right == right
+            && visible_bottom == bottom
+        {
+            return true;
+        }
+        // DrawingML pictures cannot shear, and their crops are rectangular
+        // in the bitmap's own coordinates.
+        if let Some(matrix) = self
+            .bitmap_to_page
+            .filter(|_| self.sheared || self.transform.rotation % 5_400_000 != 0)
+        {
+            let Some(bounds) = picture_clip::visible_bounds(&matrix, page_width, page_height)
+            else {
+                return false;
+            };
+            if let Some(bitmap) = picture_clip::rasterize(&self.image, &matrix, bounds) {
+                let [left, top, right, bottom] = bounds;
+                (self.x, self.y) = (left, top);
+                (self.width, self.height) = (right - left, bottom - top);
+                self.shape_size = (
+                    ((self.width * 12700.0) as u64).max(1),
+                    ((self.height * 12700.0) as u64).max(1),
+                );
+                self.transform = ImageTransform::default();
+                self.bitmap_to_page = None;
+                self.sheared = false;
+                self.image = Rc::new(bitmap);
+            }
+            return true;
+        }
+
+        let inset = |distance: f64, extent: f64| {
+            ((distance / extent * 100_000.0).round() as i32).min(99_999)
+        };
+        let mut edges = [
+            inset(visible_left - self.x, self.width),
+            inset(visible_top - self.y, self.height),
+            inset(right - visible_right, self.width),
+            inset(bottom - visible_bottom, self.height),
+        ];
+        // Map displayed edges back to the bitmap before its rotation and flips.
+        let turns = (self.transform.rotation / 5_400_000) as usize;
+        edges.rotate_left(turns);
+        if self.transform.flip_horizontal {
+            edges.swap(0, 2);
+        }
+        if self.transform.flip_vertical {
+            edges.swap(1, 3);
+        }
+        let [left, top, right, bottom] = edges;
+        self.crop = ImageCrop {
+            left,
+            top,
+            right: right.min(99_999 - left),
+            bottom: bottom.min(99_999 - top),
+        };
+        self.x = visible_left;
+        self.y = visible_top;
+        self.width = visible_right - visible_left;
+        self.height = visible_bottom - visible_top;
+        let (width, height) = if turns.is_multiple_of(2) {
+            (self.width, self.height)
+        } else {
+            (self.height, self.width)
+        };
+        self.shape_size = (
+            ((width * 12700.0) as u64).max(1),
+            ((height * 12700.0) as u64).max(1),
+        );
+        true
+    }
+
+    fn into_flow_image(self, text_width: u64, body_width: u64, body_height: u64) -> Image {
+        let mut image = Rc::unwrap_or_clone(self.image);
+        (image.width, image.height) = self.shape_size;
+        image.transform = self.transform;
+        image.crop = self.crop;
+        image.fit_width(text_width);
+        let Some(size) = image.fitted_page_size(body_width, body_height) else {
+            return image;
+        };
+
+        // Word renderers can position a rotated inline picture differently
+        // from the box it occupies. Project it upright before fitting it to
+        // a page that cannot accommodate the original box.
+        let bounds = [self.x, self.y, self.x + self.width, self.y + self.height];
+        let projected = self
+            .bitmap_to_page
+            .and_then(|matrix| picture_clip::rasterize(&image, &matrix, bounds));
+        let Some(mut upright) = projected else {
+            (image.width, image.height) = size;
+            return image;
+        };
+        upright.width = (self.width * 12700.0) as u64;
+        upright.height = (self.height * 12700.0) as u64;
+        upright.fit_width(text_width);
+        if let Some(size) = upright.fitted_page_size(body_width, body_height) {
+            (upright.width, upright.height) = size;
+        }
+        upright
+    }
 }
 
 /// A rule: a line drawn, or a thin filled rectangle, horizontal or vertical.
@@ -122,6 +305,30 @@ struct PageContent {
     text: Vec<TextPiece>,
     pictures: Vec<PicturePiece>,
     rules: Vec<Rule>,
+}
+
+impl PageContent {
+    fn clip_to_crop(&mut self) {
+        let (width, height) = (self.width, self.height);
+        self.text.retain(|piece| {
+            // Allow an em of overhang so a run near the crop edge can
+            // still be reconstructed.
+            piece.x + piece.width + piece.size > 0.0
+                && piece.x - piece.size < width
+                && piece.y + piece.size > 0.0
+                && piece.y - piece.size < height
+        });
+        self.rules.retain_mut(|rule| {
+            let (along, across) = if rule.horizontal {
+                (width, height)
+            } else {
+                (height, width)
+            };
+            rule.from = rule.from.max(0.0);
+            rule.to = rule.to.min(along);
+            (0.0..=across).contains(&rule.at) && rule.from < rule.to
+        });
+    }
 }
 
 type Matrix = [f64; 6];
@@ -912,24 +1119,15 @@ impl<'a> Interpreter<'a, '_> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
-            let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
-            let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-            if width > 2.0 && height > 2.0 {
+            let picture = PicturePiece::new(state.ctm, self.page_height, || {
                 let decode = || image_of(self.document, stream).map(Rc::new);
-                let image = match id {
+                match id {
                     Some(id) => self.images.entry(id).or_insert_with(decode).clone(),
                     None => decode(),
-                };
-                if let Some(image) = image {
-                    self.out.pictures.push(PicturePiece {
-                        x: x0.min(x1),
-                        y: self.page_height - y0.max(y1),
-                        width,
-                        height,
-                        image,
-                    });
                 }
+            });
+            if let Some(picture) = picture {
+                self.out.pictures.push(picture);
             }
         } else if subtype == b"Form" && self.depth < 6 {
             let matrix = stream
@@ -1044,20 +1242,91 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     out
 }
 
+fn page_bounds(bounds: &[Object]) -> Option<[f64; 4]> {
+    let [x0, y0, x1, y1] = bounds else {
+        return None;
+    };
+    let [Some(x0), Some(y0), Some(x1), Some(y1)] =
+        [x0, y0, x1, y1].map(|value| value.as_float().ok().map(f64::from))
+    else {
+        return None;
+    };
+    ([x0, y0, x1, y1].into_iter().all(f64::is_finite) && x0 != x1 && y0 != y1)
+        .then(|| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, i64, Matrix, bool) {
+    let mut media_box = None;
+    let mut crop_box = None;
+    let mut rotation = None;
+    let mut visited = HashSet::new();
+    while visited.insert(page_id) {
+        let Ok(page) = document.get_dictionary(page_id) else {
+            break;
+        };
+        if media_box.is_none() {
+            media_box = page
+                .get_deref(b"MediaBox", document)
+                .and_then(Object::as_array)
+                .ok()
+                .and_then(|bounds| page_bounds(bounds));
+        }
+        if crop_box.is_none() {
+            crop_box = page
+                .get_deref(b"CropBox", document)
+                .and_then(Object::as_array)
+                .ok()
+                .and_then(|bounds| page_bounds(bounds));
+        }
+        if rotation.is_none() {
+            rotation = page
+                .get_deref(b"Rotate", document)
+                .and_then(Object::as_i64)
+                .ok();
+        }
+        if media_box.is_some() && crop_box.is_some() && rotation.is_some() {
+            break;
+        }
+        let Ok(parent) = page.get(b"Parent").and_then(Object::as_reference) else {
+            break;
+        };
+        page_id = parent;
+    }
+
+    let media = media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let visible = crop_box
+        .map(|crop| {
+            [
+                crop[0].max(media[0]),
+                crop[1].max(media[1]),
+                crop[2].min(media[2]),
+                crop[3].min(media[3]),
+            ]
+        })
+        .filter(|[left, bottom, right, top]| left < right && bottom < top)
+        .unwrap_or(media);
+    let cropped = visible != media;
+    let [left, bottom, right, top] = visible;
+    let (width, height) = (right - left, top - bottom);
+    let origin = [1.0, 0.0, 0.0, 1.0, -left, -bottom];
+    // Rotate the page before projecting its positions from the top left.
+    let rotation = rotation.unwrap_or(0).rem_euclid(360);
+    let (width, height, turn) = match rotation {
+        90 => (height, width, [0.0, -1.0, 1.0, 0.0, 0.0, width]),
+        180 => (width, height, [-1.0, 0.0, 0.0, -1.0, width, height]),
+        270 => (height, width, [0.0, 1.0, -1.0, 0.0, height, 0.0]),
+        _ => return (width, height, rotation, origin, cropped),
+    };
+    (width, height, rotation, multiply(&origin, &turn), cropped)
+}
+
 fn page_content<'a>(
     document: &'a Document,
     page_id: ObjectId,
     images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
     previous_fonts: &mut PdfFonts<'a>,
 ) -> PageContent {
-    let [left, bottom, right, top] =
-        page_media_box(document, page_id).unwrap_or([0.0, 0.0, 612.0, 792.0]);
-    let width = right - left;
-    let height = top - bottom;
-    let rotation = page_attribute(document, page_id, b"Rotate")
-        .and_then(|value| value.as_i64().ok())
-        .unwrap_or(0)
-        .rem_euclid(360);
+    let (width, height, rotation, transform, cropped) = page_geometry(document, page_id);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
         .get_page_resources(page_id)
@@ -1083,38 +1352,16 @@ fn page_content<'a>(
         images,
         depth: 0,
     };
-    interpreter.run(
-        &content,
-        resources,
-        page_id,
-        [1.0, 0.0, 0.0, 1.0, -left, -bottom],
-    );
+    interpreter.run(&content, resources, page_id, transform);
+    if cropped {
+        interpreter.out.clip_to_crop();
+    }
+    interpreter
+        .out
+        .pictures
+        .retain_mut(|picture| !(cropped || picture.sheared) || picture.clip_to_page(width, height));
     *previous_fonts = interpreter.page_fonts;
     interpreter.out
-}
-
-fn page_media_box(document: &Document, id: ObjectId) -> Option<[f64; 4]> {
-    let [left, bottom, right, top] = page_attribute(document, id, b"MediaBox")?
-        .as_array()
-        .ok()?
-        .as_slice()
-    else {
-        return None;
-    };
-    Some([number(left), number(bottom), number(right), number(top)])
-}
-
-fn page_attribute<'a>(document: &'a Document, mut id: ObjectId, name: &[u8]) -> Option<&'a Object> {
-    // Page attributes can live on a parent Pages node. Bound the traversal
-    // for a malformed page tree with a cycle.
-    for _ in 0..64 {
-        let node = document.get_dictionary(id).ok()?;
-        if let Ok(value) = node.get_deref(name, document) {
-            return Some(value);
-        }
-        id = node.get(b"Parent").ok()?.as_reference().ok()?;
-    }
-    None
 }
 
 // ---- lines and paragraphs ------------------------------------------------------
@@ -2141,37 +2388,6 @@ fn horizontal_section(contents: &mut [PageContent], body_size: f64) -> FlowSecti
             .unwrap_or(left + 100.0)
             .max(left + 100.0)
     };
-    let paragraphs = paragraphs_of(&pages_for_flow, body_size, (left, right));
-    // Paragraphs, tables and pictures in page order, by where they start.
-    let mut placed: Vec<(usize, f64, Block)> = paragraphs
-        .into_iter()
-        .map(|(page, paragraph, y)| (page, y, Block::Paragraph(paragraph)))
-        .collect();
-    for (page, tables) in tables_by_page.into_iter().enumerate() {
-        for (found, table) in tables {
-            placed.push((page, found.top, Block::Table(table)));
-        }
-    }
-    let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter_mut().enumerate() {
-        for picture in page.pictures.drain(..) {
-            let mut image = Rc::unwrap_or_clone(picture.image);
-            image.width = (picture.width * 12700.0) as u64;
-            image.height = (picture.height * 12700.0) as u64;
-            image.fit_width((text_width * 12700.0) as u64);
-            let mut paragraph = Paragraph::default();
-            let centre = picture.x + picture.width / 2.0;
-            if (centre - (left + right) / 2.0).abs() < text_width * 0.1
-                && picture.width < text_width * 0.9
-            {
-                paragraph.alignment = Some(Alignment::Center);
-            }
-            paragraph.inlines.push(Inline::Image(image));
-            placed.push((page_index, picture.y, Block::Paragraph(paragraph)));
-        }
-    }
-    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let blocks: Vec<Block> = placed.into_iter().map(|(_, _, block)| block).collect();
     let first = &contents[0];
     let top = pages_for_flow
         .first()
@@ -2189,6 +2405,45 @@ fn horizontal_section(contents: &mut [PageContent], body_size: f64) -> FlowSecti
         header: twips(36.0),
         footer: twips(36.0),
     };
+    let body_width = u64::from(page.text_width()) * EMU_PER_TWIP;
+    // Inline layout can round up an image that reaches the last twip.
+    let body_height = page
+        .height
+        .saturating_sub(page.top)
+        .saturating_sub(page.bottom)
+        .saturating_sub(1)
+        .max(1);
+    let body_height = u64::from(body_height) * EMU_PER_TWIP;
+    let paragraphs = paragraphs_of(&pages_for_flow, body_size, (left, right));
+    // Paragraphs, tables and pictures in page order, by where they start.
+    let mut placed: Vec<(usize, f64, Block)> = paragraphs
+        .into_iter()
+        .map(|(page, paragraph, y)| (page, y, Block::Paragraph(paragraph)))
+        .collect();
+    for (page, tables) in tables_by_page.into_iter().enumerate() {
+        for (found, table) in tables {
+            placed.push((page, found.top, Block::Table(table)));
+        }
+    }
+    let text_width = (right - left).max(72.0);
+    let picture_width = (text_width * 12700.0) as u64;
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut paragraph = Paragraph::default();
+            let centre = picture.x + picture.width / 2.0;
+            if (centre - (left + right) / 2.0).abs() < text_width * 0.1
+                && picture.width < text_width * 0.9
+            {
+                paragraph.alignment = Some(Alignment::Center);
+            }
+            let y = picture.y;
+            let image = picture.into_flow_image(picture_width, body_width, body_height);
+            paragraph.inlines.push(Inline::Image(image));
+            placed.push((page_index, y, Block::Paragraph(paragraph)));
+        }
+    }
+    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let blocks: Vec<Block> = placed.into_iter().map(|(_, _, block)| block).collect();
     FlowSection {
         page,
         header,
@@ -2367,13 +2622,6 @@ endcmap
     }
 
     #[test]
-    fn weighted_font_sizes_keep_rounded_votes_and_ignore_empty_runs() {
-        let sizes = [(10.0, 3), (11.9, 2), (12.1, 1), (24.0, 0)];
-        assert_eq!(weighted_mode(sizes.into_iter(), 0.5), Some(12.0));
-        assert_eq!(weighted_mode([(24.0, 0)].into_iter(), 0.5), None);
-    }
-
-    #[test]
     fn word_pdf_vertical_prose_opens_as_an_editable_vertical_paragraph() {
         let source = include_bytes!(
             "../../../tests/word-oracle/mac-glyph-corpus-20261019/pdf/vertical-hello.pdf"
@@ -2385,6 +2633,13 @@ endcmap
         assert!(xml.contains(r#"<w:textDirection w:val="tbRl"/>"#));
         assert_eq!(flow.plain_text().trim(), "こんにちは");
         assert_eq!(flow.paragraphs().len(), 1);
+    }
+
+    #[test]
+    fn weighted_font_sizes_keep_rounded_votes_and_ignore_empty_runs() {
+        let sizes = [(10.0, 3), (11.9, 2), (12.1, 1), (24.0, 0)];
+        assert_eq!(weighted_mode(sizes.into_iter(), 0.5), Some(12.0));
+        assert_eq!(weighted_mode([(24.0, 0)].into_iter(), 0.5), None);
     }
 
     #[test]
@@ -2640,12 +2895,13 @@ endcmap
         let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
         let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
         let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let sheared = add_page(first_image, b"q 20 10 7 25 5 10 cm /Im Do Q");
         document.objects.insert(
             pages_id,
             dictionary! {
                 "Type" => "Pages",
-                "Kids" => vec![Object::Reference(first), Object::Reference(repeated), Object::Reference(different)],
-                "Count" => 3,
+                "Kids" => vec![Object::Reference(first), Object::Reference(repeated), Object::Reference(different), Object::Reference(sheared)],
+                "Count" => 4,
             }
             .into(),
         );
@@ -2656,12 +2912,20 @@ endcmap
         let first = page_content(&document, first, &mut images, &mut fonts);
         let repeated = page_content(&document, repeated, &mut images, &mut fonts);
         let different = page_content(&document, different, &mut images, &mut fonts);
+        let sheared = page_content(&document, sheared, &mut images, &mut fonts);
         let first = &first.pictures[0];
         let repeated = &repeated.pictures[0];
         let different = &different.pictures[0];
+        let sheared = &sheared.pictures[0];
 
         assert!(Rc::ptr_eq(&first.image, &repeated.image));
         assert_ne!(first.image.data, different.image.data);
+        assert!(!Rc::ptr_eq(&first.image, &sheared.image));
+        assert_eq!(sheared.shape_size, (27 * 12700, 35 * 12700));
+        let pixels = image::load_from_memory(&sheared.image.data)
+            .unwrap()
+            .into_rgba8();
+        assert!(pixels.pixels().any(|pixel| pixel[3] == 0));
         assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
         assert_eq!(
             (repeated.x, repeated.width, repeated.height),
@@ -2680,12 +2944,13 @@ endcmap
                 _ => None,
             })
             .collect();
-        let [first, repeated, different] = pictures.as_slice() else {
-            panic!("three editable pictures");
+        let [first, repeated, different, sheared] = pictures.as_slice() else {
+            panic!("four editable pictures");
         };
         assert!(std::sync::Arc::ptr_eq(&first.data, &repeated.data));
         assert_ne!(first.width, repeated.width);
         assert_ne!(first.data, different.data);
+        assert!(!std::sync::Arc::ptr_eq(&first.data, &sheared.data));
     }
 
     #[test]

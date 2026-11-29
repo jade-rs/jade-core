@@ -469,11 +469,44 @@ impl CharFormat {
 pub struct Image {
     pub data: std::sync::Arc<Vec<u8>>,
     pub format: ImageFormat,
-    /// The displayed size, EMU.
+    /// The picture size before applying its transform, in EMU.
     pub width: u64,
     pub height: u64,
+    pub transform: ImageTransform,
+    pub crop: ImageCrop,
     /// Alternative text.
     pub description: Option<String>,
+}
+
+/// Insets from the bitmap edges in thousandths of a percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageCrop {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageTransform {
+    /// Clockwise rotation in DrawingML units of 1/60,000 degree.
+    pub rotation: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+}
+
+impl ImageTransform {
+    fn bounding_width(self, width: u64, height: u64) -> u64 {
+        match self.rotation.rem_euclid(180 * 60_000) {
+            0 => width,
+            5_400_000 => height,
+            rotation => {
+                let angle = (f64::from(rotation) / 60_000.0).to_radians();
+                let (sin, cos) = angle.sin_cos();
+                (cos.abs() * width as f64 + sin.abs() * height as f64).ceil() as u64
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -594,6 +627,8 @@ impl Image {
             format,
             width: width.max(1) as u64 * EMU_PER_PIXEL,
             height: height.max(1) as u64 * EMU_PER_PIXEL,
+            transform: ImageTransform::default(),
+            crop: ImageCrop::default(),
             description,
         })
     }
@@ -605,12 +640,28 @@ impl Image {
     }
 
     pub(crate) fn fitted_size(&self, width: u64) -> (u64, u64) {
-        if self.width > width {
-            (width, self.height * width / self.width)
+        let displayed_width = self.transform.bounding_width(self.width, self.height);
+        if displayed_width > width {
+            scaled_picture_size((self.width, self.height), displayed_width, width)
         } else {
             (self.width, self.height)
         }
     }
+
+    /// Leaves room for both the inline extent and the rotated picture. Check
+    /// the size the DOCX writer will use after its own width limit.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn fitted_page_size(&self, page_width: u64, page_height: u64) -> Option<(u64, u64)> {
+        let (width, height) = self.fitted_size(page_width);
+        let display_height = self.transform.bounding_width(height, width).max(height);
+        (display_height > page_height)
+            .then(|| scaled_picture_size((width, height), display_height, page_height))
+    }
+}
+
+fn scaled_picture_size((width, height): (u64, u64), extent: u64, limit: u64) -> (u64, u64) {
+    let scale = |axis| (u128::from(axis) * u128::from(limit) / u128::from(extent)) as u64;
+    (scale(width), scale(height))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

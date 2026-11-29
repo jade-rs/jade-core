@@ -283,6 +283,296 @@ fn mixed_pdf_keeps_vertical_column_order_and_horizontal_pages() {
         .all(|section| section.text_direction.is_none()));
 }
 
+fn account_rows_pdf(
+    media_box: [i64; 4],
+    inherited_rotation: i64,
+    page_rotation: Option<i64>,
+    drawing_transform: [i64; 6],
+    crop_box: Option<[i64; 4]>,
+) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut document = Document::with_version("1.5");
+    let pages = document.new_object_id();
+    let font = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Courier",
+    });
+    let [a, b, c, d, e, f] = drawing_transform;
+    let mut resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+    let mut drawing = format!(
+        "q {a} {b} {c} {d} {e} {f} cm BT /F1 13 Tf \
+         1 0 0 1 60 532 Tm (Account reference A101) Tj \
+         1 0 0 1 60 502 Tm (Account reference B202) Tj \
+         1 0 0 1 60 472 Tm (Account reference C303) Tj ET"
+    );
+    if crop_box.is_some() {
+        let image = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "ColorSpace" => "DeviceRGB",
+                "Width" => 2,
+                "Height" => 2,
+                "BitsPerComponent" => 8,
+            },
+            vec![0; 12],
+        ));
+        resources.set("XObject", dictionary! { "I1" => image });
+        drawing.push_str(
+            " BT /F1 13 Tf 1 0 0 1 20 760 Tm (Production notes) Tj ET \
+             q 24 0 0 24 60 770 cm /I1 Do Q \
+             20 800 m 200 800 l 200 850 l 20 850 l h S",
+        );
+    }
+    drawing.push_str(" Q");
+    let contents = document.add_object(Stream::new(dictionary! {}, drawing.into_bytes()));
+    let mut page = dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "Contents" => contents,
+        "Resources" => resources,
+    };
+    if let Some(rotation) = page_rotation {
+        page.set("Rotate", rotation);
+    }
+    let page = document.add_object(page);
+    let mut page_tree = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![Object::Reference(page)],
+        "Count" => 1,
+        "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
+        "Rotate" => inherited_rotation,
+    };
+    if let Some(crop_box) = crop_box {
+        let crop = document.add_object(
+            crop_box
+                .into_iter()
+                .map(Object::Integer)
+                .collect::<Vec<_>>(),
+        );
+        page_tree.set("CropBox", crop);
+    }
+    document.objects.insert(pages, page_tree.into());
+    let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    document.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn page_rotation_keeps_displayed_text_in_reading_order() {
+    // The vectors draw the same three visible rows on pages with different
+    // stored orientations. A child page's rotation overrides its ancestor's.
+    let pages = [
+        account_rows_pdf([0, 0, 792, 612], 90, Some(0), [1, 0, 0, 1, 0, 0], None),
+        account_rows_pdf(
+            [13, -21, 625, 771],
+            180,
+            Some(90),
+            [0, 1, -1, 0, 625, -21],
+            None,
+        ),
+        account_rows_pdf([0, 0, 792, 612], 180, None, [-1, 0, 0, -1, 792, 612], None),
+        account_rows_pdf([0, 0, 612, 792], -90, None, [0, -1, 1, 0, 0, 792], None),
+    ];
+    for (index, bytes) in pages.iter().enumerate() {
+        let document = jade_docx_convert::pdf::read_pdf(bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&document).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        assert_eq!(
+            reopened.plain_text().trim(),
+            "Account reference A101 Account reference B202 Account reference C303",
+            "page representation {index}"
+        );
+    }
+}
+
+#[test]
+fn the_displayed_crop_controls_page_dimensions_and_reflow() {
+    let original = account_rows_pdf([0, 0, 792, 612], 0, None, [1, 0, 0, 1, 0, 0], None);
+    let expected = jade_docx_convert::pdf::read_pdf(&original).unwrap();
+    let cases = [
+        account_rows_pdf(
+            [0, 300, 1000, 1300],
+            0,
+            None,
+            [1, 0, 0, 1, 100, 300],
+            Some([100, 100, 892, 912]),
+        ),
+        account_rows_pdf(
+            [-400, -150, 1000, 1300],
+            90,
+            None,
+            [0, 1, -1, 0, 625, -21],
+            Some([13, -21, 625, 771]),
+        ),
+    ];
+    for (index, bytes) in cases.iter().enumerate() {
+        let actual = jade_docx_convert::pdf::read_pdf(bytes).unwrap();
+        assert_eq!(actual, expected, "page representation {index}");
+    }
+
+    let label = account_rows_pdf(
+        [0, 0, 792, 612],
+        0,
+        None,
+        [1, 0, 0, 1, 0, 0],
+        Some([55, 509, 95, 539]),
+    );
+    let label = jade_docx_convert::pdf::read_pdf(&label).unwrap();
+    let page = label.sections[0].page;
+    assert_eq!((page.width, page.height), (800, 600));
+    assert!(page.left + page.right < page.width);
+    assert!(page.top + page.bottom < page.height);
+}
+
+fn pdf_with_pictures(
+    operations: &[u8],
+    media_box: [i64; 4],
+    rotation: i64,
+) -> (lopdf::Document, lopdf::ObjectId) {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut pdf = Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let picture = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Width" => 2,
+            "Height" => 1,
+        },
+        vec![255, 0, 0, 0, 0, 255],
+    ));
+    let content = pdf.add_object(Stream::new(dictionary! {}, operations.to_vec()));
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "Resources" => dictionary! { "XObject" => dictionary! { "I1" => picture } },
+        "Contents" => content,
+    });
+    pdf.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+            "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
+            "Rotate" => rotation,
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    (pdf, pages)
+}
+
+#[test]
+fn a_tall_pdf_picture_fits_between_the_word_page_margins() {
+    for (operations, rotated) in [
+        (&b"q 40 0 0 78 60 10 cm /I1 Do Q"[..], false),
+        (&b"q 0 -78 40 0 60 88 cm /I1 Do Q"[..], true),
+    ] {
+        let (mut pdf, _) = pdf_with_pictures(operations, [0, 0, 300, 100], 0);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&imported).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        let [Block::Paragraph(paragraph)] = reopened.sections[0].blocks.as_slice() else {
+            panic!("one picture paragraph");
+        };
+        let [Inline::Image(image)] = paragraph.inlines.as_slice() else {
+            panic!("one editable picture");
+        };
+        assert_eq!(image.transform, ImageTransform::default());
+        let page = reopened.sections[0].page;
+        let available = u64::from(page.height - page.top - page.bottom) * EMU_PER_TWIP;
+        assert_eq!(image.height, available - EMU_PER_TWIP);
+        assert!((image.height as f64 / image.width as f64 - 78.0 / 40.0).abs() < 0.0001);
+        if rotated {
+            let pixels = image::load_from_memory(&image.data).unwrap().into_rgb8();
+            assert_eq!(pixels.dimensions(), (40, 78));
+            assert_eq!(pixels.get_pixel(20, 15).0, [255, 0, 0]);
+            assert_eq!(pixels.get_pixel(20, 65).0, [0, 0, 255]);
+        } else {
+            assert_eq!(ImageFormat::pixel_size(&image.data), Some((2, 1)));
+        }
+    }
+}
+
+#[test]
+fn pdf_picture_keeps_its_transform_and_size_in_editable_word() {
+    use lopdf::Document;
+
+    let (mut pdf, pages) = pdf_with_pictures(
+        b"q 120 0 0 60 160 220 cm /I1 Do Q q 120 0 0 -60 160 420 cm /I1 Do Q",
+        [0, 0, 612, 792],
+        90,
+    );
+    let images = |document: &FlowDocument| {
+        document
+            .paragraphs()
+            .into_iter()
+            .flat_map(|paragraph| &paragraph.inlines)
+            .filter_map(|inline| match inline {
+                Inline::Image(image) => Some(image.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let roundtrip_images = |pdf: &mut Document| {
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let imported = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&imported).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        let pictures = images(&reopened);
+        assert_eq!(pictures, images(&imported));
+        pictures
+    };
+    let pictures = roundtrip_images(&mut pdf);
+    assert_eq!(pictures.len(), 2);
+    for (image, flipped) in pictures.iter().zip([false, true]) {
+        assert_eq!(
+            image.transform,
+            ImageTransform {
+                rotation: 5_400_000,
+                flip_horizontal: false,
+                flip_vertical: flipped,
+            }
+        );
+        // The displayed width is 60 pt, so the 120 pt shape axis fits.
+        assert_eq!((image.width, image.height), (1_524_000, 762_000));
+        assert_eq!(ImageFormat::pixel_size(&image.data), Some((2, 1)));
+    }
+
+    pdf.get_dictionary_mut(pages).unwrap().set(
+        "CropBox",
+        vec![190.into(), 245.into(), 600.into(), 395.into()],
+    );
+    let cropped = roundtrip_images(&mut pdf);
+    assert_eq!(cropped.len(), pictures.len());
+    for (image, original) in cropped.iter().zip(&pictures) {
+        assert_eq!(image.data, original.data);
+        assert_eq!(image.transform, original.transform);
+        assert_eq!(
+            image.crop,
+            ImageCrop {
+                left: 25_000,
+                bottom: 41_667,
+                ..ImageCrop::default()
+            }
+        );
+        assert_eq!((image.width, image.height), (1_143_000, 444_500));
+    }
+}
+
 /// Word for Mac draws 影付き text twice, the copy a little off: it is read
 /// once, through the fonts' ToUnicode maps.
 #[test]

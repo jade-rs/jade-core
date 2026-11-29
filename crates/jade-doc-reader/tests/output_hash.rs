@@ -11,7 +11,8 @@ const EXPECTED: &[(&str, u64)] = &[
     ("contract", 0xab40c4de29b45716),
     ("header-footer-sections", 0xa7ca90d5217fae9f),
     ("hyperlink", 0xfc64db73743bb9b1),
-    ("image-inline", 0x9cb44f8254468d03),
+    // The flow image includes its default DrawingML transform and crop.
+    ("image-inline", 0x725b7c3969fc28bb),
     ("numbering-restart", 0x0844b3d215f7b590),
     ("table3x2merged", 0x5a04c1e76677cd7f),
     ("yokohama_table", 0x1b5f0423f86bf565),
