@@ -1,0 +1,53 @@
+"""Generate Word probes for text that flows between unequal columns."""
+import generate_windows_edge_cases as edge
+from generate_windows_edge_cases import run
+from generate_windows_page_break_cases import MODES, text_run
+
+PREFIX = 'unequal-column-flow-'
+LINE = '<w:spacing w:line="280" w:lineRule="exact"/>'
+NO_WIDOW = '<w:widowControl w:val="0"/>'
+COLUMN_BREAK = '<w:br w:type="column"/>'
+LINE_BREAK = '<w:br/>'
+WORDS = ('Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda '
+         'mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega.')
+
+
+def section(widths):
+    columns = ''.join(
+        f'<w:col w:w="{width}" w:space="{400 if index + 1 < len(widths) else 0}"/>'
+        for index, width in enumerate(widths)
+    )
+    return ('<w:pgSz w:w="8000" w:h="3880"/>'
+            '<w:pgMar w:top="1200" w:right="1000" w:bottom="1200" w:left="1000"'
+            ' w:header="600" w:footer="600" w:gutter="0"/>'
+            f'<w:cols w:num="{len(widths)}" w:equalWidth="0" w:space="400">{columns}</w:cols>')
+
+
+def cases():
+    fill = edge.para(text_run('HEAD ONE', LINE_BREAK, 'HEAD TWO', LINE_BREAK,
+                              'HEAD THREE', LINE_BREAK, 'HEAD FOUR'), NO_WIDOW + LINE)
+    tail = edge.para(run('TAIL'), NO_WIDOW + LINE)
+    mixed = run('Alpha: beta (gamma) delta? ') + run(WORDS, '<w:b/><w:sz w:val="28"/>')
+    positional_tab = '<w:tabs><w:tab w:val="right" w:pos="1560"/></w:tabs>'
+    tabbed = text_run('TAG', '<w:tab/>', 'Field value', COLUMN_BREAK, 'KEY',
+                      '<w:tab/>', 'Next field')
+    return {
+        'narrow-wide': ((1800, 3800), fill + edge.para(run(WORDS), NO_WIDOW + LINE) + tail),
+        'wide-narrow': ((3800, 1800), fill + edge.para(run(WORDS), NO_WIDOW + LINE) + tail),
+        'widow-narrow-wide': ((1800, 3800), fill + edge.para(run(WORDS), LINE) + tail),
+        'three-columns-mixed': ((1350, 2200, 1650), fill + edge.para(mixed, NO_WIDOW + LINE) + tail),
+        'explicit-after-automatic': (
+            (1800, 3800),
+            fill + edge.para(text_run(WORDS, COLUMN_BREAK, 'AFTER COLUMN'), NO_WIDOW + LINE) + tail,
+        ),
+        'positioned-tab-after-break': (
+            (1800, 3800), edge.para(tabbed, NO_WIDOW + LINE + positional_tab) + tail,
+        ),
+    }
+
+
+if __name__ == '__main__':
+    for mode in MODES:
+        for name, (widths, body) in cases().items():
+            edge.write(f'{PREFIX}{name}-compat{mode}', body, mode,
+                       section_properties=section(widths))
