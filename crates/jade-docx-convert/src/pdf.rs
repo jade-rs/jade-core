@@ -557,12 +557,16 @@ struct GraphicsState {
     fill: Option<String>,
 }
 
-struct Interpreter<'a> {
+type PdfFonts<'a> = HashMap<ObjectId, Rc<FontInfo<'a>>>;
+
+struct Interpreter<'a, 'cache> {
     document: &'a Document,
     page_height: f64,
     out: PageContent,
-    fonts: HashMap<(ObjectId, Vec<u8>), FontInfo<'a>>,
-    images: &'a mut HashMap<ObjectId, Option<Rc<Image>>>,
+    fonts: HashMap<(ObjectId, Vec<u8>), Rc<FontInfo<'a>>>,
+    page_fonts: PdfFonts<'a>,
+    previous_fonts: PdfFonts<'a>,
+    images: &'cache mut HashMap<ObjectId, Option<Rc<Image>>>,
     depth: usize,
 }
 
@@ -572,7 +576,7 @@ fn rgb(r: f64, g: f64, b: f64) -> Option<String> {
     (color != "000000").then_some(color)
 }
 
-impl<'a> Interpreter<'a> {
+impl<'a> Interpreter<'a, '_> {
     fn run(
         &mut self,
         content: &[u8],
@@ -766,11 +770,20 @@ impl<'a> Interpreter<'a> {
                 .ok()?
                 .as_dict()
                 .ok()?;
-            let font = fonts.get_deref(name, self.document).ok()?.as_dict().ok()?;
-            let info = font_info(self.document, font);
+            let (id, font) = self.document.dereference(fonts.get(name).ok()?).ok()?;
+            let font = font.as_dict().ok()?;
+            let decode = || Rc::new(font_info(self.document, font));
+            let info = match id {
+                Some(id) => Rc::clone(
+                    self.page_fonts
+                        .entry(id)
+                        .or_insert_with(|| self.previous_fonts.remove(&id).unwrap_or_else(decode)),
+                ),
+                None => decode(),
+            };
             self.fonts.insert(key.clone(), info);
         }
-        self.fonts.get(&key)
+        self.fonts.get(&key).map(Rc::as_ref)
     }
 
     fn show_text(
@@ -1027,10 +1040,11 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-fn page_content(
-    document: &Document,
+fn page_content<'a>(
+    document: &'a Document,
     page_id: ObjectId,
     images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
+    previous_fonts: &mut PdfFonts<'a>,
 ) -> PageContent {
     let [left, bottom, right, top] =
         page_media_box(document, page_id).unwrap_or([0.0, 0.0, 612.0, 792.0]);
@@ -1060,6 +1074,8 @@ fn page_content(
             ..PageContent::default()
         },
         fonts: HashMap::new(),
+        page_fonts: HashMap::new(),
+        previous_fonts: std::mem::take(previous_fonts),
         images,
         depth: 0,
     };
@@ -1069,6 +1085,7 @@ fn page_content(
         page_id,
         [1.0, 0.0, 0.0, 1.0, -left, -bottom],
     );
+    *previous_fonts = interpreter.page_fonts;
     interpreter.out
 }
 
@@ -1884,9 +1901,12 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     let mut contents: Vec<PageContent> = {
         // Forms and pages can paint the same image stream at different sizes.
         let mut images = HashMap::new();
+        // Word reuses its font dictionaries across pages. Keep only the
+        // previous page's decoded fonts so unrelated fonts do not accumulate.
+        let mut fonts = HashMap::new();
         pages
             .iter()
-            .map(|page| page_content(&document, *page, &mut images))
+            .map(|page| page_content(&document, *page, &mut images, &mut fonts))
             .collect()
     };
     if contents
@@ -2200,6 +2220,57 @@ endcmap
     }
 
     #[test]
+    fn adjacent_pages_share_pdf_fonts_by_object_not_resource_name() {
+        use lopdf::{dictionary, Stream};
+
+        let mut document = Document::new();
+        let shared = document.add_object(dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "FirstChar" => 65, "Widths" => vec![Object::Integer(500)],
+        });
+        let different = document.add_object(dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "Courier",
+            "FirstChar" => 65, "Widths" => vec![Object::Integer(750)],
+        });
+        let mut add_page = |fonts: Dictionary, content: &[u8]| {
+            let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            document.add_object(dictionary! {
+                "Type" => "Page",
+                "Resources" => dictionary! { "Font" => fonts },
+                "Contents" => content,
+            })
+        };
+        let first = add_page(dictionary! { "F1" => shared }, b"BT /F1 10 Tf (A) Tj ET");
+        let second = add_page(
+            dictionary! { "F1" => different, "F2" => shared },
+            b"BT /F1 10 Tf (A) Tj /F2 10 Tf (A) Tj ET",
+        );
+        let third = add_page(dictionary! { "F1" => different }, b"BT /F1 10 Tf (A) Tj ET");
+
+        let mut images = HashMap::new();
+        let mut fonts = HashMap::new();
+        let first = page_content(&document, first, &mut images, &mut fonts);
+        assert_eq!(
+            (first.text[0].font.as_str(), first.text[0].width),
+            ("Helvetica", 5.0)
+        );
+        let shared_font = Rc::clone(&fonts[&shared]);
+        let second = page_content(&document, second, &mut images, &mut fonts);
+        assert_eq!(
+            (second.text[0].font.as_str(), second.text[0].width),
+            ("Courier", 7.5)
+        );
+        assert_eq!(
+            (second.text[1].font.as_str(), second.text[1].width),
+            ("Helvetica", 5.0)
+        );
+        assert!(Rc::ptr_eq(&fonts[&shared], &shared_font));
+        page_content(&document, third, &mut images, &mut fonts);
+        assert_eq!(fonts.len(), 1);
+        assert!(fonts.contains_key(&different));
+    }
+
+    #[test]
     fn a_shared_header_keeps_ruby_and_requires_the_same_reading() {
         let base = TextPiece {
             x: 72.0,
@@ -2288,9 +2359,10 @@ endcmap
         let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
         let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
         let mut images = HashMap::new();
-        let first = page_content(&document, first, &mut images);
-        let repeated = page_content(&document, repeated, &mut images);
-        let different = page_content(&document, different, &mut images);
+        let mut fonts = HashMap::new();
+        let first = page_content(&document, first, &mut images, &mut fonts);
+        let repeated = page_content(&document, repeated, &mut images, &mut fonts);
+        let different = page_content(&document, different, &mut images, &mut fonts);
         let first = &first.pictures[0];
         let repeated = &repeated.pictures[0];
         let different = &different.pictures[0];
