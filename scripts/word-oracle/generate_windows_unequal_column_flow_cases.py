@@ -57,8 +57,26 @@ def aligned_edge_cases():
     }
 
 
+def aligned_overhang_cases():
+    return {
+        f'{kind}-tab-at-or-beyond-edge': (
+            (6000,),
+            ''.join(
+                edge.para(
+                    text_run('TAG', '<w:tab/>', field),
+                    NO_WIDOW + LINE + '<w:ind w:right="4200"/>'
+                    f'<w:tabs><w:tab w:val="{kind}" w:pos="{stop}"/></w:tabs>',
+                )
+                for stop in (1799, 1800, 2600)
+            ),
+        )
+        for kind, field in (('right', 'Field value'), ('center', 'Field value'),
+                            ('decimal', '12345.67'))
+    }
+
+
 if __name__ == '__main__':
     for mode in MODES:
-        for name, (widths, body) in (cases() | aligned_edge_cases()).items():
+        for name, (widths, body) in (cases() | aligned_edge_cases() | aligned_overhang_cases()).items():
             edge.write(f'{PREFIX}{name}-compat{mode}', body, mode,
                        section_properties=section(widths))

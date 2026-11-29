@@ -5456,7 +5456,7 @@ impl WrappedLine {
 
     /// Extra text extent requested by an authored tab beyond the line frame.
     pub fn authored_tab_overhang_px(&self, origin: f64, available: f64) -> f64 {
-        (legacy_tab_fit_width(&self.tab_stops, origin, available) - available).max(0.0)
+        (tab_fit_width(&self.tab_stops, origin, available) - available).max(0.0)
     }
 
     /// Word's tab positions stay fixed when wrap repair prepends part of a word.
@@ -7451,6 +7451,7 @@ pub struct TabStopSegment {
     pub closed_for_final_mark: f64,
     legacy_metrics: Option<Rc<LegacyTabMetrics>>,
     legacy_authored: bool,
+    authored_field_end_x: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -9893,14 +9894,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     // An in-frame stop can shift left so the complete field
                     // fits. A stop at or beyond the edge keeps its own position.
                     let last_start = available - segment_width;
-                    if windows_aligned && target < origin + available && last_start >= prefix {
-                        start.min(last_start)
-                    } else {
-                        start
+                    if !windows_aligned || segment_width <= 0.0 || last_start < prefix {
+                        return (start, None);
                     }
+                    if target < origin + available {
+                        return (start.min(last_start), None);
+                    }
+                    let field_end = origin + start + segment_width;
+                    (start, (field_end > origin + available).then_some(field_end))
                 };
                 let mut previous_width = current_width;
-                let mut desired_width = aligned_tab_start(
+                let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
                     current_width,
@@ -9927,7 +9931,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && (authored_stop
                         && beyond_frame
                         && (!restricted_by_float || !current_line_tab_stops.is_empty())
-                        || legacy_tab_fit_width(
+                        || tab_fit_width(
                             &current_line_tab_stops,
                             line_origin,
                             effective_available,
@@ -9943,6 +9947,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         }));
                 if current_width > 0.0
                     && !continues_past_frame
+                    && authored_field_end_x.is_none()
                     && desired_width + segment_width > effective_available + WRAP_FIT_TOLERANCE_PX
                 {
                     let next_line_index = lines.len() + 1;
@@ -9955,7 +9960,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         + next_line_indent;
                     let (next_target_x, next_alignment, next_leader_kind) =
                         tab_target(next_line_origin, next_line_origin, next_line_index);
-                    let next_desired_width = aligned_tab_start(
+                    let (next_desired_width, next_authored_field_end_x) = aligned_tab_start(
                         next_target_x,
                         next_line_origin,
                         0.0,
@@ -9992,6 +9997,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         current_line_indent = next_line_indent;
                         line_origin = next_line_origin;
                         desired_width = next_desired_width;
+                        authored_field_end_x = next_authored_field_end_x;
                         target_x = next_target_x;
                         leader_kind = next_leader_kind;
                     }
@@ -10032,6 +10038,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             paragraph_style.line_base_x(frame_base_x, lines.len()),
                             target_x,
                         ),
+                    authored_field_end_x,
                 });
 
                 current_line_clusters.push(InlineCluster::tab(
@@ -10195,7 +10202,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     ctx.measure_trailing_overhang(grapheme, font_desc)? * text_scale_x
                 };
                 let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
-                let effective_available = legacy_tab_fit_width(
+                let effective_available = tab_fit_width(
                     &current_line_tab_stops,
                     paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent,
                     effective_available,
@@ -11877,8 +11884,12 @@ fn measure_tab_leader<C: LineWrapContext>(
     }))
 }
 
-/// Word keeps later tabs and their text on the line after a stop beyond the frame.
-fn legacy_tab_fit_width(tabs: &[TabStopSegment], origin: f64, available: f64) -> f64 {
+/// Word can retain fields at authored stops at or beyond the line edge.
+fn tab_fit_width(tabs: &[TabStopSegment], origin: f64, available: f64) -> f64 {
+    let available = tabs
+        .last()
+        .and_then(|tab| tab.authored_field_end_x)
+        .map_or(available, |end| available.max(end - origin));
     let Some((last, metrics)) = tabs.last().and_then(|last| {
         last.legacy_metrics
             .as_deref()
@@ -12444,7 +12455,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             column.start,
             line_index,
         )?;
-        let effective_available = legacy_tab_fit_width(
+        let effective_available = tab_fit_width(
             &lines[line_index].tab_stops,
             paragraph_style.line_base_x(line_base_x, line_index)
                 + paragraph_style.line_indent(line_index),
@@ -23724,29 +23735,44 @@ mod tests {
     }
 
     #[test]
-    fn windows_aligned_tabs_fit_inside_the_line_when_the_stop_is_inside() {
+    fn windows_aligned_tabs_keep_fitting_fields_on_the_line_at_the_right_edge() {
         let ctx = TestContext::new(10.0);
         let text = "TAG\t123.4";
         for compatibility_mode in [12, 14, 15] {
-            for kind in ["center", "decimal"] {
-                let paragraph = ParagraphStyle {
-                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
-                    east_asian_rules: EastAsianLineBreakingRules {
-                        compatibility_mode: Some(compatibility_mode),
-                        ..EastAsianLineBreakingRules::default()
-                    },
-                    tab_stops: resolve_tab_stops(&[TabStop {
-                        kind: Some(kind.into()),
-                        position: Some(81.0),
-                        leader: None,
-                    }]),
-                    ..ParagraphStyle::default()
-                };
-                let lines =
-                    wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0)
-                        .unwrap();
-                assert_eq!(lines.len(), 1, "{compatibility_mode} {kind}");
-                assert!((lines[0].tab_stops[0].end_x - 70.0).abs() < 0.001);
+            for (kind, offset) in [("right", 50.0), ("center", 25.0), ("decimal", 30.0)] {
+                for position_pt in [81.0, 90.0, 112.5] {
+                    let paragraph = ParagraphStyle {
+                        word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                        east_asian_rules: EastAsianLineBreakingRules {
+                            compatibility_mode: Some(compatibility_mode),
+                            ..EastAsianLineBreakingRules::default()
+                        },
+                        tab_stops: resolve_tab_stops(&[TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(position_pt),
+                            leader: None,
+                        }]),
+                        ..ParagraphStyle::default()
+                    };
+                    let lines = wrap_text_into_lines(
+                        &ctx,
+                        text,
+                        &[make_run(text)],
+                        0.0,
+                        &paragraph,
+                        0,
+                        120.0,
+                    )
+                    .unwrap();
+                    assert_eq!(lines.len(), 1, "{compatibility_mode} {kind} {position_pt}");
+                    let target = points_to_px(position_pt);
+                    let expected = if target < 120.0 {
+                        (target - offset).min(70.0)
+                    } else {
+                        target - offset
+                    };
+                    assert!((lines[0].tab_stops[0].end_x - expected).abs() < 0.001);
+                }
             }
         }
     }
