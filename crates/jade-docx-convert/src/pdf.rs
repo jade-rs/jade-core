@@ -1693,6 +1693,25 @@ fn group_table_rules(all: &[Rule], horizontal_count: usize) -> Vec<usize> {
     group
 }
 
+/// A cell boundary can be drawn as several strokes on the same line.
+/// Join touching intervals while keeping any visible gap.
+fn join_collinear_rules(rules: &mut Vec<Rule>) {
+    rules.sort_unstable_by(|a, b| a.at.total_cmp(&b.at).then(a.from.total_cmp(&b.from)));
+    let mut kept = 0;
+    for index in 0..rules.len() {
+        let rule = rules[index];
+        if let Some(last) = rules[..kept].last_mut() {
+            if last.at.total_cmp(&rule.at).is_eq() && rule.from <= last.to {
+                last.to = last.to.max(rule.to);
+                continue;
+            }
+        }
+        rules[kept] = rule;
+        kept += 1;
+    }
+    rules.truncate(kept);
+}
+
 /// Ruled tables: rules that cross one another in a grid of at least two
 /// cells.
 fn tables_of(rules: &[Rule]) -> Vec<FoundTable> {
@@ -1735,7 +1754,7 @@ fn tables_of(rules: &[Rule]) -> Vec<FoundTable> {
             .filter(|rule| rule.at.is_finite())
             .partition(|rule| rule.horizontal);
         for axis in [&mut horizontals, &mut verticals] {
-            axis.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+            join_collinear_rules(axis);
         }
         out.push(FoundTable {
             top: ys[0],
@@ -2227,6 +2246,40 @@ mod tests {
             assert!(table.ruled(true, 70.0, table.left, table.left + 25.0));
             assert!(!table.ruled(true, 72.0, table.left, table.left + 25.0));
             assert!(!table.ruled(true, 70.0, table.left, table.right));
+        }
+    }
+
+    #[test]
+    fn cell_boundaries_join_touching_pieces_and_leave_real_gaps() {
+        let mut rules = Vec::new();
+        for horizontal in [true, false] {
+            for at in [0.0, 40.0] {
+                rules.push(Rule {
+                    horizontal,
+                    at,
+                    from: 0.0,
+                    to: 40.0,
+                });
+            }
+            // The first cell's boundary is split and partially overdrawn.
+            // The second cell has a six-point gap.
+            for (from, to) in [(34.0, 40.0), (9.0, 20.0), (20.0, 28.0), (0.0, 10.0)] {
+                rules.push(Rule {
+                    horizontal,
+                    at: 20.0,
+                    from,
+                    to,
+                });
+            }
+        }
+
+        let tables = tables_of(&rules);
+        let [table] = tables.as_slice() else {
+            panic!("expected one table");
+        };
+        for horizontal in [true, false] {
+            assert!(table.ruled(horizontal, 20.0, 0.0, 20.0));
+            assert!(!table.ruled(horizontal, 20.0, 20.0, 40.0));
         }
     }
 
