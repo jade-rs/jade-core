@@ -143,6 +143,7 @@ fn account_rows_pdf(
     inherited_rotation: i64,
     page_rotation: Option<i64>,
     drawing_transform: [i64; 6],
+    crop_box: Option<[i64; 4]>,
 ) -> Vec<u8> {
     use lopdf::{dictionary, Document, Object, Stream};
 
@@ -154,37 +155,61 @@ fn account_rows_pdf(
         "BaseFont" => "Courier",
     });
     let [a, b, c, d, e, f] = drawing_transform;
-    let contents = document.add_object(Stream::new(
-        dictionary! {},
-        format!(
-            "q {a} {b} {c} {d} {e} {f} cm BT /F1 13 Tf \
-             1 0 0 1 60 532 Tm (Account reference A101) Tj \
-             1 0 0 1 60 502 Tm (Account reference B202) Tj \
-             1 0 0 1 60 472 Tm (Account reference C303) Tj ET Q"
-        )
-        .into_bytes(),
-    ));
+    let mut resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+    let mut drawing = format!(
+        "q {a} {b} {c} {d} {e} {f} cm BT /F1 13 Tf \
+         1 0 0 1 60 532 Tm (Account reference A101) Tj \
+         1 0 0 1 60 502 Tm (Account reference B202) Tj \
+         1 0 0 1 60 472 Tm (Account reference C303) Tj ET"
+    );
+    if crop_box.is_some() {
+        let image = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "ColorSpace" => "DeviceRGB",
+                "Width" => 2,
+                "Height" => 2,
+                "BitsPerComponent" => 8,
+            },
+            vec![0; 12],
+        ));
+        resources.set("XObject", dictionary! { "I1" => image });
+        drawing.push_str(
+            " BT /F1 13 Tf 1 0 0 1 20 760 Tm (Production notes) Tj ET \
+             q 24 0 0 24 60 770 cm /I1 Do Q \
+             20 800 m 200 800 l 200 850 l 20 850 l h S",
+        );
+    }
+    drawing.push_str(" Q");
+    let contents = document.add_object(Stream::new(dictionary! {}, drawing.into_bytes()));
     let mut page = dictionary! {
         "Type" => "Page",
         "Parent" => pages,
         "Contents" => contents,
-        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "Resources" => resources,
     };
     if let Some(rotation) = page_rotation {
         page.set("Rotate", rotation);
     }
     let page = document.add_object(page);
-    document.objects.insert(
-        pages,
-        dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![Object::Reference(page)],
-            "Count" => 1,
-            "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
-            "Rotate" => inherited_rotation,
-        }
-        .into(),
-    );
+    let mut page_tree = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![Object::Reference(page)],
+        "Count" => 1,
+        "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
+        "Rotate" => inherited_rotation,
+    };
+    if let Some(crop_box) = crop_box {
+        let crop = document.add_object(
+            crop_box
+                .into_iter()
+                .map(Object::Integer)
+                .collect::<Vec<_>>(),
+        );
+        page_tree.set("CropBox", crop);
+    }
+    document.objects.insert(pages, page_tree.into());
     let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     document.trailer.set("Root", catalog);
     let mut bytes = Vec::new();
@@ -197,10 +222,16 @@ fn page_rotation_keeps_displayed_text_in_reading_order() {
     // The vectors draw the same three visible rows on pages with different
     // stored orientations. A child page's rotation overrides its ancestor's.
     let pages = [
-        account_rows_pdf([0, 0, 792, 612], 90, Some(0), [1, 0, 0, 1, 0, 0]),
-        account_rows_pdf([13, -21, 625, 771], 180, Some(90), [0, 1, -1, 0, 625, -21]),
-        account_rows_pdf([0, 0, 792, 612], 180, None, [-1, 0, 0, -1, 792, 612]),
-        account_rows_pdf([0, 0, 612, 792], -90, None, [0, -1, 1, 0, 0, 792]),
+        account_rows_pdf([0, 0, 792, 612], 90, Some(0), [1, 0, 0, 1, 0, 0], None),
+        account_rows_pdf(
+            [13, -21, 625, 771],
+            180,
+            Some(90),
+            [0, 1, -1, 0, 625, -21],
+            None,
+        ),
+        account_rows_pdf([0, 0, 792, 612], 180, None, [-1, 0, 0, -1, 792, 612], None),
+        account_rows_pdf([0, 0, 612, 792], -90, None, [0, -1, 1, 0, 0, 792], None),
     ];
     for (index, bytes) in pages.iter().enumerate() {
         let document = jade_docx_convert::pdf::read_pdf(bytes).unwrap();
@@ -212,6 +243,45 @@ fn page_rotation_keeps_displayed_text_in_reading_order() {
             "page representation {index}"
         );
     }
+}
+
+#[test]
+fn the_displayed_crop_controls_page_dimensions_and_reflow() {
+    let original = account_rows_pdf([0, 0, 792, 612], 0, None, [1, 0, 0, 1, 0, 0], None);
+    let expected = jade_docx_convert::pdf::read_pdf(&original).unwrap();
+    let cases = [
+        account_rows_pdf(
+            [0, 300, 1000, 1300],
+            0,
+            None,
+            [1, 0, 0, 1, 100, 300],
+            Some([100, 100, 892, 912]),
+        ),
+        account_rows_pdf(
+            [-400, -150, 1000, 1300],
+            90,
+            None,
+            [0, 1, -1, 0, 625, -21],
+            Some([13, -21, 625, 771]),
+        ),
+    ];
+    for (index, bytes) in cases.iter().enumerate() {
+        let actual = jade_docx_convert::pdf::read_pdf(bytes).unwrap();
+        assert_eq!(actual, expected, "page representation {index}");
+    }
+
+    let label = account_rows_pdf(
+        [0, 0, 792, 612],
+        0,
+        None,
+        [1, 0, 0, 1, 0, 0],
+        Some([55, 509, 95, 539]),
+    );
+    let label = jade_docx_convert::pdf::read_pdf(&label).unwrap();
+    let page = label.sections[0].page;
+    assert_eq!((page.width, page.height), (800, 600));
+    assert!(page.left + page.right < page.width);
+    assert!(page.top + page.bottom < page.height);
 }
 
 /// Word for Mac draws 影付き text twice, the copy a little off: it is read

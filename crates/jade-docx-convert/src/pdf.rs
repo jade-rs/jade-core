@@ -60,6 +60,36 @@ struct PageContent {
     rules: Vec<Rule>,
 }
 
+impl PageContent {
+    fn clip_to_crop(&mut self) {
+        let (width, height) = (self.width, self.height);
+        self.text.retain(|piece| {
+            // Allow an em of overhang so a run near the crop edge can
+            // still be reconstructed.
+            piece.x + piece.width + piece.size > 0.0
+                && piece.x - piece.size < width
+                && piece.y + piece.size > 0.0
+                && piece.y - piece.size < height
+        });
+        self.pictures.retain(|picture| {
+            picture.x + picture.width > 0.0
+                && picture.x < width
+                && picture.y + picture.height > 0.0
+                && picture.y < height
+        });
+        self.rules.retain_mut(|rule| {
+            let (along, across) = if rule.horizontal {
+                (width, height)
+            } else {
+                (height, width)
+            };
+            rule.from = rule.from.max(0.0);
+            rule.to = rule.to.min(along);
+            (0.0..=across).contains(&rule.at) && rule.from < rule.to
+        });
+    }
+}
+
 type Matrix = [f64; 6];
 
 fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
@@ -902,8 +932,22 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matrix) {
+fn page_bounds(bounds: &[Object]) -> Option<[f64; 4]> {
+    let [x0, y0, x1, y1] = bounds else {
+        return None;
+    };
+    let [Some(x0), Some(y0), Some(x1), Some(y1)] =
+        [x0, y0, x1, y1].map(|value| value.as_float().ok().map(f64::from))
+    else {
+        return None;
+    };
+    ([x0, y0, x1, y1].into_iter().all(f64::is_finite) && x0 != x1 && y0 != y1)
+        .then(|| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matrix, bool) {
     let mut media_box = None;
+    let mut crop_box = None;
     let mut rotation = None;
     let mut visited = HashSet::new();
     while visited.insert(page_id) {
@@ -914,7 +958,15 @@ fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matri
             media_box = page
                 .get_deref(b"MediaBox", document)
                 .and_then(Object::as_array)
-                .ok();
+                .ok()
+                .and_then(|bounds| page_bounds(bounds));
+        }
+        if crop_box.is_none() {
+            crop_box = page
+                .get_deref(b"CropBox", document)
+                .and_then(Object::as_array)
+                .ok()
+                .and_then(|bounds| page_bounds(bounds));
         }
         if rotation.is_none() {
             rotation = page
@@ -922,7 +974,7 @@ fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matri
                 .and_then(Object::as_i64)
                 .ok();
         }
-        if media_box.is_some() && rotation.is_some() {
+        if media_box.is_some() && crop_box.is_some() && rotation.is_some() {
             break;
         }
         let Ok(parent) = page.get(b"Parent").and_then(Object::as_reference) else {
@@ -931,27 +983,34 @@ fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matri
         page_id = parent;
     }
 
-    let bound = |index, default| {
-        media_box
-            .and_then(|bounds| bounds.get(index))
-            .map(number)
-            .unwrap_or(default)
-    };
-    let (left, bottom) = (bound(0, 0.0), bound(1, 0.0));
-    let (width, height) = (bound(2, 612.0) - left, bound(3, 792.0) - bottom);
+    let media = media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let visible = crop_box
+        .map(|crop| {
+            [
+                crop[0].max(media[0]),
+                crop[1].max(media[1]),
+                crop[2].min(media[2]),
+                crop[3].min(media[3]),
+            ]
+        })
+        .filter(|[left, bottom, right, top]| left < right && bottom < top)
+        .unwrap_or(media);
+    let cropped = visible != media;
+    let [left, bottom, right, top] = visible;
+    let (width, height) = (right - left, top - bottom);
     let origin = [1.0, 0.0, 0.0, 1.0, -left, -bottom];
     // Rotate the page before projecting its positions from the top left.
     let (width, height, turn) = match rotation.unwrap_or(0).rem_euclid(360) {
         90 => (height, width, [0.0, -1.0, 1.0, 0.0, 0.0, width]),
         180 => (width, height, [-1.0, 0.0, 0.0, -1.0, width, height]),
         270 => (height, width, [0.0, 1.0, -1.0, 0.0, height, 0.0]),
-        _ => return (width, height, origin),
+        _ => return (width, height, origin, cropped),
     };
-    (width, height, multiply(&origin, &turn))
+    (width, height, multiply(&origin, &turn), cropped)
 }
 
 fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
-    let (width, height, transform) = page_geometry(document, page_id);
+    let (width, height, transform, cropped) = page_geometry(document, page_id);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
         .get_page_resources(page_id)
@@ -974,6 +1033,9 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
         depth: 0,
     };
     interpreter.run(&content, resources, page_id, transform);
+    if cropped {
+        interpreter.out.clip_to_crop();
+    }
     interpreter.out
 }
 
@@ -1810,13 +1872,14 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         .and_then(|(lines, _, _)| lines.first().map(|line| line.y - line.size))
         .unwrap_or(72.0);
     let twips = |points: f64| (points.max(0.0) * 20.0).round() as u32;
+    let margin = |points: f64, dimension: f64| points.max(18.0).min(dimension / 3.0);
     let page = PageSetup {
         width: twips(first.width),
         height: twips(first.height),
-        top: twips(top.clamp(18.0, first.height / 3.0)),
-        bottom: twips((first.height * 0.08).max(36.0)),
-        left: twips(left.clamp(18.0, first.width / 3.0)),
-        right: twips((first.width - right).clamp(18.0, first.width / 3.0)),
+        top: twips(margin(top, first.height)),
+        bottom: twips((first.height * 0.08).max(36.0).min(first.height / 3.0)),
+        left: twips(margin(left, first.width)),
+        right: twips(margin(first.width - right, first.width)),
         header: twips(36.0),
         footer: twips(36.0),
     };
