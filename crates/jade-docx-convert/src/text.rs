@@ -434,7 +434,12 @@ fn write_block(
 
 fn paragraph_text(paragraph: &Paragraph, options: TextOptions, newline: &str) -> String {
     let mut out = String::new();
-    for inline in &paragraph.inlines {
+    write_inline_text(&paragraph.inlines, options, newline, &mut out);
+    out
+}
+
+fn write_inline_text(inlines: &[Inline], options: TextOptions, newline: &str, out: &mut String) {
+    for inline in inlines {
         match inline {
             Inline::Text(text, format) => {
                 if format.hidden && !options.include_hidden {
@@ -446,13 +451,13 @@ fn paragraph_text(paragraph: &Paragraph, options: TextOptions, newline: &str) ->
                     out.push_str(text);
                 }
             }
+            Inline::Ruby(ruby) => write_inline_text(&ruby.base, options, newline, out),
             Inline::Tab => out.push('\t'),
             Inline::LineBreak => out.push_str(newline),
             Inline::PageBreak => out.push('\u{c}'),
             Inline::Image(_) => {}
         }
     }
-    out
 }
 
 #[cfg(test)]

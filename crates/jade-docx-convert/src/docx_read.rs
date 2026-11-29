@@ -819,6 +819,13 @@ impl Reader<'_> {
                 }
                 _ if state.in_instruction => {}
                 "t" => out.push_text(&child.text(), &format),
+                "ruby" => self.ruby(
+                    child,
+                    relationships,
+                    &properties,
+                    format.link.as_deref(),
+                    out,
+                ),
                 "tab" => out.inlines.push(Inline::Tab),
                 "br" => match child.attr("w:type") {
                     Some("page") => out.inlines.push(Inline::PageBreak),
@@ -859,6 +866,48 @@ impl Reader<'_> {
                 _ => {}
             }
         }
+    }
+
+    fn ruby(
+        &self,
+        element: &Element,
+        relationships: &Relationships,
+        properties: &RunProperties,
+        link: Option<&str>,
+        out: &mut Paragraph,
+    ) {
+        let formatted = |name| {
+            let mut text = Paragraph::default();
+            if let Some(part) = element.child(name) {
+                self.inlines(
+                    part,
+                    relationships,
+                    properties,
+                    link,
+                    &mut text,
+                    &mut RunState::default(),
+                );
+            }
+            text.inlines
+        };
+        let base = formatted("rubyBase");
+        let guide = formatted("rt");
+        if base.is_empty() || guide.is_empty() {
+            out.inlines.extend(base);
+            out.inlines.extend(guide);
+            return;
+        }
+        let properties = element.child("rubyPr");
+        let val = |name| properties.and_then(|properties| properties.child_val(name));
+        out.inlines.push(Inline::Ruby(Box::new(Ruby {
+            base,
+            guide,
+            alignment: val("rubyAlign").map(str::to_string),
+            size: val("hps").and_then(|value| value.parse().ok()),
+            raise: val("hpsRaise").and_then(|value| value.parse().ok()),
+            base_size: val("hpsBaseText").and_then(|value| value.parse().ok()),
+            language: val("lid").map(str::to_string),
+        })));
     }
 
     fn picture(&self, element: &Element, relationships: &Relationships) -> Option<Image> {

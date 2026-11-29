@@ -1,5 +1,5 @@
 //! Recover vertical Japanese prose from successive independently placed glyphs.
-use super::{is_cjk, lines_of, piece_format, PageContent, TextPiece};
+use super::{is_cjk, lines_of, PageContent, TextPiece};
 use crate::flow::{Block, FlowSection, LineSpacing, PageSetup, Paragraph, TextDirection};
 
 pub(super) fn section(page: &PageContent, body_size: f64) -> Option<FlowSection> {
@@ -99,7 +99,7 @@ pub(super) fn section(page: &PageContent, body_size: f64) -> Option<FlowSection>
                 ..Paragraph::default()
             };
             for piece in column {
-                paragraph.push_text(&piece.text, &piece_format(piece, body_size));
+                piece.append_to(&mut paragraph, &piece.text, body_size);
             }
             Block::Paragraph(paragraph)
         })
@@ -172,7 +172,7 @@ fn margin_line(
         ..Paragraph::default()
     };
     for piece in &line.pieces {
-        paragraph.push_text(&piece.text, &piece_format(piece, body_size));
+        piece.append_to(&mut paragraph, &piece.text, body_size);
     }
     let distance = if header {
         line.y - line.size

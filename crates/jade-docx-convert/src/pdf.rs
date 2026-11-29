@@ -10,6 +10,7 @@
 //! Word's guess at the document they were drawn from, as Word's is.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -25,6 +26,8 @@ struct TextPiece {
     x: f64,
     y: f64,
     width: f64,
+    /// Extent through the last drawn glyph, without following cursor motion.
+    drawn_width: f64,
     size: f64,
     upright: bool,
     text: String,
@@ -32,6 +35,62 @@ struct TextPiece {
     bold: bool,
     italic: bool,
     color: Option<String>,
+    reading: Option<Box<TextPiece>>,
+}
+
+impl TextPiece {
+    fn format(&self, body_size: f64) -> CharFormat {
+        CharFormat {
+            bold: self.bold,
+            italic: self.italic,
+            size: Some((self.size * 2.0).round() as u32)
+                .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
+            font: Some(self.font.clone()).filter(|font| !font.is_empty()),
+            color: self.color.clone(),
+            ..CharFormat::default()
+        }
+    }
+
+    fn append_to(&self, paragraph: &mut Paragraph, text: &str, body_size: f64) {
+        let format = self.format(body_size);
+        let Some(reading) = &self.reading else {
+            paragraph.push_text(text, &format);
+            return;
+        };
+        let base = text.trim();
+        if base.is_empty() {
+            paragraph.push_text(text, &format);
+            paragraph.push_text(&reading.text, &reading.format(0.0));
+            return;
+        }
+        let alignment = if (reading.x - self.x).abs() <= 0.35 {
+            "left"
+        } else if (reading.x + reading.drawn_width - self.x - self.drawn_width).abs() <= 0.35 {
+            "right"
+        } else {
+            "center"
+        };
+        let half_points = |points: f64| (points * 2.0).round() as u32;
+        paragraph.push_text(&text[..text.len() - text.trim_start().len()], &format);
+        let language = if base.chars().any(is_cjk) {
+            "ja-JP"
+        } else {
+            "en-US"
+        };
+        paragraph.inlines.push(Inline::Ruby(Box::new(Ruby {
+            base: vec![Inline::Text(base.to_string(), format.clone())],
+            guide: vec![Inline::Text(
+                reading.text.trim().to_string(),
+                reading.format(0.0),
+            )],
+            alignment: Some(alignment.into()),
+            size: Some(half_points(reading.size)),
+            raise: Some(half_points(self.y - reading.y)),
+            base_size: Some(half_points(self.size)),
+            language: Some(language.into()),
+        })));
+        paragraph.push_text(&text[text.trim_end().len()..], &format);
+    }
 }
 
 /// A picture as the page draws it.
@@ -41,7 +100,7 @@ struct PicturePiece {
     y: f64,
     width: f64,
     height: f64,
-    image: Image,
+    image: Rc<Image>,
 }
 
 /// A rule: a line drawn, or a thin filled rectangle, horizontal or vertical.
@@ -302,18 +361,72 @@ impl FontInfo<'_> {
     }
 }
 
+/// Separate PostScript style suffixes while keeping hyphens in the family itself.
+fn pdf_font_family(name: &str) -> String {
+    let mut family = name.trim();
+    while let Some((prefix, suffix)) = family.rsplit_once([',', '-']) {
+        let suffix = suffix.trim().to_ascii_lowercase();
+        let style = suffix.strip_suffix("mt").unwrap_or(&suffix);
+        if !matches!(
+            style,
+            "regular"
+                | "roman"
+                | "book"
+                | "medium"
+                | "light"
+                | "ultralight"
+                | "extralight"
+                | "bold"
+                | "italic"
+                | "bolditalic"
+                | "oblique"
+                | "boldoblique"
+                | "semibold"
+                | "demibold"
+                | "extrabold"
+                | "ultrabold"
+                | "black"
+                | "heavy"
+                | "w1"
+                | "w2"
+                | "w3"
+                | "w4"
+                | "w5"
+                | "w6"
+                | "w7"
+                | "w8"
+                | "w9"
+        ) {
+            break;
+        }
+        family = prefix.trim_end();
+    }
+    match family.to_ascii_lowercase().as_str() {
+        "ms-mincho" | "msmincho" => "MS Mincho",
+        "ms-pmincho" | "mspmincho" => "MS PMincho",
+        "ms-gothic" | "msgothic" => "MS Gothic",
+        "ms-pgothic" | "mspgothic" => "MS PGothic",
+        "ms-uigothic" | "msuigothic" => "MS UI Gothic",
+        "arialmt" | "arial" => "Arial",
+        "timesnewromanpsmt" | "timesnewromanps" | "timesnewroman" => "Times New Roman",
+        "couriernewpsmt" | "couriernewps" | "couriernew" => "Courier New",
+        _ => family,
+    }
+    .to_string()
+}
+
 fn font_info<'a>(document: &'a Document, font: &'a Dictionary) -> FontInfo<'a> {
     let base = font
         .get(b"BaseFont")
         .and_then(Object::as_name)
-        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .map(String::from_utf8_lossy)
         .unwrap_or_default();
     // "ABCDEF+Family-Bold": the subset tag off, the style read from the rest.
     let without_tag = match base.split_once('+') {
-        Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|ch| ch.is_ascii_uppercase()) => {
-            rest.to_string()
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|ch| ch.is_ascii_uppercase()) => {
+            rest
         }
-        _ => base.clone(),
+        _ => &base,
     };
     let lower = without_tag.to_ascii_lowercase();
     let bold = [
@@ -322,12 +435,7 @@ fn font_info<'a>(document: &'a Document, font: &'a Dictionary) -> FontInfo<'a> {
     .iter()
     .any(|marker| lower.contains(marker));
     let italic = lower.contains("italic") || lower.contains("oblique");
-    let family = without_tag
-        .split([',', '-'])
-        .next()
-        .unwrap_or(&without_tag)
-        .trim()
-        .to_string();
+    let family = pdf_font_family(without_tag);
     let subtype = font
         .get(b"Subtype")
         .and_then(Object::as_name)
@@ -453,6 +561,7 @@ struct Interpreter<'a> {
     page_height: f64,
     out: PageContent,
     fonts: HashMap<(ObjectId, Vec<u8>), FontInfo<'a>>,
+    images: &'a mut HashMap<ObjectId, Option<Rc<Image>>>,
     depth: usize,
 }
 
@@ -679,6 +788,7 @@ impl<'a> Interpreter<'a> {
         let fill = state.fill.clone();
         let page_height = self.page_height;
         let size = text_state.size;
+        let transform = multiply(text_matrix, &ctm);
         let start = multiply(
             &[
                 size * text_state.scale,
@@ -688,12 +798,13 @@ impl<'a> Interpreter<'a> {
                 0.0,
                 text_state.rise,
             ],
-            &multiply(text_matrix, &ctm),
+            &transform,
         );
         let (x, y) = (start[4], start[5]);
         let effective_size = (start[2] * start[2] + start[3] * start[3]).sqrt();
         let mut text = String::new();
         let mut advance = 0.0;
+        let mut drawn_advance = 0.0;
         let Some(font) = self.font(resources, resources_id, &font_name) else {
             return;
         };
@@ -706,6 +817,9 @@ impl<'a> Interpreter<'a> {
                         + text_state.char_spacing * codes as f64
                         + text_state.word_spacing * spaces as f64;
                     advance += piece * text_state.scale;
+                    if codes != 0 {
+                        drawn_advance = advance - text_state.char_spacing * text_state.scale;
+                    }
                     text.push_str(&font.decode(bytes));
                 }
                 Object::Integer(_) | Object::Real(_) => {
@@ -720,8 +834,16 @@ impl<'a> Interpreter<'a> {
             }
         }
         // Where the text ends, through the same matrices.
-        let end = apply(&multiply(text_matrix, &ctm), advance, 0.0);
-        let width = ((end.0 - x).powi(2) + (end.1 - y).powi(2)).sqrt();
+        let width_at = |advance| {
+            let end = apply(&transform, advance, 0.0);
+            ((end.0 - x).powi(2) + (end.1 - y).powi(2)).sqrt()
+        };
+        let width = width_at(advance);
+        let drawn_width = if drawn_advance == advance {
+            width
+        } else {
+            width_at(drawn_advance)
+        };
         *text_matrix = multiply(&[1.0, 0.0, 0.0, 1.0, advance, 0.0], text_matrix);
         let text: String = text
             .chars()
@@ -734,6 +856,7 @@ impl<'a> Interpreter<'a> {
             x,
             y: page_height - y,
             width,
+            drawn_width,
             size: effective_size.max(1.0),
             upright: start[0] > 0.0
                 && start[3] > 0.0
@@ -743,6 +866,7 @@ impl<'a> Interpreter<'a> {
             bold,
             italic,
             color: fill,
+            reading: None,
         });
     }
 
@@ -774,11 +898,16 @@ impl<'a> Interpreter<'a> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            if let Some(image) = image_of(self.document, stream) {
-                let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
-                let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
-                let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-                if width > 2.0 && height > 2.0 {
+            let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
+            let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
+            let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
+            if width > 2.0 && height > 2.0 {
+                let decode = || image_of(self.document, stream).map(Rc::new);
+                let image = match id {
+                    Some(id) => self.images.entry(id).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
+                if let Some(image) = image {
                     self.out.pictures.push(PicturePiece {
                         x: x0.min(x1),
                         y: self.page_height - y0.max(y1),
@@ -873,16 +1002,19 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(line);
     }
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    // Level 3 keeps lossless page images compact while reducing reflow time.
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(3));
     encoder.write_all(&raw).ok();
     let compressed = encoder.finish().unwrap_or_default();
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let mut crc_data = kind.to_vec();
-        crc_data.extend_from_slice(data);
-        out.extend_from_slice(&crc_data);
-        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut checksum = flate2::Crc::new();
+        checksum.update(kind);
+        checksum.update(data);
+        out.extend_from_slice(&checksum.sum().to_be_bytes());
     };
     let mut header = Vec::new();
     header.extend_from_slice(&width.to_be_bytes());
@@ -894,22 +1026,11 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xedb8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
+fn page_content(
+    document: &Document,
+    page_id: ObjectId,
+    images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
+) -> PageContent {
     let [left, bottom, right, top] =
         page_media_box(document, page_id).unwrap_or([0.0, 0.0, 612.0, 792.0]);
     let width = right - left;
@@ -938,6 +1059,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
             ..PageContent::default()
         },
         fonts: HashMap::new(),
+        images,
         depth: 0,
     };
     interpreter.run(
@@ -992,10 +1114,78 @@ impl Line {
             .map(|piece| piece.text.as_str())
             .collect()
     }
+
+    fn page_chrome(&self, body_size: f64) -> Paragraph {
+        if self.pieces.iter().all(|piece| piece.reading.is_none()) {
+            return Paragraph::with_text(self.text().trim());
+        }
+        let mut paragraph = Paragraph::default();
+        for piece in &self.pieces {
+            piece.append_to(&mut paragraph, &piece.text, body_size);
+        }
+        trim_paragraph(&mut paragraph);
+        paragraph
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xff00..=0xffef)
+}
+
+/// Verify the overlaid reading against adjacent text in the source draw order.
+fn is_ruby(before: &TextPiece, base: &TextPiece, guide: &TextPiece, after: &TextPiece) -> bool {
+    let gap = -0.5..=base.size * 0.5;
+    let left = base.x.min(guide.x);
+    let right = (base.x + base.drawn_width).max(guide.x + guide.drawn_width);
+    let slack = base.size * 0.25;
+    let guide_center = guide.x + guide.drawn_width * 0.5;
+    if !((before.y - base.y).abs() < 0.5
+        && (after.y - base.y).abs() < 0.5
+        && (0.39..=0.70).contains(&(guide.size / base.size))
+        && (0.8..=1.6).contains(&((base.y - guide.y) / base.size))
+        && gap.contains(&(left - before.x - before.drawn_width))
+        && gap.contains(&(after.x - right))
+        && (base.x - slack..=base.x + base.drawn_width + slack).contains(&guide_center)
+        && !base.font.is_empty()
+        && base.font == guide.font
+        && base.color == guide.color)
+    {
+        return false;
+    }
+    let base = base.text.as_str();
+    let guide = guide.text.trim();
+    if base.is_empty() || guide.is_empty() {
+        return false;
+    }
+    let kanji = |ch: char| matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '々');
+    let kana = |ch: char| matches!(ch, '\u{3041}'..='\u{309e}' | '\u{30a1}'..='\u{30fa}' | 'ー');
+    (base.chars().all(kanji) && guide.chars().all(kana))
+        || (base.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && guide.bytes().all(|byte| byte.is_ascii_alphabetic()))
+}
+
+fn recover_ruby(pieces: Vec<TextPiece>) -> Vec<TextPiece> {
+    let bases: Vec<usize> = pieces
+        .windows(4)
+        .enumerate()
+        .filter_map(|(index, window)| match window {
+            [before, base, guide, after] if is_ruby(before, base, guide, after) => Some(index + 1),
+            _ => None,
+        })
+        .collect();
+    if bases.is_empty() {
+        return pieces;
+    }
+    let mut pieces: Vec<_> = pieces.into_iter().map(Some).collect();
+    for base in bases {
+        let reading = pieces[base + 1].take();
+        if let Some(piece) = &mut pieces[base] {
+            piece.reading = reading.map(Box::new);
+        } else {
+            pieces[base + 1] = reading;
+        }
+    }
+    pieces.into_iter().flatten().collect()
 }
 
 /// The pieces in lines: those on one baseline, left to right, with a space
@@ -1004,7 +1194,7 @@ fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
     // 影付き and 中抜き text is drawn twice, the copy a little off: one of
     // each is the text.
     let mut kept: HashMap<String, Vec<(f64, f64, f64)>> = HashMap::new();
-    let mut pieces: Vec<TextPiece> = pieces
+    let pieces: Vec<TextPiece> = pieces
         .into_iter()
         .filter(|piece| {
             if piece.text.trim().is_empty() {
@@ -1023,6 +1213,7 @@ fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
             true
         })
         .collect();
+    let mut pieces = recover_ruby(pieces);
     pieces.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     let mut lines: Vec<Line> = Vec::new();
     for piece in pieces {
@@ -1061,7 +1252,11 @@ fn lines_of(pieces: Vec<TextPiece>) -> Vec<Line> {
                     && last.italic == piece.italic
                     && last.color == piece.color
                     && (last.size - piece.size).abs() < 0.5;
-                if same_look && gap < piece.size * 3.0 {
+                if same_look
+                    && gap < piece.size * 3.0
+                    && last.reading.is_none()
+                    && piece.reading.is_none()
+                {
                     if needs_space {
                         last.text.push(' ');
                     }
@@ -1278,11 +1473,10 @@ fn paragraphs_of(
                 0
             };
             for piece in &line.pieces {
-                let format = piece_format(piece, body_size);
                 let count = piece.text.chars().count();
                 let text: String = piece.text.chars().skip(skip).collect();
                 skip = skip.saturating_sub(count);
-                paragraph.push_text(&text, &format);
+                piece.append_to(paragraph, &text, body_size);
             }
             if let Some(lines) = geometry.last_mut() {
                 lines.push((line.x0, line.x1));
@@ -1561,16 +1755,7 @@ impl FoundTable {
                 for line in lines {
                     let mut paragraph = Paragraph::default();
                     for piece in &line.pieces {
-                        paragraph.push_text(
-                            &piece.text,
-                            &CharFormat {
-                                bold: piece.bold,
-                                italic: piece.italic,
-                                size: Some((piece.size * 2.0).round() as u32)
-                                    .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
-                                ..CharFormat::default()
-                            },
-                        );
+                        piece.append_to(&mut paragraph, &piece.text, body_size);
                     }
                     trim_paragraph(&mut paragraph);
                     blocks.push(Block::Paragraph(paragraph));
@@ -1631,6 +1816,7 @@ fn shared_margin(
     page_lines: &[Vec<Line>],
     page_tables: &[Vec<FoundTable>],
     top: bool,
+    body_size: f64,
 ) -> Vec<Block> {
     if pages.len() < 2 {
         return Vec::new();
@@ -1654,6 +1840,21 @@ fn shared_margin(
                     .zip(&text)
                     .all(|((line, model), text)| {
                         line.text().trim() == text
+                            && line
+                                .pieces
+                                .iter()
+                                .filter_map(|piece| {
+                                    piece
+                                        .reading
+                                        .as_ref()
+                                        .map(|part| (piece.text.trim(), part.text.trim()))
+                                })
+                                .eq(model.pieces.iter().filter_map(|piece| {
+                                    piece
+                                        .reading
+                                        .as_ref()
+                                        .map(|part| (piece.text.trim(), part.text.trim()))
+                                }))
                             && (line.x0 - model.x0).abs() <= 2.0
                             && (line.x1 - model.x1).abs() <= 2.0
                             && (line.size - model.size).abs() <= 0.5
@@ -1666,8 +1867,9 @@ fn shared_margin(
                     })
         });
     if repeats {
-        text.into_iter()
-            .map(|line| Block::Paragraph(Paragraph::with_text(&line)))
+        first
+            .iter()
+            .map(|line| Block::Paragraph(line.page_chrome(body_size)))
             .collect()
     } else {
         Vec::new()
@@ -1685,10 +1887,14 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     if pages.is_empty() {
         return Err("the PDF has no pages".to_string());
     }
-    let contents: Vec<PageContent> = pages
-        .iter()
-        .map(|page| page_content(&document, *page))
-        .collect();
+    let mut contents: Vec<PageContent> = {
+        // Forms and pages can paint the same image stream at different sizes.
+        let mut images = HashMap::new();
+        pages
+            .iter()
+            .map(|page| page_content(&document, *page, &mut images))
+            .collect()
+    };
     if contents
         .iter()
         .all(|page| page.text.is_empty() && page.pictures.is_empty())
@@ -1707,11 +1913,11 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     .unwrap_or(10.5);
     let mut sections = Vec::new();
     let mut horizontal_start = 0;
-    for (index, page) in contents.iter().enumerate() {
-        if let Some(section) = vertical::section(page, body_size) {
+    for index in 0..contents.len() {
+        if let Some(section) = vertical::section(&contents[index], body_size) {
             if horizontal_start < index {
                 sections.push(horizontal_section(
-                    &contents[horizontal_start..index],
+                    &mut contents[horizontal_start..index],
                     body_size,
                 ));
             }
@@ -1720,7 +1926,10 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         }
     }
     if horizontal_start < contents.len() {
-        sections.push(horizontal_section(&contents[horizontal_start..], body_size));
+        sections.push(horizontal_section(
+            &mut contents[horizontal_start..],
+            body_size,
+        ));
     }
     let language = sections
         .iter()
@@ -1758,27 +1967,15 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     })
 }
 
-fn piece_format(piece: &TextPiece, body_size: f64) -> CharFormat {
-    CharFormat {
-        bold: piece.bold,
-        italic: piece.italic,
-        size: Some((piece.size * 2.0).round() as u32)
-            .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
-        font: Some(piece.font.clone()).filter(|font| !font.is_empty()),
-        color: piece.color.clone(),
-        ..CharFormat::default()
-    }
-}
-
 /// Adjacent horizontal source pages continue to flow into one section.
-fn horizontal_section(contents: &[PageContent], body_size: f64) -> FlowSection {
+fn horizontal_section(contents: &mut [PageContent], body_size: f64) -> FlowSection {
     let page_lines: Vec<Vec<Line>> = contents
         .iter()
         .map(|page| lines_of(page.text.clone()))
         .collect();
     let page_tables: Vec<_> = contents.iter().map(|page| tables_of(&page.rules)).collect();
-    let header = shared_margin(contents, &page_lines, &page_tables, true);
-    let footer = shared_margin(contents, &page_lines, &page_tables, false);
+    let header = shared_margin(contents, &page_lines, &page_tables, true, body_size);
+    let footer = shared_margin(contents, &page_lines, &page_tables, false, body_size);
     let mut pages_for_flow: Vec<(Vec<Line>, f64, f64)> = Vec::new();
     let mut tables_by_page: Vec<Vec<(FoundTable, Table)>> = Vec::new();
     for ((page, mut lines), tables) in contents.iter().zip(page_lines).zip(page_tables) {
@@ -1840,9 +2037,9 @@ fn horizontal_section(contents: &[PageContent], body_size: f64) -> FlowSection {
         }
     }
     let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter().enumerate() {
-        for picture in &page.pictures {
-            let mut image = picture.image.clone();
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut image = Rc::unwrap_or_clone(picture.image);
             image.width = (picture.width * 12700.0) as u64;
             image.height = (picture.height * 12700.0) as u64;
             image.fit_width((text_width * 12700.0) as u64);
@@ -1865,13 +2062,14 @@ fn horizontal_section(contents: &[PageContent], body_size: f64) -> FlowSection {
         .and_then(|(lines, _, _)| lines.first().map(|line| line.y - line.size))
         .unwrap_or(72.0);
     let twips = |points: f64| (points.max(0.0) * 20.0).round() as u32;
+    let margin = |points: f64, dimension: f64| points.max(18.0).min(dimension / 3.0);
     let page = PageSetup {
         width: twips(first.width),
         height: twips(first.height),
-        top: twips(top.clamp(18.0, first.height / 3.0)),
-        bottom: twips((first.height * 0.08).max(36.0)),
-        left: twips(left.clamp(18.0, first.width / 3.0)),
-        right: twips((first.width - right).clamp(18.0, first.width / 3.0)),
+        top: twips(margin(top, first.height)),
+        bottom: twips((first.height * 0.08).max(36.0).min(first.height / 3.0)),
+        left: twips(margin(left, first.width)),
+        right: twips(margin(first.width - right, first.width)),
         header: twips(36.0),
         footer: twips(36.0),
     };
@@ -1886,6 +2084,33 @@ fn horizontal_section(contents: &[PageContent], body_size: f64) -> FlowSection {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pdf_fonts_keep_word_families_and_separate_style_suffixes() {
+        use lopdf::dictionary;
+
+        let document = Document::new();
+        for (name, expected, bold, italic) in [
+            ("BCDEEE+MS-Mincho", "MS Mincho", false, false),
+            ("BCDEEE+MS-PGothic", "MS PGothic", false, false),
+            ("AAAAAG+ArialMT", "Arial", false, false),
+            ("Arial-BoldItalicMT", "Arial", true, true),
+            ("TimesNewRomanPS-BoldMT", "Times New Roman", true, false),
+            ("CourierNewPS-ItalicMT", "Courier New", false, true),
+            ("Brand-Wordmark-Bold", "Brand-Wordmark", true, false),
+            ("Brand-Wordmark", "Brand-Wordmark", false, false),
+            ("HiraginoSans-W6", "HiraginoSans", true, false),
+            ("Family,Oblique", "Family", false, true),
+        ] {
+            let dictionary = dictionary! { "Subtype" => "Type1", "BaseFont" => name };
+            let font = font_info(&document, &dictionary);
+            assert_eq!(
+                (font.name.as_str(), font.bold, font.italic),
+                (expected, bold, italic),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn a_to_unicode_cmap_maps_codes_by_char_and_by_range() {
@@ -1930,9 +2155,127 @@ mod tests {
     }
 
     #[test]
-    fn a_png_is_written_that_decodes() {
-        let png = png(2, 1, 3, &[255, 0, 0, 0, 255, 0]);
-        assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+    fn png_reflow_preserves_rgb_and_grayscale_samples() {
+        use std::io::Read;
+
+        for (channels, pixels) in [(3, &[255, 0, 0, 0, 255, 0][..]), (1, &[12, 245][..])] {
+            let png = png(2, 1, channels, pixels);
+            assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
+            assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+            // Read the IDAT chunk after the signature and 13-byte IHDR.
+            let length = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+            assert_eq!(&png[37..41], b"IDAT");
+            let mut scanline = Vec::new();
+            flate2::read::ZlibDecoder::new(&png[41..41 + length])
+                .read_to_end(&mut scanline)
+                .unwrap();
+            assert_eq!(scanline[0], 0);
+            assert_eq!(&scanline[1..], pixels);
+        }
+    }
+
+    #[test]
+    fn a_shared_header_keeps_ruby_and_requires_the_same_reading() {
+        let base = TextPiece {
+            x: 72.0,
+            y: 45.0,
+            width: 24.0,
+            drawn_width: 24.0,
+            size: 12.0,
+            upright: true,
+            text: "漢字".into(),
+            font: "MS Mincho".into(),
+            bold: false,
+            italic: false,
+            color: None,
+            reading: None,
+        };
+        let header = Line {
+            x0: 72.0,
+            x1: 96.0,
+            y: 45.0,
+            size: 12.0,
+            pieces: vec![TextPiece {
+                reading: Some(Box::new(TextPiece {
+                    y: 36.0,
+                    size: 6.0,
+                    text: "かんじ".into(),
+                    ..base.clone()
+                })),
+                ..base.clone()
+            }],
+        };
+        let body = Line {
+            x0: 72.0,
+            x1: 96.0,
+            y: 100.0,
+            size: 12.0,
+            pieces: vec![TextPiece {
+                y: 100.0,
+                text: "Body".into(),
+                ..base
+            }],
+        };
+        let mut lines = [vec![header.clone(), body.clone()], vec![header, body]];
+        let pages = [
+            PageContent {
+                height: 792.0,
+                ..PageContent::default()
+            },
+            PageContent {
+                height: 792.0,
+                ..PageContent::default()
+            },
+        ];
+        let tables = [Vec::new(), Vec::new()];
+        let shared = shared_margin(&pages, &lines, &tables, true, 12.0);
+        let [Block::Paragraph(paragraph)] = shared.as_slice() else {
+            panic!("one repeated header");
+        };
+        assert!(matches!(paragraph.inlines.as_slice(), [Inline::Ruby(_)]));
+
+        lines[1][0].pieces[0].reading.as_mut().unwrap().text = "もじ".into();
+        assert!(shared_margin(&pages, &lines, &tables, true, 12.0).is_empty());
+    }
+
+    #[test]
+    fn repeated_image_streams_share_pixels_but_keep_each_page_placement() {
+        use lopdf::{dictionary, Stream};
+
+        let mut document = Document::new();
+        let image_dict = dictionary! {
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceGray",
+        };
+        let first_image = document.add_object(Stream::new(image_dict.clone(), vec![10]));
+        let second_image = document.add_object(Stream::new(image_dict, vec![20]));
+        let mut add_page = |image: ObjectId, content: &[u8]| {
+            let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            document.add_object(dictionary! {
+                "Type" => "Page",
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im" => image } },
+                "Contents" => content,
+            })
+        };
+        let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
+        let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let mut images = HashMap::new();
+        let first = page_content(&document, first, &mut images);
+        let repeated = page_content(&document, repeated, &mut images);
+        let different = page_content(&document, different, &mut images);
+        let first = &first.pictures[0];
+        let repeated = &repeated.pictures[0];
+        let different = &different.pictures[0];
+
+        assert!(Rc::ptr_eq(&first.image, &repeated.image));
+        assert_ne!(first.image.data, different.image.data);
+        assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
+        assert_eq!(
+            (repeated.x, repeated.width, repeated.height),
+            (15.0, 30.0, 35.0)
+        );
     }
 }

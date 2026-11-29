@@ -278,15 +278,7 @@ impl Paragraph {
     /// nothing.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for inline in &self.inlines {
-            match inline {
-                Inline::Text(text, _) => out.push_str(text),
-                Inline::Tab => out.push('\t'),
-                Inline::LineBreak => out.push('\n'),
-                Inline::PageBreak => out.push('\u{c}'),
-                Inline::Image(_) => {}
-            }
-        }
+        inline_text(&self.inlines, &mut out);
         out
     }
 
@@ -314,10 +306,110 @@ impl Paragraph {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inline {
     Text(String, CharFormat),
+    Ruby(Box<Ruby>),
     Tab,
     LineBreak,
     PageBreak,
     Image(Image),
+}
+
+impl Inline {
+    pub fn link(&self) -> Option<&str> {
+        match self {
+            Self::Text(_, format) => format.link.as_deref(),
+            Self::Ruby(ruby) => ruby.base.first().and_then(Self::link),
+            _ => None,
+        }
+    }
+}
+
+/// A phonetic guide, with independently formatted base and reading runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ruby {
+    pub base: Vec<Inline>,
+    pub guide: Vec<Inline>,
+    /// A Word ruby alignment token, such as `distributeSpace`.
+    pub alignment: Option<String>,
+    /// The guide size from the annotation's properties, in half-points.
+    pub size: Option<u32>,
+    /// The rise of the guide above the base, in half-points.
+    pub raise: Option<u32>,
+    /// The base size from the annotation's properties, in half-points.
+    pub base_size: Option<u32>,
+    pub language: Option<String>,
+}
+
+impl Ruby {
+    pub fn base_text(&self) -> String {
+        let mut text = String::new();
+        inline_text(&self.base, &mut text);
+        text
+    }
+
+    pub fn guide_text(&self) -> String {
+        let mut text = String::new();
+        inline_text(&self.guide, &mut text);
+        text
+    }
+
+    /// Word's equivalent legacy EQ field for simple text operands.
+    pub fn word_equation(&self) -> Option<String> {
+        if !self
+            .base
+            .iter()
+            .chain(&self.guide)
+            .all(|inline| matches!(inline, Inline::Text(..)))
+        {
+            return None;
+        }
+        let base = self.base_text();
+        let guide = self.guide_text();
+        let suitable = |text: &str| {
+            !text.is_empty()
+                && !text
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\\' | '(' | ')' | ',' | '"' | ';'))
+        };
+        if !suitable(&base) || !suitable(&guide) {
+            return None;
+        }
+        let (alignment, overstrike) = match self.alignment.as_deref() {
+            Some("distributeLetter") => (1, 'd'),
+            Some("distributeSpace") => (2, 'd'),
+            Some("left") => (3, 'l'),
+            Some("right") => (4, 'r'),
+            _ => (0, 'c'),
+        };
+        let size = self
+            .size
+            .or_else(|| {
+                self.guide.iter().find_map(|inline| {
+                    if let Inline::Text(_, format) = inline {
+                        format.size
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(10);
+        let raise = self.raise.unwrap_or(20) / 2;
+        Some(format!(
+            r" EQ \* jc{alignment} \* hps{size} \o\a{overstrike}(\s\up{raise}({guide}),{base}) "
+        ))
+    }
+}
+
+fn inline_text(inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text, _) => out.push_str(text),
+            Inline::Ruby(ruby) => inline_text(&ruby.base, out),
+            Inline::Tab => out.push('\t'),
+            Inline::LineBreak => out.push('\n'),
+            Inline::PageBreak => out.push('\u{c}'),
+            Inline::Image(_) => {}
+        }
+    }
 }
 
 /// A run's character formatting. `None` and `false` are what the paragraph

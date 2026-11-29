@@ -108,6 +108,25 @@ fn ruled_tables_come_back_with_their_spans() {
         let expected: Vec<u32> = expected.cells.iter().map(|cell| cell.span).collect();
         assert_eq!(spans, expected);
     }
+    let cell_fonts = table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.blocks)
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(&paragraph.inlines),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|inline| match inline {
+            Inline::Text(_, format) => Some(format.font.as_deref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!cell_fonts.is_empty());
+    assert!(cell_fonts
+        .iter()
+        .all(|font| *font == Some("TsukuBRdGothic")));
     assert!(
         words(&FlowDocument::single(vec![Block::Table(table.clone())]).plain_text())
             .contains(&"Hello".to_string())
@@ -162,7 +181,10 @@ fn mixed_pdf_keeps_vertical_column_order_and_horizontal_pages() {
     for content in [
         "BT /F 12 Tf 210 310 Td (D) Tj 0 -12 Td (E) Tj 0 -12 Td (F) Tj ET\n\
          BT /F 12 Tf 232 322 Td (A) Tj 0 -12 Td (B) Tj 0 -12 Td (C) Tj ET\n\
-         BT /L 12 Tf 40 368 Td (Vertical title) Tj ET\n\
+         BT /L 12 Tf 40 368 Td (before:) Tj ET\n\
+         BT /L 12 Tf 82 368 Td (BASE) Tj ET\n\
+         BT /L 8 Tf 82 383 Td (ABC) Tj ET\n\
+         BT /L 12 Tf 106 368 Td (tail) Tj ET\n\
          BT /L 12 Tf 40 24 Td (Vertical footer) Tj ET",
         "BT /F 12 Tf 42 322 Td (A) Tj 12 0 Td (B) Tj 12 0 Td (C) Tj ET\n\
          BT /F 12 Tf 42 308 Td (D) Tj 12 0 Td (E) Tj 12 0 Td (F) Tj ET\n\
@@ -209,11 +231,17 @@ fn mixed_pdf_keeps_vertical_column_order_and_horizontal_pages() {
     assert_eq!(left.text(), "えおか");
     assert_eq!(right.space_after, Some(200));
     assert_eq!(left.indent_left, 240);
-    for (story, later, text) in [
-        (&vertical.header, &horizontal.header, "Vertical title"),
-        (&vertical.footer, &horizontal.footer, "Vertical footer"),
-    ] {
-        assert!(matches!(&story[..], [Block::Paragraph(p)] if p.text() == text));
+    let [Block::Paragraph(header)] = vertical.header.as_slice() else {
+        panic!("expected the editable vertical page header");
+    };
+    assert!(matches!(
+        header.inlines.iter().find(|inline| matches!(inline, Inline::Ruby(_))),
+        Some(Inline::Ruby(ruby))
+            if matches!(ruby.base.as_slice(), [Inline::Text(base, _)] if base == "BASE")
+            && matches!(ruby.guide.as_slice(), [Inline::Text(guide, _)] if guide == "ABC")
+    ));
+    assert!(matches!(&vertical.footer[..], [Block::Paragraph(p)] if p.text() == "Vertical footer"));
+    for later in [&horizontal.header, &horizontal.footer] {
         assert!(matches!(&later[..], [Block::Paragraph(p)] if p.text().is_empty()));
     }
     let horizontal_text = FlowDocument::single(horizontal.blocks.clone()).plain_text();
@@ -239,7 +267,8 @@ fn mixed_pdf_keeps_vertical_column_order_and_horizontal_pages() {
 /// once, through the fonts' ToUnicode maps.
 #[test]
 fn a_word_for_mac_pdf_reads_shadowed_text_once() {
-    let text = read("char-effects-word-mac").plain_text();
+    let document = read("char-effects-word-mac");
+    let text = document.plain_text();
     assert!(text.contains("Shadowed"), "{text:?}");
     assert!(!text.contains("SShh"), "{text:?}");
     assert!(
@@ -247,6 +276,9 @@ fn a_word_for_mac_pdf_reads_shadowed_text_once() {
         "{text:?}"
     );
     assert!(text.contains("Imprinted"), "{text:?}");
+    assert!(document.paragraphs().iter().flat_map(|p| &p.inlines).any(|inline| {
+        matches!(inline, Inline::Text(text, format) if text.contains("Shadowed") && format.font.as_deref() == Some("Times New Roman"))
+    }));
 }
 
 #[test]
