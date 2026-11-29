@@ -157,7 +157,7 @@ fn vertical_alternates_keep_original_unicode_in_pdf() {
         painter.set_font("32px 'Vertical PDF'");
         painter.fill_upright_text("（", 10.0, 50.0).unwrap();
         let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
-        let document = lopdf::Document::load_mem(&bytes).unwrap();
+        let document = lopdf_text_reader::Document::load_mem(&bytes).unwrap();
         let text = document.extract_text(&[1]).unwrap();
         assert!(text.contains('（'), "original Unicode missing: {text:?}");
         assert!(
@@ -198,7 +198,7 @@ fn composed_vertical_graphemes_preserve_pixels_advances_and_pdf_unicode() {
             painter.set_font("32px Grapheme");
             painter.fill_upright_text(cluster, 10.0, 50.0).unwrap();
             let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
-            let doc = lopdf::Document::load_mem(&pdf).unwrap();
+            let doc = lopdf_text_reader::Document::load_mem(&pdf).unwrap();
             let text = doc.extract_text(&[1]).unwrap();
             assert!(
                 text.contains(cluster),
