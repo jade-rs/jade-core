@@ -96,6 +96,53 @@ fn rewrite_document_xml(xml: impl FnOnce(String) -> String) -> Vec<u8> {
 }
 
 #[test]
+fn vertical_body_keeps_paragraph_indent_and_column_spacing() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let origins = |after, indent| {
+        let source = rewrite_document_xml(|_| {
+            format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                <w:p><w:pPr><w:spacing w:after="{after}" w:line="240" w:lineRule="exact"/></w:pPr>
+                    <w:r><w:rPr><w:sz w:val="24"/><w:color w:val="0000FF"/></w:rPr><w:t>あいう</w:t></w:r></w:p>
+                <w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/><w:ind w:left="{indent}"/></w:pPr>
+                    <w:r><w:rPr><w:sz w:val="24"/><w:color w:val="FF0000"/></w:rPr><w:t>あいう</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="8000"/>
+                    <w:pgMar w:top="800" w:bottom="800" w:left="800" w:right="800"/>
+                    <w:textDirection w:val="tbRl"/>
+                </w:sectPr></w:body></w:document>"#
+            )
+        });
+        let doc = common::open_bytes(&source);
+        assert_eq!(doc.page_count(), 1);
+        let (pixels, width, height) = doc.page_pixels(0).unwrap();
+        let mut starts = [(width, height); 2];
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let color = match pixel {
+                [b, g, r, _] if *b > 200 && *g < 130 && *r < 130 => 0,
+                [b, g, r, _] if *r > 200 && *g < 130 && *b < 130 => 1,
+                _ => continue,
+            };
+            starts[color].0 = starts[color].0.min(index as i32 % width);
+            starts[color].1 = starts[color].1.min(index as i32 / width);
+        }
+        assert!(starts.iter().all(|&(x, y)| x < width && y < height));
+        starts
+    };
+    let baseline = origins(0, 0);
+    let authored = origins(200, 240);
+    assert_eq!(authored[0], baseline[0], "first column remains anchored");
+    // Paragraph spacing moves the next column 10 points to the left at 96 dpi.
+    assert!(
+        (baseline[1].0 - authored[1].0 - 13).abs() <= 1,
+        "{baseline:?} -> {authored:?}"
+    );
+    assert_eq!(authored[1].1 - baseline[1].1, 16, "12-point top indent");
+}
+
+#[test]
 fn direct_pdf_matches_live_export_and_only_paints_open_for_page_totals() {
     use jade_docx_native_render::document::surface_document_renders;
     use jade_docx_native_render::{FaceSpec, NativeDocument};
