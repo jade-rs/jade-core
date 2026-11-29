@@ -221,17 +221,25 @@ impl Paragraph {
     /// The paragraph's text: tabs as tabs, breaks as newlines, pictures as
     /// nothing.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        for inline in &self.inlines {
-            match inline {
-                Inline::Text(text, _) => out.push_str(text),
-                Inline::Tab => out.push('\t'),
-                Inline::LineBreak => out.push('\n'),
-                Inline::PageBreak => out.push('\u{c}'),
-                Inline::Image(_) => {}
-            }
-        }
-        out
+        self.text_fragments().collect()
+    }
+
+    /// The last character of the plain-text view, without building the full string.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn last_text_char(&self) -> Option<char> {
+        self.text_fragments()
+            .rev()
+            .find_map(|fragment| fragment.chars().next_back())
+    }
+
+    fn text_fragments(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.inlines.iter().filter_map(|inline| match inline {
+            Inline::Text(text, _) => Some(text.as_str()),
+            Inline::Tab => Some("\t"),
+            Inline::LineBreak => Some("\n"),
+            Inline::PageBreak => Some("\u{c}"),
+            Inline::Image(_) => None,
+        })
     }
 
     /// Adds text in `format`, joined to the run before when that run is
