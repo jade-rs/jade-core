@@ -138,6 +138,82 @@ fn a_file_that_is_not_a_pdf_is_refused() {
     assert!(jade_docx_convert::pdf::read_pdf(b"%PDF-1.4 garbage").is_err());
 }
 
+fn account_rows_pdf(
+    media_box: [i64; 4],
+    inherited_rotation: i64,
+    page_rotation: Option<i64>,
+    drawing_transform: [i64; 6],
+) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut document = Document::with_version("1.5");
+    let pages = document.new_object_id();
+    let font = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Courier",
+    });
+    let [a, b, c, d, e, f] = drawing_transform;
+    let contents = document.add_object(Stream::new(
+        dictionary! {},
+        format!(
+            "q {a} {b} {c} {d} {e} {f} cm BT /F1 13 Tf \
+             1 0 0 1 60 532 Tm (Account reference A101) Tj \
+             1 0 0 1 60 502 Tm (Account reference B202) Tj \
+             1 0 0 1 60 472 Tm (Account reference C303) Tj ET Q"
+        )
+        .into_bytes(),
+    ));
+    let mut page = dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "Contents" => contents,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+    };
+    if let Some(rotation) = page_rotation {
+        page.set("Rotate", rotation);
+    }
+    let page = document.add_object(page);
+    document.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+            "MediaBox" => media_box.into_iter().map(Object::Integer).collect::<Vec<_>>(),
+            "Rotate" => inherited_rotation,
+        }
+        .into(),
+    );
+    let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    document.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn page_rotation_keeps_displayed_text_in_reading_order() {
+    // The vectors draw the same three visible rows on pages with different
+    // stored orientations. A child page's rotation overrides its ancestor's.
+    let pages = [
+        account_rows_pdf([0, 0, 792, 612], 90, Some(0), [1, 0, 0, 1, 0, 0]),
+        account_rows_pdf([13, -21, 625, 771], 180, Some(90), [0, 1, -1, 0, 625, -21]),
+        account_rows_pdf([0, 0, 792, 612], 180, None, [-1, 0, 0, -1, 792, 612]),
+        account_rows_pdf([0, 0, 612, 792], -90, None, [0, -1, 1, 0, 0, 792]),
+    ];
+    for (index, bytes) in pages.iter().enumerate() {
+        let document = jade_docx_convert::pdf::read_pdf(bytes).unwrap();
+        let docx = jade_docx_convert::write_docx(&document).unwrap();
+        let reopened = jade_docx_convert::read_docx(&docx).unwrap();
+        assert_eq!(
+            reopened.plain_text().trim(),
+            "Account reference A101 Account reference B202 Account reference C303",
+            "page representation {index}"
+        );
+    }
+}
+
 /// Word for Mac draws 影付き text twice, the copy a little off: it is read
 /// once, through the fonts' ToUnicode maps.
 #[test]

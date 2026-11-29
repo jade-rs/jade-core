@@ -9,7 +9,7 @@
 //! A PDF has no paragraphs, only glyphs placed on pages; what comes back is
 //! Word's guess at the document they were drawn from, as Word's is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -902,19 +902,56 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matrix) {
+    let mut media_box = None;
+    let mut rotation = None;
+    let mut visited = HashSet::new();
+    while visited.insert(page_id) {
+        let Ok(page) = document.get_dictionary(page_id) else {
+            break;
+        };
+        if media_box.is_none() {
+            media_box = page
+                .get_deref(b"MediaBox", document)
+                .and_then(Object::as_array)
+                .ok();
+        }
+        if rotation.is_none() {
+            rotation = page
+                .get_deref(b"Rotate", document)
+                .and_then(Object::as_i64)
+                .ok();
+        }
+        if media_box.is_some() && rotation.is_some() {
+            break;
+        }
+        let Ok(parent) = page.get(b"Parent").and_then(Object::as_reference) else {
+            break;
+        };
+        page_id = parent;
+    }
+
+    let bound = |index, default| {
+        media_box
+            .and_then(|bounds| bounds.get(index))
+            .map(number)
+            .unwrap_or(default)
+    };
+    let (left, bottom) = (bound(0, 0.0), bound(1, 0.0));
+    let (width, height) = (bound(2, 612.0) - left, bound(3, 792.0) - bottom);
+    let origin = [1.0, 0.0, 0.0, 1.0, -left, -bottom];
+    // Rotate the page before projecting its positions from the top left.
+    let (width, height, turn) = match rotation.unwrap_or(0).rem_euclid(360) {
+        90 => (height, width, [0.0, -1.0, 1.0, 0.0, 0.0, width]),
+        180 => (width, height, [-1.0, 0.0, 0.0, -1.0, width, height]),
+        270 => (height, width, [0.0, 1.0, -1.0, 0.0, height, 0.0]),
+        _ => return (width, height, origin),
+    };
+    (width, height, multiply(&origin, &turn))
+}
+
 fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
-    let page = document.get_dictionary(page_id).ok();
-    let media_box: Vec<f64> = page
-        .and_then(|page| page.get(b"MediaBox").ok())
-        .and_then(|object| object.as_array().ok())
-        .map(|array| array.iter().map(number).collect())
-        .unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
-    let (left, bottom) = (
-        media_box.first().copied().unwrap_or(0.0),
-        media_box.get(1).copied().unwrap_or(0.0),
-    );
-    let width = media_box.get(2).copied().unwrap_or(612.0) - left;
-    let height = media_box.get(3).copied().unwrap_or(792.0) - bottom;
+    let (width, height, transform) = page_geometry(document, page_id);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
         .get_page_resources(page_id)
@@ -936,12 +973,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
         fonts: HashMap::new(),
         depth: 0,
     };
-    interpreter.run(
-        &content,
-        resources,
-        page_id,
-        [1.0, 0.0, 0.0, 1.0, -left, -bottom],
-    );
+    interpreter.run(&content, resources, page_id, transform);
     interpreter.out
 }
 
