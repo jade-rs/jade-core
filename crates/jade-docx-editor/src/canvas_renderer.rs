@@ -12792,6 +12792,11 @@ where
                 )
             })
             .hash(&mut hasher);
+        for column in &paragraph_style.manual_break_columns {
+            column.from_offset.hash(&mut hasher);
+            column.x_shift.to_bits().hash(&mut hasher);
+            column.width_change.to_bits().hash(&mut hasher);
+        }
         for segment in &paragraph_style.float_line_segments {
             segment.start_x.to_bits().hash(&mut hasher);
             segment.width.to_bits().hash(&mut hasher);
@@ -27460,14 +27465,65 @@ where
                 paragraph_style
             };
 
-        let lines = self.wrap_text_into_lines_cached(
-            text,
-            run_styles,
-            base_x,
-            paragraph_style,
-            base_offset,
-            column_right_edge,
-        )?;
+        let wrap = |style: &ParagraphStyle| {
+            self.wrap_text_into_lines_cached(
+                text,
+                run_styles,
+                base_x,
+                style,
+                base_offset,
+                column_right_edge,
+            )
+        };
+        let plan_break_columns = self.column_layout.count() > 1
+            && !self.pageless_mode
+            && !self.measuring_keep_next
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && paragraph_style.float_line_segments.is_empty()
+            && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
+        let mut column_style;
+        let (paragraph_style, lines) = if plan_break_columns {
+            column_style = paragraph_style.clone();
+            column_style.set_manual_break_columns(
+                text,
+                base_offset,
+                self.column_layout.count(),
+                self.column_index,
+                |column| {
+                    (
+                        self.column_layout.start_x(column),
+                        self.column_layout.width(column),
+                    )
+                },
+            );
+            let lines = wrap(&column_style)?;
+            let room = self.effective_body_bottom() - self.current_y.max(self.current_column_top());
+            let keep_next_reserve = if keep_next_enabled || self.current_paragraph_keep_next {
+                line_height
+            } else {
+                0.0
+            };
+            let height = WrappedLine::physical_height_px(
+                &lines,
+                &column_style,
+                line_height,
+                paragraph_mark_font_box,
+                object_line_extra_px,
+                pending_numbering.and_then(|numbering| self.numbering_first_line_ascent(numbering)),
+            );
+            // The plan maps authored breaks. An automatic advance before one
+            // would change its destination. Keep the ordinary flow in that
+            // case until the placement pass can rewrap at its actual column.
+            if height + spacing_before + keep_next_reserve <= room {
+                (&column_style, lines)
+            } else {
+                (paragraph_style, wrap(paragraph_style)?)
+            }
+        } else {
+            (paragraph_style, wrap(paragraph_style)?)
+        };
 
         if lines.is_empty() {
             self.band_redraw_in_edited_paragraph = saved_band_in_edited;
@@ -78553,6 +78609,126 @@ mod tests {
             assert!((layout.start_x(2) - (96.0 + points_to_px(275.5))).abs() < 0.0001);
         }
         set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn explicit_column_break_wraps_text_at_the_destination_width() {
+        let text = "123456789012345";
+        for (before, first_width, second_width) in
+            [("", 600, 4200), ("ab", 600, 4200), ("ab", 4200, 600)]
+        {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r><w:t>{before}</w:t><w:br w:type="column"/><w:t>{text}</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="8000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:equalWidth="0"><w:col w:w="{first_width}" w:space="400"/><w:col w:w="{second_width}"/></w:cols></w:sectPr>
+                </w:body></w:document>"#,
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let painter = jade_painter::recording::RecordingPainter::new();
+            let mut renderer =
+                CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+                    .expect("paged recording renderer");
+            renderer.render(&document, &Options::default()).unwrap();
+            let lines = renderer.layout_debug_lines();
+            let destination: Vec<_> = lines
+                .iter()
+                .filter(|line| line.column_index == 1 && !line.text.is_empty())
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(
+                destination.concat(),
+                text,
+                "{before:?} {second_width}: {destination:?}"
+            );
+            assert_eq!(
+                destination.len() == 1,
+                second_width == 4200,
+                "{before:?} {destination:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_tab_after_explicit_column_break_uses_destination_edges() {
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r><w:br w:type="column"/><w:t>Item</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="dot"/><w:t>12</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="8000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                <w:cols w:num="2" w:equalWidth="0"><w:col w:w="600" w:space="400"/><w:col w:w="4200"/></w:cols></w:sectPr>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+            .expect("paged recording renderer");
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+        let line = lines
+            .iter()
+            .find(|line| !line.tab_stops.is_empty())
+            .unwrap();
+        assert_eq!(line.column_index, 1);
+        assert!(line.text.ends_with("12"));
+        let number = line.fragments.last().unwrap();
+        let tab = &line.tab_stops[0];
+        assert!(
+            tab.start_x > points_to_px(70.0),
+            "tab starts in the destination"
+        );
+        assert!((tab.end_x - number.x).abs() < 0.01);
+        assert!((number.x + number.width - points_to_px(280.0)).abs() < 0.01);
+        assert_eq!(line.tab_leaders.len(), 1);
+        assert!((line.tab_leaders[0].start_x - tab.start_x).abs() < 0.01);
+    }
+
+    #[test]
+    fn automatic_advance_does_not_preselect_the_wrong_explicit_break_destination() {
+        let before = "<w:t>a</w:t><w:br/>".repeat(5) + "<w:t>a</w:t>";
+        let amount = "123456789012345";
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="200" w:lineRule="exact"/></w:pPr>
+            <w:r>{before}<w:br w:type="column"/><w:t>{amount}</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+            <w:cols w:num="2" w:equalWidth="0"><w:col w:w="600" w:space="400"/><w:col w:w="4200"/></w:cols></w:sectPr>
+            </w:body></w:document>"#,
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false)
+            .expect("paged recording renderer");
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+        let numbers: Vec<_> = lines
+            .iter()
+            .filter(|line| {
+                !line.text.is_empty() && line.text.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .collect();
+        assert!(numbers.len() > 1, "the destination is narrow");
+        assert_eq!(
+            numbers
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>(),
+            amount
+        );
+        assert!(
+            numbers
+                .iter()
+                .all(|line| line.page == 1 && line.column_index == 0),
+            "{:?}",
+            numbers
+                .iter()
+                .map(|line| (&line.text, line.page, line.column_index))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
