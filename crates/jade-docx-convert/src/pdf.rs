@@ -1653,7 +1653,7 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     if pages.is_empty() {
         return Err("the PDF has no pages".to_string());
     }
-    let contents: Vec<PageContent> = pages
+    let mut contents: Vec<PageContent> = pages
         .iter()
         .map(|page| page_content(&document, *page))
         .collect();
@@ -1741,9 +1741,9 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         }
     }
     let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter().enumerate() {
-        for picture in &page.pictures {
-            let mut image = picture.image.clone();
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut image = picture.image;
             image.width = (picture.width * 12700.0) as u64;
             image.height = (picture.height * 12700.0) as u64;
             image.fit_width((text_width * 12700.0) as u64);

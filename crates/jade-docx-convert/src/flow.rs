@@ -437,9 +437,14 @@ impl Image {
     /// Shrinks the picture, keeping its proportions, to no wider than
     /// `width` EMU.
     pub fn fit_width(&mut self, width: u64) {
-        if self.width > width && self.width > 0 {
-            self.height = self.height * width / self.width;
-            self.width = width;
+        (self.width, self.height) = self.fitted_size(width);
+    }
+
+    pub(crate) fn fitted_size(&self, width: u64) -> (u64, u64) {
+        if self.width > width {
+            (width, self.height * width / self.width)
+        } else {
+            (self.width, self.height)
         }
     }
 }
