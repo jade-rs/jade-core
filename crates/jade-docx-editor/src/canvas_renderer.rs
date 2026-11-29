@@ -5248,6 +5248,8 @@ where
     /// The NUMPAGES (`None`) and SECTIONPAGES (`Some(section)`) values this
     /// pass has drawn, checked against the totals it ends with.
     page_totals_shown: RefCell<std::collections::BTreeSet<(Option<usize>, usize)>>,
+    /// Whether this renderer has used a page count when resolving a field.
+    rendered_page_total_field: bool,
     /// Whether the last completed layout drew a total its own end proved
     /// wrong. See [`Self::take_page_totals_changed`].
     page_totals_changed: bool,
@@ -11352,6 +11354,7 @@ where
             page_section_indices: Vec::new(),
             settled_page_totals: None,
             page_totals_shown: RefCell::default(),
+            rendered_page_total_field: false,
             page_totals_changed: false,
             page_totals_flagged_passes: 0,
             parity_filler_pages: std::collections::BTreeSet::new(),
@@ -46221,6 +46224,7 @@ where
             return;
         }
         let shown = std::mem::take(self.page_totals_shown.get_mut());
+        self.rendered_page_total_field |= !shown.is_empty();
         // Sections are counted once a document has shown a SECTIONPAGES,
         // and kept counted, so a pass that draws none (a bounded edit off
         // the header) does not forget them.
@@ -46271,6 +46275,7 @@ where
     /// document's.
     pub fn reset_page_totals(&mut self) {
         self.settled_page_totals = None;
+        self.rendered_page_total_field = false;
         self.page_totals_shown.get_mut().clear();
         self.page_totals_changed = false;
         self.page_totals_flagged_passes = 0;
@@ -46287,6 +46292,12 @@ where
             Some(start) if start.page == page => start.page_top_section,
             _ => last,
         }
+    }
+
+    /// Whether the renderer has drawn a page total, including one whose
+    /// value matched the last completed pagination.
+    pub fn rendered_page_total_field(&self) -> bool {
+        self.rendered_page_total_field
     }
 
     /// Whether the last completed layout drew a NUMPAGES or SECTIONPAGES

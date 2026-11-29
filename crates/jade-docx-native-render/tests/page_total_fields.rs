@@ -198,6 +198,43 @@ fn assert_footers_read_of(document: &NativeDocument, docx: &[u8], total: usize) 
 }
 
 #[test]
+fn direct_pdf_uses_the_live_total_for_a_split_footer_instruction() {
+    use jade_docx_native_render::document::surface_document_renders;
+    use jade_docx_native_render::FaceSpec;
+
+    let split = field_footer().replace(
+        " NUMPAGES ",
+        r#" NUM</w:instrText></w:r><w:r><w:instrText xml:space="preserve">PAGES "#,
+    );
+    assert!(!split.contains("NUMPAGES"));
+    let bytes = three_pages(&split);
+    let registered = faces();
+    let faces = registered
+        .iter()
+        .map(|face| FaceSpec {
+            family: &face.family,
+            path: &face.path,
+            weight: face.weight,
+        })
+        .collect::<Vec<_>>();
+    let preview = NativeDocument::open(&bytes, 816.0, 1056.0, &faces).unwrap();
+    let expected = lopdf::Document::load_mem(&preview.export_pdf().unwrap()).unwrap();
+    let opens = surface_document_renders();
+    let (pdf, count) = NativeDocument::export_docx_to_pdf(&bytes, 816.0, 1056.0, &faces).unwrap();
+    assert!(surface_document_renders() > opens);
+    assert_eq!(count, 3);
+
+    let pdf = lopdf::Document::load_mem(&pdf).unwrap();
+    for page in 1..=3 {
+        let text = pdf.extract_text(&[page]).unwrap();
+        assert_eq!(text, expected.extract_text(&[page]).unwrap());
+        assert!(text
+            .replace([' ', '\n'], "")
+            .contains(&format!("{page}of3")));
+    }
+}
+
+#[test]
 fn literal_footers_differ_by_their_text() {
     // The comparison below would pass vacuously if the footer were not drawn.
     let docx = three_pages(&field_footer());
