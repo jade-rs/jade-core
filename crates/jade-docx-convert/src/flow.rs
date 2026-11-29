@@ -62,12 +62,68 @@ impl FlowDocument {
 }
 
 /// A run of pages with one page setup, and its header and footer.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct FlowSection {
     pub page: PageSetup,
+    /// The writing direction of the section's body.
+    pub text_direction: Option<TextDirection>,
     pub header: Vec<Block>,
     pub footer: Vec<Block>,
     pub blocks: Vec<Block>,
+}
+
+impl std::fmt::Debug for FlowSection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut section = formatter.debug_struct("FlowSection");
+        section.field("page", &self.page);
+        if let Some(direction) = self.text_direction {
+            section.field("text_direction", &direction);
+        }
+        section
+            .field("header", &self.header)
+            .field("footer", &self.footer)
+            .field("blocks", &self.blocks)
+            .finish()
+    }
+}
+
+/// A Word section's writing direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    LrTb,
+    TbRl,
+    BtLr,
+    LrTbV,
+    TbRlV,
+    BtLrV,
+    TbLrV,
+}
+
+impl TextDirection {
+    pub(crate) fn from_docx(value: &str) -> Option<Self> {
+        Some(match value {
+            "lrTb" => Self::LrTb,
+            "tbRl" => Self::TbRl,
+            "btLr" => Self::BtLr,
+            "lrTbV" => Self::LrTbV,
+            "tbRlV" => Self::TbRlV,
+            "btLrV" => Self::BtLrV,
+            "tbLrV" => Self::TbLrV,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn docx_value(self) -> &'static str {
+        match self {
+            Self::LrTb => "lrTb",
+            Self::TbRl => "tbRl",
+            Self::BtLr => "btLr",
+            Self::LrTbV => "lrTbV",
+            Self::TbRlV => "tbRlV",
+            Self::BtLrV => "btLrV",
+            Self::TbLrV => "tbLrV",
+        }
+    }
 }
 
 /// The paper and margins, in twips.
@@ -222,16 +278,24 @@ impl Paragraph {
     /// nothing.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for inline in &self.inlines {
-            match inline {
-                Inline::Text(text, _) => out.push_str(text),
-                Inline::Tab => out.push('\t'),
-                Inline::LineBreak => out.push('\n'),
-                Inline::PageBreak => out.push('\u{c}'),
-                Inline::Image(_) => {}
-            }
-        }
+        inline_text(&self.inlines, &mut out);
         out
+    }
+
+    /// The last character of the plain-text view, without building the full string.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn last_text_char(&self) -> Option<char> {
+        fn last_char(inlines: &[Inline]) -> Option<char> {
+            inlines.iter().rev().find_map(|inline| match inline {
+                Inline::Text(text, _) => text.chars().next_back(),
+                Inline::Tab => Some('\t'),
+                Inline::LineBreak => Some('\n'),
+                Inline::PageBreak => Some('\u{c}'),
+                Inline::Image(_) => None,
+                Inline::Ruby(ruby) => last_char(&ruby.base),
+            })
+        }
+        last_char(&self.inlines)
     }
 
     /// Adds text in `format`, joined to the run before when that run is
@@ -258,10 +322,110 @@ impl Paragraph {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inline {
     Text(String, CharFormat),
+    Ruby(Box<Ruby>),
     Tab,
     LineBreak,
     PageBreak,
     Image(Image),
+}
+
+impl Inline {
+    pub fn link(&self) -> Option<&str> {
+        match self {
+            Self::Text(_, format) => format.link.as_deref(),
+            Self::Ruby(ruby) => ruby.base.first().and_then(Self::link),
+            _ => None,
+        }
+    }
+}
+
+/// A phonetic guide, with independently formatted base and reading runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ruby {
+    pub base: Vec<Inline>,
+    pub guide: Vec<Inline>,
+    /// A Word ruby alignment token, such as `distributeSpace`.
+    pub alignment: Option<String>,
+    /// The guide size from the annotation's properties, in half-points.
+    pub size: Option<u32>,
+    /// The rise of the guide above the base, in half-points.
+    pub raise: Option<u32>,
+    /// The base size from the annotation's properties, in half-points.
+    pub base_size: Option<u32>,
+    pub language: Option<String>,
+}
+
+impl Ruby {
+    pub fn base_text(&self) -> String {
+        let mut text = String::new();
+        inline_text(&self.base, &mut text);
+        text
+    }
+
+    pub fn guide_text(&self) -> String {
+        let mut text = String::new();
+        inline_text(&self.guide, &mut text);
+        text
+    }
+
+    /// Word's equivalent legacy EQ field for simple text operands.
+    pub fn word_equation(&self) -> Option<String> {
+        if !self
+            .base
+            .iter()
+            .chain(&self.guide)
+            .all(|inline| matches!(inline, Inline::Text(..)))
+        {
+            return None;
+        }
+        let base = self.base_text();
+        let guide = self.guide_text();
+        let suitable = |text: &str| {
+            !text.is_empty()
+                && !text
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\\' | '(' | ')' | ',' | '"' | ';'))
+        };
+        if !suitable(&base) || !suitable(&guide) {
+            return None;
+        }
+        let (alignment, overstrike) = match self.alignment.as_deref() {
+            Some("distributeLetter") => (1, 'd'),
+            Some("distributeSpace") => (2, 'd'),
+            Some("left") => (3, 'l'),
+            Some("right") => (4, 'r'),
+            _ => (0, 'c'),
+        };
+        let size = self
+            .size
+            .or_else(|| {
+                self.guide.iter().find_map(|inline| {
+                    if let Inline::Text(_, format) = inline {
+                        format.size
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(10);
+        let raise = self.raise.unwrap_or(20) / 2;
+        Some(format!(
+            r" EQ \* jc{alignment} \* hps{size} \o\a{overstrike}(\s\up{raise}({guide}),{base}) "
+        ))
+    }
+}
+
+fn inline_text(inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text, _) => out.push_str(text),
+            Inline::Ruby(ruby) => inline_text(&ruby.base, out),
+            Inline::Tab => out.push('\t'),
+            Inline::LineBreak => out.push('\n'),
+            Inline::PageBreak => out.push('\u{c}'),
+            Inline::Image(_) => {}
+        }
+    }
 }
 
 /// A run's character formatting. `None` and `false` are what the paragraph
@@ -300,10 +464,10 @@ impl CharFormat {
     }
 }
 
-/// A picture, its bytes as they were stored.
+/// A picture, with its stored bytes shared by copies of the drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<Vec<u8>>,
     pub format: ImageFormat,
     /// The displayed size, EMU.
     pub width: u64,
@@ -312,7 +476,7 @@ pub struct Image {
     pub description: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ImageFormat {
     Png,
     Jpeg,
@@ -426,7 +590,7 @@ impl Image {
         let format = ImageFormat::sniff(&data)?;
         let (width, height) = ImageFormat::pixel_size(&data).unwrap_or((96, 96));
         Some(Self {
-            data,
+            data: std::sync::Arc::new(data),
             format,
             width: width.max(1) as u64 * EMU_PER_PIXEL,
             height: height.max(1) as u64 * EMU_PER_PIXEL,
@@ -437,9 +601,14 @@ impl Image {
     /// Shrinks the picture, keeping its proportions, to no wider than
     /// `width` EMU.
     pub fn fit_width(&mut self, width: u64) {
-        if self.width > width && self.width > 0 {
-            self.height = self.height * width / self.width;
-            self.width = width;
+        (self.width, self.height) = self.fitted_size(width);
+    }
+
+    pub(crate) fn fitted_size(&self, width: u64) -> (u64, u64) {
+        if self.width > width {
+            (width, self.height * width / self.width)
+        } else {
+            (self.width, self.height)
         }
     }
 }

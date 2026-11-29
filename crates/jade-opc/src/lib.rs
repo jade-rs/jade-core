@@ -86,6 +86,29 @@ fn deflated(name: &str) -> zip::write::SimpleFileOptions {
     })
 }
 
+/// Writes the parts of a new, fully specified package in the supplied order.
+/// The caller supplies content types and relationships.
+pub struct PackageWriter(zip::ZipWriter<std::io::Cursor<Vec<u8>>>);
+
+impl Default for PackageWriter {
+    fn default() -> Self {
+        Self(zip::ZipWriter::new(std::io::Cursor::new(Vec::new())))
+    }
+}
+
+impl PackageWriter {
+    /// Writes a part without taking ownership of its contents.
+    pub fn write_part(&mut self, name: &str, contents: &[u8]) -> Result<()> {
+        self.0.start_file(name, deflated(name))?;
+        std::io::Write::write_all(&mut self.0, contents)?;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>> {
+        Ok(self.0.finish()?.into_inner())
+    }
+}
+
 /// What tells one written entry of a package from another: its name, CRC-32
 /// and compressed size.
 pub type EntryFingerprint = (String, u32, u64);
@@ -475,25 +498,20 @@ impl OpcPackage {
     /// it came in — which is what makes a save that changed one cell show up as
     /// a change to one part rather than to the whole file.
     pub fn write(&self) -> Result<Vec<u8>> {
-        let mut buffer = Vec::new();
-        {
-            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
-            let content_types = self.content_types_covering_new_parts();
-            for name in &self.order {
-                let Some(mut contents) = self.parts.get(name).map(Vec::as_slice) else {
-                    continue;
-                };
-                if name == CONTENT_TYPES_PART {
-                    if let Some(patched) = &content_types {
-                        contents = patched;
-                    }
+        let mut writer = PackageWriter::default();
+        let content_types = self.content_types_covering_new_parts();
+        for name in &self.order {
+            let Some(mut contents) = self.parts.get(name).map(Vec::as_slice) else {
+                continue;
+            };
+            if name == CONTENT_TYPES_PART {
+                if let Some(patched) = &content_types {
+                    contents = patched;
                 }
-                writer.start_file(name, deflated(name))?;
-                std::io::Write::write_all(&mut writer, contents)?;
             }
-            writer.finish()?;
+            writer.write_part(name, contents)?;
         }
-        Ok(buffer)
+        writer.finish()
     }
 
     /// `[Content_Types].xml` with a `Default` added for each extension of a
