@@ -27609,7 +27609,6 @@ where
             && can_measure_column_flow
             && self.footnote_carry.is_none()
             && !starts_section
-            && !paragraph_style.exact_line_spacing
             && !paragraph_style.bidi
             && line_height_neutral_ranges.is_empty()
             && paragraph_style.hyphenation.is_none()
@@ -27640,11 +27639,12 @@ where
                         && props.rtl != Some(true)
                 })
             }) {
-            // Proportional paragraphs can use a shorter pitch on lines that
-            // exclude the tallest run. Bound by the smallest measured font
-            // box; paragraph marks and mixed glyphs can only increase it.
+            // Exact spacing uses the authored pitch even for taller runs.
+            // Proportional paragraphs can shrink to the smallest run font box.
             let mut minimum_pitch = line_height;
-            if paragraph_style.word_proportional_line_sizing.is_some() {
+            if !paragraph_style.exact_line_spacing
+                && paragraph_style.word_proportional_line_sizing.is_some()
+            {
                 for run in run_styles {
                     let Some((ascent, descent)) = paragraph_style.column_run_font_box(self, run)?
                     else {
@@ -78967,7 +78967,7 @@ mod tests {
         );
         for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
-            for (widow, first_column, first, tail, count, columns) in [
+            for (widow, first_column, first, tail, count, columns, spacing_rule) in [
                 (
                     r#"<w:widowControl w:val="0"/>"#,
                     0,
@@ -78975,19 +78975,46 @@ mod tests {
                     &tail_xml,
                     2,
                     two_columns,
+                    "auto",
                 ),
-                ("", 1, &first, &tail_xml, 2, two_columns),
-                ("", 1, &first, &tabbed_xml, 2, two_columns),
-                ("", 1, &first, &tabbed_xml, 2, equal_columns),
-                ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns),
-                ("", 1, &first, &tail_xml, 3, three_columns),
-                ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns),
+                ("", 1, &first, &tail_xml, 2, two_columns, "auto"),
+                ("", 1, &first, &tabbed_xml, 2, two_columns, "auto"),
+                ("", 1, &first, &tabbed_xml, 2, equal_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    2,
+                    two_columns,
+                    "auto",
+                ),
+                ("", 1, &first, &tail_xml, 3, three_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    4,
+                    four_columns,
+                    "auto",
+                ),
+                ("", 1, &first, &tabbed_xml, 2, two_columns, "exact"),
+                (
+                    r#"<w:widowControl w:val="0"/>"#,
+                    0,
+                    &first,
+                    &tabbed_xml,
+                    2,
+                    equal_columns,
+                    "exact",
+                ),
             ] {
                 let xml = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="320" w:lineRule="exact"/></w:pPr>
             <w:r><w:t>AA</w:t><w:br/><w:t>BB</w:t></w:r></w:p>
-            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="{spacing_rule}"/></w:pPr>
             <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
             <w:r><w:rPr><w:sz w:val="28"/></w:rPr>{tail}</w:r></w:p>
             <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
@@ -79015,7 +79042,10 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected);
                 assert_eq!(lines[0].page, 0);
-                assert_eq!(lines[0].column_index, first_column, "{platform:?}");
+                assert_eq!(
+                    lines[0].column_index, first_column,
+                    "{platform:?} {spacing_rule}"
+                );
                 assert!((0..count).all(|column| lines
                     .iter()
                     .any(|line| line.page > 0 && line.column_index == column)));
