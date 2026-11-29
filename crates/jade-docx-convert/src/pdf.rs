@@ -3,13 +3,14 @@
 //! put back into lines and the lines into paragraphs — their alignment,
 //! indents and headings worked out from where they sit — lists from their
 //! bullets and numbers, simple ruled tables from their rules, pictures
-//! where they are drawn, and what repeats at the top and bottom of every
-//! page taken as the header and footer.
+//! where they are drawn, and isolated text repeated on every page taken as
+//! the header and footer.
 //!
 //! A PDF has no paragraphs, only glyphs placed on pages; what comes back is
 //! Word's guess at the document they were drawn from, as Word's is.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -96,7 +97,7 @@ struct PicturePiece {
     y: f64,
     width: f64,
     height: f64,
-    image: Image,
+    image: Rc<Image>,
 }
 
 /// A rule: a line drawn, or a thin filled rectangle, horizontal or vertical.
@@ -556,6 +557,7 @@ struct Interpreter<'a> {
     page_height: f64,
     out: PageContent,
     fonts: HashMap<(ObjectId, Vec<u8>), FontInfo<'a>>,
+    images: &'a mut HashMap<ObjectId, Option<Rc<Image>>>,
     depth: usize,
 }
 
@@ -889,11 +891,16 @@ impl<'a> Interpreter<'a> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            if let Some(image) = image_of(self.document, stream) {
-                let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
-                let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
-                let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-                if width > 2.0 && height > 2.0 {
+            let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
+            let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
+            let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
+            if width > 2.0 && height > 2.0 {
+                let decode = || image_of(self.document, stream).map(Rc::new);
+                let image = match id {
+                    Some(id) => self.images.entry(id).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
+                if let Some(image) = image {
                     self.out.pictures.push(PicturePiece {
                         x: x0.min(x1),
                         y: self.page_height - y0.max(y1),
@@ -988,16 +995,19 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(line);
     }
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    // Level 3 keeps lossless page images compact while reducing reflow time.
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(3));
     encoder.write_all(&raw).ok();
     let compressed = encoder.finish().unwrap_or_default();
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let mut crc_data = kind.to_vec();
-        crc_data.extend_from_slice(data);
-        out.extend_from_slice(&crc_data);
-        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut checksum = flate2::Crc::new();
+        checksum.update(kind);
+        checksum.update(data);
+        out.extend_from_slice(&checksum.sum().to_be_bytes());
     };
     let mut header = Vec::new();
     header.extend_from_slice(&width.to_be_bytes());
@@ -1009,22 +1019,11 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xedb8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
+fn page_content(
+    document: &Document,
+    page_id: ObjectId,
+    images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
+) -> PageContent {
     let page = document.get_dictionary(page_id).ok();
     let media_box: Vec<f64> = page
         .and_then(|page| page.get(b"MediaBox").ok())
@@ -1056,6 +1055,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
             ..PageContent::default()
         },
         fonts: HashMap::new(),
+        images,
         depth: 0,
     };
     interpreter.run(
@@ -1752,6 +1752,102 @@ impl FoundTable {
 
 // ---- the document ----------------------------------------------------------------------
 
+/// A running header or footer is separated from the body by a gap larger
+/// than ordinary line spacing. The outer tenth only limits the search.
+fn isolated_margin_lines(lines: &[Line], height: f64, top: bool) -> &[Line] {
+    let at = |offset| {
+        if top {
+            &lines[offset]
+        } else {
+            &lines[lines.len() - 1 - offset]
+        }
+    };
+    for offset in 0..lines.len().saturating_sub(1) {
+        let outer: &Line = at(offset);
+        let distance = if top { outer.y } else { height - outer.y };
+        if distance > height * 0.1 {
+            break;
+        }
+        let inner: &Line = at(offset + 1);
+        let gap = (outer.y - inner.y).abs();
+        if gap > 1.8 * outer.size.max(inner.size) {
+            return if top {
+                &lines[..=offset]
+            } else {
+                &lines[lines.len() - 1 - offset..]
+            };
+        }
+    }
+    &[]
+}
+
+/// A single Word story applies to every output page. Use it for an isolated
+/// band with the same content and position on every source page.
+fn shared_margin(
+    pages: &[PageContent],
+    page_lines: &[Vec<Line>],
+    page_tables: &[Vec<FoundTable>],
+    top: bool,
+    body_size: f64,
+) -> Vec<Block> {
+    if pages.len() < 2 {
+        return Vec::new();
+    }
+    let first = isolated_margin_lines(&page_lines[0], pages[0].height, top);
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let text: Vec<String> = first.iter().map(|line| line.text().trim().into()).collect();
+    let distance = |line: &Line, height| if top { line.y } else { height - line.y };
+    let repeats = pages
+        .iter()
+        .zip(page_lines)
+        .zip(page_tables)
+        .all(|((page, lines), tables)| {
+            let margin = isolated_margin_lines(lines, page.height, top);
+            margin.len() == first.len()
+                && margin
+                    .iter()
+                    .zip(first)
+                    .zip(&text)
+                    .all(|((line, model), text)| {
+                        line.text().trim() == text
+                            && line
+                                .pieces
+                                .iter()
+                                .filter_map(|piece| {
+                                    piece
+                                        .reading
+                                        .as_ref()
+                                        .map(|part| (piece.text.trim(), part.text.trim()))
+                                })
+                                .eq(model.pieces.iter().filter_map(|piece| {
+                                    piece
+                                        .reading
+                                        .as_ref()
+                                        .map(|part| (piece.text.trim(), part.text.trim()))
+                                }))
+                            && (line.x0 - model.x0).abs() <= 2.0
+                            && (line.x1 - model.x1).abs() <= 2.0
+                            && (line.size - model.size).abs() <= 0.5
+                            && (distance(line, page.height) - distance(model, pages[0].height))
+                                .abs()
+                                <= 2.0
+                            && !tables.iter().any(|table| {
+                                table.contains(line.x0 + 1.0, line.y - line.size * 0.3)
+                            })
+                    })
+        });
+    if repeats {
+        first
+            .iter()
+            .map(|line| Block::Paragraph(line.page_chrome(body_size)))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Reads a PDF as a document.
 pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     let document =
@@ -1763,10 +1859,14 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     if pages.is_empty() {
         return Err("the PDF has no pages".to_string());
     }
-    let contents: Vec<PageContent> = pages
-        .iter()
-        .map(|page| page_content(&document, *page))
-        .collect();
+    let mut contents: Vec<PageContent> = {
+        // Forms and pages can paint the same image stream at different sizes.
+        let mut images = HashMap::new();
+        pages
+            .iter()
+            .map(|page| page_content(&document, *page, &mut images))
+            .collect()
+    };
     if contents
         .iter()
         .all(|page| page.text.is_empty() && page.pictures.is_empty())
@@ -1775,46 +1875,11 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             "the PDF has no text to convert (a scanned PDF needs text recognition)".to_string(),
         );
     }
-    // Repeated at the top or bottom of most pages: the header and footer.
-    let page_count = contents.len();
-    let normalize = |text: &str| -> String {
-        text.chars()
-            .map(|ch| if ch.is_ascii_digit() { '#' } else { ch })
-            .filter(|ch| !ch.is_whitespace())
-            .collect()
-    };
-    let mut repeated: HashMap<(bool, String), usize> = HashMap::new();
     let page_lines: Vec<Vec<Line>> = contents
         .iter()
         .map(|page| lines_of(page.text.clone()))
         .collect();
-    for (page, lines) in contents.iter().zip(&page_lines) {
-        let mut seen = std::collections::HashSet::new();
-        for line in lines {
-            let top = line.y < page.height * 0.1;
-            let bottom = line.y > page.height * 0.9;
-            if top || bottom {
-                let key = (top, normalize(&line.text()));
-                if seen.insert(key.clone()) {
-                    *repeated.entry(key).or_default() += 1;
-                }
-            }
-        }
-    }
-    let furniture = |line: &Line, height: f64| -> Option<bool> {
-        let top = line.y < height * 0.1;
-        let bottom = line.y > height * 0.9;
-        if !(top || bottom) || page_count < 2 {
-            return None;
-        }
-        let count = repeated
-            .get(&(top, normalize(&line.text())))
-            .copied()
-            .unwrap_or(0);
-        (count * 10 >= page_count * 6).then_some(top)
-    };
-    let mut header_text: Option<Paragraph> = None;
-    let mut footer_text: Option<Paragraph> = None;
+    let page_tables: Vec<_> = contents.iter().map(|page| tables_of(&page.rules)).collect();
     let body_size = mode(
         contents
             .iter()
@@ -1823,39 +1888,21 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         0.5,
     )
     .unwrap_or(10.5);
+    let header = shared_margin(&contents, &page_lines, &page_tables, true, body_size);
+    let footer = shared_margin(&contents, &page_lines, &page_tables, false, body_size);
     let mut pages_for_flow: Vec<(Vec<Line>, f64, f64)> = Vec::new();
     let mut tables_by_page: Vec<Vec<(FoundTable, Table)>> = Vec::new();
-    for (page, lines) in contents.iter().zip(page_lines) {
-        let tables = tables_of(&page.rules);
-        let mut body_lines = Vec::new();
-        for line in lines {
-            match furniture(&line, page.height) {
-                Some(true) => {
-                    if header_text.is_none() {
-                        header_text = Some(line.page_chrome(body_size));
-                    }
-                }
-                Some(false) => {
-                    if footer_text.is_none()
-                        && !line
-                            .text()
-                            .trim()
-                            .chars()
-                            .all(|ch| ch.is_ascii_digit() || ch == '-' || ch.is_whitespace())
-                    {
-                        footer_text = Some(line.page_chrome(body_size));
-                    }
-                }
-                None => {
-                    if !tables
-                        .iter()
-                        .any(|table| table.contains(line.x0 + 1.0, line.y - line.size * 0.3))
-                    {
-                        body_lines.push(line);
-                    }
-                }
-            }
-        }
+    for ((page, mut lines), tables) in contents.iter().zip(page_lines).zip(page_tables) {
+        lines.truncate(lines.len() - footer.len());
+        let body_lines = lines
+            .into_iter()
+            .skip(header.len())
+            .filter(|line| {
+                !tables
+                    .iter()
+                    .any(|table| table.contains(line.x0 + 1.0, line.y - line.size * 0.3))
+            })
+            .collect();
         let built: Vec<(FoundTable, Table)> = tables
             .into_iter()
             .map(|table| {
@@ -1904,9 +1951,9 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         }
     }
     let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter().enumerate() {
-        for picture in &page.pictures {
-            let mut image = picture.image.clone();
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut image = Rc::unwrap_or_clone(picture.image);
             image.width = (picture.width * 12700.0) as u64;
             image.height = (picture.height * 12700.0) as u64;
             image.fit_width((text_width * 12700.0) as u64);
@@ -1972,8 +2019,8 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         language,
         sections: vec![FlowSection {
             page,
-            header: header_text.map(Block::Paragraph).into_iter().collect(),
-            footer: footer_text.map(Block::Paragraph).into_iter().collect(),
+            header,
+            footer,
             blocks,
         }],
     })
@@ -2038,9 +2085,126 @@ mod tests {
     }
 
     #[test]
-    fn a_png_is_written_that_decodes() {
-        let png = png(2, 1, 3, &[255, 0, 0, 0, 255, 0]);
-        assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+    fn png_reflow_preserves_rgb_and_grayscale_samples() {
+        use std::io::Read;
+
+        for (channels, pixels) in [(3, &[255, 0, 0, 0, 255, 0][..]), (1, &[12, 245][..])] {
+            let png = png(2, 1, channels, pixels);
+            assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
+            assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+            // Read the IDAT chunk after the signature and 13-byte IHDR.
+            let length = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+            assert_eq!(&png[37..41], b"IDAT");
+            let mut scanline = Vec::new();
+            flate2::read::ZlibDecoder::new(&png[41..41 + length])
+                .read_to_end(&mut scanline)
+                .unwrap();
+            assert_eq!(scanline[0], 0);
+            assert_eq!(&scanline[1..], pixels);
+        }
+    }
+
+    #[test]
+    fn a_shared_header_keeps_ruby_and_requires_the_same_reading() {
+        let base = TextPiece {
+            x: 72.0,
+            y: 45.0,
+            width: 24.0,
+            drawn_width: 24.0,
+            size: 12.0,
+            text: "漢字".into(),
+            font: "MS Mincho".into(),
+            bold: false,
+            italic: false,
+            color: None,
+            reading: None,
+        };
+        let header = Line {
+            x0: 72.0,
+            x1: 96.0,
+            y: 45.0,
+            size: 12.0,
+            pieces: vec![TextPiece {
+                reading: Some(Box::new(TextPiece {
+                    y: 36.0,
+                    size: 6.0,
+                    text: "かんじ".into(),
+                    ..base.clone()
+                })),
+                ..base.clone()
+            }],
+        };
+        let body = Line {
+            x0: 72.0,
+            x1: 96.0,
+            y: 100.0,
+            size: 12.0,
+            pieces: vec![TextPiece {
+                y: 100.0,
+                text: "Body".into(),
+                ..base
+            }],
+        };
+        let mut lines = [vec![header.clone(), body.clone()], vec![header, body]];
+        let pages = [
+            PageContent {
+                height: 792.0,
+                ..PageContent::default()
+            },
+            PageContent {
+                height: 792.0,
+                ..PageContent::default()
+            },
+        ];
+        let tables = [Vec::new(), Vec::new()];
+        let shared = shared_margin(&pages, &lines, &tables, true, 12.0);
+        let [Block::Paragraph(paragraph)] = shared.as_slice() else {
+            panic!("one repeated header");
+        };
+        assert!(matches!(paragraph.inlines.as_slice(), [Inline::Ruby(_)]));
+
+        lines[1][0].pieces[0].reading.as_mut().unwrap().text = "もじ".into();
+        assert!(shared_margin(&pages, &lines, &tables, true, 12.0).is_empty());
+    }
+
+    #[test]
+    fn repeated_image_streams_share_pixels_but_keep_each_page_placement() {
+        use lopdf::{dictionary, Stream};
+
+        let mut document = Document::new();
+        let image_dict = dictionary! {
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceGray",
+        };
+        let first_image = document.add_object(Stream::new(image_dict.clone(), vec![10]));
+        let second_image = document.add_object(Stream::new(image_dict, vec![20]));
+        let mut add_page = |image: ObjectId, content: &[u8]| {
+            let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            document.add_object(dictionary! {
+                "Type" => "Page",
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im" => image } },
+                "Contents" => content,
+            })
+        };
+        let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
+        let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let mut images = HashMap::new();
+        let first = page_content(&document, first, &mut images);
+        let repeated = page_content(&document, repeated, &mut images);
+        let different = page_content(&document, different, &mut images);
+        let first = &first.pictures[0];
+        let repeated = &repeated.pictures[0];
+        let different = &different.pictures[0];
+
+        assert!(Rc::ptr_eq(&first.image, &repeated.image));
+        assert_ne!(first.image.data, different.image.data);
+        assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
+        assert_eq!(
+            (repeated.x, repeated.width, repeated.height),
+            (15.0, 30.0, 35.0)
+        );
     }
 }

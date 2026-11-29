@@ -59,7 +59,7 @@ fn shaped_thai_keeps_its_original_unicode_in_pdf() {
     painter.set_font("40px Thai");
     painter.fill_text(text, 10., 60.).unwrap();
     let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
-    let doc = lopdf::Document::load_mem(&pdf).unwrap();
+    let doc = lopdf_text_reader::Document::load_mem(&pdf).unwrap();
     let extracted = doc.extract_text(&[1]).unwrap();
     assert_eq!(
         extracted.split_whitespace().collect::<String>(),
@@ -223,6 +223,6 @@ fn positioned_arabic_keeps_its_logical_text_in_pdf() {
         .try_fill_shaped_text(text, &positions, 60.0)
         .unwrap());
     let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
-    let doc = lopdf::Document::load_mem(&pdf).unwrap();
+    let doc = lopdf_text_reader::Document::load_mem(&pdf).unwrap();
     assert_eq!(doc.extract_text(&[1]).unwrap().trim(), text);
 }

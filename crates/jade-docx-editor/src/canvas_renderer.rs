@@ -10537,6 +10537,20 @@ where
         }
         self.column_balance_page = Some(self.current_page_number);
         self.column_balance = None;
+        // The single-column height probe does not model authored column
+        // breaks. Leave their placement and natural overflow to body flow.
+        if rest
+            .iter()
+            .filter_map(BodyElement::as_paragraph)
+            .any(|paragraph| {
+                paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
+            })
+        {
+            return Ok(());
+        }
         let top = self.current_column_top();
         let used = (self.current_y - top).max(0.0);
         let room = (self.effective_body_bottom() - top).max(0.0) * columns as f64;
@@ -27595,7 +27609,6 @@ where
             && can_measure_column_flow
             && self.footnote_carry.is_none()
             && !starts_section
-            && !paragraph_style.exact_line_spacing
             && !paragraph_style.bidi
             && line_height_neutral_ranges.is_empty()
             && paragraph_style.hyphenation.is_none()
@@ -27626,11 +27639,12 @@ where
                         && props.rtl != Some(true)
                 })
             }) {
-            // Proportional paragraphs can use a shorter pitch on lines that
-            // exclude the tallest run. Bound by the smallest measured font
-            // box; paragraph marks and mixed glyphs can only increase it.
+            // Exact spacing uses the authored pitch even for taller runs.
+            // Proportional paragraphs can shrink to the smallest run font box.
             let mut minimum_pitch = line_height;
-            if paragraph_style.word_proportional_line_sizing.is_some() {
+            if !paragraph_style.exact_line_spacing
+                && paragraph_style.word_proportional_line_sizing.is_some()
+            {
                 for run in run_styles {
                     let Some((ascent, descent)) = paragraph_style.column_run_font_box(self, run)?
                     else {
@@ -29449,6 +29463,45 @@ where
                     end_x: tab.end_x,
                 })
                 .collect();
+            let paint_leader = |renderer: &mut Self,
+                                leader: &TabLeaderSegment,
+                                line_layout: &SelectionLineLayout,
+                                commands: Option<&mut Vec<DrawCommand>>|
+             -> Result<(), JsValue> {
+                let context = renderer.host.painter();
+                let style = renderer.apply_run_style_rc(leader.properties.as_ref())?;
+                let leader_shift = jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
+                    style.descriptor_for(ScriptCategory::Latin),
+                )
+                .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
+                let baseline = baseline + leader_shift;
+                if let Some(buf) = commands {
+                    let text_style = renderer.cmd_text_style_on_background(
+                        leader.properties.as_deref(),
+                        &style,
+                        paragraph_shading
+                            .as_ref()
+                            .and_then(|shading| shading.fill.as_deref()),
+                    );
+                    buf.push(DrawCommand::TabLeader {
+                        start_x: leader.start_x,
+                        end_x: leader.end_x,
+                        baseline,
+                        leader: Self::cmd_tab_leader_style(leader.leader),
+                        glyph_positions: Rc::clone(&leader.glyph_positions),
+                        style: text_style,
+                    });
+                }
+                renderer.draw_tab_leader(&context, leader, baseline, &style)?;
+                renderer.capture_tab_leader(
+                    leader,
+                    &style,
+                    baseline,
+                    paragraph_index,
+                    line_index,
+                    line_layout,
+                )
+            };
             if prepared_segments.is_empty() && !has_inline_objects {
                 let mut placeholder_width = 0.0;
                 if wrapped_line.break_range.is_some() {
@@ -29499,43 +29552,8 @@ where
                 }
                 self.draw_selection_highlight(paragraph_index, &line_layout)?;
 
-                if !wrapped_line.leaders.is_empty() {
-                    let context = self.host.painter();
-                    for leader in &wrapped_line.leaders {
-                        let style = self.apply_run_style_rc(leader.properties.as_ref())?;
-                        let leader_shift =
-                            jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
-                                style.descriptor_for(ScriptCategory::Latin),
-                            )
-                            .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
-                        let baseline = baseline + leader_shift;
-                        if let Some(buf) = commands_out.as_deref_mut() {
-                            let text_style = self.cmd_text_style_on_background(
-                                leader.properties.as_deref(),
-                                &style,
-                                paragraph_shading
-                                    .as_ref()
-                                    .and_then(|shading| shading.fill.as_deref()),
-                            );
-                            buf.push(DrawCommand::TabLeader {
-                                start_x: leader.start_x,
-                                end_x: leader.end_x,
-                                baseline,
-                                leader: Self::cmd_tab_leader_style(leader.leader),
-                                glyph_positions: Rc::clone(&leader.glyph_positions),
-                                style: text_style,
-                            });
-                        }
-                        self.draw_tab_leader(&context, leader, baseline, &style)?;
-                        self.capture_tab_leader(
-                            leader,
-                            &style,
-                            baseline,
-                            paragraph_index,
-                            line_index,
-                            &line_layout,
-                        )?;
-                    }
+                for leader in &wrapped_line.leaders {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
                 }
 
                 let mut line_end_x = line_start_x;
@@ -29620,42 +29638,13 @@ where
                 .map(|cluster| cluster.width)
                 .unwrap_or(0.0);
 
-            if !wrapped_line.leaders.is_empty() {
-                let context = self.host.painter();
-                for leader in &wrapped_line.leaders {
-                    let style = self.apply_run_style_rc(leader.properties.as_ref())?;
-                    let leader_shift =
-                        jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
-                            style.descriptor_for(ScriptCategory::Latin),
-                        )
-                        .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
-                    let baseline = baseline + leader_shift;
-                    if let Some(buf) = commands_out.as_deref_mut() {
-                        let text_style = self.cmd_text_style_on_background(
-                            leader.properties.as_deref(),
-                            &style,
-                            paragraph_shading
-                                .as_ref()
-                                .and_then(|shading| shading.fill.as_deref()),
-                        );
-                        buf.push(DrawCommand::TabLeader {
-                            start_x: leader.start_x,
-                            end_x: leader.end_x,
-                            baseline,
-                            leader: Self::cmd_tab_leader_style(leader.leader),
-                            glyph_positions: Rc::clone(&leader.glyph_positions),
-                            style: text_style,
-                        });
-                    }
-                    self.draw_tab_leader(&context, leader, baseline, &style)?;
-                    self.capture_tab_leader(
-                        leader,
-                        &style,
-                        baseline,
-                        paragraph_index,
-                        line_index,
-                        &line_layout,
-                    )?;
+            let mut pending_leaders = wrapped_line.leaders.iter().peekable();
+            if paragraph_style.word_platform
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                || paragraph_style.bidi
+            {
+                for leader in pending_leaders.by_ref() {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
                 }
             }
 
@@ -30180,6 +30169,13 @@ where
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
+                // Word emits leaders between their neighboring text runs.
+                // Keep direct and cached painting in the same visible order.
+                while let Some(leader) =
+                    pending_leaders.next_if(|leader| leader.start_x <= *start_x + 1e-6)
+                {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
+                }
                 let baseline = baseline + prepared.text_alignment_shift;
                 if render_changes {
                     if let Some(revision_mark) = prepared
@@ -30748,6 +30744,9 @@ where
                         }
                     }
                 }
+            }
+            for leader in pending_leaders {
+                paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
             }
             for border in &character_borders {
                 self.draw_character_border(
@@ -78968,7 +78967,7 @@ mod tests {
         );
         for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
-            for (widow, first_column, first, tail, count, columns) in [
+            for (widow, first_column, first, tail, count, columns, spacing_rule) in [
                 (
                     r#"<w:widowControl w:val="0"/>"#,
                     0,
@@ -78976,19 +78975,46 @@ mod tests {
                     &tail_xml,
                     2,
                     two_columns,
+                    "auto",
                 ),
-                ("", 1, &first, &tail_xml, 2, two_columns),
-                ("", 1, &first, &tabbed_xml, 2, two_columns),
-                ("", 1, &first, &tabbed_xml, 2, equal_columns),
-                ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns),
-                ("", 1, &first, &tail_xml, 3, three_columns),
-                ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns),
+                ("", 1, &first, &tail_xml, 2, two_columns, "auto"),
+                ("", 1, &first, &tabbed_xml, 2, two_columns, "auto"),
+                ("", 1, &first, &tabbed_xml, 2, equal_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    2,
+                    two_columns,
+                    "auto",
+                ),
+                ("", 1, &first, &tail_xml, 3, three_columns, "auto"),
+                (
+                    "",
+                    1,
+                    &punctuated_first,
+                    &tabbed_xml,
+                    4,
+                    four_columns,
+                    "auto",
+                ),
+                ("", 1, &first, &tabbed_xml, 2, two_columns, "exact"),
+                (
+                    r#"<w:widowControl w:val="0"/>"#,
+                    0,
+                    &first,
+                    &tabbed_xml,
+                    2,
+                    equal_columns,
+                    "exact",
+                ),
             ] {
                 let xml = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="320" w:lineRule="exact"/></w:pPr>
             <w:r><w:t>AA</w:t><w:br/><w:t>BB</w:t></w:r></w:p>
-            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="{spacing_rule}"/></w:pPr>
             <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
             <w:r><w:rPr><w:sz w:val="28"/></w:rPr>{tail}</w:r></w:p>
             <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
@@ -79016,7 +79042,10 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected);
                 assert_eq!(lines[0].page, 0);
-                assert_eq!(lines[0].column_index, first_column, "{platform:?}");
+                assert_eq!(
+                    lines[0].column_index, first_column,
+                    "{platform:?} {spacing_rule}"
+                );
                 assert!((0..count).all(|column| lines
                     .iter()
                     .any(|line| line.page > 0 && line.column_index == column)));
@@ -79079,6 +79108,97 @@ mod tests {
                 .all(|line| line.page == 0 && line.column_index == 1));
             assert!((actual[0].start_x - points_to_px(expected_left)).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn authored_breaks_keep_each_column_before_the_continuous_tail() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous_platform = word_layout_platform();
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            for count in [3usize, 4] {
+                let page_width = if count == 3 { 12240 } else { 16200 };
+                let geometry = format!(
+                    r#"<w:pgSz w:w="{page_width}" w:h="15840"/><w:pgMar w:left="1080" w:right="0" w:top="800" w:bottom="0"/>"#
+                );
+                let columns = (0..count)
+                    .map(|index| {
+                        if index + 1 == count {
+                            let width = page_width - 1080 - 3920 * index;
+                            format!(r#"<w:col w:w="{width}"/>"#)
+                        } else {
+                            r#"<w:col w:w="3495" w:space="425"/>"#.to_string()
+                        }
+                    })
+                    .collect::<String>();
+                let closing_columns = format!(
+                    r#"<w:sectPr>{geometry}<w:type w:val="continuous"/><w:cols w:num="{count}" w:equalWidth="0">{columns}</w:cols></w:sectPr>"#
+                );
+                let mut groups = String::new();
+                for column in 0..count {
+                    for row in 0..10 {
+                        let br = if column > 0 && row == 0 {
+                            r#"<w:br w:type="column"/>"#
+                        } else {
+                            ""
+                        };
+                        let section = if column + 1 == count && row == 9 {
+                            closing_columns.as_str()
+                        } else {
+                            ""
+                        };
+                        groups.push_str(&format!(
+                            r#"<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/>{section}</w:pPr><w:r>{br}<w:t>Column{column} Line{row:02}</w:t></w:r></w:p>"#
+                        ));
+                    }
+                }
+                let xml = format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body>
+                    <w:p><w:pPr><w:sectPr>{geometry}<w:cols w:num="1"/></w:sectPr></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>
+                    {groups}
+                    <w:p><w:r><w:t>Closing note</w:t></w:r></w:p>
+                    <w:sectPr>{geometry}<w:type w:val="continuous"/><w:cols w:num="1"/></w:sectPr>
+                    </w:body></w:document>"#
+                );
+                let document = jade_docx_reader::DocumentParser::new()
+                    .parse_document_xml(&xml)
+                    .unwrap();
+                let painter = jade_painter::recording::RecordingPainter::new();
+                let mut renderer =
+                    CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
+                renderer.render(&document, &Options::default()).unwrap();
+                let lines = renderer.layout_debug_lines();
+                let mut bottom = 0.0_f64;
+                for column in 0..count {
+                    let prefix = format!("Column{column} ");
+                    let group = lines
+                        .iter()
+                        .filter(|line| line.text.starts_with(&prefix))
+                        .collect::<Vec<_>>();
+                    assert_eq!(group.len(), 10, "{platform:?}, {count}, {column}");
+                    assert!(
+                        group
+                            .iter()
+                            .all(|line| line.page == 0 && line.column_index == column),
+                        "{platform:?}, {count}, {column}: {group:?}"
+                    );
+                    for line in group {
+                        bottom = bottom.max(line.top + line.height);
+                    }
+                }
+                let closing = lines
+                    .iter()
+                    .find(|line| line.text == "Closing note")
+                    .unwrap();
+                assert_eq!(closing.page, 0, "{platform:?}, {count}");
+                assert!(closing.top + 0.01 >= bottom, "{platform:?}, {count}");
+            }
+        }
+        set_word_layout_platform(previous_platform);
     }
 
     #[test]
