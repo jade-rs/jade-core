@@ -3,13 +3,7 @@ mod common;
 
 use lopdf::{Document, Object};
 
-fn assert_embedded_editor_pixels(
-    pdf: &Document,
-    page: usize,
-    bgra: &[u8],
-    width: i32,
-    height: i32,
-) {
+fn embedded_editor_rgb(pdf: &Document, page: usize, width: i32, height: i32) -> Vec<u8> {
     let page_id = pdf.get_pages()[&(page as u32 + 1)];
     let (resources, _) = pdf.get_page_resources(page_id).unwrap();
     let xobjects = resources.unwrap().get(b"XObject").unwrap();
@@ -37,7 +31,17 @@ fn assert_embedded_editor_pixels(
             .unwrap(),
         8
     );
-    let data = image.decompressed_content().unwrap();
+    image.decompressed_content().unwrap()
+}
+
+fn assert_embedded_editor_pixels(
+    pdf: &Document,
+    page: usize,
+    bgra: &[u8],
+    width: i32,
+    height: i32,
+) {
+    let data = embedded_editor_rgb(pdf, page, width, height);
     let expected = bgra
         .chunks_exact(4)
         .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
@@ -89,6 +93,72 @@ fn rewrite_document_xml(xml: impl FnOnce(String) -> String) -> Vec<u8> {
         output.write_all(&data).unwrap();
     }
     output.finish().unwrap().into_inner()
+}
+
+#[test]
+fn direct_pdf_matches_live_export_and_only_paints_open_for_page_totals() {
+    use jade_docx_native_render::document::surface_document_renders;
+    use jade_docx_native_render::{FaceSpec, NativeDocument};
+
+    let regular = common::repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+    let faces = [FaceSpec {
+        family: "Noto Sans JP",
+        weight: 400,
+        path: &regular,
+    }];
+    for needs_total in [false, true] {
+        let source = rewrite_document_xml(|_| {
+            let field = if needs_total {
+                r#"<w:fldSimple w:instr="NUMPAGES"><w:r><w:t>99</w:t></w:r></w:fldSimple>"#
+            } else {
+                ""
+            };
+            format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                <w:p><w:r><w:t>First page</w:t></w:r>{field}</w:p>
+                <w:p><w:r><w:br w:type="page"/><w:t>Second page</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="12240" w:h="15840"/>
+                    <w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/>
+                </w:sectPr></w:body></w:document>"#
+            )
+        });
+        let mut opened = NativeDocument::open(&source, 816.0, 1056.0, &faces).unwrap();
+        opened.set_formatting_marks(false).unwrap();
+        opened.set_crop_marks(false).unwrap();
+        let live_pdf = Document::load_mem(&opened.export_pdf().unwrap()).unwrap();
+
+        let renders = surface_document_renders();
+        let (pdf, pages) =
+            NativeDocument::export_docx_to_pdf(&source, 816.0, 1056.0, &faces).unwrap();
+        assert_eq!(surface_document_renders() > renders, needs_total);
+        assert_eq!(pages, 2);
+        let pdf = Document::load_mem(&pdf).unwrap();
+        assert_eq!(pdf.get_pages().len(), pages);
+        for index in 1..=pages as u32 {
+            let id = pdf.get_pages()[&index];
+            let live_id = live_pdf.get_pages()[&index];
+            let page = index as usize - 1;
+            let (_, width, height) = opened.page_pixels(page).unwrap();
+            let rgb = embedded_editor_rgb(&pdf, page, width, height);
+            let live_rgb = embedded_editor_rgb(&live_pdf, page, width, height);
+            assert!(
+                rgb == live_rgb,
+                "direct export changed pixels on page {index}"
+            );
+            assert_eq!(
+                pdf.get_page_content(id).unwrap(),
+                live_pdf.get_page_content(live_id).unwrap()
+            );
+            assert_eq!(
+                pdf.extract_text(&[index]).unwrap(),
+                live_pdf.extract_text(&[index]).unwrap()
+            );
+        }
+        if needs_total {
+            assert!(pdf.extract_text(&[1]).unwrap().contains('2'));
+        }
+    }
 }
 
 #[test]

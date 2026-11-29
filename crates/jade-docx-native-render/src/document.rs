@@ -13,7 +13,7 @@ use jade_docx_editor::commands::transform_object::TransformObjectCommand;
 use jade_docx_editor::commands::{
     Command, CommandContext, CommandError, CommandExecutor, HistoryRenderFootprint,
 };
-use jade_docx_editor::document::BodyElement;
+use jade_docx_editor::document::{BodyElement, RunFieldKind};
 use jade_docx_editor::field_datetime::FieldDateTime;
 use jade_docx_editor::fields::{field_code_display, FieldCodeView};
 use jade_docx_editor::headless_api::{
@@ -240,6 +240,12 @@ pub struct CaretRect {
     pub document_y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+struct PdfRecording {
+    renderer: CanvasRenderer<SkiaPainter>,
+    pages: Rc<RefCell<Vec<SkiaPainter>>>,
+    page_count: usize,
 }
 
 pub struct NativeDocument {
@@ -478,7 +484,19 @@ impl NativeDocument {
         use_system_fonts: bool,
         window: Option<std::ops::Range<usize>>,
     ) -> Result<Self, String> {
-        let window = window.filter(|window| !window.is_empty());
+        let mut opened =
+            Self::prepare_drawing(docx_bytes, page_width, page_height, faces, use_system_fonts)?;
+        opened.paint_open_document(window)?;
+        Ok(opened)
+    }
+
+    fn prepare_drawing(
+        docx_bytes: &[u8],
+        page_width: f64,
+        page_height: f64,
+        faces: &[FontFace],
+        use_system_fonts: bool,
+    ) -> Result<Self, String> {
         let mut options = Options::default();
 
         // The model alone, as the browser opens: the round-trip XML tree that
@@ -497,10 +515,6 @@ impl NativeDocument {
         // coloured and underlined, deletions struck through — unless the
         // document was saved with a view that leaves them out.
         options.set_render_changes(document.display_content_revisions.unwrap_or(true));
-        // The model's own snapshot, shared rather than copied: the renderer
-        // keeps it as its last document, and identity-keyed caches then hit.
-        let document = Rc::clone(document);
-
         // Section properties decide the page box, and it is not necessarily the
         // one the caller asked for — this fixture is A4 while the shell asks
         // for Letter. A host sized to the wrong box draws each page short and
@@ -508,7 +522,7 @@ impl NativeDocument {
         // what the document wants. Layout ends on the last section's box, read
         // here from the section properties without laying anything out.
         let (page_width, page_height) =
-            Self::layout_page_size_of(&document).unwrap_or((page_width, page_height));
+            Self::layout_page_size_of(document).unwrap_or((page_width, page_height));
 
         let mut host = SkiaRenderHost::new(page_width, page_height)
             .ok_or_else(|| "could not allocate the raster surface".to_string())?;
@@ -540,38 +554,7 @@ impl NativeDocument {
         // which leaves a native host with no highlight at all. There is no
         // overlay here; the renderer paints it.
         renderer.set_use_selection_overlay(false);
-        // Declared up front: without it the first render on a fresh renderer
-        // leaves the first paragraph of every page after the first unpainted —
-        // a later full repaint draws it, so the content is laid out, just not
-        // drawn. Costs nothing here because everything is dirty anyway.
-        renderer.mark_full_repaint();
-        if let Some(window) = &window {
-            renderer.set_visible_page_range(Some(window.start + 1..=window.end));
-        }
-        count_surface_document_render();
-        let result = renderer.render_with_numbering_rc(
-            document,
-            &options,
-            word_document.numbering_part.as_ref(),
-            word_document.header_lines.as_deref(),
-            word_document.footer_lines.as_deref(),
-            Some(&word_document.comments),
-        );
-        renderer.clear_visible_page_range();
-        result.map_err(|_| "render failed".to_string())?;
-        if let Some(error) = renderer.take_render_error() {
-            return Err(error);
-        }
-        renderer.clear_dirty_regions();
-        let page_count = rendered_pages.get();
-        let stale_pages = match &window {
-            Some(window) => (0..page_count)
-                .filter(|page| !window.contains(page))
-                .collect(),
-            None => std::collections::BTreeSet::new(),
-        };
-
-        let mut opened = Self {
+        Ok(Self {
             // The box the document asked for, not the one the caller guessed.
             page_width,
             page_height,
@@ -594,18 +577,51 @@ impl NativeDocument {
             field_shading: FieldShading::Never,
             view_geometry: None,
             outline_indents: None,
-            paint_window: window,
-            stale_pages,
+            paint_window: None,
+            stale_pages: Default::default(),
             bounded_pass_since_full_layout: false,
             roundtrip_relayout_pending: false,
             roundtrip_xml_error: None,
+        })
+    }
+
+    fn paint_open_document(
+        &mut self,
+        window: Option<std::ops::Range<usize>>,
+    ) -> Result<(), String> {
+        let window = window.filter(|window| !window.is_empty());
+        // A full repaint registers the first paragraph of every page for paint.
+        self.renderer.mark_full_repaint();
+        if let Some(window) = &window {
+            self.renderer
+                .set_visible_page_range(Some(window.start + 1..=window.end));
+        }
+        count_surface_document_render();
+        let result = self.renderer.render_with_numbering_rc(
+            Rc::clone(self.word_document.document.as_ref().ok_or("no document")?),
+            &self.options,
+            self.word_document.numbering_part.as_ref(),
+            self.word_document.header_lines.as_deref(),
+            self.word_document.footer_lines.as_deref(),
+            Some(&self.word_document.comments),
+        );
+        self.renderer.clear_visible_page_range();
+        result.map_err(|_| "render failed".to_string())?;
+        if let Some(error) = self.renderer.take_render_error() {
+            return Err(error);
+        }
+        self.renderer.clear_dirty_regions();
+        self.stale_pages = match &window {
+            Some(window) => (0..self.page_count())
+                .filter(|page| !window.contains(page))
+                .collect(),
+            None => Default::default(),
         };
-        // Should layout end on a box the section properties did not predict,
-        // the host is built again to it, drawing the same window.
-        let window = opened.paint_window.clone();
-        opened.follow_page_box(window)?;
-        opened.redraw_wrong_page_totals()?;
-        Ok(opened)
+        self.paint_window = window.clone();
+        // The section properties predict the page box. Rebuild the host if
+        // layout actually ended on a different box.
+        self.follow_page_box(window)?;
+        self.redraw_wrong_page_totals()
     }
 
     /// Draws the paint window once more when the pass just run drew a
@@ -919,6 +935,79 @@ impl NativeDocument {
         Ok(renderer)
     }
 
+    /// Converts a DOCX to a searchable PDF and returns its page count.
+    /// Documents whose fields depend on pagination use the editor's
+    /// initial layout to supply the same page total as live export.
+    pub fn export_docx_to_pdf(
+        docx_bytes: &[u8],
+        page_width: f64,
+        page_height: f64,
+        faces: &[FaceSpec<'_>],
+    ) -> Result<(Vec<u8>, usize), String> {
+        let faces: Vec<FontFace> = faces.iter().map(FontFace::from).collect();
+        let mut prepared =
+            Self::prepare_drawing(docx_bytes, page_width, page_height, &faces, false)?;
+        let pdf_options = PdfExportOptions::default();
+        if !prepared.has_page_total_fields() {
+            let options = prepared.pdf_view_options(pdf_options);
+            let page_size = (prepared.page_width, prepared.page_height);
+            let recording = prepared.record_pdf(&options, pdf_options, page_size, 1)?;
+            if !recording.renderer.rendered_page_total_field()
+                && recording.renderer.layout_page_size() == page_size
+            {
+                return prepared.finish_pdf(recording, pdf_options);
+            }
+        }
+        prepared.paint_open_document(None)?;
+        prepared.export_pdf_with_page_count(pdf_options)
+    }
+
+    fn has_page_total_fields(&self) -> bool {
+        fn blocks_have_totals(blocks: &[BodyElement]) -> bool {
+            blocks.iter().any(|block| match block {
+                BodyElement::Paragraph(paragraph) => paragraph.runs.iter().any(|run| {
+                    run.field.as_ref().is_some_and(|field| {
+                        matches!(
+                            field.kind.base_kind(),
+                            RunFieldKind::NumPages | RunFieldKind::SectionPages
+                        )
+                    }) || run
+                        .text_box
+                        .as_ref()
+                        .is_some_and(|text_box| blocks_have_totals(&text_box.blocks))
+                }),
+                BodyElement::Table(table) => table
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .any(|cell| blocks_have_totals(&cell.blocks)),
+                BodyElement::Math(_) => false,
+            })
+        }
+
+        let document = &self.word_document;
+        document
+            .document
+            .iter()
+            .chain(
+                document
+                    .parts
+                    .values()
+                    .filter_map(|part| part.parsed_document.as_ref()),
+            )
+            .any(|story| {
+                story
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| blocks_have_totals(&body.elements))
+                    || story
+                        .footnotes
+                        .values()
+                        .chain(story.endnotes.values())
+                        .any(|note| blocks_have_totals(&note.body))
+            })
+    }
+
     /// Exports the live document through the editor's painter and shared layout.
     /// The independent recording host preserves editing pixels, selection and
     /// history. The default preserves live raster appearance and searchable text.
@@ -929,8 +1018,16 @@ impl NativeDocument {
     /// Exports at a chosen raster density or with scalable vector text.
     pub fn export_pdf_with_options(
         &self,
-        mut pdf_options: PdfExportOptions,
+        pdf_options: PdfExportOptions,
     ) -> Result<Vec<u8>, String> {
+        self.export_pdf_with_page_count(pdf_options)
+            .map(|(pdf, _)| pdf)
+    }
+
+    fn export_pdf_with_page_count(
+        &self,
+        mut pdf_options: PdfExportOptions,
+    ) -> Result<(Vec<u8>, usize), String> {
         if pdf_options.tagged {
             // Marks survive only in vector drawing.
             pdf_options.rendering = PdfRenderingMode::Vector;
@@ -938,7 +1035,26 @@ impl NativeDocument {
         if !pdf_options.scale.is_finite() || !(0.5..=4.0).contains(&pdf_options.scale) {
             return Err("PDF scale must be finite and between 0.5 and 4".to_string());
         }
-        let (width, height) = self.layout_page_size();
+        let options = self.pdf_view_options(pdf_options);
+        // Hiding revisions can change the total the live layout provided.
+        // Restart the recording until early NUMPAGES fields use that total.
+        let mut page_count_hint = self.page_count();
+        for _ in 0..4 {
+            let recording = self.record_pdf(
+                &options,
+                pdf_options,
+                self.layout_page_size(),
+                page_count_hint,
+            )?;
+            if recording.page_count == page_count_hint {
+                return self.finish_pdf(recording, pdf_options);
+            }
+            page_count_hint = recording.page_count;
+        }
+        Err("PDF page count did not stabilize".to_string())
+    }
+
+    fn pdf_view_options(&self, pdf_options: PdfExportOptions) -> Options {
         let mut options = self.options.clone();
         options.show_formatting_marks = false;
         options.set_formatting_mark_kinds(Default::default());
@@ -951,64 +1067,72 @@ impl NativeDocument {
                 options.render_original = false;
             }
         }
-        // Export can hide revisions or formatting marks and paginate differently
-        // from the live view. Repaint early NUMPAGES fields only when that
-        // changes the total; retained raster surfaces are never a page count.
-        let mut page_count_hint = self.page_count();
-        let mut attempts = 0;
-        let (mut renderer, pages, count) = loop {
-            // A fresh recording prevents text and structure tags from earlier
-            // pagination attempts from remaining in the searchable PDF.
-            let host = SkiaRenderHost::recording_with_fonts(
-                width,
-                height,
-                &self.fonts,
-                pdf_options,
-                page_count_hint,
+        options
+    }
+
+    fn record_pdf(
+        &self,
+        options: &Options,
+        pdf_options: PdfExportOptions,
+        (width, height): (f64, f64),
+        page_count_hint: usize,
+    ) -> Result<PdfRecording, String> {
+        // Fresh recording pages keep text and tags from earlier passes out
+        // of the searchable PDF.
+        let host = SkiaRenderHost::recording_with_fonts(
+            width,
+            height,
+            &self.fonts,
+            pdf_options,
+            page_count_hint,
+        )
+        .ok_or_else(|| "could not create PDF recording pages".to_string())?;
+        let pages = host.pages();
+        let count = host.rendered_pages();
+        let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
+            .map_err(|_| "PDF renderer setup failed".to_string())?;
+        renderer.copy_math_font_programs_from(&self.renderer);
+        renderer.sync_word_document(&self.word_document);
+        if pdf_options.rendering == PdfRenderingMode::Vector {
+            renderer.set_page_export_mode(true);
+        } else {
+            // Editor mode preserves the live raster, including table grid guides.
+            renderer.set_spelling_export_mode(true);
+        }
+        renderer.set_structure_tagging(pdf_options.tagged);
+        renderer.mark_full_repaint();
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(self.word_document.document.as_ref().ok_or("no document")?),
+                options,
+                self.word_document.numbering_part.as_ref(),
+                self.word_document.header_lines.as_deref(),
+                self.word_document.footer_lines.as_deref(),
+                Some(&self.word_document.comments),
             )
-            .ok_or_else(|| "could not create PDF recording pages".to_string())?;
-            let pages = host.pages();
-            let count = host.rendered_pages();
-            let mut renderer = CanvasRenderer::<SkiaPainter>::with_host(Box::new(host), false)
-                .map_err(|_| "PDF renderer setup failed".to_string())?;
-            renderer.copy_math_font_programs_from(&self.renderer);
-            renderer.sync_word_document(&self.word_document);
-            if pdf_options.rendering == PdfRenderingMode::Vector {
-                renderer.set_page_export_mode(true);
-            } else {
-                // Editor mode promises the live raster, including table grid
-                // guides. Vector mode is the clean, printable page surface.
-                renderer.set_spelling_export_mode(true);
-            }
-            renderer.set_structure_tagging(pdf_options.tagged);
-            renderer.mark_full_repaint();
-            renderer
-                .render_with_numbering(
-                    self.word_document
-                        .document
-                        .as_ref()
-                        .ok_or_else(|| "no document".to_string())?,
-                    &options,
-                    self.word_document.numbering_part.as_ref(),
-                    self.word_document.header_lines.as_deref(),
-                    self.word_document.footer_lines.as_deref(),
-                    Some(&self.word_document.comments),
-                )
-                .map_err(|_| "PDF render failed".to_string())?;
-            if let Some(error) = renderer.take_render_error() {
-                return Err(error);
-            }
-            if count.get() == page_count_hint {
-                break (renderer, pages, count);
-            }
-            attempts += 1;
-            if attempts == 4 {
-                return Err("PDF page count did not stabilize".to_string());
-            }
-            page_count_hint = count.get();
-        };
+            .map_err(|_| "PDF render failed".to_string())?;
+        if let Some(error) = renderer.take_render_error() {
+            return Err(error);
+        }
+        Ok(PdfRecording {
+            renderer,
+            pages,
+            page_count: count.get(),
+        })
+    }
+
+    fn finish_pdf(
+        &self,
+        recording: PdfRecording,
+        pdf_options: PdfExportOptions,
+    ) -> Result<(Vec<u8>, usize), String> {
+        let PdfRecording {
+            mut renderer,
+            pages,
+            page_count,
+        } = recording;
         let bookmarks = renderer.page_bookmarks(&self.word_document);
-        let links = (0..count.get())
+        let links = (0..page_count)
             .flat_map(|page| renderer.page_hyperlink_regions(page))
             .filter_map(|link| {
                 let target = if link
@@ -1039,7 +1163,7 @@ impl NativeDocument {
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
-            for page in &pages.borrow()[..count.get()] {
+            for page in &pages.borrow()[..page_count] {
                 let logical = page
                     .recording_size_points()
                     .ok_or_else(|| "missing PDF recording dimensions".to_string())?;
@@ -1049,11 +1173,11 @@ impl NativeDocument {
         let output = if pdf_options.tagged {
             let entries = renderer.take_structure_entries();
             let tagging = crate::tagging::tagging(&self.word_document, &entries);
-            SkiaPainter::encode_tagged_pdf(&pages.borrow()[..count.get()], &links, &tagging)
+            SkiaPainter::encode_tagged_pdf(&pages.borrow()[..page_count], &links, &tagging)
         } else {
-            SkiaPainter::encode_pdf_with_links(&pages.borrow()[..count.get()], &links)
+            SkiaPainter::encode_pdf_with_links(&pages.borrow()[..page_count], &links)
         };
-        output
+        output.map(|pdf| (pdf, page_count))
     }
 
     /// Each page's section (from 0) and the number its `PAGE` field shows:

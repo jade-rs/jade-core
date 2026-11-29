@@ -58,14 +58,9 @@ fn main() -> Result<(), String> {
         .collect::<Vec<_>>();
     let bytes =
         std::fs::read(&input).map_err(|error| format!("{}: {error}", input.to_string_lossy()))?;
-    let editor = NativeDocument::open(&bytes, 816.0, 1056.0, &faces)?;
-    let pdf = editor.export_pdf()?;
+    let (pdf, pages) = NativeDocument::export_docx_to_pdf(&bytes, 816.0, 1056.0, &faces)?;
     std::fs::write(&output, pdf)
         .map_err(|error| format!("{}: {error}", output.to_string_lossy()))?;
-    println!(
-        "exported {} pages to {}",
-        editor.page_count(),
-        output.to_string_lossy()
-    );
+    println!("exported {} pages to {}", pages, output.to_string_lossy());
     Ok(())
 }
