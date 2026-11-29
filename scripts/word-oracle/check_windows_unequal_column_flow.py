@@ -6,7 +6,8 @@ from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_c
 from generate_windows_page_break_cases import MODES
 from generate_windows_unequal_column_flow_cases import (
     PREFIX, aligned_edge_cases, aligned_overhang_cases, cases, long_aligned_overhang_cases,
-    wrapped_aligned_tab_cases, wrapped_decimal_tab_cases,
+    narrow_latin_bracket_cases, unbroken_decimal_tab_cases, wrapped_aligned_tab_cases,
+    wrapped_decimal_tab_cases,
 )
 
 
@@ -23,6 +24,10 @@ CAPTURES = (
      wrapped_aligned_tab_cases),
     ('wrapped-decimal-tab-fields', '3ca719c838248da1f30ee66d21f42a0ab0f35c1237ec493456ca8a1cf11daf47',
      wrapped_decimal_tab_cases),
+    ('unbroken-decimal-tab-fields', '32387c5eae927cab9ebb5947c37082d292686bd7953e278292d58cb810a937d5',
+     unbroken_decimal_tab_cases),
+    ('narrow-latin-brackets', '3f80d0cb30b8b494549f7e4260d103020cff2f255e4dcb77865a457f34db4aff',
+     narrow_latin_bracket_cases),
 )
 
 
