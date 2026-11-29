@@ -866,16 +866,19 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(line);
     }
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    // Level 3 keeps lossless page images compact while reducing reflow time.
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(3));
     encoder.write_all(&raw).ok();
     let compressed = encoder.finish().unwrap_or_default();
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let mut crc_data = kind.to_vec();
-        crc_data.extend_from_slice(data);
-        out.extend_from_slice(&crc_data);
-        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut checksum = flate2::Crc::new();
+        checksum.update(kind);
+        checksum.update(data);
+        out.extend_from_slice(&checksum.sum().to_be_bytes());
     };
     let mut header = Vec::new();
     header.extend_from_slice(&width.to_be_bytes());
@@ -885,21 +888,6 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &compressed);
     chunk(&mut out, b"IEND", &[]);
     out
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xedb8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
 }
 
 fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
@@ -1860,9 +1848,22 @@ mod tests {
     }
 
     #[test]
-    fn a_png_is_written_that_decodes() {
-        let png = png(2, 1, 3, &[255, 0, 0, 0, 255, 0]);
-        assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+    fn png_reflow_preserves_rgb_and_grayscale_samples() {
+        use std::io::Read;
+
+        for (channels, pixels) in [(3, &[255, 0, 0, 0, 255, 0][..]), (1, &[12, 245][..])] {
+            let png = png(2, 1, channels, pixels);
+            assert_eq!(ImageFormat::sniff(&png), Some(ImageFormat::Png));
+            assert_eq!(ImageFormat::pixel_size(&png), Some((2, 1)));
+            // Read the IDAT chunk after the signature and 13-byte IHDR.
+            let length = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+            assert_eq!(&png[37..41], b"IDAT");
+            let mut scanline = Vec::new();
+            flate2::read::ZlibDecoder::new(&png[41..41 + length])
+                .read_to_end(&mut scanline)
+                .unwrap();
+            assert_eq!(scanline[0], 0);
+            assert_eq!(&scanline[1..], pixels);
+        }
     }
 }
