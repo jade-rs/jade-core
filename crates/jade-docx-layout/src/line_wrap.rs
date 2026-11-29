@@ -5497,7 +5497,7 @@ impl WrappedLine {
                         segment_width,
                         decimal_prefix_width,
                         alignment,
-                        paragraph.default_tab_width,
+                        Some(paragraph.default_tab_width),
                     );
                     let advance = (target_width - width).max(0.0);
                     let delta = advance - cluster.width;
@@ -9869,6 +9869,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let (mut target_x, alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
 
+                let fallback_tab_width = |alignment| {
+                    // Windows Word keeps an aligned field next to the preceding
+                    // text when honoring its stop would push it back over that text.
+                    let can_collapse = windows_authored_tabs
+                        && paragraph_style.float_line_segments.is_empty()
+                        && matches!(
+                            alignment,
+                            TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                        );
+                    (!can_collapse).then_some(paragraph_style.default_tab_width)
+                };
                 let mut previous_width = current_width;
                 let mut desired_width = tab_segment_start_width(
                     target_x,
@@ -9877,7 +9888,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     segment_width,
                     decimal_prefix_width,
                     alignment,
-                    paragraph_style.default_tab_width,
+                    fallback_tab_width(alignment),
                 );
 
                 // Word keeps the text following a tab together when the
@@ -9934,7 +9945,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         segment_width,
                         decimal_prefix_width,
                         next_alignment,
-                        paragraph_style.default_tab_width,
+                        fallback_tab_width(next_alignment),
                     );
                     let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
 
@@ -11876,9 +11887,9 @@ fn tab_segment_start_width(
     segment_width: f64,
     decimal_prefix_width: Option<f64>,
     alignment: TabAlignment,
-    default_tab_width: f64,
+    fallback_tab_width: Option<f64>,
 ) -> f64 {
-    let mut desired_width = match alignment {
+    let desired_width = match alignment {
         TabAlignment::Left => target_x - line_origin,
         TabAlignment::Center => target_x - line_origin - segment_width / 2.0,
         TabAlignment::Right => target_x - line_origin - segment_width,
@@ -11887,10 +11898,10 @@ fn tab_segment_start_width(
         }
         TabAlignment::Bar => target_x - line_origin,
     };
-    if desired_width <= current_width + 0.5 {
-        desired_width = current_width + default_tab_width.max(1.0);
+    match fallback_tab_width {
+        Some(width) if desired_width <= current_width + 0.5 => current_width + width.max(1.0),
+        _ => desired_width.max(current_width),
     }
-    desired_width
 }
 
 /// Finds Word's next tab stop past `cursor_x`.
@@ -23650,6 +23661,41 @@ mod tests {
             measure_tab_segment(&ctx, text, &runs, 0, 101, 100, &paragraph, &mut cache).unwrap();
         assert_eq!(width, 8.0);
         assert_eq!(*ctx.pair_measurements.borrow(), 1);
+    }
+
+    #[test]
+    fn windows_authored_aligned_tabs_keep_the_field_after_the_prefix() {
+        let ctx = TestContext::new(10.0);
+        let text = "TAG\t123.4";
+        let runs = [make_run(text)];
+        for compatibility_mode in [12, 14, 15] {
+            for (kind, anchor_offset) in [("right", 50.0), ("center", 25.0), ("decimal", 30.0)] {
+                for position_pt in [33.75, 105.0] {
+                    let paragraph = ParagraphStyle {
+                        word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                        east_asian_rules: EastAsianLineBreakingRules {
+                            compatibility_mode: Some(compatibility_mode),
+                            ..EastAsianLineBreakingRules::default()
+                        },
+                        tab_stops: resolve_tab_stops(&[TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(position_pt),
+                            leader: None,
+                        }]),
+                        ..ParagraphStyle::default()
+                    };
+                    let lines =
+                        wrap_text_into_lines(&ctx, text, &runs, 0.0, &paragraph, 0, 192.0).unwrap();
+                    assert_eq!(lines.len(), 1, "{compatibility_mode} {kind} {position_pt}");
+                    let [tab] = lines[0].tab_stops.as_slice() else {
+                        panic!("expected one tab stop");
+                    };
+                    assert_eq!(tab.start_x, 30.0);
+                    let expected = (points_to_px(position_pt) - anchor_offset).max(tab.start_x);
+                    assert!((tab.end_x - expected).abs() < 0.001, "{kind} {position_pt}");
+                }
+            }
+        }
     }
 
     #[test]
