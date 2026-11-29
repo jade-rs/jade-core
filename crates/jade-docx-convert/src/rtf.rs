@@ -1577,24 +1577,7 @@ impl RtfWriter {
                 if let Some(shading) = &paragraph.shading {
                     self.color_index(shading);
                 }
-                for inline in &paragraph.inlines {
-                    if let Inline::Text(_, format) = inline {
-                        if let Some(font) = &format.font {
-                            self.font_index(font);
-                        }
-                        if let Some(font) = &format.east_asian_font {
-                            self.font_index(font);
-                        }
-                        for color in [&format.color, &format.shading].into_iter().flatten() {
-                            self.color_index(color);
-                        }
-                        if let Some(highlight) =
-                            format.highlight.as_deref().and_then(highlight_color)
-                        {
-                            self.color_index(highlight);
-                        }
-                    }
-                }
+                self.collect_inline_styles(&paragraph.inlines);
             }
             Block::Table(table) => {
                 self.counted_list_open = false;
@@ -1608,6 +1591,32 @@ impl RtfWriter {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn collect_inline_styles(&mut self, inlines: &[Inline]) {
+        for inline in inlines {
+            match inline {
+                Inline::Text(_, format) => {
+                    for font in [&format.font, &format.east_asian_font]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.font_index(font);
+                    }
+                    for color in [&format.color, &format.shading].into_iter().flatten() {
+                        self.color_index(color);
+                    }
+                    if let Some(highlight) = format.highlight.as_deref().and_then(highlight_color) {
+                        self.color_index(highlight);
+                    }
+                }
+                Inline::Ruby(ruby) => {
+                    self.collect_inline_styles(&ruby.base);
+                    self.collect_inline_styles(&ruby.guide);
+                }
+                _ => {}
             }
         }
     }
@@ -1729,10 +1738,7 @@ impl RtfWriter {
         out.push(' ');
         let mut open_link: Option<&str> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.as_deref(),
-                _ => None,
-            };
+            let link = inline.link();
             if link != open_link {
                 if open_link.is_some() {
                     out.push_str("}}}");
@@ -1749,23 +1755,49 @@ impl RtfWriter {
                 }
                 open_link = link;
             }
-            match inline {
-                Inline::Text(text, format) => {
-                    let properties = self.run_properties(format);
-                    if properties.is_empty() {
-                        out.push_str(&escape_text(text));
-                    } else {
-                        let _ = write!(out, "{{{properties} {}}}", escape_text(text));
-                    }
-                }
-                Inline::Tab => out.push_str("\\tab "),
-                Inline::LineBreak => out.push_str("\\line "),
-                Inline::PageBreak => out.push_str("\\page "),
-                Inline::Image(image) => picture(image, out),
-            }
+            self.inline(inline, out);
         }
         if open_link.is_some() {
             out.push_str("}}}");
+        }
+    }
+
+    fn inline(&mut self, inline: &Inline, out: &mut String) {
+        match inline {
+            Inline::Text(text, format) => {
+                let properties = self.run_properties(format);
+                if properties.is_empty() {
+                    out.push_str(&escape_text(text));
+                } else {
+                    let _ = write!(out, "{{{properties} {}}}", escape_text(text));
+                }
+            }
+            Inline::Ruby(ruby) => {
+                let instruction = ruby.word_equation();
+                if let Some(instruction) = &instruction {
+                    let _ = write!(
+                        out,
+                        "{{\\field\\flddirty{{\\*\\fldinst {}}}{{\\fldrslt ",
+                        escape_text(instruction)
+                    );
+                }
+                for inline in &ruby.base {
+                    self.inline(inline, out);
+                }
+                if instruction.is_some() {
+                    out.push_str("}}");
+                } else {
+                    out.push_str(" (");
+                    for inline in &ruby.guide {
+                        self.inline(inline, out);
+                    }
+                    out.push(')');
+                }
+            }
+            Inline::Tab => out.push_str("\\tab "),
+            Inline::LineBreak => out.push_str("\\line "),
+            Inline::PageBreak => out.push_str("\\page "),
+            Inline::Image(image) => picture(image, out),
         }
     }
 
