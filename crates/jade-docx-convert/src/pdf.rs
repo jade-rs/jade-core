@@ -18,6 +18,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use crate::flow::*;
 
 mod repeated_text;
+mod vertical;
 
 /// A run of text as the page draws it: its baseline's start in points from
 /// the page's top-left, its width, size and look.
@@ -29,6 +30,7 @@ struct TextPiece {
     /// Extent through the last drawn glyph, without following cursor motion.
     drawn_width: f64,
     size: f64,
+    upright: bool,
     text: String,
     font: String,
     bold: bool,
@@ -116,6 +118,7 @@ struct Rule {
 struct PageContent {
     width: f64,
     height: f64,
+    rotation: i64,
     text: Vec<TextPiece>,
     pictures: Vec<PicturePiece>,
     rules: Vec<Rule>,
@@ -856,6 +859,9 @@ impl<'a> Interpreter<'a> {
             width,
             drawn_width,
             size: effective_size.max(1.0),
+            upright: start[0] > 0.0
+                && start[3] > 0.0
+                && start[1].abs().max(start[2].abs()) < effective_size * 0.05,
             text,
             font: name,
             bold,
@@ -1026,18 +1032,14 @@ fn page_content(
     page_id: ObjectId,
     images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
 ) -> PageContent {
-    let page = document.get_dictionary(page_id).ok();
-    let media_box: Vec<f64> = page
-        .and_then(|page| page.get(b"MediaBox").ok())
-        .and_then(|object| object.as_array().ok())
-        .map(|array| array.iter().map(number).collect())
-        .unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
-    let (left, bottom) = (
-        media_box.first().copied().unwrap_or(0.0),
-        media_box.get(1).copied().unwrap_or(0.0),
-    );
-    let width = media_box.get(2).copied().unwrap_or(612.0) - left;
-    let height = media_box.get(3).copied().unwrap_or(792.0) - bottom;
+    let [left, bottom, right, top] =
+        page_media_box(document, page_id).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let width = right - left;
+    let height = top - bottom;
+    let rotation = page_attribute(document, page_id, b"Rotate")
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0)
+        .rem_euclid(360);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
         .get_page_resources(page_id)
@@ -1054,6 +1056,7 @@ fn page_content(
         out: PageContent {
             width,
             height,
+            rotation,
             ..PageContent::default()
         },
         fonts: HashMap::new(),
@@ -1067,6 +1070,30 @@ fn page_content(
         [1.0, 0.0, 0.0, 1.0, -left, -bottom],
     );
     interpreter.out
+}
+
+fn page_media_box(document: &Document, id: ObjectId) -> Option<[f64; 4]> {
+    let [left, bottom, right, top] = page_attribute(document, id, b"MediaBox")?
+        .as_array()
+        .ok()?
+        .as_slice()
+    else {
+        return None;
+    };
+    Some([number(left), number(bottom), number(right), number(top)])
+}
+
+fn page_attribute<'a>(document: &'a Document, mut id: ObjectId, name: &[u8]) -> Option<&'a Object> {
+    // Page attributes can live on a parent Pages node. Bound the traversal
+    // for a malformed page tree with a cycle.
+    for _ in 0..64 {
+        let node = document.get_dictionary(id).ok()?;
+        if let Ok(value) = node.get_deref(name, document) {
+            return Some(value);
+        }
+        id = node.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
 }
 
 // ---- lines and paragraphs ------------------------------------------------------
@@ -1870,11 +1897,6 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             "the PDF has no text to convert (a scanned PDF needs text recognition)".to_string(),
         );
     }
-    let page_lines: Vec<Vec<Line>> = contents
-        .iter()
-        .map(|page| lines_of(page.text.clone()))
-        .collect();
-    let page_tables: Vec<_> = contents.iter().map(|page| tables_of(&page.rules)).collect();
     let body_size = mode(
         contents
             .iter()
@@ -1883,8 +1905,71 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         0.5,
     )
     .unwrap_or(10.5);
-    let header = shared_margin(&contents, &page_lines, &page_tables, true, body_size);
-    let footer = shared_margin(&contents, &page_lines, &page_tables, false, body_size);
+    let mut sections = Vec::new();
+    let mut horizontal_start = 0;
+    for index in 0..contents.len() {
+        if let Some(section) = vertical::section(&contents[index], body_size) {
+            if horizontal_start < index {
+                sections.push(horizontal_section(
+                    &mut contents[horizontal_start..index],
+                    body_size,
+                ));
+            }
+            sections.push(section);
+            horizontal_start = index + 1;
+        }
+    }
+    if horizontal_start < contents.len() {
+        sections.push(horizontal_section(
+            &mut contents[horizontal_start..],
+            body_size,
+        ));
+    }
+    let language = sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .take(50)
+        .any(|block| matches!(block, Block::Paragraph(p) if p.text().chars().any(is_cjk)))
+        .then(|| "ja-JP".to_string());
+    let title = document
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|info| document.dereference(info).ok())
+        .and_then(|(_, info)| info.as_dict().ok())
+        .and_then(|info| info.get(b"Title").ok())
+        .and_then(|title| title.as_str().ok())
+        .map(|title| {
+            if title.starts_with(&[0xfe, 0xff]) {
+                let units: Vec<u16> = title[2..]
+                    .chunks(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::from_utf8_lossy(title).into_owned()
+            }
+        })
+        .filter(|title| !title.trim().is_empty());
+    Ok(FlowDocument {
+        title,
+        author: None,
+        default_font: None,
+        default_size: Some((body_size * 2.0).round() as u32),
+        language,
+        sections,
+    })
+}
+
+/// Adjacent horizontal source pages continue to flow into one section.
+fn horizontal_section(contents: &mut [PageContent], body_size: f64) -> FlowSection {
+    let page_lines: Vec<Vec<Line>> = contents
+        .iter()
+        .map(|page| lines_of(page.text.clone()))
+        .collect();
+    let page_tables: Vec<_> = contents.iter().map(|page| tables_of(&page.rules)).collect();
+    let header = shared_margin(contents, &page_lines, &page_tables, true, body_size);
+    let footer = shared_margin(contents, &page_lines, &page_tables, false, body_size);
     let mut pages_for_flow: Vec<(Vec<Line>, f64, f64)> = Vec::new();
     let mut tables_by_page: Vec<Vec<(FoundTable, Table)>> = Vec::new();
     for ((page, mut lines), tables) in contents.iter().zip(page_lines).zip(page_tables) {
@@ -1971,54 +2056,24 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         .and_then(|(lines, _, _)| lines.first().map(|line| line.y - line.size))
         .unwrap_or(72.0);
     let twips = |points: f64| (points.max(0.0) * 20.0).round() as u32;
+    let margin = |points: f64, dimension: f64| points.max(18.0).min(dimension / 3.0);
     let page = PageSetup {
         width: twips(first.width),
         height: twips(first.height),
-        top: twips(top.clamp(18.0, first.height / 3.0)),
-        bottom: twips((first.height * 0.08).max(36.0)),
-        left: twips(left.clamp(18.0, first.width / 3.0)),
-        right: twips((first.width - right).clamp(18.0, first.width / 3.0)),
+        top: twips(margin(top, first.height)),
+        bottom: twips((first.height * 0.08).max(36.0).min(first.height / 3.0)),
+        left: twips(margin(left, first.width)),
+        right: twips(margin(first.width - right, first.width)),
         header: twips(36.0),
         footer: twips(36.0),
     };
-    let language = blocks
-        .iter()
-        .take(50)
-        .any(|block| matches!(block, Block::Paragraph(p) if p.text().chars().any(is_cjk)))
-        .then(|| "ja-JP".to_string());
-    let title = document
-        .trailer
-        .get(b"Info")
-        .ok()
-        .and_then(|info| document.dereference(info).ok())
-        .and_then(|(_, info)| info.as_dict().ok())
-        .and_then(|info| info.get(b"Title").ok())
-        .and_then(|title| title.as_str().ok())
-        .map(|title| {
-            if title.starts_with(&[0xfe, 0xff]) {
-                let units: Vec<u16> = title[2..]
-                    .chunks(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
-                    .collect();
-                String::from_utf16_lossy(&units)
-            } else {
-                String::from_utf8_lossy(title).into_owned()
-            }
-        })
-        .filter(|title| !title.trim().is_empty());
-    Ok(FlowDocument {
-        title,
-        author: None,
-        default_font: None,
-        default_size: Some((body_size * 2.0).round() as u32),
-        language,
-        sections: vec![FlowSection {
-            page,
-            header,
-            footer,
-            blocks,
-        }],
-    })
+    FlowSection {
+        page,
+        header,
+        footer,
+        blocks,
+        ..FlowSection::default()
+    }
 }
 
 #[cfg(test)]
@@ -2102,6 +2157,20 @@ endcmap
     }
 
     #[test]
+    fn word_pdf_vertical_prose_opens_as_an_editable_vertical_paragraph() {
+        let source = include_bytes!(
+            "../../../tests/word-oracle/mac-glyph-corpus-20261019/pdf/vertical-hello.pdf"
+        );
+        let flow = read_pdf(source).unwrap();
+        let bytes = crate::write_docx(&flow).unwrap();
+        let package = jade_opc::OpcPackage::open(&bytes).unwrap();
+        let xml = package.part_str("word/document.xml").unwrap().unwrap();
+        assert!(xml.contains(r#"<w:textDirection w:val="tbRl"/>"#));
+        assert_eq!(flow.plain_text().trim(), "こんにちは");
+        assert_eq!(flow.paragraphs().len(), 1);
+    }
+
+    #[test]
     fn list_markers_are_recognised() {
         assert_eq!(list_marker("• item"), Some(("• ".len(), false)));
         assert_eq!(list_marker("1. first"), Some(("1. ".len(), true)));
@@ -2138,6 +2207,7 @@ endcmap
             width: 24.0,
             drawn_width: 24.0,
             size: 12.0,
+            upright: true,
             text: "漢字".into(),
             font: "MS Mincho".into(),
             bold: false,
@@ -2249,6 +2319,7 @@ endcmap
                     width: 480.0,
                     drawn_width: 480.0,
                     size: 10.0,
+                    upright: true,
                     text: text.into(),
                     font: "Helvetica".into(),
                     bold: false,

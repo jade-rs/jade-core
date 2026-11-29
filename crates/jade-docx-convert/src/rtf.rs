@@ -1130,6 +1130,7 @@ impl RtfReader {
             header: std::mem::take(&mut self.section_header),
             footer: std::mem::take(&mut self.section_footer),
             blocks,
+            ..FlowSection::default()
         });
     }
 

@@ -575,6 +575,9 @@ impl Reader<'_> {
     }
 
     fn section_properties(&self, properties: &Element, main: &str, section: &mut FlowSection) {
+        section.text_direction = properties
+            .child_val("textDirection")
+            .and_then(TextDirection::from_docx);
         let number = |element: Option<&Element>, name: &str| {
             element
                 .and_then(|element| element.attr(name))
