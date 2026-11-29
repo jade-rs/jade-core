@@ -10,6 +10,7 @@
 //! Word's guess at the document they were drawn from, as Word's is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -38,12 +39,19 @@ struct PicturePiece {
     y: f64,
     width: f64,
     height: f64,
-    image: Image,
+    image: Rc<Image>,
+    shape_size: (u64, u64),
+    transform: ImageTransform,
+    crop: ImageCrop,
     axis_aligned: bool,
 }
 
 impl PicturePiece {
-    fn new(mut image: Image, matrix: Matrix, page_height: f64) -> Option<Self> {
+    fn new(
+        matrix: Matrix,
+        page_height: f64,
+        image: impl FnOnce() -> Option<Rc<Image>>,
+    ) -> Option<Self> {
         let [a, b, c, d, e, f] = matrix;
         let x = e + a.min(0.0) + c.min(0.0);
         let y = f + b.max(0.0) + d.max(0.0);
@@ -58,33 +66,34 @@ impl PicturePiece {
         let (x_axis, y_axis) = ((a / x_length, -b / x_length), (-c / y_length, d / y_length));
         let dot = x_axis.0 * y_axis.0 + x_axis.1 * y_axis.1;
         let mut size = (width, height);
+        let mut transform = ImageTransform::default();
         // DrawingML pictures can rotate and flip, but cannot shear.
         if dot.abs() <= 0.00001 {
             let rotation = (-b).atan2(a).to_degrees();
             let reflected = x_axis.0 * y_axis.1 - x_axis.1 * y_axis.0 < 0.0;
-            image.transform.rotation =
-                ((rotation * 60_000.0).round() as i32).rem_euclid(21_600_000);
+            transform.rotation = ((rotation * 60_000.0).round() as i32).rem_euclid(21_600_000);
             if reflected {
-                if image.transform.rotation == 10_800_000 {
-                    image.transform.rotation = 0;
-                    image.transform.flip_horizontal = true;
+                if transform.rotation == 10_800_000 {
+                    transform.rotation = 0;
+                    transform.flip_horizontal = true;
                 } else {
-                    image.transform.flip_vertical = true;
+                    transform.flip_vertical = true;
                 }
             }
-            if image.transform.rotation != 0 {
+            if transform.rotation != 0 {
                 size = (x_length, y_length);
             }
         }
-        image.width = (size.0 * 12700.0) as u64;
-        image.height = (size.1 * 12700.0) as u64;
         Some(Self {
             x,
             y: page_height - y,
             width,
             height,
-            axis_aligned: dot.abs() <= 0.00001 && image.transform.rotation % 5_400_000 == 0,
-            image,
+            axis_aligned: dot.abs() <= 0.00001 && transform.rotation % 5_400_000 == 0,
+            image: image()?,
+            shape_size: ((size.0 * 12700.0) as u64, (size.1 * 12700.0) as u64),
+            transform,
+            crop: ImageCrop::default(),
         })
     }
 
@@ -119,16 +128,16 @@ impl PicturePiece {
             inset(bottom - visible_bottom, self.height),
         ];
         // Map displayed edges back to the bitmap before its rotation and flips.
-        let turns = (self.image.transform.rotation / 5_400_000) as usize;
+        let turns = (self.transform.rotation / 5_400_000) as usize;
         edges.rotate_left(turns);
-        if self.image.transform.flip_horizontal {
+        if self.transform.flip_horizontal {
             edges.swap(0, 2);
         }
-        if self.image.transform.flip_vertical {
+        if self.transform.flip_vertical {
             edges.swap(1, 3);
         }
         let [left, top, right, bottom] = edges;
-        self.image.crop = ImageCrop {
+        self.crop = ImageCrop {
             left,
             top,
             right: right.min(99_999 - left),
@@ -143,8 +152,10 @@ impl PicturePiece {
         } else {
             (self.height, self.width)
         };
-        self.image.width = ((width * 12700.0) as u64).max(1);
-        self.image.height = ((height * 12700.0) as u64).max(1);
+        self.shape_size = (
+            ((width * 12700.0) as u64).max(1),
+            ((height * 12700.0) as u64).max(1),
+        );
         true
     }
 }
@@ -583,6 +594,7 @@ struct Interpreter<'a> {
     page_height: f64,
     out: PageContent,
     fonts: HashMap<(ObjectId, Vec<u8>), FontInfo<'a>>,
+    images: &'a mut HashMap<ObjectId, Option<Rc<Image>>>,
     depth: usize,
 }
 
@@ -901,9 +913,14 @@ impl<'a> Interpreter<'a> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            if let Some(picture) = image_of(self.document, stream)
-                .and_then(|image| PicturePiece::new(image, state.ctm, self.page_height))
-            {
+            let picture = PicturePiece::new(state.ctm, self.page_height, || {
+                let decode = || image_of(self.document, stream).map(Rc::new);
+                match id {
+                    Some(id) => self.images.entry(id).or_insert_with(decode).clone(),
+                    None => decode(),
+                }
+            });
+            if let Some(picture) = picture {
                 self.out.pictures.push(picture);
             }
         } else if subtype == b"Form" && self.depth < 6 {
@@ -1092,7 +1109,11 @@ fn page_geometry(document: &Document, mut page_id: ObjectId) -> (f64, f64, Matri
     (width, height, multiply(&origin, &turn), cropped)
 }
 
-fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
+fn page_content(
+    document: &Document,
+    page_id: ObjectId,
+    images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
+) -> PageContent {
     let (width, height, transform, cropped) = page_geometry(document, page_id);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
@@ -1113,6 +1134,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
             ..PageContent::default()
         },
         fonts: HashMap::new(),
+        images,
         depth: 0,
     };
     interpreter.run(&content, resources, page_id, transform);
@@ -1842,10 +1864,14 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     if pages.is_empty() {
         return Err("the PDF has no pages".to_string());
     }
-    let contents: Vec<PageContent> = pages
-        .iter()
-        .map(|page| page_content(&document, *page))
-        .collect();
+    let mut contents: Vec<PageContent> = {
+        // Forms and pages can paint the same image stream at different sizes.
+        let mut images = HashMap::new();
+        pages
+            .iter()
+            .map(|page| page_content(&document, *page, &mut images))
+            .collect()
+    };
     if contents
         .iter()
         .all(|page| page.text.is_empty() && page.pictures.is_empty())
@@ -1930,9 +1956,12 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         }
     }
     let text_width = (right - left).max(72.0);
-    for (page_index, page) in contents.iter().enumerate() {
-        for picture in &page.pictures {
-            let mut image = picture.image.clone();
+    for (page_index, page) in contents.iter_mut().enumerate() {
+        for picture in page.pictures.drain(..) {
+            let mut image = Rc::unwrap_or_clone(picture.image);
+            (image.width, image.height) = picture.shape_size;
+            image.transform = picture.transform;
+            image.crop = picture.crop;
             image.fit_width((text_width * 12700.0) as u64);
             let mut paragraph = Paragraph::default();
             let centre = picture.x + picture.width / 2.0;
@@ -2053,5 +2082,46 @@ mod tests {
             assert_eq!(scanline[0], 0);
             assert_eq!(&scanline[1..], pixels);
         }
+    }
+
+    #[test]
+    fn repeated_image_streams_share_pixels_but_keep_each_page_placement() {
+        use lopdf::{dictionary, Stream};
+
+        let mut document = Document::new();
+        let image_dict = dictionary! {
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceGray",
+        };
+        let first_image = document.add_object(Stream::new(image_dict.clone(), vec![10]));
+        let second_image = document.add_object(Stream::new(image_dict, vec![20]));
+        let mut add_page = |image: ObjectId, content: &[u8]| {
+            let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            document.add_object(dictionary! {
+                "Type" => "Page",
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im" => image } },
+                "Contents" => content,
+            })
+        };
+        let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
+        let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let mut images = HashMap::new();
+        let first = page_content(&document, first, &mut images);
+        let repeated = page_content(&document, repeated, &mut images);
+        let different = page_content(&document, different, &mut images);
+        let first = &first.pictures[0];
+        let repeated = &repeated.pictures[0];
+        let different = &different.pictures[0];
+
+        assert!(Rc::ptr_eq(&first.image, &repeated.image));
+        assert_ne!(first.image.data, different.image.data);
+        assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
+        assert_eq!(
+            (repeated.x, repeated.width, repeated.height),
+            (15.0, 30.0, 35.0)
+        );
     }
 }
