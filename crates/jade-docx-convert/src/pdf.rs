@@ -17,6 +17,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::flow::*;
 
+mod picture_clip;
+
 /// A run of text as the page draws it: its baseline's start in points from
 /// the page's top-left, its width, size and look.
 #[derive(Clone, Debug)]
@@ -57,7 +59,9 @@ struct PicturePiece {
     shape_size: (u64, u64),
     transform: ImageTransform,
     crop: ImageCrop,
-    axis_aligned: bool,
+    /// Top-down bitmap coordinates mapped into the displayed page.
+    bitmap_to_page: Option<Matrix>,
+    sheared: bool,
 }
 
 impl PicturePiece {
@@ -79,10 +83,11 @@ impl PicturePiece {
         let (x_length, y_length) = (a.hypot(b), c.hypot(d));
         let (x_axis, y_axis) = ((a / x_length, -b / x_length), (-c / y_length, d / y_length));
         let dot = x_axis.0 * y_axis.0 + x_axis.1 * y_axis.1;
+        let perpendicular = dot.abs() <= 0.00001;
         let mut size = (width, height);
         let mut transform = ImageTransform::default();
         // DrawingML pictures can rotate and flip, but cannot shear.
-        if dot.abs() <= 0.00001 {
+        if perpendicular {
             let rotation = (-b).atan2(a).to_degrees();
             let reflected = x_axis.0 * y_axis.1 - x_axis.1 * y_axis.0 < 0.0;
             transform.rotation = ((rotation * 60_000.0).round() as i32).rem_euclid(21_600_000);
@@ -103,7 +108,15 @@ impl PicturePiece {
             y: page_height - y,
             width,
             height,
-            axis_aligned: dot.abs() <= 0.00001 && transform.rotation % 5_400_000 == 0,
+            bitmap_to_page: (!perpendicular || transform.rotation % 5_400_000 != 0).then_some([
+                a,
+                -b,
+                -c,
+                d,
+                e + c,
+                page_height - f - d,
+            ]),
+            sheared: !perpendicular,
             image: image()?,
             shape_size: ((size.0 * 12700.0) as u64, (size.1 * 12700.0) as u64),
             transform,
@@ -121,14 +134,34 @@ impl PicturePiece {
         if visible_left >= visible_right || visible_top >= visible_bottom {
             return false;
         }
-        // A rectangular source crop requires the bitmap edges to be parallel
-        // to the page axes.
-        if !self.axis_aligned
-            || (visible_left == self.x
-                && visible_top == self.y
-                && visible_right == right
-                && visible_bottom == bottom)
+        if !self.sheared
+            && visible_left == self.x
+            && visible_top == self.y
+            && visible_right == right
+            && visible_bottom == bottom
         {
+            return true;
+        }
+        // DrawingML pictures cannot shear, and their crops are rectangular
+        // in the bitmap's own coordinates.
+        if let Some(matrix) = self.bitmap_to_page {
+            let Some(bounds) = picture_clip::visible_bounds(&matrix, page_width, page_height)
+            else {
+                return false;
+            };
+            if let Some(bitmap) = picture_clip::rasterize(&self.image, &matrix, bounds) {
+                let [left, top, right, bottom] = bounds;
+                (self.x, self.y) = (left, top);
+                (self.width, self.height) = (right - left, bottom - top);
+                self.shape_size = (
+                    ((self.width * 12700.0) as u64).max(1),
+                    ((self.height * 12700.0) as u64).max(1),
+                );
+                self.transform = ImageTransform::default();
+                self.bitmap_to_page = None;
+                self.sheared = false;
+                self.image = Rc::new(bitmap);
+            }
             return true;
         }
 
@@ -204,8 +237,6 @@ impl PageContent {
                 && piece.y + piece.size > 0.0
                 && piece.y - piece.size < height
         });
-        self.pictures
-            .retain_mut(|picture| picture.clip_to_page(width, height));
         self.rules.retain_mut(|rule| {
             let (along, across) = if rule.horizontal {
                 (width, height)
@@ -1204,6 +1235,10 @@ fn page_content(
     if cropped {
         interpreter.out.clip_to_crop();
     }
+    interpreter
+        .out
+        .pictures
+        .retain_mut(|picture| !(cropped || picture.sheared) || picture.clip_to_page(width, height));
     interpreter.out
 }
 
@@ -2180,16 +2215,25 @@ mod tests {
         let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
         let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
         let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let sheared = add_page(first_image, b"q 20 10 7 25 5 10 cm /Im Do Q");
         let mut images = HashMap::new();
         let first = page_content(&document, first, &mut images);
         let repeated = page_content(&document, repeated, &mut images);
         let different = page_content(&document, different, &mut images);
+        let sheared = page_content(&document, sheared, &mut images);
         let first = &first.pictures[0];
         let repeated = &repeated.pictures[0];
         let different = &different.pictures[0];
+        let sheared = &sheared.pictures[0];
 
         assert!(Rc::ptr_eq(&first.image, &repeated.image));
         assert_ne!(first.image.data, different.image.data);
+        assert!(!Rc::ptr_eq(&first.image, &sheared.image));
+        assert_eq!(sheared.shape_size, (27 * 12700, 35 * 12700));
+        let pixels = image::load_from_memory(&sheared.image.data)
+            .unwrap()
+            .into_rgba8();
+        assert!(pixels.pixels().any(|pixel| pixel[3] == 0));
         assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
         assert_eq!(
             (repeated.x, repeated.width, repeated.height),
