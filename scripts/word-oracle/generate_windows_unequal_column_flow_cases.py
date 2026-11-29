@@ -100,10 +100,26 @@ def wrapped_aligned_tab_cases():
     )
 
 
+def wrapped_decimal_tab_cases():
+    stops = (900, 1100, 1600, 1799)
+    fields = {
+        'number': '12345.67 and another number',
+        'letters': 'ABCDEF before another part',
+        'numbers': '123 456.78 90.12 3456.78',
+    }
+    return {
+        name: fixture
+        for example, field in fields.items()
+        for name, fixture in aligned_tab_cases(
+            (('decimal', field),), stops, f'{example}-tab-inside-edge',
+        ).items()
+    }
+
+
 if __name__ == '__main__':
     fixture_cases = (
         cases() | aligned_edge_cases() | aligned_overhang_cases() | long_aligned_overhang_cases()
-        | wrapped_aligned_tab_cases()
+        | wrapped_aligned_tab_cases() | wrapped_decimal_tab_cases()
     )
     for mode in MODES:
         for name, (widths, body) in fixture_cases.items():

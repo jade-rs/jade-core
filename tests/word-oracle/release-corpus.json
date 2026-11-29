@@ -42918,6 +42918,42 @@
     {
       "fixture": "word-windows-edge-unequal-column-flow-right-unbroken-tab-inside-edge-compat15",
       "docx_sha256": "b2d4599cd80fdad0e9d3880f36cf44d8efd9d222705dbf4eb5c9e77e318e707d"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-letters-tab-inside-edge-compat12",
+      "docx_sha256": "f3d4937cf49abcbaf2fdca9e96ed70ab577da01028ca697dba77f521da046f77"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-letters-tab-inside-edge-compat14",
+      "docx_sha256": "6caaabda1c5377d7366c52b2e9646ed44dcd27bdff87d7149d462291d7366693"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-letters-tab-inside-edge-compat15",
+      "docx_sha256": "6a512679a6ade49af61f916659a30ddd8be7de1625c6a4b469880eb4ef37d063"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-number-tab-inside-edge-compat12",
+      "docx_sha256": "0ca515b3faa28eb28eaa5292c2a5491938c92aebd0419d5aa85f8bdc804e2f68"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-number-tab-inside-edge-compat14",
+      "docx_sha256": "aa55de6440785068aef76b577b4b26b81b2a61c792b349e007c516666485f15f"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-number-tab-inside-edge-compat15",
+      "docx_sha256": "aed6160b88240193f435258a9be591c59f8b56582cc1502702e044f61900f253"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-numbers-tab-inside-edge-compat12",
+      "docx_sha256": "ae478b8dc4f78f31ddbf94d42f8e833ebb8d17ed7565da364ca4668d456bdd99"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-numbers-tab-inside-edge-compat14",
+      "docx_sha256": "5575f29f168285a068358571e057806fd059c1000d57f445cf89c32ee93a4144"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-decimal-numbers-tab-inside-edge-compat15",
+      "docx_sha256": "7aea433b741bf040844a2e2a50a606ebc6a33c94038977936d4bddb09c7a21a0"
     }
   ]
 }
