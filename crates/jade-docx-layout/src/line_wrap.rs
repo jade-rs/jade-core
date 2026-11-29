@@ -9540,6 +9540,30 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .positional_tabs
         .as_deref()
         .map(|stops| (stops, stops.is_sorted_by_key(|stop| stop.ordinal)));
+    let windows_tabs = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && matches!(
+            paragraph_style.east_asian_rules.compatibility_mode,
+            Some(12 | 14 | 15)
+        )
+        && !paragraph_style.bidi;
+    let has_aligned_windows_tabs = windows_tabs
+        && paragraph_style.float_line_segments.is_empty()
+        && text.contains('\t')
+        && (positional_tab_stops.is_some_and(|(stops, _)| {
+            stops.iter().any(|stop| {
+                matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center)
+            })
+        })
+            || paragraph_style
+                .tab_stops
+                .iter()
+                .any(|stop| {
+                    matches!(
+                        stop.alignment,
+                        TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                    )
+                }));
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -9814,13 +9838,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && positional.is_none();
                 let legacy_float_tabs = paragraph_style.uses_legacy_windows_float_tab_grid();
                 let legacy_tabs = paragraph_style.uses_legacy_windows_tab_stops();
-                let windows_authored_tabs = paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Windows
-                    && matches!(
-                        paragraph_style.east_asian_rules.compatibility_mode,
-                        Some(12 | 14 | 15)
-                    )
-                    && !paragraph_style.bidi
+                let windows_authored_tabs = windows_tabs
                     && positional.is_none()
                     && !paragraph_style.tab_stops.is_empty();
                 let tab_target =
@@ -9854,18 +9872,43 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 let (mut target_x, alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
-                let normal_windows_tabs =
-                    windows_authored_tabs && paragraph_style.float_line_segments.is_empty();
-                let capacity = current_available - current_width;
-                let mut fitting_prefix = (normal_windows_tabs
-                    && current_width > 0.0
+                let normal_windows_tabs = windows_tabs
+                    && (windows_authored_tabs || positional.is_some())
+                    && paragraph_style.float_line_segments.is_empty();
+                // A right position tab is anchored at the frame edge. Word
+                // fits the first complete words there before wrapping a field.
+                let fits_stop_in_frame = |target: f64, right: f64| {
+                    target < right
+                        || (positional.is_some() && target <= right + WRAP_FIT_TOLERANCE_PX)
+                };
+                let capacity = if positional.is_some() && target_x <= cursor_x {
+                    0.0
+                } else {
+                    current_available - current_width
+                };
+                let tab_base = paragraph_style.line_base_x(frame_base_x, lines.len());
+                let authored_stop = windows_authored_tabs
+                    && paragraph_style.is_authored_tab_target(tab_base, target_x);
+                let fits_aligned_prefix = normal_windows_tabs
                     && matches!(
                         alignment,
                         TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                     )
-                    && target_x < line_origin + current_available)
+                    && fits_stop_in_frame(target_x, line_origin + current_available);
+                let implicit_stop_after_aligned_stop = normal_windows_tabs
+                    && has_aligned_windows_tabs
+                    && windows_authored_tabs
+                    && current_width > 0.0
+                    && !authored_stop
+                    && alignment == TabAlignment::Left;
+                let implicit_capacity = (line_origin + current_available - target_x).max(0.0);
+                let mut fitting_prefix = (fits_aligned_prefix || implicit_stop_after_aligned_stop)
                     .then(|| TabFieldPrefix {
-                        capacity,
+                        capacity: if implicit_stop_after_aligned_stop {
+                            implicit_capacity
+                        } else {
+                            capacity
+                        },
                         width: Some(0.0),
                         with_space: 0.0,
                         continuation: Some(TabFieldLine {
@@ -9874,8 +9917,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                 .max(1.0),
                             width: 0.0,
                             words_width: None,
-                            numbers_only: alignment == TabAlignment::Decimal,
-                            complete: false,
                         }),
                     });
                 let (segment_width, decimal_prefix_width) = measure_tab_segment(
@@ -9891,21 +9932,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 )?;
                 let fitting_width = fitting_prefix
                     .as_ref()
-                    .filter(|_| segment_width > capacity)
+                    .filter(|_| fits_aligned_prefix && segment_width > capacity)
                     .and_then(|prefix| prefix.width);
-                let continuation_width = fitting_prefix
+                let continuation = fitting_prefix
                     .as_ref()
+                    .filter(|prefix| prefix.width.is_some())
                     .and_then(|prefix| prefix.continuation.as_ref())
                     .map(|line| {
                         if segment_width <= line.capacity {
-                            segment_width
+                            (segment_width, segment_width)
                         } else {
-                            line.words_width.unwrap_or(line.width)
+                            line.words_width.unwrap_or((line.width, line.width))
                         }
                     })
-                    .filter(|width| *width > 0.0);
+                    .filter(|(width, _)| *width > 0.0);
                 let move_tab_and_field = fitting_width == Some(0.0)
-                    && (alignment != TabAlignment::Decimal || continuation_width.is_some());
+                    && (alignment != TabAlignment::Decimal || continuation.is_some());
                 let aligned_width = fitting_width
                     .filter(|width| *width > 0.0)
                     .unwrap_or(segment_width);
@@ -9923,7 +9965,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         && matches!(
                             alignment,
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
-                        );
+                        )
+                        && (positional.is_none() || fits_stop_in_frame(target, origin + available));
                     let decimal_anchor = decimal_prefix_width.map(|prefix| {
                         if width < segment_width {
                             // A decimal stop without a number in the fitting
@@ -9948,7 +9991,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     if !windows_aligned || width <= 0.0 {
                         return (start, None);
                     }
-                    if target < origin + available {
+                    if fits_stop_in_frame(target, origin + available) {
                         let start = if last_start >= prefix {
                             start.min(last_start)
                         } else {
@@ -9975,12 +10018,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // only the overflowing glyphs leaves the tab on the previous
                 // line and incorrectly starts the remainder at the left edge.
                 let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
-                let tab_base = paragraph_style.line_base_x(frame_base_x, lines.len());
                 let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
                     || paragraph_style.line_base_width(frame_available, lines.len())
                         < frame_available - f64::EPSILON;
-                let authored_stop = windows_authored_tabs
-                    && paragraph_style.is_authored_tab_target(tab_base, target_x);
                 let beyond_frame = target_x > line_origin + effective_available;
                 // Legacy Word retains text at a stop beyond the frame. Beside
                 // a float, the first tab can still move with its preceding text.
@@ -10028,14 +10068,31 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         segment_width,
                     );
                     let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
-                    if move_tab_and_field {
-                        next_desired_width = continuation_width.map_or(0.0, |width| {
+                    // If the implicit successor of an aligned stop has no
+                    // room for a complete word, retry the authored alignment
+                    // from the start of the next line.
+                    let retry_aligned_stop = implicit_stop_after_aligned_stop
+                        && segment_width > implicit_capacity
+                        && fitting_prefix.as_ref().and_then(|prefix| prefix.width) == Some(0.0)
+                        && matches!(
+                            next_alignment,
+                            TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                        )
+                        && fits_stop_in_frame(next_target_x, next_line_origin + next_available)
+                        && continuation.is_some();
+                    if move_tab_and_field || retry_aligned_stop {
+                        let (target, alignment) = if retry_aligned_stop {
+                            (next_target_x, next_alignment)
+                        } else {
+                            (target_x, alignment)
+                        };
+                        next_desired_width = continuation.map_or(0.0, |(width, with_space)| {
                             tab_segment_start_width(
-                                target_x,
+                                target,
                                 next_line_origin,
                                 0.0,
                                 width,
-                                decimal_prefix_width.map(|prefix| prefix.min(width)),
+                                decimal_prefix_width.map(|prefix| prefix.min(with_space)),
                                 alignment,
                                 None,
                             )
@@ -10050,6 +10107,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             next_target_x,
                         );
                     if move_tab_and_field
+                        || retry_aligned_stop
                         || next_desired_width + segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
                         || at_float_edge
@@ -10303,6 +10361,31 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .map(|&(_, advance)| advance)
                         .sum::<f64>()
                         * text_scale_x
+                } else if has_aligned_windows_tabs
+                    && current_width > 0.0
+                    && current_line_clusters
+                        .last()
+                        .is_some_and(|cluster| cluster.text == " ")
+                {
+                    // Wrap complete words before positioning subsequent tabs.
+                    // Moving a partial word after tab placement changes its gap.
+                    let start = grapheme_start_abs - base_offset;
+                    if let Some(end) = fitting_ascii_word_end(text, start) {
+                        let (word_width, _) = measure_tab_segment(
+                            ctx,
+                            &text[..end],
+                            run_styles,
+                            run_index,
+                            grapheme_start_abs,
+                            base_offset,
+                            paragraph_style,
+                            &mut snap_to_chars_cell_width_cache,
+                            None,
+                        )?;
+                        (word_width - candidate_width).max(0.0)
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
@@ -12068,9 +12151,17 @@ struct TabFieldPrefix {
 struct TabFieldLine {
     capacity: f64,
     width: f64,
-    words_width: Option<f64>,
-    numbers_only: bool,
-    complete: bool,
+    words_width: Option<(f64, f64)>,
+}
+
+fn fitting_ascii_word_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = &text.as_bytes()[start..];
+    let word_len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    (word_len > 1 && matches!(bytes.get(word_len), None | Some(b' ' | b'\t')))
+        .then_some(start + word_len)
 }
 
 /// Measures the width of the text that follows a tab character until the next break.
@@ -12173,11 +12264,18 @@ fn measure_tab_segment<C: LineWrapContext>(
             .filter(|border| border.is_visible());
         let shape_arabic = can_shape_arabic_wrap(paragraph_style, properties.map(Rc::as_ref));
         let mut first_grapheme_in_run = true;
-        // TAB forms a grapheme boundary. Lookahead can start immediately
-        // after it even when the rest of this field shares a long run.
-        let after_tab = initial_offset
+        // A tab or space before an ASCII letter/digit forms a grapheme
+        // boundary. Start the word/field lookahead there in a long run.
+        let scan_start = initial_offset
             .checked_sub(1)
-            .filter(|&previous| run_text.as_bytes()[previous] == b'\t')
+            .filter(|&previous| {
+                run_text.as_bytes()[previous] == b'\t'
+                    || (run_text.as_bytes()[previous] == b' '
+                        && run_text
+                            .as_bytes()
+                            .get(initial_offset)
+                            .is_some_and(u8::is_ascii_alphanumeric))
+            })
             .map_or(0, |_| initial_offset);
         // Include the next TAB so it still terminates measurement without
         // scanning all subsequent fields to choose a grapheme iterator.
@@ -12186,8 +12284,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             .and_then(|tail| tail.find('\t'))
             .map_or(run_text.len(), |offset| initial_offset + offset + 1);
         let mut tab_grapheme_iter =
-            crate::graphemes::grapheme_indices(&run_text[after_tab..field_end])
-                .map(|(offset, grapheme)| (offset + after_tab, grapheme))
+            crate::graphemes::grapheme_indices(&run_text[scan_start..field_end])
+                .map(|(offset, grapheme)| (offset + scan_start, grapheme))
                 .peekable();
         while let Some((rel_offset, grapheme)) = tab_grapheme_iter.next() {
             if rel_offset < initial_offset {
@@ -12303,29 +12401,17 @@ fn measure_tab_segment<C: LineWrapContext>(
                         prefix.continuation = None;
                     }
                 }
-                if let Some(line) = prefix.continuation.as_mut().filter(|line| !line.complete) {
-                    if line.numbers_only && grapheme == " " && width > line.capacity {
-                        // The following words cannot appear on this first
-                        // continuation line of an overlong number.
-                        line.complete = true;
-                    } else if line.numbers_only
-                        && !grapheme
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b','))
+                if let Some(line) = prefix.continuation.as_mut() {
+                    let end = width + advance + fitted_gap;
+                    if end <= line.capacity + WRAP_FIT_TOLERANCE_PX {
+                        line.width = end;
+                    }
+                    if grapheme == " "
+                        && width > 0.0
+                        && state.prev_grapheme.as_deref() != Some(" ")
+                        && width <= line.capacity + WRAP_FIT_TOLERANCE_PX
                     {
-                        prefix.continuation = None;
-                    } else {
-                        let end = width + advance + fitted_gap;
-                        if end <= line.capacity + WRAP_FIT_TOLERANCE_PX {
-                            line.width = end;
-                        }
-                        if grapheme == " "
-                            && width > 0.0
-                            && state.prev_grapheme.as_deref() != Some(" ")
-                            && width <= line.capacity + WRAP_FIT_TOLERANCE_PX
-                        {
-                            line.words_width = Some(width);
-                        }
+                        line.words_width = Some((width, end));
                     }
                 }
             }
