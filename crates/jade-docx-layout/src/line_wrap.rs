@@ -9517,6 +9517,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut ruby_group: Option<RubyAdjustment> = None;
     let mut fitted_visual_gaps: smallvec::SmallVec<[FittedVisualGaps; 1]> =
         smallvec::SmallVec::new();
+    let positional_tab_stops = paragraph_style
+        .positional_tabs
+        .as_deref()
+        .map(|stops| (stops, stops.is_sorted_by_key(|stop| stop.ordinal)));
+    // Count source tabs between successive offsets. Skipped run ranges still
+    // contribute to the ordinal, as they do when scanning from the start.
+    let (mut tab_offset, mut tab_ordinal) = (0, 0);
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
@@ -9772,16 +9779,24 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let cursor_x = line_origin + current_width;
                 // An absolute position tab goes to its own position, whatever
                 // the tab stops say.
-                let positional = paragraph_style
-                    .positional_tabs
-                    .as_deref()
-                    .and_then(|stops| {
-                        let local = grapheme_start_abs.saturating_sub(base_offset);
-                        let ordinal = text
-                            .get(..local)
-                            .map_or(0, |before| before.matches('\t').count());
-                        stops.iter().find(|stop| stop.ordinal == ordinal).copied()
-                    });
+                let positional = positional_tab_stops.and_then(|(stops, sorted)| {
+                    let local = grapheme_start_abs.saturating_sub(base_offset);
+                    if local < tab_offset {
+                        (tab_offset, tab_ordinal) = (0, 0);
+                    }
+                    tab_ordinal += text.as_bytes()[tab_offset..local]
+                        .iter()
+                        .filter(|&&byte| byte == b'\t')
+                        .count();
+                    tab_offset = local;
+                    if sorted {
+                        let index = stops.partition_point(|stop| stop.ordinal < tab_ordinal);
+                        stops.get(index).filter(|stop| stop.ordinal == tab_ordinal)
+                    } else {
+                        stops.iter().find(|stop| stop.ordinal == tab_ordinal)
+                    }
+                    .copied()
+                });
                 let mirror_tab = paragraph_style.bidi
                     && paragraph_style.word_platform
                         == crate::line_metrics::WordLayoutPlatform::Mac
@@ -12007,7 +12022,22 @@ fn measure_tab_segment<C: LineWrapContext>(
             .filter(|border| border.is_visible());
         let shape_arabic = can_shape_arabic_wrap(paragraph_style, properties.map(Rc::as_ref));
         let mut first_grapheme_in_run = true;
-        let mut tab_grapheme_iter = crate::graphemes::grapheme_indices(run_text).peekable();
+        // TAB forms a grapheme boundary. Lookahead can start immediately
+        // after it even when the rest of this field shares a long run.
+        let after_tab = initial_offset
+            .checked_sub(1)
+            .filter(|&previous| run_text.as_bytes()[previous] == b'\t')
+            .map_or(0, |_| initial_offset);
+        // Include the next TAB so it still terminates measurement without
+        // scanning all subsequent fields to choose a grapheme iterator.
+        let field_end = run_text
+            .get(initial_offset..)
+            .and_then(|tail| tail.find('\t'))
+            .map_or(run_text.len(), |offset| initial_offset + offset + 1);
+        let mut tab_grapheme_iter =
+            crate::graphemes::grapheme_indices(&run_text[after_tab..field_end])
+                .map(|(offset, grapheme)| (offset + after_tab, grapheme))
+                .peekable();
         while let Some((rel_offset, grapheme)) = tab_grapheme_iter.next() {
             if rel_offset < initial_offset {
                 continue;
@@ -23602,6 +23632,37 @@ mod tests {
             measure_tab_segment(&ctx, text, &runs, 0, 101, 100, &paragraph, &mut cache).unwrap();
         assert_eq!(width, 8.0);
         assert_eq!(*ctx.pair_measurements.borrow(), 1);
+    }
+
+    #[test]
+    fn positional_tab_ordinal_includes_tabs_outside_visible_runs() {
+        let ctx = TestContext::new(2.0);
+        let text = "ignored\tA\tB";
+        let runs = [RunStyle {
+            start: "ignored\t".len(),
+            ..make_run(text)
+        }];
+        let first = PositionalTabStop {
+            ordinal: 0,
+            alignment: TabAlignment::Center,
+            leader: TabLeader::None,
+            relative_to_indent: false,
+        };
+        let second = PositionalTabStop {
+            ordinal: 1,
+            alignment: TabAlignment::Right,
+            ..first
+        };
+        for stops in [[first, second], [second, first]] {
+            let paragraph = ParagraphStyle {
+                positional_tabs: Some(Box::new(stops)),
+                ..ParagraphStyle::default()
+            };
+            let lines = wrap_text_into_lines(&ctx, text, &runs, 0.0, &paragraph, 0, 320.0).unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].tab_stops.len(), 1);
+            assert!((lines[0].tab_stops[0].end_x - 318.0).abs() < 0.0001);
+        }
     }
 
     #[test]
