@@ -27601,11 +27601,12 @@ where
             && paragraph_style.hyphenation.is_none()
             && paragraph_style.oracle_advance_px_by_text_offset.is_none()
             && matches!(paragraph_style.alignment.as_str(), "" | "left" | "start")
-            && self
-                .column_layout
-                .widths
-                .windows(2)
-                .any(|pair| (pair[0] - pair[1]).abs() > 1e-6)
+            && (has_tabs
+                || self
+                    .column_layout
+                    .widths
+                    .windows(2)
+                    .any(|pair| (pair[0] - pair[1]).abs() > 1e-6))
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
@@ -29448,6 +29449,45 @@ where
                     end_x: tab.end_x,
                 })
                 .collect();
+            let paint_leader = |renderer: &mut Self,
+                                leader: &TabLeaderSegment,
+                                line_layout: &SelectionLineLayout,
+                                commands: Option<&mut Vec<DrawCommand>>|
+             -> Result<(), JsValue> {
+                let context = renderer.host.painter();
+                let style = renderer.apply_run_style_rc(leader.properties.as_ref())?;
+                let leader_shift = jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
+                    style.descriptor_for(ScriptCategory::Latin),
+                )
+                .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
+                let baseline = baseline + leader_shift;
+                if let Some(buf) = commands {
+                    let text_style = renderer.cmd_text_style_on_background(
+                        leader.properties.as_deref(),
+                        &style,
+                        paragraph_shading
+                            .as_ref()
+                            .and_then(|shading| shading.fill.as_deref()),
+                    );
+                    buf.push(DrawCommand::TabLeader {
+                        start_x: leader.start_x,
+                        end_x: leader.end_x,
+                        baseline,
+                        leader: Self::cmd_tab_leader_style(leader.leader),
+                        glyph_positions: Rc::clone(&leader.glyph_positions),
+                        style: text_style,
+                    });
+                }
+                renderer.draw_tab_leader(&context, leader, baseline, &style)?;
+                renderer.capture_tab_leader(
+                    leader,
+                    &style,
+                    baseline,
+                    paragraph_index,
+                    line_index,
+                    line_layout,
+                )
+            };
             if prepared_segments.is_empty() && !has_inline_objects {
                 let mut placeholder_width = 0.0;
                 if wrapped_line.break_range.is_some() {
@@ -29498,43 +29538,8 @@ where
                 }
                 self.draw_selection_highlight(paragraph_index, &line_layout)?;
 
-                if !wrapped_line.leaders.is_empty() {
-                    let context = self.host.painter();
-                    for leader in &wrapped_line.leaders {
-                        let style = self.apply_run_style_rc(leader.properties.as_ref())?;
-                        let leader_shift =
-                            jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
-                                style.descriptor_for(ScriptCategory::Latin),
-                            )
-                            .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
-                        let baseline = baseline + leader_shift;
-                        if let Some(buf) = commands_out.as_deref_mut() {
-                            let text_style = self.cmd_text_style_on_background(
-                                leader.properties.as_deref(),
-                                &style,
-                                paragraph_shading
-                                    .as_ref()
-                                    .and_then(|shading| shading.fill.as_deref()),
-                            );
-                            buf.push(DrawCommand::TabLeader {
-                                start_x: leader.start_x,
-                                end_x: leader.end_x,
-                                baseline,
-                                leader: Self::cmd_tab_leader_style(leader.leader),
-                                glyph_positions: Rc::clone(&leader.glyph_positions),
-                                style: text_style,
-                            });
-                        }
-                        self.draw_tab_leader(&context, leader, baseline, &style)?;
-                        self.capture_tab_leader(
-                            leader,
-                            &style,
-                            baseline,
-                            paragraph_index,
-                            line_index,
-                            &line_layout,
-                        )?;
-                    }
+                for leader in &wrapped_line.leaders {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
                 }
 
                 let mut line_end_x = line_start_x;
@@ -29619,42 +29624,13 @@ where
                 .map(|cluster| cluster.width)
                 .unwrap_or(0.0);
 
-            if !wrapped_line.leaders.is_empty() {
-                let context = self.host.painter();
-                for leader in &wrapped_line.leaders {
-                    let style = self.apply_run_style_rc(leader.properties.as_ref())?;
-                    let leader_shift =
-                        jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
-                            style.descriptor_for(ScriptCategory::Latin),
-                        )
-                        .map_or(0.0, |(ascent, descent)| alignment_shift(-ascent, descent));
-                    let baseline = baseline + leader_shift;
-                    if let Some(buf) = commands_out.as_deref_mut() {
-                        let text_style = self.cmd_text_style_on_background(
-                            leader.properties.as_deref(),
-                            &style,
-                            paragraph_shading
-                                .as_ref()
-                                .and_then(|shading| shading.fill.as_deref()),
-                        );
-                        buf.push(DrawCommand::TabLeader {
-                            start_x: leader.start_x,
-                            end_x: leader.end_x,
-                            baseline,
-                            leader: Self::cmd_tab_leader_style(leader.leader),
-                            glyph_positions: Rc::clone(&leader.glyph_positions),
-                            style: text_style,
-                        });
-                    }
-                    self.draw_tab_leader(&context, leader, baseline, &style)?;
-                    self.capture_tab_leader(
-                        leader,
-                        &style,
-                        baseline,
-                        paragraph_index,
-                        line_index,
-                        &line_layout,
-                    )?;
+            let mut pending_leaders = wrapped_line.leaders.iter().peekable();
+            if paragraph_style.word_platform
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                || paragraph_style.bidi
+            {
+                for leader in pending_leaders.by_ref() {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
                 }
             }
 
@@ -30179,6 +30155,13 @@ where
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
+                // Word emits leaders between their neighboring text runs.
+                // Keep direct and cached painting in the same visible order.
+                while let Some(leader) =
+                    pending_leaders.next_if(|leader| leader.start_x <= *start_x + 1e-6)
+                {
+                    paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
+                }
                 let baseline = baseline + prepared.text_alignment_shift;
                 if render_changes {
                     if let Some(revision_mark) = prepared
@@ -30747,6 +30730,9 @@ where
                         }
                     }
                 }
+            }
+            for leader in pending_leaders {
+                paint_leader(self, leader, &line_layout, commands_out.as_deref_mut())?;
             }
             for border in &character_borders {
                 self.draw_character_border(
@@ -78956,6 +78942,7 @@ mod tests {
             })
             .collect::<String>();
         let two_columns = r#"<w:col w:w="1000" w:space="400"/><w:col w:w="3800"/>"#;
+        let equal_columns = r#"<w:col w:w="2400" w:space="400"/><w:col w:w="2400"/>"#;
         let three_columns = concat!(
             r#"<w:col w:w="1000" w:space="400"/><w:col w:w="1000" w:space="400"/>"#,
             r#"<w:col w:w="2400"/>"#
@@ -78977,6 +78964,7 @@ mod tests {
                 ),
                 ("", 1, &first, &tail_xml, 2, two_columns),
                 ("", 1, &first, &tabbed_xml, 2, two_columns),
+                ("", 1, &first, &tabbed_xml, 2, equal_columns),
                 ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns),
                 ("", 1, &first, &tail_xml, 3, three_columns),
                 ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns),
