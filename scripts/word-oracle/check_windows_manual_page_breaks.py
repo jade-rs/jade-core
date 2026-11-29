@@ -520,6 +520,7 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
         'equal-column-authored-right-tabs',
         'equal-column-positional-tabs', 'equal-column-authored-center-decimal-tabs',
         'leading-aligned-tabs', 'tab-anchor-mixed-controls',
+        'aligned-tab-leaders',
     )
     with ZipFile(capture_path) as bundle:
         capture = json.loads(bundle.read('word/capture.json').decode('utf-8-sig'))

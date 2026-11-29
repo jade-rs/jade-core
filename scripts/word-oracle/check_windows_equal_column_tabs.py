@@ -7,6 +7,8 @@ from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_c
 from generate_windows_equal_column_tab_cases import MODES, PREFIX
 from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
 from generate_windows_tab_anchor_cases import PREFIX as ANCHOR_PREFIX
+from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
+from generate_windows_tab_leader_cases import cases as tab_leader_cases
 
 
 CAPTURES = (
@@ -21,6 +23,8 @@ CAPTURES = (
     ('tab-anchor-mixed-controls', '8c906507238fc5c28f4d7ad3b2051687bfa7cc125afe2bf1f5a49be57828d371',
      ANCHOR_PREFIX, ('center-then-right', 'left-then-decimal', 'right-then-indent-center',
                      'margin-right-with-indent')),
+    ('aligned-tab-leaders', '07cac64a7c2309840223154d853b58a053bdf735b123c84e7966234b49d924c7',
+     LEADER_PREFIX, tuple(name for name, _ in tab_leader_cases())),
 )
 
 
@@ -35,7 +39,7 @@ def check(output_directory, native_executable=None, system_fonts=False):
             CAPTURE_ROOT / name / f'word-{WORD_VERSION}.zip',
             digest, expected, output_directory, native_executable, system_fonts,
             native_options=('--without-page-image',),
-            page_size_tolerance=.05, require_pdf_reading_order=True,
+            page_size_tolerance=.05, require_pdf_reading_order=name != 'aligned-tab-leaders',
         )
 
 
