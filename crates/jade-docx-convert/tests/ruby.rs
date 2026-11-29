@@ -101,3 +101,19 @@ fn pdf_reflow_keeps_raised_readings_anchored_to_their_base() {
         assert!(xml.contains("note"));
     }
 }
+
+#[cfg(feature = "pdf")]
+#[test]
+fn word_pdf_keeps_kana_ruby_drawn_in_a_different_font() {
+    let source = include_bytes!(
+        "../../../tests/word-oracle/mac-glyph-corpus-20261019/pdf/noto-yokohama_page6.pdf"
+    );
+    let document = jade_docx_convert::pdf::read_pdf(source).unwrap();
+    let xml = body_xml(&write_docx(&document).unwrap());
+    assert_eq!(xml.matches("<w:ruby>").count(), 1);
+    let (_, ruby) = xml.split_once("<w:ruby>").unwrap();
+    let (ruby, _) = ruby.split_once("</w:ruby>").unwrap();
+    let (guide, base) = ruby.split_once("</w:rt>").unwrap();
+    assert!(guide.contains(">じゆん</w:t>") && guide.contains("YuMincho"));
+    assert!(base.contains(">閏</w:t>") && base.contains("MS Mincho"));
+}
