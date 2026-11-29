@@ -10,6 +10,7 @@
 //! Word's guess at the document they were drawn from, as Word's is.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -38,7 +39,7 @@ struct PicturePiece {
     y: f64,
     width: f64,
     height: f64,
-    image: Image,
+    image: Rc<Image>,
 }
 
 /// A rule: a line drawn, or a thin filled rectangle, horizontal or vertical.
@@ -449,6 +450,7 @@ struct Interpreter<'a> {
     page_height: f64,
     out: PageContent,
     fonts: HashMap<(ObjectId, Vec<u8>), FontInfo<'a>>,
+    images: &'a mut HashMap<ObjectId, Option<Rc<Image>>>,
     depth: usize,
 }
 
@@ -767,11 +769,16 @@ impl<'a> Interpreter<'a> {
             .and_then(Object::as_name)
             .unwrap_or(b"");
         if subtype == b"Image" {
-            if let Some(image) = image_of(self.document, stream) {
-                let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
-                let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
-                let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
-                if width > 2.0 && height > 2.0 {
+            let (x0, y0) = apply(&state.ctm, 0.0, 0.0);
+            let (x1, y1) = apply(&state.ctm, 1.0, 1.0);
+            let (width, height) = ((x1 - x0).abs(), (y1 - y0).abs());
+            if width > 2.0 && height > 2.0 {
+                let decode = || image_of(self.document, stream).map(Rc::new);
+                let image = match id {
+                    Some(id) => self.images.entry(id).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
+                if let Some(image) = image {
                     self.out.pictures.push(PicturePiece {
                         x: x0.min(x1),
                         y: self.page_height - y0.max(y1),
@@ -890,7 +897,11 @@ fn png(width: u32, height: u32, channels: u32, pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
+fn page_content(
+    document: &Document,
+    page_id: ObjectId,
+    images: &mut HashMap<ObjectId, Option<Rc<Image>>>,
+) -> PageContent {
     let page = document.get_dictionary(page_id).ok();
     let media_box: Vec<f64> = page
         .and_then(|page| page.get(b"MediaBox").ok())
@@ -922,6 +933,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
             ..PageContent::default()
         },
         fonts: HashMap::new(),
+        images,
         depth: 0,
     };
     interpreter.run(
@@ -1653,10 +1665,14 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     if pages.is_empty() {
         return Err("the PDF has no pages".to_string());
     }
-    let mut contents: Vec<PageContent> = pages
-        .iter()
-        .map(|page| page_content(&document, *page))
-        .collect();
+    let mut contents: Vec<PageContent> = {
+        // Forms and pages can paint the same image stream at different sizes.
+        let mut images = HashMap::new();
+        pages
+            .iter()
+            .map(|page| page_content(&document, *page, &mut images))
+            .collect()
+    };
     if contents
         .iter()
         .all(|page| page.text.is_empty() && page.pictures.is_empty())
@@ -1743,7 +1759,7 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     let text_width = (right - left).max(72.0);
     for (page_index, page) in contents.iter_mut().enumerate() {
         for picture in page.pictures.drain(..) {
-            let mut image = picture.image;
+            let mut image = Rc::unwrap_or_clone(picture.image);
             image.width = (picture.width * 12700.0) as u64;
             image.height = (picture.height * 12700.0) as u64;
             image.fit_width((text_width * 12700.0) as u64);
@@ -1865,5 +1881,46 @@ mod tests {
             assert_eq!(scanline[0], 0);
             assert_eq!(&scanline[1..], pixels);
         }
+    }
+
+    #[test]
+    fn repeated_image_streams_share_pixels_but_keep_each_page_placement() {
+        use lopdf::{dictionary, Stream};
+
+        let mut document = Document::new();
+        let image_dict = dictionary! {
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "ColorSpace" => "DeviceGray",
+        };
+        let first_image = document.add_object(Stream::new(image_dict.clone(), vec![10]));
+        let second_image = document.add_object(Stream::new(image_dict, vec![20]));
+        let mut add_page = |image: ObjectId, content: &[u8]| {
+            let content = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            document.add_object(dictionary! {
+                "Type" => "Page",
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im" => image } },
+                "Contents" => content,
+            })
+        };
+        let first = add_page(first_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let repeated = add_page(first_image, b"q 30 0 0 35 15 20 cm /Im Do Q");
+        let different = add_page(second_image, b"q 20 0 0 25 5 10 cm /Im Do Q");
+        let mut images = HashMap::new();
+        let first = page_content(&document, first, &mut images);
+        let repeated = page_content(&document, repeated, &mut images);
+        let different = page_content(&document, different, &mut images);
+        let first = &first.pictures[0];
+        let repeated = &repeated.pictures[0];
+        let different = &different.pictures[0];
+
+        assert!(Rc::ptr_eq(&first.image, &repeated.image));
+        assert_ne!(first.image.data, different.image.data);
+        assert_eq!((first.x, first.width, first.height), (5.0, 20.0, 25.0));
+        assert_eq!(
+            (repeated.x, repeated.width, repeated.height),
+            (15.0, 30.0, 35.0)
+        );
     }
 }
