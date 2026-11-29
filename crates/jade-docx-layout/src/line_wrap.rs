@@ -218,6 +218,9 @@ pub struct ParagraphStyle {
     /// Windows Word keeps page and column controls in the editable cell text
     /// without letting them end a line.
     pub ignore_page_and_column_breaks: bool,
+    /// Geometry changes at the byte offsets immediately after explicit
+    /// column or page breaks. Positions are relative to the entry column.
+    pub manual_break_columns: Vec<ManualBreakColumn>,
     /// Fit the text to the advances used by the table's AutoFit minimum.
     pub fit_on_glyph_advances: bool,
     pub first_line_available_adjustment: f64,
@@ -292,6 +295,14 @@ pub struct ParagraphStyle {
     pub positional_tabs: Option<Box<[PositionalTabStop]>>,
 }
 
+/// Destination frame after an explicit column or page break.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ManualBreakColumn {
+    pub from_offset: usize,
+    pub x_shift: f64,
+    pub width_change: f64,
+}
+
 /// Word's automatic hyphenation as one paragraph applies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParagraphHyphenation {
@@ -341,6 +352,7 @@ impl Default for ParagraphStyle {
             first_line_indent: 0.0,
             leading_page_breaks: 0,
             ignore_page_and_column_breaks: false,
+            manual_break_columns: Vec::new(),
             fit_on_glyph_advances: false,
             first_line_available_adjustment: 0.0,
             continuation_available_adjustment: 0.0,
@@ -651,6 +663,81 @@ fn word_overflow_punctuation_set(properties: Option<&RunProperties>) -> Option<&
 }
 
 impl ParagraphStyle {
+    /// Prepares the frames reached by explicit breaks in a column sequence.
+    /// A break from the last column and a page break both restart at column zero.
+    pub fn set_manual_break_columns(
+        &mut self,
+        text: &str,
+        base_offset: usize,
+        column_count: usize,
+        mut column: usize,
+        frame: impl Fn(usize) -> (f64, f64),
+    ) {
+        self.manual_break_columns.clear();
+        if column_count < 2
+            || self.ignore_page_and_column_breaks
+            || !self.float_line_segments.is_empty()
+        {
+            return;
+        }
+        let (initial_x, initial_width) = frame(column);
+        let mut previous = (initial_x, initial_width);
+        for (index, control) in text.match_indices([
+            jade_docx_reader::COLUMN_BREAK_CHAR,
+            jade_docx_reader::PAGE_BREAK_CHAR,
+        ]) {
+            column = if control == jade_docx_reader::COLUMN_BREAK_STR {
+                (column + 1) % column_count
+            } else {
+                0
+            };
+            let (x, width) = frame(column);
+            if (x, width) != previous {
+                self.manual_break_columns.push(ManualBreakColumn {
+                    from_offset: base_offset + index + control.len(),
+                    x_shift: x - initial_x,
+                    width_change: width - initial_width,
+                });
+                previous = (x, width);
+            }
+        }
+    }
+
+    fn manual_break_column_at(&self, offset: usize) -> ManualBreakColumn {
+        let index = self
+            .manual_break_columns
+            .partition_point(|column| column.from_offset <= offset);
+        index
+            .checked_sub(1)
+            .map_or_else(ManualBreakColumn::default, |i| self.manual_break_columns[i])
+    }
+
+    fn wrapped_line_column(&self, line: &WrappedLine) -> ManualBreakColumn {
+        if self.manual_break_columns.is_empty() {
+            return ManualBreakColumn::default();
+        }
+        let offset = line
+            .clusters
+            .first()
+            .map(|cluster| cluster.start)
+            .or_else(|| line.break_range.map(|(start, _)| start));
+        offset.map_or_else(ManualBreakColumn::default, |offset| {
+            self.manual_break_column_at(offset)
+        })
+    }
+
+    fn available_width_for_wrapped_line(
+        &self,
+        base_available: f64,
+        line_index: usize,
+        line: &WrappedLine,
+    ) -> f64 {
+        self.available_width_for_line(
+            base_available + self.wrapped_line_column(line).width_change,
+            line_index,
+        )
+    }
+
     /// Absolute line origin after applying floating-object exclusions.
     pub fn line_base_x(&self, default_base_x: f64, line_index: usize) -> f64 {
         self.float_line_segments
@@ -9106,6 +9193,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     }
     let right_limit = column_right_edge - paragraph_style.right_indent;
     let base_available = right_limit - base_x;
+    let mut frame_base_x = base_x;
+    let mut frame_right_edge = column_right_edge;
+    let mut frame_available = base_available;
     let float_text_end = |start: usize| {
         if paragraph_style.float_line_segments.is_empty() {
             return text.len();
@@ -9116,7 +9206,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     };
     let mut float_terminal_end = float_text_end(0);
     let mut current_available = paragraph_style
-        .available_width_for_line(base_available, 0)
+        .available_width_for_line(frame_available, 0)
         .max(1.0);
 
     let mut lines: Vec<WrappedLine> = Vec::new();
@@ -9157,7 +9247,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 });
                 current_width = 0.0;
                 current_available = paragraph_style
-                    .available_width_for_line(base_available, lines.len())
+                    .available_width_for_line(frame_available, lines.len())
                     .max(1.0);
                 current_line_indent = paragraph_style.line_indent(lines.len());
             }
@@ -9292,7 +9382,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 });
                 current_width = 0.0;
                 current_available = paragraph_style
-                    .available_width_for_line(base_available, lines.len())
+                    .available_width_for_line(frame_available, lines.len())
                     .max(1.0);
                 current_line_indent = paragraph_style.line_indent(lines.len());
                 advance_state_across_runs = TextAdvanceState::default();
@@ -9340,9 +9430,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     clusters: std::mem::take(&mut current_line_clusters),
                     hyphen: None,
                 });
+                if !paragraph_style.manual_break_columns.is_empty() {
+                    let column = paragraph_style.manual_break_column_at(grapheme_end_abs);
+                    frame_base_x = base_x + column.x_shift;
+                    frame_right_edge = column_right_edge + column.x_shift + column.width_change;
+                    frame_available = base_available + column.width_change;
+                }
                 current_width = 0.0;
                 current_available = paragraph_style
-                    .available_width_for_line(base_available, lines.len())
+                    .available_width_for_line(frame_available, lines.len())
                     .max(1.0);
                 current_line_indent = paragraph_style.line_indent(lines.len());
                 advance_state_across_runs = TextAdvanceState::default();
@@ -9381,7 +9477,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 )?;
 
                 let mut line_origin =
-                    paragraph_style.line_base_x(base_x, lines.len()) + current_line_indent;
+                    paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent;
                 // A tab follows the advances actually drawn before it.
                 // Inflating a balanced-SBCS prefix can skip the next stop and
                 // move a fitting header segment onto another line on Windows.
@@ -9415,11 +9511,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !paragraph_style.tab_stops.is_empty();
                 let tab_target =
                     |cursor_x: f64, line_origin: f64, line_index: usize| match &positional {
-                        Some(stop) => {
-                            positional_tab_target(stop, paragraph_style, base_x, column_right_edge)
-                        }
+                        Some(stop) => positional_tab_target(
+                            stop,
+                            paragraph_style,
+                            frame_base_x,
+                            frame_right_edge,
+                        ),
                         None if mirror_tab => {
-                            let indent = paragraph_style.right_indent + line_origin - base_x;
+                            let indent = paragraph_style.right_indent + line_origin - frame_base_x;
                             let (position, alignment, leader) = find_next_tab_stop(
                                 paragraph_style,
                                 -paragraph_style.tab_origin_offset,
@@ -9431,9 +9530,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         None => find_next_tab_stop(
                             paragraph_style,
                             if legacy_float_tabs {
-                                paragraph_style.line_base_x(base_x, line_index)
+                                paragraph_style.line_base_x(frame_base_x, line_index)
                             } else {
-                                base_x
+                                frame_base_x
                             },
                             cursor_x,
                             &paragraph_style.tab_stops,
@@ -9466,10 +9565,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // only the overflowing glyphs leaves the tab on the previous
                 // line and incorrectly starts the remainder at the left edge.
                 let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
-                let tab_base = paragraph_style.line_base_x(base_x, lines.len());
-                let restricted_by_float = (tab_base - base_x).abs() > f64::EPSILON
-                    || paragraph_style.line_base_width(base_available, lines.len())
-                        < base_available - f64::EPSILON;
+                let tab_base = paragraph_style.line_base_x(frame_base_x, lines.len());
+                let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
+                    || paragraph_style.line_base_width(frame_available, lines.len())
+                        < frame_available - f64::EPSILON;
                 let authored_stop = windows_authored_tabs
                     && paragraph_style.is_authored_tab_target(tab_base, target_x);
                 let beyond_frame = target_x > line_origin + effective_available;
@@ -9499,11 +9598,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 {
                     let next_line_index = lines.len() + 1;
                     let next_available = paragraph_style
-                        .available_width_for_line(base_available, next_line_index)
+                        .available_width_for_line(frame_available, next_line_index)
                         .max(1.0);
                     let next_line_indent = paragraph_style.line_indent(next_line_index);
-                    let next_line_origin =
-                        paragraph_style.line_base_x(base_x, next_line_index) + next_line_indent;
+                    let next_line_origin = paragraph_style
+                        .line_base_x(frame_base_x, next_line_index)
+                        + next_line_indent;
                     let (next_target_x, next_alignment, next_leader_kind) =
                         tab_target(next_line_origin, next_line_origin, next_line_index);
                     let next_desired_width = tab_segment_start_width(
@@ -9520,7 +9620,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     let at_float_edge = legacy_float_tabs
                         && current_width >= effective_available - WRAP_FIT_TOLERANCE_PX
                         && paragraph_style.is_authored_tab_target(
-                            paragraph_style.line_base_x(base_x, next_line_index),
+                            paragraph_style.line_base_x(frame_base_x, next_line_index),
                             next_target_x,
                         );
                     if next_desired_width + segment_width
@@ -9582,7 +9682,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     ),
                     legacy_authored: legacy_tabs
                         && paragraph_style.is_authored_tab_target(
-                            paragraph_style.line_base_x(base_x, lines.len()),
+                            paragraph_style.line_base_x(frame_base_x, lines.len()),
                             target_x,
                         ),
                 });
@@ -9750,7 +9850,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
                 let effective_available = legacy_tab_fit_width(
                     &current_line_tab_stops,
-                    paragraph_style.line_base_x(base_x, lines.len()) + current_line_indent,
+                    paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent,
                     effective_available,
                 );
                 let zero_width_oracle_glyph =
@@ -9947,7 +10047,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         current_width <= effective_available + WINDOWS_FLOAT_MARK_ROUNDING_PX
                             && paragraph_style.accepts_float_terminal_mark(
                                 grapheme,
-                                base_available,
+                                frame_available,
                                 lines.len(),
                             )
                     } else {
@@ -9955,7 +10055,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             && paragraph_style.accepts_float_terminal_mark(
                                 text.get(grapheme_end_abs - base_offset..float_terminal_end)
                                     .unwrap_or(""),
-                                base_available,
+                                frame_available,
                                 lines.len(),
                             )
                     };
@@ -10013,7 +10113,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     });
                     current_width = 0.0;
                     current_available = paragraph_style
-                        .available_width_for_line(base_available, lines.len())
+                        .available_width_for_line(frame_available, lines.len())
                         .max(1.0);
                     current_line_indent = paragraph_style.line_indent(lines.len());
                     advance_state_across_runs = TextAdvanceState::default();
@@ -10465,7 +10565,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         for (index, line) in lines.iter_mut().enumerate() {
             line.distribute_characters_to_width(
                 paragraph_style
-                    .available_width_for_line(base_available, index)
+                    .available_width_for_wrapped_line(base_available, index, line)
                     .max(1.0),
             );
         }
@@ -11182,8 +11282,11 @@ fn join_windows_contractible_manual_lines<C: LineWrapContext, const SHAPE_ARABIC
                 let width = measure_wrapped_line_width::<C, SHAPE_ARABIC>(
                     ctx, &joined, style, false, None, cache,
                 )?;
-                let available =
-                    style.available_width_for_line(right - style.right_indent - base_x, index - 1);
+                let available = style.available_width_for_wrapped_line(
+                    right - style.right_indent - base_x,
+                    index - 1,
+                    &joined,
+                );
                 if width - trailing_whitespace_width(&joined.clusters) - spaces - auto
                     <= available + WRAP_FIT_TOLERANCE_PX
                 {
@@ -11263,7 +11366,7 @@ fn compress_justified_word_spaces_to_available_width<
     let base_available = column_right_edge - paragraph_style.right_indent - base_x;
     for (line_index, line) in lines.iter_mut().enumerate() {
         let available = paragraph_style
-            .available_width_for_line(base_available, line_index)
+            .available_width_for_wrapped_line(base_available, line_index, line)
             .max(1.0);
         if let Some((spaces, auto)) = (paragraph_style.word_platform
             == crate::line_metrics::WordLayoutPlatform::Windows)
@@ -11959,7 +12062,15 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
     let mut line_index = 0;
     let mut detached = Vec::new();
     while line_index < lines.len() {
-        let available = paragraph_style.available_width_for_line(base_available, line_index);
+        let column_shift = paragraph_style.wrapped_line_column(&lines[line_index]);
+        let line_available = base_available + column_shift.width_change;
+        let line_base_x = column.start + column_shift.x_shift;
+        let available = paragraph_style.available_width_for_line(line_available, line_index);
+        let mut ends_frame = !paragraph_style.manual_break_columns.is_empty()
+            && matches!(
+                lines[line_index].break_kind,
+                LineBreakKind::Page | LineBreakKind::Column
+            );
         let effective_available = (available - WRAP_SAFETY_PX).max(1.0);
         if character_borders {
             apply_character_border_inline_spacing(&mut lines[line_index]);
@@ -11972,7 +12083,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
         )?;
         let effective_available = legacy_tab_fit_width(
             &lines[line_index].tab_stops,
-            paragraph_style.line_base_x(column.start, line_index)
+            paragraph_style.line_base_x(line_base_x, line_index)
                 + paragraph_style.line_indent(line_index),
             effective_available,
         );
@@ -12082,6 +12193,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                 // line uses the continuation-creation path below instead.
                 if is_justified_alignment(&paragraph_style.alignment)
                     && line_index + 1 < lines.len()
+                    && !ends_frame
                 {
                     if lines[line_index].clusters.len() <= 1 {
                         break;
@@ -12167,8 +12279,8 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                     }
                 }
             }
-            if line_index + 1 == lines.len() {
-                // Repair a final line when its completed-run measurement is
+            if line_index + 1 == lines.len() || ends_frame {
+                // Repair the last line of a frame when its completed-run measurement is
                 // wider than the incremental cluster advances used to wrap it.
                 // Content already known to be intrinsically overfull stays
                 // intact (for example an unbreakable word), except
@@ -12267,16 +12379,20 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                 let old_break_range = lines[line_index].break_range.take();
                 let old_break_properties = lines[line_index].break_properties.take();
                 lines[line_index].break_kind = LineBreakKind::Soft;
-                lines.push(WrappedLine {
-                    segments: Vec::new(),
-                    break_kind: old_break_kind,
-                    break_range: old_break_range,
-                    break_properties: old_break_properties,
-                    leaders: Vec::new(),
-                    tab_stops: Vec::new(),
-                    clusters: Vec::new(),
-                    hyphen: None,
-                });
+                ends_frame = false;
+                lines.insert(
+                    line_index + 1,
+                    WrappedLine {
+                        segments: Vec::new(),
+                        break_kind: old_break_kind,
+                        break_range: old_break_range,
+                        break_properties: old_break_properties,
+                        leaders: Vec::new(),
+                        tab_stops: Vec::new(),
+                        clusters: Vec::new(),
+                        hyphen: None,
+                    },
+                );
             }
             let current = &mut lines[line_index];
             let Some((cluster, segment)) = detach_trailing_cluster(current) else {
@@ -12842,8 +12958,11 @@ fn prevent_mid_word_breaks(
             || windows_negative_number
             || (follows_east_asian_text(prev_line)
                 && split_latin_word_width(prev_line, next_line)
-                    <= paragraph_style.available_width_for_line(base_available, idx)
-                        + WRAP_FIT_TOLERANCE_PX);
+                    <= paragraph_style.available_width_for_wrapped_line(
+                        base_available,
+                        idx,
+                        next_line,
+                    ) + WRAP_FIT_TOLERANCE_PX);
         if allow_mid_word_break && !has_word_boundary {
             continue;
         }

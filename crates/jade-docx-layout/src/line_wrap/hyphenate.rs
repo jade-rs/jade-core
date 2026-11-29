@@ -27,13 +27,18 @@ pub(super) fn show_discretionary_hyphens<C: LineWrapContext>(
     if paragraph_style.bidi || !paragraph_style.float_line_segments.is_empty() {
         return Ok(());
     }
-    let available = |index| paragraph_style.available_width_for_line(base_available, index);
+    let available = |index, line: &WrappedLine| {
+        paragraph_style.available_width_for_wrapped_line(base_available, index, line)
+    };
     let word_mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let mut index = 0;
     while index + 1 < lines.len() {
-        if let Some((candidate, width, fits_current_line)) =
-            discretionary_break(ctx, &lines[index], &lines[index + 1], available(index))?
-        {
+        if let Some((candidate, width, fits_current_line)) = discretionary_break(
+            ctx,
+            &lines[index],
+            &lines[index + 1],
+            available(index, &lines[index]),
+        )? {
             if !fits_current_line {
                 if word_mac && index == 0 && paragraph_style.first_line_indent < 0.0 {
                     move_word_after_unfittable_discretionary_hyphen(
@@ -53,7 +58,7 @@ pub(super) fn show_discretionary_hyphens<C: LineWrapContext>(
                     .chain(&next.clusters)
                     .map(|c| c.width)
                     .sum::<f64>();
-                let fits = next_width <= available(index + 1) + WRAP_FIT_TOLERANCE_PX
+                let fits = next_width <= available(index + 1, next) + WRAP_FIT_TOLERANCE_PX
                     && next
                         .clusters
                         .iter()
@@ -132,7 +137,7 @@ fn move_word_after_unfittable_discretionary_hyphen(
     lines: &mut Vec<WrappedLine>,
     candidate: usize,
     hyphen_width: f64,
-    available: &impl Fn(usize) -> f64,
+    available: &impl Fn(usize, &WrappedLine) -> f64,
 ) {
     let line = &lines[0];
     let Some(start) = line.clusters[..candidate]
@@ -147,7 +152,7 @@ fn move_word_after_unfittable_discretionary_hyphen(
         .iter()
         .map(|cluster| cluster.width)
         .sum::<f64>();
-    if prefix_width + hyphen_width > available(1) + WRAP_FIT_TOLERANCE_PX
+    if prefix_width + hyphen_width > available(1, &lines[1]) + WRAP_FIT_TOLERANCE_PX
         || !has_plain_latin_lines(&lines[1..])
     {
         return;
@@ -203,18 +208,19 @@ fn move_discretionary_suffix(line: &mut WrappedLine, next: &mut WrappedLine, kee
 fn refit_word_continuation(
     lines: &mut Vec<WrappedLine>,
     start: usize,
-    available: &impl Fn(usize) -> f64,
+    available: &impl Fn(usize, &WrappedLine) -> f64,
     preserve_words: bool,
 ) {
     let mut index = start;
     loop {
         let mut used = 0.0;
+        let line_available = available(index, &lines[index]);
         let mut keep = lines[index]
             .clusters
             .iter()
             .take_while(|cluster| {
                 used += cluster.width;
-                used <= available(index) + WRAP_FIT_TOLERANCE_PX
+                used <= line_available + WRAP_FIT_TOLERANCE_PX
             })
             .count()
             .max(1);
@@ -275,9 +281,9 @@ pub(super) fn hyphenate_lines<C: LineWrapContext>(
     if lines.len() < 2 || !paragraph_style.float_line_segments.is_empty() || paragraph_style.bidi {
         return Ok(());
     }
-    let available = |index: usize| {
+    let available = |index, line: &WrappedLine| {
         paragraph_style
-            .available_width_for_line(base_available, index)
+            .available_width_for_wrapped_line(base_available, index, line)
             .max(1.0)
     };
 
@@ -314,11 +320,11 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
     ctx: &C,
     lines: &mut Vec<WrappedLine>,
     index: usize,
-    available: &impl Fn(usize) -> f64,
+    available: &impl Fn(usize, &WrappedLine) -> f64,
     settings: ParagraphHyphenation,
     platform: crate::line_metrics::WordLayoutPlatform,
 ) -> Result<bool, C::Error> {
-    let width = available(index);
+    let width = available(index, &lines[index]);
     if hyphenate_line_end(
         ctx,
         lines,
@@ -743,7 +749,11 @@ fn append_preserving_rules(
 /// lets every following line take up what now fits from the line after it,
 /// a word (or an East Asian character with what may not be parted from it)
 /// at a time. Empty lines left behind are dropped.
-fn reflow_after(lines: &mut Vec<WrappedLine>, from: usize, available: &dyn Fn(usize) -> f64) {
+fn reflow_after(
+    lines: &mut Vec<WrappedLine>,
+    from: usize,
+    available: &dyn Fn(usize, &WrappedLine) -> f64,
+) {
     let mut index = from;
     while index + 1 < lines.len() {
         if lines[index].break_kind != LineBreakKind::Soft {
@@ -785,7 +795,7 @@ fn reflow_after(lines: &mut Vec<WrappedLine>, from: usize, available: &dyn Fn(us
                 .iter()
                 .map(|cluster| cluster.width)
                 .sum();
-            if used + adding - trailing_space > available(index) + WRAP_FIT_TOLERANCE_PX {
+            if used + adding - trailing_space > available(index, line) + WRAP_FIT_TOLERANCE_PX {
                 break;
             }
             for _ in 0..unit {
