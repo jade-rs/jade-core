@@ -62,12 +62,68 @@ impl FlowDocument {
 }
 
 /// A run of pages with one page setup, and its header and footer.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct FlowSection {
     pub page: PageSetup,
+    /// The writing direction of the section's body.
+    pub text_direction: Option<TextDirection>,
     pub header: Vec<Block>,
     pub footer: Vec<Block>,
     pub blocks: Vec<Block>,
+}
+
+impl std::fmt::Debug for FlowSection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut section = formatter.debug_struct("FlowSection");
+        section.field("page", &self.page);
+        if let Some(direction) = self.text_direction {
+            section.field("text_direction", &direction);
+        }
+        section
+            .field("header", &self.header)
+            .field("footer", &self.footer)
+            .field("blocks", &self.blocks)
+            .finish()
+    }
+}
+
+/// A Word section's writing direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    LrTb,
+    TbRl,
+    BtLr,
+    LrTbV,
+    TbRlV,
+    BtLrV,
+    TbLrV,
+}
+
+impl TextDirection {
+    pub(crate) fn from_docx(value: &str) -> Option<Self> {
+        Some(match value {
+            "lrTb" => Self::LrTb,
+            "tbRl" => Self::TbRl,
+            "btLr" => Self::BtLr,
+            "lrTbV" => Self::LrTbV,
+            "tbRlV" => Self::TbRlV,
+            "btLrV" => Self::BtLrV,
+            "tbLrV" => Self::TbLrV,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn docx_value(self) -> &'static str {
+        match self {
+            Self::LrTb => "lrTb",
+            Self::TbRl => "tbRl",
+            Self::BtLr => "btLr",
+            Self::LrTbV => "lrTbV",
+            Self::TbRlV => "tbRlV",
+            Self::BtLrV => "btLrV",
+            Self::TbLrV => "tbLrV",
+        }
+    }
 }
 
 /// The paper and margins, in twips.

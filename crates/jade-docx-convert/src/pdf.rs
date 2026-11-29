@@ -16,6 +16,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::flow::*;
 
+mod vertical;
+
 /// A run of text as the page draws it: its baseline's start in points from
 /// the page's top-left, its width, size and look.
 #[derive(Clone, Debug)]
@@ -24,6 +26,7 @@ struct TextPiece {
     y: f64,
     width: f64,
     size: f64,
+    upright: bool,
     text: String,
     font: String,
     bold: bool,
@@ -55,6 +58,7 @@ struct Rule {
 struct PageContent {
     width: f64,
     height: f64,
+    rotation: i64,
     text: Vec<TextPiece>,
     pictures: Vec<PicturePiece>,
     rules: Vec<Rule>,
@@ -731,6 +735,9 @@ impl<'a> Interpreter<'a> {
             y: page_height - y,
             width,
             size: effective_size.max(1.0),
+            upright: start[0] > 0.0
+                && start[3] > 0.0
+                && start[1].abs().max(start[2].abs()) < effective_size * 0.05,
             text,
             font: name,
             bold,
@@ -903,18 +910,14 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
-    let page = document.get_dictionary(page_id).ok();
-    let media_box: Vec<f64> = page
-        .and_then(|page| page.get(b"MediaBox").ok())
-        .and_then(|object| object.as_array().ok())
-        .map(|array| array.iter().map(number).collect())
-        .unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
-    let (left, bottom) = (
-        media_box.first().copied().unwrap_or(0.0),
-        media_box.get(1).copied().unwrap_or(0.0),
-    );
-    let width = media_box.get(2).copied().unwrap_or(612.0) - left;
-    let height = media_box.get(3).copied().unwrap_or(792.0) - bottom;
+    let [left, bottom, right, top] =
+        page_media_box(document, page_id).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let width = right - left;
+    let height = top - bottom;
+    let rotation = page_attribute(document, page_id, b"Rotate")
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0)
+        .rem_euclid(360);
     // The page's resources, inline or referenced (and inherited).
     let (inline, referenced) = document
         .get_page_resources(page_id)
@@ -931,6 +934,7 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
         out: PageContent {
             width,
             height,
+            rotation,
             ..PageContent::default()
         },
         fonts: HashMap::new(),
@@ -943,6 +947,30 @@ fn page_content(document: &Document, page_id: ObjectId) -> PageContent {
         [1.0, 0.0, 0.0, 1.0, -left, -bottom],
     );
     interpreter.out
+}
+
+fn page_media_box(document: &Document, id: ObjectId) -> Option<[f64; 4]> {
+    let [left, bottom, right, top] = page_attribute(document, id, b"MediaBox")?
+        .as_array()
+        .ok()?
+        .as_slice()
+    else {
+        return None;
+    };
+    Some([number(left), number(bottom), number(right), number(top)])
+}
+
+fn page_attribute<'a>(document: &'a Document, mut id: ObjectId, name: &[u8]) -> Option<&'a Object> {
+    // Page attributes can live on a parent Pages node. Bound the traversal
+    // for a malformed page tree with a cycle.
+    for _ in 0..64 {
+        let node = document.get_dictionary(id).ok()?;
+        if let Ok(value) = node.get_deref(name, document) {
+            return Some(value);
+        }
+        id = node.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
 }
 
 // ---- lines and paragraphs ------------------------------------------------------
@@ -1250,15 +1278,7 @@ fn paragraphs_of(
                 0
             };
             for piece in &line.pieces {
-                let format = CharFormat {
-                    bold: piece.bold,
-                    italic: piece.italic,
-                    size: Some((piece.size * 2.0).round() as u32)
-                        .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
-                    font: Some(piece.font.clone()).filter(|font| !font.is_empty()),
-                    color: piece.color.clone(),
-                    ..CharFormat::default()
-                };
+                let format = piece_format(piece, body_size);
                 let count = piece.text.chars().count();
                 let text: String = piece.text.chars().skip(skip).collect();
                 skip = skip.saturating_sub(count);
@@ -1598,6 +1618,81 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
             "the PDF has no text to convert (a scanned PDF needs text recognition)".to_string(),
         );
     }
+    let body_size = mode(
+        contents
+            .iter()
+            .flat_map(|page| page.text.iter())
+            .flat_map(|piece| std::iter::repeat_n(piece.size, piece.text.chars().count().min(200))),
+        0.5,
+    )
+    .unwrap_or(10.5);
+    let mut sections = Vec::new();
+    let mut horizontal_start = 0;
+    for (index, page) in contents.iter().enumerate() {
+        if let Some(section) = vertical::section(page, body_size) {
+            if horizontal_start < index {
+                sections.push(horizontal_section(
+                    &contents[horizontal_start..index],
+                    body_size,
+                ));
+            }
+            sections.push(section);
+            horizontal_start = index + 1;
+        }
+    }
+    if horizontal_start < contents.len() {
+        sections.push(horizontal_section(&contents[horizontal_start..], body_size));
+    }
+    let language = sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .take(50)
+        .any(|block| matches!(block, Block::Paragraph(p) if p.text().chars().any(is_cjk)))
+        .then(|| "ja-JP".to_string());
+    let title = document
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|info| document.dereference(info).ok())
+        .and_then(|(_, info)| info.as_dict().ok())
+        .and_then(|info| info.get(b"Title").ok())
+        .and_then(|title| title.as_str().ok())
+        .map(|title| {
+            if title.starts_with(&[0xfe, 0xff]) {
+                let units: Vec<u16> = title[2..]
+                    .chunks(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::from_utf8_lossy(title).into_owned()
+            }
+        })
+        .filter(|title| !title.trim().is_empty());
+    Ok(FlowDocument {
+        title,
+        author: None,
+        default_font: None,
+        default_size: Some((body_size * 2.0).round() as u32),
+        language,
+        sections,
+    })
+}
+
+fn piece_format(piece: &TextPiece, body_size: f64) -> CharFormat {
+    CharFormat {
+        bold: piece.bold,
+        italic: piece.italic,
+        size: Some((piece.size * 2.0).round() as u32)
+            .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
+        font: Some(piece.font.clone()).filter(|font| !font.is_empty()),
+        color: piece.color.clone(),
+        ..CharFormat::default()
+    }
+}
+
+/// Adjacent horizontal source pages continue to flow into one section.
+fn horizontal_section(contents: &[PageContent], body_size: f64) -> FlowSection {
     // Repeated at the top or bottom of most pages: the header and footer.
     let page_count = contents.len();
     let normalize = |text: &str| -> String {
@@ -1638,14 +1733,6 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
     };
     let mut header_text: Option<Paragraph> = None;
     let mut footer_text: Option<Paragraph> = None;
-    let body_size = mode(
-        contents
-            .iter()
-            .flat_map(|page| page.text.iter())
-            .flat_map(|piece| std::iter::repeat_n(piece.size, piece.text.chars().count().min(200))),
-        0.5,
-    )
-    .unwrap_or(10.5);
     let mut pages_for_flow: Vec<(Vec<Line>, f64, f64)> = Vec::new();
     let mut tables_by_page: Vec<Vec<(FoundTable, Table)>> = Vec::new();
     for (page, lines) in contents.iter().zip(page_lines) {
@@ -1762,44 +1849,13 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
         header: twips(36.0),
         footer: twips(36.0),
     };
-    let language = blocks
-        .iter()
-        .take(50)
-        .any(|block| matches!(block, Block::Paragraph(p) if p.text().chars().any(is_cjk)))
-        .then(|| "ja-JP".to_string());
-    let title = document
-        .trailer
-        .get(b"Info")
-        .ok()
-        .and_then(|info| document.dereference(info).ok())
-        .and_then(|(_, info)| info.as_dict().ok())
-        .and_then(|info| info.get(b"Title").ok())
-        .and_then(|title| title.as_str().ok())
-        .map(|title| {
-            if title.starts_with(&[0xfe, 0xff]) {
-                let units: Vec<u16> = title[2..]
-                    .chunks(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
-                    .collect();
-                String::from_utf16_lossy(&units)
-            } else {
-                String::from_utf8_lossy(title).into_owned()
-            }
-        })
-        .filter(|title| !title.trim().is_empty());
-    Ok(FlowDocument {
-        title,
-        author: None,
-        default_font: None,
-        default_size: Some((body_size * 2.0).round() as u32),
-        language,
-        sections: vec![FlowSection {
-            page,
-            header: header_text.map(Block::Paragraph).into_iter().collect(),
-            footer: footer_text.map(Block::Paragraph).into_iter().collect(),
-            blocks,
-        }],
-    })
+    FlowSection {
+        page,
+        header: header_text.map(Block::Paragraph).into_iter().collect(),
+        footer: footer_text.map(Block::Paragraph).into_iter().collect(),
+        blocks,
+        ..FlowSection::default()
+    }
 }
 
 #[cfg(test)]
@@ -1823,6 +1879,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn word_pdf_vertical_prose_opens_as_an_editable_vertical_paragraph() {
+        let source = include_bytes!(
+            "../../../tests/word-oracle/mac-glyph-corpus-20261019/pdf/vertical-hello.pdf"
+        );
+        let flow = read_pdf(source).unwrap();
+        let bytes = crate::write_docx(&flow).unwrap();
+        let package = jade_opc::OpcPackage::open(&bytes).unwrap();
+        let xml = package.part_str("word/document.xml").unwrap().unwrap();
+        assert!(xml.contains(r#"<w:textDirection w:val="tbRl"/>"#));
+        assert_eq!(flow.plain_text().trim(), "こんにちは");
+        assert_eq!(flow.paragraphs().len(), 1);
+    }
 
     #[test]
     fn list_markers_are_recognised() {
