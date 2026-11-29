@@ -8441,6 +8441,19 @@ pub fn apply_paragraph_indent_with_char_unit(
     }
 }
 
+impl FitTextAdjustment {
+    fn gap_after(self, grapheme_end: usize, glyph_width: f64) -> f64 {
+        match self {
+            Self::Mac {
+                gap_px,
+                last_visible_end,
+                ..
+            } if glyph_width > f64::EPSILON && grapheme_end < last_visible_end => gap_px,
+            _ => 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FitTextAdjustment {
     Scale(f64),
@@ -9665,18 +9678,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     0.0
                 };
-                let fitted_gap = match fit_group_adjustment {
-                    Some(FitTextAdjustment::Mac {
-                        gap_px,
-                        last_visible_end,
-                        ..
-                    }) if computed.advance.adjusted_glyph_width > f64::EPSILON
-                        && grapheme_end_abs < base_offset + last_visible_end =>
-                    {
-                        gap_px
-                    }
-                    _ => 0.0,
-                };
+                let fitted_gap = fit_group_adjustment.map_or(0.0, |fit| {
+                    fit.gap_after(
+                        grapheme_end_abs - base_offset,
+                        computed.advance.adjusted_glyph_width,
+                    )
+                });
                 let (ruby_leading, ruby_trailing) = ruby_group.map_or((0.0, 0.0), |ruby| {
                     ruby.extra_px(
                         grapheme_start_abs - base_offset,
@@ -11542,6 +11549,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut pair_cache = PairMeasureCache::default();
     let mut arabic_span = ArabicWrapSpan::default();
     let mut previous_border: Option<&BorderEdge> = None;
+    let mut fit_group_end = start_run_index;
+    let mut fit_group_adjustment = None;
 
     while run_index < run_styles.len() {
         let run = &run_styles[run_index];
@@ -11570,7 +11579,24 @@ fn measure_tab_segment<C: LineWrapContext>(
         }
         let run_text = text.get(run_start_aligned..run_end).unwrap_or("");
         let initial_offset = cursor_rel - run_start_aligned;
-        let style = ctx.resolve_run_style_rc(run.properties.as_ref())?;
+        // A tab stop is positioned from the fitted advance of the following text,
+        // using the same group plan as the visible line.
+        if run_index >= fit_group_end {
+            if run
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.fit_text.is_some())
+            {
+                (fit_group_end, fit_group_adjustment) =
+                    fit_text_group_adjustment(ctx, text, run_styles, run_index, paragraph_style)?;
+            } else {
+                fit_group_adjustment = None;
+            }
+        }
+        let effective_properties =
+            fit_text_adjusted_properties(run.properties.as_ref(), fit_group_adjustment);
+        let properties = effective_properties.as_ref().or(run.properties.as_ref());
+        let style = ctx.resolve_run_style_rc(properties)?;
         let text_scale_x = style.text_scale_x.max(0.01);
         let initial_offset = initial_offset.min(run_text.len());
         let snap_cell_width = resolve_snap_to_chars_cell_width(
@@ -11588,7 +11614,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             .as_deref()
             .and_then(|p| p.border.as_ref())
             .filter(|border| border.is_visible());
-        let shape_arabic = can_shape_arabic_wrap(paragraph_style, run.properties.as_deref());
+        let shape_arabic = can_shape_arabic_wrap(paragraph_style, properties.map(Rc::as_ref));
         let mut first_grapheme_in_run = true;
         let mut tab_grapheme_iter = crate::graphemes::grapheme_indices(run_text).peekable();
         while let Some((rel_offset, grapheme)) = tab_grapheme_iter.next() {
@@ -11685,7 +11711,13 @@ fn measure_tab_segment<C: LineWrapContext>(
                         .max(0.0);
                 }
             }
-            width += advance;
+            let fitted_gap = fit_group_adjustment.map_or(0.0, |fit| {
+                fit.gap_after(
+                    grapheme_end_abs - base_offset,
+                    computed.advance.adjusted_glyph_width,
+                )
+            });
+            width += advance + fitted_gap;
             if digit && !numeric_prefix_ended {
                 numeric_prefix_width = Some(width);
             }
@@ -22993,6 +23025,65 @@ mod tests {
                     // pair that is already covered by requested Word metrics.
                     assert_eq!(*ctx.pair_measurements.borrow(), 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_alignment_uses_fitted_widths_across_formatting_runs() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let ctx = ResolvingFixedWidthContext {
+            width_per_grapheme: 10.0,
+        };
+        let text = "\t12.34";
+        for (platform, target, expected_width, prefix) in [
+            (WordLayoutPlatform::Mac, 375, 25.0, 10.0),
+            (WordLayoutPlatform::Windows, 375, 25.0, 10.0),
+            (WordLayoutPlatform::Mac, 1050, 70.0, 30.0),
+            (WordLayoutPlatform::Windows, 1050, 70.0, 28.0),
+        ] {
+            let fitted = |start, end, bold| RunStyle {
+                start,
+                end,
+                properties: Some(Rc::new(RunProperties {
+                    bold: Some(bold),
+                    fit_text: Some(RunFitText {
+                        val: target,
+                        id: Some(9),
+                    }),
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let runs = [
+                RunStyle {
+                    end: 1,
+                    ..make_run(text)
+                },
+                fitted(1, 3, false),
+                fitted(3, 6, true),
+            ];
+            for (kind, offset) in [
+                ("right", expected_width),
+                ("center", expected_width / 2.0),
+                ("decimal", prefix),
+            ] {
+                let style = ParagraphStyle {
+                    word_platform: platform,
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(120.0),
+                        leader: None,
+                    }]),
+                    ..ParagraphStyle::default()
+                };
+                let lines = wrap_text_into_lines(&ctx, text, &runs, 0.0, &style, 0, 400.0).unwrap();
+                assert_eq!(lines.len(), 1);
+                let leading = lines[0].segments[0].leading_width;
+                assert!(
+                    (leading - (160.0 - offset)).abs() < 0.0001,
+                    "{platform:?} {kind} {target}, leading={leading}",
+                );
             }
         }
     }
