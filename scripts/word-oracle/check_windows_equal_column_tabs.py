@@ -6,6 +6,7 @@ from pathlib import Path
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from generate_windows_equal_column_tab_cases import MODES, PREFIX
 from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
+from generate_windows_tab_anchor_cases import PREFIX as ANCHOR_PREFIX
 
 
 CAPTURES = (
@@ -17,6 +18,9 @@ CAPTURES = (
      PREFIX, ('authored-center', 'authored-decimal')),
     ('leading-aligned-tabs', 'c4de2a77f3966059f7b9b5f9ef4f10f539e18d3184d46bd3c582cb9531510ae9',
      LEADING_PREFIX, ('center-2800', 'positional-center-1800', 'positional-right-2240')),
+    ('tab-anchor-mixed-controls', '8c906507238fc5c28f4d7ad3b2051687bfa7cc125afe2bf1f5a49be57828d371',
+     ANCHOR_PREFIX, ('center-then-right', 'left-then-decimal', 'right-then-indent-center',
+                     'margin-right-with-indent')),
 )
 
 

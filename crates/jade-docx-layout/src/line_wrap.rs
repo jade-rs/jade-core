@@ -468,6 +468,7 @@ fn positional_tab_target(
     paragraph_style: &ParagraphStyle,
     base_x: f64,
     column_right_edge: f64,
+    windows_tabs: bool,
 ) -> (f64, TabAlignment, TabLeader) {
     let (left, right) = if stop.relative_to_indent {
         (base_x, column_right_edge - paragraph_style.right_indent)
@@ -476,6 +477,17 @@ fn positional_tab_target(
             base_x + paragraph_style.tab_origin_offset,
             column_right_edge,
         )
+    };
+    // Windows centers against the column edge and aligns a right tab to the
+    // paragraph's right indent. The chosen left reference still controls center.
+    let right = if windows_tabs {
+        match stop.alignment {
+            TabAlignment::Center => column_right_edge,
+            TabAlignment::Right => column_right_edge - paragraph_style.right_indent,
+            _ => right,
+        }
+    } else {
+        right
     };
     let target = match stop.alignment {
         TabAlignment::Center => (left + right) / 2.0,
@@ -9848,6 +9860,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             paragraph_style,
                             frame_base_x,
                             frame_right_edge,
+                            windows_tabs,
                         ),
                         None if mirror_tab => {
                             let indent = paragraph_style.right_indent + line_origin - frame_base_x;
@@ -9875,6 +9888,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let normal_windows_tabs = windows_tabs
                     && (windows_authored_tabs || positional.is_some())
                     && paragraph_style.float_line_segments.is_empty();
+                let windows_position_tab = normal_windows_tabs && positional.is_some();
                 // A right position tab is anchored at the frame edge. Word
                 // fits the first complete words there before wrapping a field.
                 let fits_stop_in_frame = |target: f64, right: f64| {
@@ -9912,6 +9926,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         width: Some(0.0),
                         with_space: 0.0,
                         glyph_width: 0.0,
+                        trailing_space_before_tab: 0.0,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -9968,7 +9983,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         prefix
                     }
                 });
-                let aligned_tab_start = |target, origin, prefix, available, alignment, width| {
+                let aligned_tab_start = |target, origin, prefix, available, alignment, width: f64| {
                     // Windows Word keeps an aligned field next to the preceding
                     // text when honoring its stop would push it back over that text.
                     let windows_aligned = normal_windows_tabs
@@ -9977,6 +9992,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                         )
                         && (positional.is_none() || fits_stop_in_frame(target, origin + available));
+                    let visible_width = if windows_aligned
+                        && width >= segment_width
+                        && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                    {
+                        (width
+                            - fitting_prefix
+                                .as_ref()
+                                .map_or(0.0, |fit| fit.trailing_space_before_tab))
+                        .max(0.0)
+                    } else {
+                        width
+                    };
                     let decimal_anchor = decimal_prefix_width.map(|prefix| {
                         if width < segment_width {
                             // A decimal stop without a number in the fitting
@@ -9994,14 +10021,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         target,
                         origin,
                         prefix,
-                        width,
+                        visible_width,
                         decimal_anchor,
                         alignment,
-                        (!windows_aligned).then_some(paragraph_style.default_tab_width),
+                        (!windows_aligned && !windows_position_tab)
+                            .then_some(paragraph_style.default_tab_width),
                     );
                     // An in-frame stop can shift left so the complete field
                     // fits. A stop at or beyond the edge keeps its own position.
-                    let last_start = available - width;
+                    let last_start = available - visible_width;
                     if !windows_aligned || width <= 0.0 {
                         return (start, None);
                     }
@@ -10056,8 +10084,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             tab.end_offset == grapheme_start_abs
                                 && paragraph_style.is_authored_tab_target(tab_base, tab.end_x)
                         }));
+                let move_left_position_tab = windows_position_tab
+                    && alignment == TabAlignment::Left
+                    && target_x <= cursor_x;
                 if current_width > 0.0
-                    && (move_tab_and_field
+                    && (move_left_position_tab
+                        || move_tab_and_field
                         || (!continues_past_frame
                             && authored_field_end_x.is_none()
                             && desired_width + aligned_width
@@ -10121,6 +10153,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             next_target_x,
                         );
                     if move_tab_and_field
+                        || move_left_position_tab
                         || retry_aligned_stop
                         || next_desired_width + segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
@@ -12160,6 +12193,7 @@ struct TabFieldPrefix {
     width: Option<f64>,
     with_space: f64,
     glyph_width: f64,
+    trailing_space_before_tab: f64,
     continuation: Option<TabFieldLine>,
 }
 
@@ -12204,6 +12238,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut decimal_prefix_width = None;
     let mut numeric_prefix_width = None;
     let mut numeric_prefix_ended = false;
+    let mut trailing_space = 0.0;
     let mut run_index = start_run_index;
     let mut cursor_rel = start_abs_offset.saturating_sub(base_offset);
     // The actual text walk resets context after every tab. Lookahead must use
@@ -12315,6 +12350,11 @@ fn measure_tab_segment<C: LineWrapContext>(
                 || grapheme == "\t"
             {
                 let total = width + character_border_extent_px(previous_border);
+                if grapheme == "\t" {
+                    if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                        prefix.trailing_space_before_tab = trailing_space;
+                    }
+                }
                 let implicit_prefix = if windows {
                     Some(total)
                 } else {
@@ -12404,6 +12444,11 @@ fn measure_tab_segment<C: LineWrapContext>(
             });
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
                 let end = width + advance + fitted_gap;
+                if grapheme == " " {
+                    trailing_space += advance + fitted_gap;
+                } else {
+                    trailing_space = 0.0;
+                }
                 if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = end;
                 }
