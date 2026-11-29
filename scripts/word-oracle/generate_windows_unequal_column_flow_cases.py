@@ -46,8 +46,19 @@ def cases():
     }
 
 
+def aligned_edge_cases():
+    return {
+        f'{kind}-tab-inside-edge': (
+            (1800, 3800),
+            edge.para(text_run('TAG', '<w:tab/>', field),
+                      NO_WIDOW + LINE + f'<w:tabs><w:tab w:val="{kind}" w:pos="{stop}"/></w:tabs>'),
+        )
+        for kind, field, stop in (('center', 'Field value', 1500), ('decimal', '12345.67', 1600))
+    }
+
+
 if __name__ == '__main__':
     for mode in MODES:
-        for name, (widths, body) in cases().items():
+        for name, (widths, body) in (cases() | aligned_edge_cases()).items():
             edge.write(f'{PREFIX}{name}-compat{mode}', body, mode,
                        section_properties=section(widths))
