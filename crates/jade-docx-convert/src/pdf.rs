@@ -1980,7 +1980,7 @@ endcmap
             document.add_object(Stream::new(dictionary, bytes.to_vec()))
         }
 
-        let mut document = Document::new();
+        let mut document = Document::with_version("1.4");
         let leaf = form(
             &mut document,
             b"BT /F 12 Tf 30 100 Td (Inherited) Tj ET",
@@ -2009,16 +2009,32 @@ endcmap
         });
         let bytes = b"q 1 0 0 1 0 70 cm /A Do Q /B Do";
         let contents = document.add_object(Stream::new(Dictionary::new(), bytes.to_vec()));
-        let page_id = document.add_object(dictionary! {
+        let pages = document.new_object_id();
+        let page = document.add_object(dictionary! {
             "Type" => "Page",
+            "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 320.into(), 220.into()],
             "Resources" => dictionary! { "XObject" => dictionary! { "A" => first, "B" => second } },
             "Contents" => contents,
         });
-        let page = page_content(&document, page_id, &mut HashMap::new());
-        let runs: Vec<_> = page
-            .text
-            .iter()
-            .map(|piece| (piece.text.as_str(), piece.font.as_str()))
+        document.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 }.into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut pdf = Vec::new();
+        document.save_to(&mut pdf).unwrap();
+
+        let flow = read_pdf(&pdf).unwrap();
+        let runs: Vec<_> = flow
+            .paragraphs()
+            .into_iter()
+            .flat_map(|paragraph| &paragraph.inlines)
+            .filter_map(|inline| match inline {
+                Inline::Text(text, format) => Some((text.trim(), format.font.as_deref().unwrap())),
+                _ => None,
+            })
             .collect();
         assert_eq!(
             runs,
