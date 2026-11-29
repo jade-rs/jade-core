@@ -575,6 +575,9 @@ impl Reader<'_> {
     }
 
     fn section_properties(&self, properties: &Element, main: &str, section: &mut FlowSection) {
+        section.text_direction = properties
+            .child_val("textDirection")
+            .and_then(TextDirection::from_docx);
         let number = |element: Option<&Element>, name: &str| {
             element
                 .and_then(|element| element.attr(name))
@@ -816,6 +819,13 @@ impl Reader<'_> {
                 }
                 _ if state.in_instruction => {}
                 "t" => out.push_text(&child.text(), &format),
+                "ruby" => self.ruby(
+                    child,
+                    relationships,
+                    &properties,
+                    format.link.as_deref(),
+                    out,
+                ),
                 "tab" => out.inlines.push(Inline::Tab),
                 "br" => match child.attr("w:type") {
                     Some("page") => out.inlines.push(Inline::PageBreak),
@@ -856,6 +866,48 @@ impl Reader<'_> {
                 _ => {}
             }
         }
+    }
+
+    fn ruby(
+        &self,
+        element: &Element,
+        relationships: &Relationships,
+        properties: &RunProperties,
+        link: Option<&str>,
+        out: &mut Paragraph,
+    ) {
+        let formatted = |name| {
+            let mut text = Paragraph::default();
+            if let Some(part) = element.child(name) {
+                self.inlines(
+                    part,
+                    relationships,
+                    properties,
+                    link,
+                    &mut text,
+                    &mut RunState::default(),
+                );
+            }
+            text.inlines
+        };
+        let base = formatted("rubyBase");
+        let guide = formatted("rt");
+        if base.is_empty() || guide.is_empty() {
+            out.inlines.extend(base);
+            out.inlines.extend(guide);
+            return;
+        }
+        let properties = element.child("rubyPr");
+        let val = |name| properties.and_then(|properties| properties.child_val(name));
+        out.inlines.push(Inline::Ruby(Box::new(Ruby {
+            base,
+            guide,
+            alignment: val("rubyAlign").map(str::to_string),
+            size: val("hps").and_then(|value| value.parse().ok()),
+            raise: val("hpsRaise").and_then(|value| value.parse().ok()),
+            base_size: val("hpsBaseText").and_then(|value| value.parse().ok()),
+            language: val("lid").map(str::to_string),
+        })));
     }
 
     fn picture(&self, element: &Element, relationships: &Relationships) -> Option<Image> {
@@ -1226,6 +1278,51 @@ mod tests {
         assert!(table.borders);
         assert!(table.rows[0].header);
         assert_eq!(table.rows[0].cells.len(), 2);
+    }
+
+    #[test]
+    fn repeated_bitmaps_share_one_part_across_document_stories() {
+        let fixture = include_bytes!("../../../public/fixtures/image-inline.docx");
+        let source = jade_opc::OpcPackage::open(fixture).unwrap();
+        let part = source
+            .part_names()
+            .iter()
+            .find(|name| name.starts_with("word/media/"))
+            .unwrap();
+        let original =
+            Image::new(source.part(part).unwrap().to_vec(), Some("Original".into())).unwrap();
+        let mut smaller = original.clone();
+        smaller.width /= 2;
+        smaller.height /= 2;
+        smaller.description = Some("Smaller".into());
+        let block = |image| {
+            Block::Paragraph(Paragraph {
+                inlines: vec![Inline::Image(image)],
+                ..Paragraph::default()
+            })
+        };
+        let document = FlowDocument {
+            sections: vec![FlowSection {
+                header: vec![block(original.clone())],
+                blocks: vec![block(original), block(smaller)],
+                ..FlowSection::default()
+            }],
+            ..FlowDocument::default()
+        };
+        let bytes = write_docx(&document).unwrap();
+        let package = jade_opc::OpcPackage::open(&bytes).unwrap();
+        assert_eq!(
+            package
+                .part_names()
+                .iter()
+                .filter(|name| name.starts_with("word/media/"))
+                .count(),
+            1,
+        );
+        assert!(package.part("word/_rels/header1.xml.rels").is_some());
+        let reopened = read_docx(&bytes).unwrap();
+        assert_eq!(reopened.sections[0].header, document.sections[0].header);
+        assert_eq!(reopened.sections[0].blocks, document.sections[0].blocks);
     }
 
     #[test]

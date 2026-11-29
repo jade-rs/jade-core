@@ -841,6 +841,7 @@ impl DocReader {
                 header: trim_story(header),
                 footer: trim_story(footer),
                 blocks,
+                ..FlowSection::default()
             });
         }
         if document.sections.is_empty() {

@@ -1,7 +1,8 @@
 //! A flow document as a `.docx` package: what every import ends in, so the
 //! editor opens a converted file as it opens any Word document.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use crate::flow::*;
@@ -29,17 +30,32 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
     };
     let last = sections.len() - 1;
     for (index, section) in sections.iter().enumerate() {
-        let header = (!section.header.is_empty())
-            .then(|| writer.story_part("header", &section.header, section.page.text_width()));
-        let footer = (!section.footer.is_empty())
-            .then(|| writer.story_part("footer", &section.footer, section.page.text_width()));
-        let properties = section_properties(&section.page, header.as_deref(), footer.as_deref());
+        let preceding_vertical_story =
+            index
+                .checked_sub(1)
+                .map(|index| sections[index])
+                .filter(|previous| {
+                    section.text_direction == Some(TextDirection::TbRl)
+                        || previous.text_direction == Some(TextDirection::TbRl)
+                });
+        let header = (!section.header.is_empty()
+            || preceding_vertical_story.is_some_and(|previous| !previous.header.is_empty()))
+        .then(|| writer.story_part("header", &section.header, section.page.text_width()));
+        let footer = (!section.footer.is_empty()
+            || preceding_vertical_story.is_some_and(|previous| !previous.footer.is_empty()))
+        .then(|| writer.story_part("footer", &section.footer, section.page.text_width()));
+        let properties = section_properties(section, header.as_deref(), footer.as_deref());
+        // A separate empty paragraph takes another column in a vertical section.
+        let end_in_last_paragraph = index != last
+            && section.text_direction == Some(TextDirection::TbRl)
+            && matches!(section.blocks.last(), Some(Block::Paragraph(_)));
         let mut blocks = String::new();
         writer.blocks(
             &section.blocks,
             section.page.text_width(),
             &mut blocks,
             "word/document.xml",
+            end_in_last_paragraph.then_some(properties.as_str()),
         );
         if index == last {
             if section.blocks.is_empty() {
@@ -47,6 +63,8 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
             }
             body.push_str(&blocks);
             body.push_str(&properties);
+        } else if end_in_last_paragraph {
+            body.push_str(&blocks);
         } else {
             body.push_str(&blocks);
             // A section ends at a paragraph carrying its properties.
@@ -57,10 +75,13 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document {NAMESPACES}><w:body>{body}</w:body></w:document>"#
     );
-    writer.package(document, document_xml)
+    writer
+        .package(document, document_xml)
+        .map_err(|error| error.to_string())
 }
 
-fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&str>) -> String {
+fn section_properties(section: &FlowSection, header: Option<&str>, footer: Option<&str>) -> String {
+    let page = &section.page;
     let mut out = String::from("<w:sectPr>");
     if let Some(id) = header {
         let _ = write!(out, r#"<w:headerReference w:type="default" r:id="{id}"/>"#);
@@ -75,7 +96,7 @@ fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&st
     };
     let _ = write!(
         out,
-        r#"<w:pgSz w:w="{}" w:h="{}"{orientation}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/><w:cols w:space="425"/></w:sectPr>"#,
+        r#"<w:pgSz w:w="{}" w:h="{}"{orientation}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/><w:cols w:space="425"/>"#,
         page.width,
         page.height,
         page.top,
@@ -85,15 +106,22 @@ fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&st
         page.header,
         page.footer
     );
+    if let Some(direction) = section.text_direction {
+        let value = direction.docx_value();
+        let _ = write!(out, r#"<w:textDirection w:val="{value}"/>"#);
+    }
+    out.push_str("</w:sectPr>");
     out
 }
 
 #[derive(Default)]
-struct DocxWriter {
+struct DocxWriter<'document> {
     /// Relationships of word/document.xml beyond the fixed ones: id → (type, target, external).
     relationships: Vec<(String, String, String, bool)>,
     /// Parts besides the main ones: name → bytes.
-    parts: BTreeMap<String, Vec<u8>>,
+    parts: BTreeMap<String, Cow<'document, [u8]>>,
+    /// The first drawing number for each distinct picture payload.
+    picture_parts: HashMap<(ImageFormat, &'document [u8]), usize>,
     /// Relationships of the header and footer parts, by part.
     story_relationships: BTreeMap<String, Vec<(String, String, String, bool)>>,
     overrides: Vec<(String, String)>,
@@ -107,7 +135,7 @@ struct DocxWriter {
     drawing_id: usize,
 }
 
-impl DocxWriter {
+impl<'document> DocxWriter<'document> {
     fn relationship_for(&mut self, part: &str, kind: &str, target: &str, external: bool) -> String {
         let list = if part == "word/document.xml" {
             &mut self.relationships
@@ -128,18 +156,22 @@ impl DocxWriter {
         id
     }
 
-    fn story_part(&mut self, kind: &str, blocks: &[Block], width: u32) -> String {
+    fn story_part(&mut self, kind: &str, blocks: &'document [Block], width: u32) -> String {
         self.stories += 1;
         let name = format!("{kind}{}.xml", self.stories);
         let part = format!("word/{name}");
         let mut body = String::new();
-        self.blocks(blocks, width, &mut body, &part);
+        self.blocks(blocks, width, &mut body, &part, None);
+        if body.is_empty() {
+            body.push_str("<w:p/>");
+        }
         let root = if kind == "header" { "hdr" } else { "ftr" };
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:{root} {NAMESPACES}>{body}</w:{root}>"#
         );
-        self.parts.insert(part.clone(), xml.into_bytes());
+        self.parts
+            .insert(part.clone(), Cow::Owned(xml.into_bytes()));
         self.overrides.push((
             format!("/{part}"),
             format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"),
@@ -152,10 +184,27 @@ impl DocxWriter {
         )
     }
 
-    fn blocks(&mut self, blocks: &[Block], width: u32, out: &mut String, part: &str) {
+    fn blocks(
+        &mut self,
+        blocks: &'document [Block],
+        width: u32,
+        out: &mut String,
+        part: &str,
+        section_end: Option<&str>,
+    ) {
         for (index, block) in blocks.iter().enumerate() {
             match block {
-                Block::Paragraph(paragraph) => self.paragraph(paragraph, width, out, part),
+                Block::Paragraph(paragraph) => self.paragraph(
+                    paragraph,
+                    width,
+                    out,
+                    part,
+                    if index + 1 == blocks.len() {
+                        section_end
+                    } else {
+                        None
+                    },
+                ),
                 Block::Table(table) => {
                     self.open_list = None;
                     self.table(table, width, out, part);
@@ -169,7 +218,14 @@ impl DocxWriter {
         }
     }
 
-    fn paragraph(&mut self, paragraph: &Paragraph, width: u32, out: &mut String, part: &str) {
+    fn paragraph(
+        &mut self,
+        paragraph: &'document Paragraph,
+        width: u32,
+        out: &mut String,
+        part: &str,
+        section_end: Option<&str>,
+    ) {
         out.push_str("<w:p>");
         let mut properties = String::new();
         match &paragraph.kind {
@@ -279,15 +335,15 @@ impl DocxWriter {
             };
             let _ = write!(properties, r#"<w:jc w:val="{value}"/>"#);
         }
+        if let Some(section_end) = section_end {
+            properties.push_str(section_end);
+        }
         if !properties.is_empty() {
             let _ = write!(out, "<w:pPr>{properties}</w:pPr>");
         }
         let mut open_link: Option<String> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.clone(),
-                _ => None,
-            };
+            let link = inline.link().map(str::to_owned);
             if link != open_link {
                 if open_link.is_some() {
                     out.push_str("</w:hyperlink>");
@@ -324,7 +380,7 @@ impl DocxWriter {
         id
     }
 
-    fn inline(&mut self, inline: &Inline, width: u32, out: &mut String, part: &str) {
+    fn inline(&mut self, inline: &'document Inline, width: u32, out: &mut String, part: &str) {
         match inline {
             Inline::Text(text, format) => {
                 let properties = run_properties(format);
@@ -362,6 +418,33 @@ impl DocxWriter {
                 flush(&mut current, &mut pieces);
                 let _ = write!(out, "<w:r>{properties}{pieces}</w:r>");
             }
+            Inline::Ruby(ruby) => {
+                out.push_str("<w:r><w:ruby><w:rubyPr>");
+                if let Some(alignment) = &ruby.alignment {
+                    let _ = write!(out, r#"<w:rubyAlign w:val="{}"/>"#, escape(alignment));
+                }
+                for (name, value) in [
+                    ("hps", ruby.size),
+                    ("hpsRaise", ruby.raise),
+                    ("hpsBaseText", ruby.base_size),
+                ] {
+                    if let Some(value) = value {
+                        let _ = write!(out, r#"<w:{name} w:val="{value}"/>"#);
+                    }
+                }
+                if let Some(language) = &ruby.language {
+                    let _ = write!(out, r#"<w:lid w:val="{}"/>"#, escape(language));
+                }
+                out.push_str("</w:rubyPr><w:rt>");
+                for inline in &ruby.guide {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rt><w:rubyBase>");
+                for inline in &ruby.base {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rubyBase></w:ruby></w:r>");
+            }
             Inline::Tab => out.push_str("<w:r><w:tab/></w:r>"),
             Inline::LineBreak => out.push_str("<w:r><w:br/></w:r>"),
             Inline::PageBreak => out.push_str(r#"<w:r><w:br w:type="page"/></w:r>"#),
@@ -369,12 +452,21 @@ impl DocxWriter {
         }
     }
 
-    fn image(&mut self, image: &Image, width: u32, out: &mut String, part: &str) {
+    fn image(&mut self, image: &'document Image, width: u32, out: &mut String, part: &str) {
         self.images += 1;
         let number = self.images;
-        let name = format!("media/image{number}.{}", image.format.extension());
-        self.parts
-            .insert(format!("word/{name}"), image.data.clone());
+        let ext = image.format.extension();
+        let media_number = *self
+            .picture_parts
+            .entry((image.format, &image.data))
+            .or_insert_with(|| {
+                self.parts.insert(
+                    format!("word/media/image{number}.{ext}"),
+                    Cow::Borrowed(&image.data),
+                );
+                number
+            });
+        let name = format!("media/image{media_number}.{ext}");
         let id = self.relationship_for(part, &format!("{RELATIONSHIP}/image"), &name, false);
         // Never wider than the text: Word shrinks a picture that would be.
         let (w, h) = image.fitted_size(width as u64 * EMU_PER_TWIP);
@@ -411,11 +503,10 @@ impl DocxWriter {
             out,
             r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{w}" cy="{h}"/><wp:docPr id="{doc}" name="Picture {doc}"{description}/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc}" name="image{number}.{ext}"{description}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/>{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm{transform}><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
             doc = self.drawing_id,
-            ext = image.format.extension(),
         );
     }
 
-    fn table(&mut self, table: &Table, width: u32, out: &mut String, part: &str) {
+    fn table(&mut self, table: &'document Table, width: u32, out: &mut String, part: &str) {
         let grid = table.grid_width().max(1);
         let columns = if table.columns.len() == grid {
             table.columns.clone()
@@ -461,7 +552,7 @@ impl DocxWriter {
                 }
                 out.push_str("</w:tcPr>");
                 let mut blocks = String::new();
-                self.blocks(&cell.blocks, cell_width.max(360), &mut blocks, part);
+                self.blocks(&cell.blocks, cell_width.max(360), &mut blocks, part, None);
                 // A cell has to end in a paragraph.
                 if !matches!(cell.blocks.last(), Some(Block::Paragraph(_)))
                     && !blocks.ends_with("<w:p/>")
@@ -477,9 +568,8 @@ impl DocxWriter {
         self.open_list = None;
     }
 
-    fn package(mut self, document: &FlowDocument, document_xml: String) -> Result<Vec<u8>, String> {
-        let mut package =
-            jade_opc::OpcPackage::open(EMPTY_ZIP).map_err(|error| error.to_string())?;
+    fn package(self, document: &FlowDocument, document_xml: String) -> jade_opc::Result<Vec<u8>> {
+        let mut package = jade_opc::PackageWriter::default();
         let mut types = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#,
@@ -538,27 +628,27 @@ impl DocxWriter {
             );
         }
         types.push_str("</Types>");
-        package.replace("[Content_Types].xml", types.into_bytes());
-        package.replace(
+        package.write_part("[Content_Types].xml", types.as_bytes())?;
+        package.write_part(
             "_rels/.rels",
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{RELATIONSHIP}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="{RELATIONSHIP}/extended-properties" Target="docProps/app.xml"/></Relationships>"#
             )
-            .into_bytes(),
-        );
-        package.replace("word/document.xml", document_xml.into_bytes());
-        package.replace("word/styles.xml", styles(document).into_bytes());
-        package.replace("word/settings.xml", SETTINGS.as_bytes().to_vec());
-        package.replace("word/numbering.xml", numbering(&self.lists).into_bytes());
+            .as_bytes(),
+        )?;
+        package.write_part("word/document.xml", document_xml.as_bytes())?;
+        package.write_part("word/styles.xml", styles(document).as_bytes())?;
+        package.write_part("word/settings.xml", SETTINGS.as_bytes())?;
+        package.write_part("word/numbering.xml", numbering(&self.lists).as_bytes())?;
         let mut relationships = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{RELATIONSHIP}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="{RELATIONSHIP}/settings" Target="settings.xml"/><Relationship Id="rId3" Type="{RELATIONSHIP}/numbering" Target="numbering.xml"/>"#
         );
         push_relationships(&mut relationships, &self.relationships);
         relationships.push_str("</Relationships>");
-        package.replace("word/_rels/document.xml.rels", relationships.into_bytes());
-        for (part, list) in std::mem::take(&mut self.story_relationships) {
+        package.write_part("word/_rels/document.xml.rels", relationships.as_bytes())?;
+        for (part, list) in self.story_relationships {
             let mut xml = String::from(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -566,12 +656,12 @@ impl DocxWriter {
             push_relationships(&mut xml, &list);
             xml.push_str("</Relationships>");
             let name = part.trim_start_matches("word/");
-            package.replace(&format!("word/_rels/{name}.rels"), xml.into_bytes());
+            package.write_part(&format!("word/_rels/{name}.rels"), xml.as_bytes())?;
         }
-        for (name, bytes) in std::mem::take(&mut self.parts) {
-            package.replace(&name, bytes);
+        for (name, bytes) in self.parts {
+            package.write_part(&name, &bytes)?;
         }
-        package.replace(
+        package.write_part(
             "docProps/core.xml",
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -579,15 +669,14 @@ impl DocxWriter {
                 escape(document.title.as_deref().unwrap_or("")),
                 escape(document.author.as_deref().unwrap_or("")),
             )
-            .into_bytes(),
-        );
-        package.replace(
+            .as_bytes(),
+        )?;
+        package.write_part(
             "docProps/app.xml",
             br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>jade office</Application></Properties>"#
-                .to_vec(),
-        );
-        package.write().map_err(|error| error.to_string())
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>jade office</Application></Properties>"#,
+        )?;
+        package.finish()
     }
 }
 
@@ -749,8 +838,3 @@ fn numbering(lists: &[bool]) -> String {
     out.push_str("</w:numbering>");
     out
 }
-
-/// A ZIP archive with nothing in it: just the end of its central directory.
-const EMPTY_ZIP: &[u8] = &[
-    0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];

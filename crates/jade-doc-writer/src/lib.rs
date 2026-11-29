@@ -451,10 +451,7 @@ impl Builder {
     fn inlines(&mut self, paragraph: &Paragraph, width: u32) {
         let mut open_link: Option<String> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.clone(),
-                _ => None,
-            };
+            let link = inline.link().map(str::to_owned);
             if link != open_link {
                 if open_link.is_some() {
                     self.field_char(0x15, 0x80);
@@ -473,32 +470,60 @@ impl Builder {
                 }
                 open_link = link.filter(|_| self.in_main);
             }
-            match inline {
-                Inline::Text(text, format) => {
-                    let grpprl = self.char_grpprl(format);
-                    let units: Vec<u16> = text
-                        .chars()
-                        .map(|ch| match ch {
-                            '\n' => '\u{b}',
-                            '\r' => ' ',
-                            other => other,
-                        })
-                        .collect::<String>()
-                        .encode_utf16()
-                        // Control characters but tab, line and page break stand for
-                        // the text's structure in a .doc; they are left out.
-                        .filter(|unit| !matches!(*unit, 0x01..=0x08 | 0x0D..=0x1F))
-                        .collect();
-                    self.chars(&units, grpprl);
-                }
-                Inline::Tab => self.chars(&[0x09], Vec::new()),
-                Inline::LineBreak => self.chars(&[0x0B], Vec::new()),
-                Inline::PageBreak => self.chars(&[0x0C], Vec::new()),
-                Inline::Image(image) => self.picture(image, width),
-            }
+            self.inline(inline, width);
         }
         if open_link.is_some() {
             self.field_char(0x15, 0x80);
+        }
+    }
+
+    fn inline(&mut self, inline: &Inline, width: u32) {
+        match inline {
+            Inline::Text(text, format) => {
+                let grpprl = self.char_grpprl(format);
+                let units: Vec<u16> = text
+                    .chars()
+                    .map(|ch| match ch {
+                        '\n' => '\u{b}',
+                        '\r' => ' ',
+                        other => other,
+                    })
+                    .collect::<String>()
+                    .encode_utf16()
+                    // Control characters but tab, line and page break stand for
+                    // the text's structure in a .doc; they are left out.
+                    .filter(|unit| !matches!(*unit, 0x01..=0x08 | 0x0D..=0x1F))
+                    .collect();
+                self.chars(&units, grpprl);
+            }
+            Inline::Ruby(ruby) => {
+                let instruction = (self.in_main && inline.link().is_none())
+                    .then(|| ruby.word_equation())
+                    .flatten();
+                if let Some(instruction) = &instruction {
+                    // 49 is the Word EQ field type.
+                    self.field_char(0x13, 49);
+                    let units: Vec<u16> = instruction.encode_utf16().collect();
+                    self.chars(&units, Vec::new());
+                    self.field_char(0x14, 0);
+                }
+                for inline in &ruby.base {
+                    self.inline(inline, width);
+                }
+                if instruction.is_some() {
+                    self.field_char(0x15, 0x84);
+                } else {
+                    self.chars(&[0x20, 0x28], Vec::new());
+                    for inline in &ruby.guide {
+                        self.inline(inline, width);
+                    }
+                    self.chars(&[0x29], Vec::new());
+                }
+            }
+            Inline::Tab => self.chars(&[0x09], Vec::new()),
+            Inline::LineBreak => self.chars(&[0x0B], Vec::new()),
+            Inline::PageBreak => self.chars(&[0x0C], Vec::new()),
+            Inline::Image(image) => self.picture(image, width),
         }
     }
 
