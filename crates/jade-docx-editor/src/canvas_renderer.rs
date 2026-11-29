@@ -27589,7 +27589,7 @@ where
         });
         let bounded_prefix = if automatic_column_widths.is_none()
             && plan_automatic_widths
-            && !widow_control_enabled
+            && self.footnote_carry.is_none()
             && !starts_section
             && !paragraph_style.exact_line_spacing
             && !paragraph_style.bidi
@@ -27640,11 +27640,12 @@ where
             let full_lines = ((remaining + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
                 / minimum_pitch)
                 .floor() as usize;
-            // Include the line that tests overflow and spare lines after it
-            // so width and kerning repair never sees the artificial text end.
+            // Keep the overflow line, two more body lines, and two
+            // disposable lines for wrap and kerning repair. A final widow
+            // can then only move a line after this frame's overflow.
             let required = full_lines
                 .saturating_add(usize::from(first_line_positioned))
-                .saturating_add(4);
+                .saturating_add(5);
             let mut capacity = 512;
             let mut prefix = None;
             while minimum_pitch > 0.0 && capacity < text.len() {
@@ -27953,8 +27954,10 @@ where
             // A paragraph longer than the rest of this page can leave its last
             // line alone after a later page too: Word for Mac moves the line
             // before it along (word-mac-grid-tall-face). Word for Windows has
-            // not been traced for this.
-            if force_break_before_line.is_none()
+            // not been traced for this. When measuring a prefix, defer
+            // the last-line check until the frame where the end is known.
+            if prefix_restart.is_none()
+                && force_break_before_line.is_none()
                 && lines_fit < band_count
                 && paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -78907,44 +78910,59 @@ mod tests {
 
     #[test]
     fn bounded_mixed_font_column_flow_keeps_the_entire_source() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
+        let previous_platform = word_layout_platform();
         let first = (0..100)
             .map(|index| format!("Alpha{index:03} "))
             .collect::<String>();
         let second = (100..200)
             .map(|index| format!("Beta{index:03} "))
             .collect::<String>();
-        let xml = format!(
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            for (widow, first_column) in [(r#"<w:widowControl w:val="0"/>"#, 0), ("", 1)] {
+                let xml = format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="320" w:lineRule="exact"/></w:pPr>
+            <w:r><w:t>AA</w:t><w:br/><w:t>BB</w:t></w:r></w:p>
+            <w:p><w:pPr>{widow}<w:spacing w:line="240" w:lineRule="auto"/></w:pPr>
             <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
             <w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">{second}</w:t></w:r></w:p>
             <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
             <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="3800"/></w:cols></w:sectPr>
             </w:body></w:document>"#,
-        );
-        let document = jade_docx_reader::DocumentParser::new()
-            .parse_document_xml(&xml)
-            .unwrap();
-        let painter = jade_painter::recording::RecordingPainter::new();
-        let mut renderer =
-            CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
-        renderer.render(&document, &Options::default()).unwrap();
-        let lines = renderer.layout_debug_lines();
+                );
+                let document = jade_docx_reader::DocumentParser::new()
+                    .parse_document_xml(&xml)
+                    .unwrap();
+                let painter = jade_painter::recording::RecordingPainter::new();
+                let mut renderer =
+                    CanvasRenderer::with_host(Box::new(NonCanvasHost { painter }), false).unwrap();
+                renderer.render(&document, &Options::default()).unwrap();
+                let lines = renderer.layout_debug_lines_for_paragraphs(&[1]);
 
-        let actual: String = lines
-            .iter()
-            .flat_map(|line| line.text.chars())
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        let expected: String = first
-            .chars()
-            .chain(second.chars())
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        assert_eq!(actual, expected);
-        assert!(lines
-            .iter()
-            .any(|line| line.page > 0 && line.column_index == 1));
+                let actual: String = lines
+                    .iter()
+                    .flat_map(|line| line.text.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                let expected: String = first
+                    .chars()
+                    .chain(second.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                assert_eq!(actual, expected);
+                assert_eq!(lines[0].page, 0);
+                assert_eq!(lines[0].column_index, first_column, "{platform:?}");
+                assert!(lines
+                    .iter()
+                    .any(|line| line.page > 0 && line.column_index == 1));
+            }
+        }
+        set_word_layout_platform(previous_platform);
     }
 
     #[test]
