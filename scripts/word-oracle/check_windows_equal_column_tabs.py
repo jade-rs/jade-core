@@ -7,6 +7,8 @@ from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_c
 from generate_windows_equal_column_tab_cases import MODES, PREFIX
 from generate_windows_leading_aligned_tab_cases import PREFIX as LEADING_PREFIX
 from generate_windows_tab_anchor_cases import PREFIX as ANCHOR_PREFIX
+from generate_windows_tab_leader_boundary_cases import PREFIX as LEADER_BOUNDARY_PREFIX
+from generate_windows_tab_leader_boundary_cases import cases as tab_leader_boundary_cases
 from generate_windows_tab_leader_cases import PREFIX as LEADER_PREFIX
 from generate_windows_tab_leader_cases import cases as tab_leader_cases
 from generate_windows_tab_leader_variant_cases import PREFIX as LEADER_VARIANT_PREFIX
@@ -29,6 +31,8 @@ CAPTURES = (
      LEADER_PREFIX, tuple(name for name, _ in tab_leader_cases())),
     ('tab-leader-variants', '7dac70e6e4cde265b935f4878bd979f4d2d905cba3989cf937101a42ffb50791',
      LEADER_VARIANT_PREFIX, tuple(name for name, _, _ in tab_leader_variant_cases())),
+    ('tab-leader-gap-boundaries', 'ea9cb68ee3a82a7a4b2475700f358f1d546ec84b29e4850038fec3d788ff9e97',
+     LEADER_BOUNDARY_PREFIX, tuple(name for name, _, _ in tab_leader_boundary_cases())),
 )
 
 

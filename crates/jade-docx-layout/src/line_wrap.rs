@@ -5532,6 +5532,7 @@ impl WrappedLine {
                             &metrics.properties,
                             leader,
                             tab.start_x..tab.end_x,
+                            None,
                         )? {
                             leaders.push(segment);
                         }
@@ -9883,7 +9884,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             &paragraph_style.tab_stops,
                         ),
                     };
-                let (mut target_x, alignment, mut leader_kind) =
+                let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
                 let normal_windows_tabs = windows_tabs
                     && (windows_authored_tabs || positional.is_some())
@@ -10180,6 +10181,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         if !move_tab_and_field {
                             authored_field_end_x = next_authored_field_end_x;
                             target_x = next_target_x;
+                            alignment = next_alignment;
                             leader_kind = next_leader_kind;
                         }
                     }
@@ -10188,6 +10190,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let gap_start = line_origin + current_width;
                 let gap_end = line_origin + desired_width;
                 let gap_width = (desired_width - previous_width).max(0.0);
+                let right_tab = (normal_windows_tabs && alignment == TabAlignment::Right)
+                    .then_some((frame_base_x + paragraph_style.tab_origin_offset, target_x));
                 if let Some(leader) = measure_tab_leader(
                     ctx,
                     paragraph_style,
@@ -10195,6 +10199,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     &run_style.properties,
                     leader_kind,
                     gap_start..gap_end,
+                    right_tab,
                 )? {
                     current_line_leaders.push(leader);
                 }
@@ -12038,6 +12043,7 @@ fn measure_tab_leader<C: LineWrapContext>(
     properties: &Option<Rc<RunProperties>>,
     leader_kind: TabLeader,
     range: Range<f64>,
+    right_tab: Option<(f64, f64)>,
 ) -> Result<Option<TabLeaderSegment>, C::Error> {
     let gap_start = range.start;
     let gap_end = range.end;
@@ -12082,10 +12088,18 @@ fn measure_tab_leader<C: LineWrapContext>(
         properties: properties.clone(),
         glyph_advance,
         glyph_positions: if windows_grid_advance.is_some() {
-            // Windows ends on a complete grid advance. The
-            // legacy 0.5px allowance adds a dot just past the
-            // tab target at fractional twip boundaries.
-            tab_leader_positions_with_tolerance(gap_start, gap_end, glyph_advance, true, 1e-6)
+            let fit_end = right_tab
+                .filter(|_| matches!(leader_kind, TabLeader::Hyphen | TabLeader::MiddleDot))
+                .map_or(gap_end, |(margin, target)| {
+                    // Word separately rounds the column origin, tab position
+                    // and full field advance before fitting the final dash.
+                    let dot = 96.0 / 600.0;
+                    let margin_dots = (margin / dot).round();
+                    let stop_dots = ((target - margin) / dot).round();
+                    let field_dots = ((target - gap_end) / dot).round();
+                    (margin_dots + stop_dots - field_dots) * dot
+                });
+            tab_leader_positions_with_tolerance(gap_start, fit_end, glyph_advance, true, 1e-6)
         } else {
             tab_leader_positions_with_grid(gap_start, gap_end, glyph_advance, mac_dot)
         },
