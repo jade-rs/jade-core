@@ -1758,7 +1758,10 @@ fn horizontal_line_baseline_offset(
     // Word anchors text on an exact-height line at four fifths of the pitch,
     // even when adjacent lines use different sizes.
     if style.exact_line_spacing
-        && matches!(style.text_alignment.as_deref(), None | Some("auto" | "baseline"))
+        && matches!(
+            style.text_alignment.as_deref(),
+            None | Some("auto" | "baseline")
+        )
     {
         return line_height * 0.8;
     }
@@ -2177,7 +2180,9 @@ fn layout_table_lines<C: LineWrapContext>(
                                 y: line_y,
                                 baseline: line_y
                                     + horizontal_line_baseline_offset(
-                                        line, &input.paragraph_style, input.line_height_px,
+                                        line,
+                                        &input.paragraph_style,
+                                        input.line_height_px,
                                     ),
                                 width: line_width,
                                 height: input.line_height_px,
