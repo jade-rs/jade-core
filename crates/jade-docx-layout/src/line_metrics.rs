@@ -47,7 +47,9 @@ pub(crate) fn word_windows_tab_leader_advance_px(
         ("Arial", "_") => 1139.0,
         ("Century", ".") if !bold && !italic => 569.0,
         ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", ".") if !bold && !italic => 559.0,
-        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", ".") if !bold && !italic => 1024.0,
+        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", ".") if !bold && !italic => {
+            1024.0
+        }
         _ => return None,
     };
     // Windows Word realizes the requested em on its 600dpi drawing grid,
