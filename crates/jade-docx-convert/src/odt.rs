@@ -476,10 +476,7 @@ impl OdtWriter {
         out.push('>');
         let mut open_link: Option<&str> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.as_deref(),
-                _ => None,
-            };
+            let link = inline.link();
             if link != open_link {
                 if open_link.is_some() {
                     out.push_str("</text:a>");
@@ -493,49 +490,64 @@ impl OdtWriter {
                 }
                 open_link = link;
             }
-            match inline {
-                Inline::Text(text, format) => {
-                    let style = self.text_style(format);
-                    if let Some(style) = &style {
-                        let _ = write!(out, r#"<text:span text:style-name="{style}">"#);
-                    }
-                    push_odf_text(text, out);
-                    if style.is_some() {
-                        out.push_str("</text:span>");
-                    }
-                }
-                Inline::Tab => out.push_str("<text:tab/>"),
-                Inline::LineBreak => out.push_str("<text:line-break/>"),
-                Inline::PageBreak => out.push_str("<text:soft-page-break/>"),
-                Inline::Image(image) => {
-                    let mut image = image.clone();
-                    image.fit_width(width as u64 * EMU_PER_TWIP);
-                    let name = format!(
-                        "Pictures/image{}.{}",
-                        self.pictures.len() + 1,
-                        image.format.extension()
-                    );
-                    let inches = |emu: u64| format!("{:.4}in", emu as f64 / 914400.0);
-                    let _ = write!(
-                        out,
-                        r#"<draw:frame draw:name="Picture {}" text:anchor-type="as-char" svg:width="{}" svg:height="{}"><draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>{}</draw:frame>"#,
-                        self.pictures.len() + 1,
-                        inches(image.width),
-                        inches(image.height),
-                        image
-                            .description
-                            .as_deref()
-                            .map(|text| format!("<svg:desc>{}</svg:desc>", escape(text)))
-                            .unwrap_or_default(),
-                    );
-                    self.pictures.push((name, image));
-                }
-            }
+            self.inline(inline, width, out);
         }
         if open_link.is_some() {
             out.push_str("</text:a>");
         }
         let _ = write!(out, "</{element}>");
+    }
+
+    fn inline(&mut self, inline: &Inline, width: u32, out: &mut String) {
+        match inline {
+            Inline::Text(text, format) => {
+                let style = self.text_style(format);
+                if let Some(style) = &style {
+                    let _ = write!(out, r#"<text:span text:style-name="{style}">"#);
+                }
+                push_odf_text(text, out);
+                if style.is_some() {
+                    out.push_str("</text:span>");
+                }
+            }
+            Inline::Ruby(ruby) => {
+                out.push_str("<text:ruby><text:ruby-base>");
+                for inline in &ruby.base {
+                    self.inline(inline, width, out);
+                }
+                out.push_str("</text:ruby-base><text:ruby-text>");
+                for inline in &ruby.guide {
+                    self.inline(inline, width, out);
+                }
+                out.push_str("</text:ruby-text></text:ruby>");
+            }
+            Inline::Tab => out.push_str("<text:tab/>"),
+            Inline::LineBreak => out.push_str("<text:line-break/>"),
+            Inline::PageBreak => out.push_str("<text:soft-page-break/>"),
+            Inline::Image(image) => {
+                let mut image = image.clone();
+                image.fit_width(width as u64 * EMU_PER_TWIP);
+                let name = format!(
+                    "Pictures/image{}.{}",
+                    self.pictures.len() + 1,
+                    image.format.extension()
+                );
+                let inches = |emu: u64| format!("{:.4}in", emu as f64 / 914400.0);
+                let _ = write!(
+                    out,
+                    r#"<draw:frame draw:name="Picture {}" text:anchor-type="as-char" svg:width="{}" svg:height="{}"><draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>{}</draw:frame>"#,
+                    self.pictures.len() + 1,
+                    inches(image.width),
+                    inches(image.height),
+                    image
+                        .description
+                        .as_deref()
+                        .map(|text| format!("<svg:desc>{}</svg:desc>", escape(text)))
+                        .unwrap_or_default(),
+                );
+                self.pictures.push((name, image));
+            }
+        }
     }
 
     fn table(&mut self, table: &Table, width: u32, out: &mut String) {

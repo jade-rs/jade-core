@@ -284,10 +284,7 @@ impl DocxWriter {
         }
         let mut open_link: Option<String> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.clone(),
-                _ => None,
-            };
+            let link = inline.link().map(str::to_owned);
             if link != open_link {
                 if open_link.is_some() {
                     out.push_str("</w:hyperlink>");
@@ -361,6 +358,33 @@ impl DocxWriter {
                 }
                 flush(&mut current, &mut pieces);
                 let _ = write!(out, "<w:r>{properties}{pieces}</w:r>");
+            }
+            Inline::Ruby(ruby) => {
+                out.push_str("<w:r><w:ruby><w:rubyPr>");
+                if let Some(alignment) = &ruby.alignment {
+                    let _ = write!(out, r#"<w:rubyAlign w:val="{}"/>"#, escape(alignment));
+                }
+                for (name, value) in [
+                    ("hps", ruby.size),
+                    ("hpsRaise", ruby.raise),
+                    ("hpsBaseText", ruby.base_size),
+                ] {
+                    if let Some(value) = value {
+                        let _ = write!(out, r#"<w:{name} w:val="{value}"/>"#);
+                    }
+                }
+                if let Some(language) = &ruby.language {
+                    let _ = write!(out, r#"<w:lid w:val="{}"/>"#, escape(language));
+                }
+                out.push_str("</w:rubyPr><w:rt>");
+                for inline in &ruby.guide {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rt><w:rubyBase>");
+                for inline in &ruby.base {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rubyBase></w:ruby></w:r>");
             }
             Inline::Tab => out.push_str("<w:r><w:tab/></w:r>"),
             Inline::LineBreak => out.push_str("<w:r><w:br/></w:r>"),
