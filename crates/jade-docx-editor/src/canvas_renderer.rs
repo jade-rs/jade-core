@@ -25398,7 +25398,15 @@ where
             );
             let y_before_spacing_after = self.current_y;
             if !paragraph_ended_with_page_break && !suppress_spacing_after {
-                self.apply_spacing_after_value(spacing_after)?;
+                if current_direction == Some(TextDirection::TbRl)
+                    && !self.rendering_header_footer_story
+                    && !self.rendering_note_story
+                    && self.paragraph_frame_column.is_none()
+                {
+                    self.apply_tb_rl_spacing_after(spacing_after);
+                } else {
+                    self.apply_spacing_after_value(spacing_after)?;
+                }
             }
             // What the space-after really took: a space that does not fit is
             // clamped at the page foot, and a suppressed one takes nothing.
@@ -37207,8 +37215,18 @@ where
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
         // A vertical page's columns run from the body's top to its bottom.
-        let column_top = self.effective_body_top() + self.current_page_valign_offset();
-        let column_length = (self.effective_body_bottom() - column_top).max(line_height);
+        let body_top = self.effective_body_top() + self.current_page_valign_offset();
+        let (leading_indent, trailing_indent) = if direction == TextDirection::TbRl {
+            (
+                base_x - self.current_column_x(),
+                paragraph_style.right_indent,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let column_top = body_top + leading_indent;
+        let column_length =
+            (self.effective_body_bottom() - trailing_indent - column_top).max(line_height);
         if text.is_empty() {
             // An empty paragraph still takes a column, as an empty line does.
             if !self.measuring_keep_next {
@@ -37305,7 +37323,8 @@ where
             }
             let part =
                 paragraph_layout.with_vertical_columns(drawn..drawn + count, pitch, exact_pitch);
-            let top = self.effective_body_top() + self.current_page_valign_offset();
+            let top =
+                self.effective_body_top() + self.current_page_valign_offset() + leading_indent;
             self.render_vertical_paragraph(
                 &part,
                 paragraph_index,
@@ -37323,7 +37342,7 @@ where
             )?;
             drawn += count;
         }
-        self.current_y = column_top;
+        self.current_y = body_top;
         self.last_line_baseline = self.current_y;
         Ok(())
     }
@@ -37339,6 +37358,17 @@ where
             .and_then(|grid| grid.line_pitch)
             .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
             .map(points_to_px)
+    }
+
+    /// Space after a top-to-bottom paragraph lies between right-to-left columns.
+    /// Consume what fits on this page without starting a page for the gap alone.
+    fn apply_tb_rl_spacing_after(&mut self, spacing: f64) {
+        if let Some((page, edge)) = self.vertical_flow {
+            if page == self.current_page_number && spacing > 0.0 {
+                let left = self.current_column_x();
+                self.vertical_flow = Some((page, (edge - spacing).max(left)));
+            }
+        }
     }
 
     /// Takes up to `wanted` columns `pitch` wide from what is left of the
