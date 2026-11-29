@@ -5,7 +5,7 @@ from pathlib import Path
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from generate_windows_page_break_cases import MODES
 from generate_windows_unequal_column_flow_cases import (
-    PREFIX, aligned_edge_cases, aligned_overhang_cases, cases,
+    PREFIX, aligned_edge_cases, aligned_overhang_cases, cases, long_aligned_overhang_cases,
 )
 
 
@@ -16,6 +16,8 @@ CAPTURES = (
      aligned_edge_cases),
     ('aligned-tab-outside-line-edge', '08041ea2c98cc2ccb07b66ed2350fab88ff16bbb4d1b918e6b3d847a100a7e77',
      aligned_overhang_cases),
+    ('aligned-long-tab-outside-line-edge', 'a4bca328283b43dc5b658d9d227e495b3fb6c9f2e2d7fe4ed38a04edce653730',
+     long_aligned_overhang_cases),
 )
 
 

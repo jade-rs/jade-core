@@ -57,9 +57,9 @@ def aligned_edge_cases():
     }
 
 
-def aligned_overhang_cases():
+def aligned_tab_cases(fields, stops, suffix):
     return {
-        f'{kind}-tab-at-or-beyond-edge': (
+        f'{kind}-{suffix}': (
             (6000,),
             ''.join(
                 edge.para(
@@ -67,16 +67,33 @@ def aligned_overhang_cases():
                     NO_WIDOW + LINE + '<w:ind w:right="4200"/>'
                     f'<w:tabs><w:tab w:val="{kind}" w:pos="{stop}"/></w:tabs>',
                 )
-                for stop in (1799, 1800, 2600)
+                for stop in stops
             ),
         )
-        for kind, field in (('right', 'Field value'), ('center', 'Field value'),
-                            ('decimal', '12345.67'))
+        for kind, field in fields
     }
 
 
+def aligned_overhang_cases():
+    return aligned_tab_cases(
+        (('right', 'Field value'), ('center', 'Field value'), ('decimal', '12345.67')),
+        (1799, 1800, 2600), 'tab-at-or-beyond-edge',
+    )
+
+
+def long_aligned_overhang_cases():
+    field = 'Field value before another part'
+    return aligned_tab_cases(
+        (('right', field), ('center', field), ('decimal', '12345.6712345.6712345.67')),
+        (1800, 2300, 2600), 'long-tab-at-or-beyond-edge',
+    )
+
+
 if __name__ == '__main__':
+    fixture_cases = (
+        cases() | aligned_edge_cases() | aligned_overhang_cases() | long_aligned_overhang_cases()
+    )
     for mode in MODES:
-        for name, (widths, body) in (cases() | aligned_edge_cases() | aligned_overhang_cases()).items():
+        for name, (widths, body) in fixture_cases.items():
             edge.write(f'{PREFIX}{name}-compat{mode}', body, mode,
                        section_properties=section(widths))
