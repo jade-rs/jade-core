@@ -10349,12 +10349,8 @@ where
         side: super::border_styles::BorderSide,
     ) -> Result<(), JsValue> {
         if matches!(spec.kind, BorderKind::None) {
-            // Windows Word omits editing grid guides from PDF output. Keep
-            // interactive surfaces and the established Mac paint path intact.
-            if self.page_export_mode
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
+            // Table gridlines are editing guides and do not print.
+            if self.page_export_mode {
                 return Ok(());
             }
             // Word-like guide line: thin dashed stroke in pale gray so an

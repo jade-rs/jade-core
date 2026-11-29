@@ -36,6 +36,31 @@ fn tables(document: &FlowDocument) -> usize {
 }
 
 #[test]
+fn ruby_writes_a_legacy_word_field_and_keeps_its_base_in_the_result() {
+    use std::io::{Cursor, Read};
+
+    let original = fixture("word-mac-probe-ruby-nogrid");
+    let bytes = jade_doc_writer::write_doc(&original).unwrap();
+    let read = jade_doc_reader::read_doc(&bytes).unwrap();
+    assert_eq!(words(&read), words(&original));
+
+    let mut container = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+    let mut stream = Vec::new();
+    container
+        .open_stream("/WordDocument")
+        .unwrap()
+        .read_to_end(&mut stream)
+        .unwrap();
+    let instruction: Vec<u8> = r"\o\ad(\s\up10(かんじ),漢字)"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(stream
+        .windows(instruction.len())
+        .any(|bytes| bytes == instruction));
+}
+
+#[test]
 fn fixtures_survive_the_round_trip() {
     for name in [
         "contract",
