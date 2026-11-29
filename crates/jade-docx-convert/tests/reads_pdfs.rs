@@ -108,6 +108,25 @@ fn ruled_tables_come_back_with_their_spans() {
         let expected: Vec<u32> = expected.cells.iter().map(|cell| cell.span).collect();
         assert_eq!(spans, expected);
     }
+    let cell_fonts = table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.blocks)
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(&paragraph.inlines),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|inline| match inline {
+            Inline::Text(_, format) => Some(format.font.as_deref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!cell_fonts.is_empty());
+    assert!(cell_fonts
+        .iter()
+        .all(|font| *font == Some("TsukuBRdGothic")));
     assert!(
         words(&FlowDocument::single(vec![Block::Table(table.clone())]).plain_text())
             .contains(&"Hello".to_string())
@@ -142,7 +161,8 @@ fn a_file_that_is_not_a_pdf_is_refused() {
 /// once, through the fonts' ToUnicode maps.
 #[test]
 fn a_word_for_mac_pdf_reads_shadowed_text_once() {
-    let text = read("char-effects-word-mac").plain_text();
+    let document = read("char-effects-word-mac");
+    let text = document.plain_text();
     assert!(text.contains("Shadowed"), "{text:?}");
     assert!(!text.contains("SShh"), "{text:?}");
     assert!(
@@ -150,6 +170,9 @@ fn a_word_for_mac_pdf_reads_shadowed_text_once() {
         "{text:?}"
     );
     assert!(text.contains("Imprinted"), "{text:?}");
+    assert!(document.paragraphs().iter().flat_map(|p| &p.inlines).any(|inline| {
+        matches!(inline, Inline::Text(text, format) if text.contains("Shadowed") && format.font.as_deref() == Some("Times New Roman"))
+    }));
 }
 
 #[test]

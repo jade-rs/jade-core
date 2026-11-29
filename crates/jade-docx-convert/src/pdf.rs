@@ -32,6 +32,20 @@ struct TextPiece {
     color: Option<String>,
 }
 
+impl TextPiece {
+    fn format(&self, body_size: f64) -> CharFormat {
+        CharFormat {
+            bold: self.bold,
+            italic: self.italic,
+            size: Some((self.size * 2.0).round() as u32)
+                .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
+            font: Some(self.font.clone()).filter(|font| !font.is_empty()),
+            color: self.color.clone(),
+            ..CharFormat::default()
+        }
+    }
+}
+
 /// A picture as the page draws it.
 #[derive(Clone, Debug)]
 struct PicturePiece {
@@ -299,18 +313,72 @@ impl FontInfo<'_> {
     }
 }
 
+/// Separate PostScript style suffixes while keeping hyphens in the family itself.
+fn pdf_font_family(name: &str) -> String {
+    let mut family = name.trim();
+    while let Some((prefix, suffix)) = family.rsplit_once([',', '-']) {
+        let suffix = suffix.trim().to_ascii_lowercase();
+        let style = suffix.strip_suffix("mt").unwrap_or(&suffix);
+        if !matches!(
+            style,
+            "regular"
+                | "roman"
+                | "book"
+                | "medium"
+                | "light"
+                | "ultralight"
+                | "extralight"
+                | "bold"
+                | "italic"
+                | "bolditalic"
+                | "oblique"
+                | "boldoblique"
+                | "semibold"
+                | "demibold"
+                | "extrabold"
+                | "ultrabold"
+                | "black"
+                | "heavy"
+                | "w1"
+                | "w2"
+                | "w3"
+                | "w4"
+                | "w5"
+                | "w6"
+                | "w7"
+                | "w8"
+                | "w9"
+        ) {
+            break;
+        }
+        family = prefix.trim_end();
+    }
+    match family.to_ascii_lowercase().as_str() {
+        "ms-mincho" | "msmincho" => "MS Mincho",
+        "ms-pmincho" | "mspmincho" => "MS PMincho",
+        "ms-gothic" | "msgothic" => "MS Gothic",
+        "ms-pgothic" | "mspgothic" => "MS PGothic",
+        "ms-uigothic" | "msuigothic" => "MS UI Gothic",
+        "arialmt" | "arial" => "Arial",
+        "timesnewromanpsmt" | "timesnewromanps" | "timesnewroman" => "Times New Roman",
+        "couriernewpsmt" | "couriernewps" | "couriernew" => "Courier New",
+        _ => family,
+    }
+    .to_string()
+}
+
 fn font_info<'a>(document: &'a Document, font: &'a Dictionary) -> FontInfo<'a> {
     let base = font
         .get(b"BaseFont")
         .and_then(Object::as_name)
-        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .map(String::from_utf8_lossy)
         .unwrap_or_default();
     // "ABCDEF+Family-Bold": the subset tag off, the style read from the rest.
     let without_tag = match base.split_once('+') {
-        Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|ch| ch.is_ascii_uppercase()) => {
-            rest.to_string()
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|ch| ch.is_ascii_uppercase()) => {
+            rest
         }
-        _ => base.clone(),
+        _ => &base,
     };
     let lower = without_tag.to_ascii_lowercase();
     let bold = [
@@ -319,12 +387,7 @@ fn font_info<'a>(document: &'a Document, font: &'a Dictionary) -> FontInfo<'a> {
     .iter()
     .any(|marker| lower.contains(marker));
     let italic = lower.contains("italic") || lower.contains("oblique");
-    let family = without_tag
-        .split([',', '-'])
-        .next()
-        .unwrap_or(&without_tag)
-        .trim()
-        .to_string();
+    let family = pdf_font_family(without_tag);
     let subtype = font
         .get(b"Subtype")
         .and_then(Object::as_name)
@@ -1250,19 +1313,10 @@ fn paragraphs_of(
                 0
             };
             for piece in &line.pieces {
-                let format = CharFormat {
-                    bold: piece.bold,
-                    italic: piece.italic,
-                    size: Some((piece.size * 2.0).round() as u32)
-                        .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
-                    font: Some(piece.font.clone()).filter(|font| !font.is_empty()),
-                    color: piece.color.clone(),
-                    ..CharFormat::default()
-                };
                 let count = piece.text.chars().count();
                 let text: String = piece.text.chars().skip(skip).collect();
                 skip = skip.saturating_sub(count);
-                paragraph.push_text(&text, &format);
+                paragraph.push_text(&text, &piece.format(body_size));
             }
             if let Some(lines) = geometry.last_mut() {
                 lines.push((line.x0, line.x1));
@@ -1541,16 +1595,7 @@ impl FoundTable {
                 for line in lines {
                     let mut paragraph = Paragraph::default();
                     for piece in &line.pieces {
-                        paragraph.push_text(
-                            &piece.text,
-                            &CharFormat {
-                                bold: piece.bold,
-                                italic: piece.italic,
-                                size: Some((piece.size * 2.0).round() as u32)
-                                    .filter(|size| (*size as f64 - body_size * 2.0).abs() > 0.9),
-                                ..CharFormat::default()
-                            },
-                        );
+                        paragraph.push_text(&piece.text, &piece.format(body_size));
                     }
                     trim_paragraph(&mut paragraph);
                     blocks.push(Block::Paragraph(paragraph));
@@ -1834,6 +1879,33 @@ pub fn read_pdf(bytes: &[u8]) -> Result<FlowDocument, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pdf_fonts_keep_word_families_and_separate_style_suffixes() {
+        use lopdf::dictionary;
+
+        let document = Document::new();
+        for (name, expected, bold, italic) in [
+            ("BCDEEE+MS-Mincho", "MS Mincho", false, false),
+            ("BCDEEE+MS-PGothic", "MS PGothic", false, false),
+            ("AAAAAG+ArialMT", "Arial", false, false),
+            ("Arial-BoldItalicMT", "Arial", true, true),
+            ("TimesNewRomanPS-BoldMT", "Times New Roman", true, false),
+            ("CourierNewPS-ItalicMT", "Courier New", false, true),
+            ("Brand-Wordmark-Bold", "Brand-Wordmark", true, false),
+            ("Brand-Wordmark", "Brand-Wordmark", false, false),
+            ("HiraginoSans-W6", "HiraginoSans", true, false),
+            ("Family,Oblique", "Family", false, true),
+        ] {
+            let dictionary = dictionary! { "Subtype" => "Type1", "BaseFont" => name };
+            let font = font_info(&document, &dictionary);
+            assert_eq!(
+                (font.name.as_str(), font.bold, font.italic),
+                (expected, bold, italic),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn a_to_unicode_cmap_maps_codes_by_char_and_by_range() {
