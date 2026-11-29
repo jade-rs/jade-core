@@ -9782,17 +9782,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 }
                 buffer_is_whitespace = None;
 
-                let (segment_width, decimal_prefix_width) = measure_tab_segment(
-                    ctx,
-                    text,
-                    run_styles,
-                    run_index,
-                    grapheme_end_abs,
-                    base_offset,
-                    paragraph_style,
-                    &mut snap_to_chars_cell_width_cache,
-                )?;
-
                 let mut line_origin =
                     paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent;
                 // A tab follows the advances actually drawn before it.
@@ -9863,6 +9852,35 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             &paragraph_style.tab_stops,
                         ),
                     };
+                let (mut target_x, alignment, mut leader_kind) =
+                    tab_target(cursor_x, line_origin, lines.len());
+                let normal_windows_tabs =
+                    windows_authored_tabs && paragraph_style.float_line_segments.is_empty();
+                let capacity = current_available - current_width;
+                let mut fitting_prefix = (normal_windows_tabs
+                    && current_width > 0.0
+                    && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                    && target_x < line_origin + current_available)
+                    .then_some(TabFieldPrefix {
+                        capacity,
+                        width: Some(0.0),
+                    });
+                let (segment_width, decimal_prefix_width) = measure_tab_segment(
+                    ctx,
+                    text,
+                    run_styles,
+                    run_index,
+                    grapheme_end_abs,
+                    base_offset,
+                    paragraph_style,
+                    &mut snap_to_chars_cell_width_cache,
+                    fitting_prefix.as_mut(),
+                )?;
+                let fitting_width = fitting_prefix
+                    .filter(|_| segment_width > capacity)
+                    .and_then(|prefix| prefix.width);
+                let break_after_tab = fitting_width == Some(0.0);
+                let aligned_width = fitting_width.unwrap_or(segment_width);
                 let decimal_prefix_width = decimal_prefix_width.map(|prefix| {
                     if mirror_tab {
                         segment_width - prefix
@@ -9870,14 +9888,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         prefix
                     }
                 });
-                let (mut target_x, alignment, mut leader_kind) =
-                    tab_target(cursor_x, line_origin, lines.len());
-
-                let aligned_tab_start = |target, origin, prefix, available, alignment| {
+                let aligned_tab_start = |target, origin, prefix, available, alignment, width| {
                     // Windows Word keeps an aligned field next to the preceding
                     // text when honoring its stop would push it back over that text.
-                    let windows_aligned = windows_authored_tabs
-                        && paragraph_style.float_line_segments.is_empty()
+                    let windows_aligned = normal_windows_tabs
                         && matches!(
                             alignment,
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
@@ -9886,15 +9900,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         target,
                         origin,
                         prefix,
-                        segment_width,
+                        width,
                         decimal_prefix_width,
                         alignment,
                         (!windows_aligned).then_some(paragraph_style.default_tab_width),
                     );
                     // An in-frame stop can shift left so the complete field
                     // fits. A stop at or beyond the edge keeps its own position.
-                    let last_start = available - segment_width;
-                    if !windows_aligned || segment_width <= 0.0 {
+                    let last_start = available - width;
+                    if !windows_aligned || width <= 0.0 {
                         return (start, None);
                     }
                     if target < origin + available {
@@ -9905,7 +9919,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         };
                         return (start, None);
                     }
-                    let field_end = origin + start + segment_width;
+                    let field_end = origin + start + width;
                     (start, (field_end > origin + available).then_some(field_end))
                 };
                 let mut previous_width = current_width;
@@ -9915,7 +9929,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     current_width,
                     current_available,
                     alignment,
+                    aligned_width,
                 );
+                if break_after_tab {
+                    desired_width = current_width;
+                }
 
                 // Word keeps the text following a tab together when the
                 // complete tabbed segment does not fit on the current line but
@@ -9953,7 +9971,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 if current_width > 0.0
                     && !continues_past_frame
                     && authored_field_end_x.is_none()
-                    && desired_width + segment_width > effective_available + WRAP_FIT_TOLERANCE_PX
+                    && desired_width + aligned_width > effective_available + WRAP_FIT_TOLERANCE_PX
                 {
                     let next_line_index = lines.len() + 1;
                     let next_available = paragraph_style
@@ -9971,6 +9989,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         0.0,
                         next_available,
                         next_alignment,
+                        segment_width,
                     );
                     let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
 
@@ -10055,6 +10074,23 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 pending_leading_width += gap_width;
                 buffer_start_abs = grapheme_end_abs;
                 advance_state_across_runs = TextAdvanceState::default();
+                if break_after_tab {
+                    lines.push(WrappedLine {
+                        segments: std::mem::take(&mut current_line),
+                        break_kind: LineBreakKind::Soft,
+                        break_range: None,
+                        break_properties: None,
+                        leaders: std::mem::take(&mut current_line_leaders),
+                        tab_stops: std::mem::take(&mut current_line_tab_stops),
+                        clusters: std::mem::take(&mut current_line_clusters),
+                        hyphen: None,
+                    });
+                    current_width = 0.0;
+                    current_available = paragraph_style
+                        .available_width_for_line(frame_available, lines.len())
+                        .max(1.0);
+                    current_line_indent = paragraph_style.line_indent(lines.len());
+                }
                 continue;
             }
 
@@ -11984,6 +12020,13 @@ fn find_next_tab_stop(
     (position, TabAlignment::Left, TabLeader::None)
 }
 
+struct TabFieldPrefix {
+    capacity: f64,
+    /// Last complete word that fits, or zero when none fits. Non-ASCII fields
+    /// use the ordinary wrapping policy.
+    width: Option<f64>,
+}
+
 /// Measures the width of the text that follows a tab character until the next break.
 #[allow(clippy::too_many_arguments)]
 fn measure_tab_segment<C: LineWrapContext>(
@@ -11995,6 +12038,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     base_offset: usize,
     paragraph_style: &ParagraphStyle,
     snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
+    mut fitting_prefix: Option<&mut TabFieldPrefix>,
 ) -> Result<(f64, Option<f64>), C::Error> {
     let mut width = 0.0;
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
@@ -12136,6 +12180,17 @@ fn measure_tab_segment<C: LineWrapContext>(
             let (font_desc, font_desc_hash, font_desc_id) =
                 style.descriptor_key_for_grapheme(grapheme, script);
             let grapheme_start_abs = base_offset + run_start_aligned + rel_offset;
+            if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                if !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                    prefix.width = None;
+                } else if prefix.width.is_some()
+                    && grapheme == " "
+                    && state.prev_grapheme.as_deref() != Some(" ")
+                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
+                {
+                    prefix.width = Some(width);
+                }
+            }
             // Windows Word stops at the first point or the first nonnumeric
             // character after a digit (except grouping commas). Thus 12 EUR
             // anchors before its space, and 12/34.56 before its slash, even
@@ -23580,9 +23635,10 @@ mod tests {
                         ..ParagraphStyle::default()
                     };
                     let mut cache = FxHashMap::default();
-                    let (width, _) =
-                        measure_tab_segment(&ctx, text, &runs, 0, 1, 0, &paragraph, &mut cache)
-                            .unwrap();
+                    let (width, _) = measure_tab_segment(
+                        &ctx, text, &runs, 0, 1, 0, &paragraph, &mut cache, None,
+                    )
+                    .unwrap();
                     assert!(
                         (width - expected_width).abs() < 1e-9,
                         "{kind}, split={split_runs}, host={host_adjustment}: {width}"
@@ -23687,6 +23743,7 @@ mod tests {
             0,
             &ParagraphStyle::default(),
             &mut cache,
+            None,
         )
         .unwrap();
         assert!((width - 10.75).abs() < 1e-9, "{width}");
@@ -23699,7 +23756,8 @@ mod tests {
             ..ParagraphStyle::default()
         };
         let (width, _) =
-            measure_tab_segment(&ctx, text, &runs, 0, 101, 100, &paragraph, &mut cache).unwrap();
+            measure_tab_segment(&ctx, text, &runs, 0, 101, 100, &paragraph, &mut cache, None)
+                .unwrap();
         assert_eq!(width, 8.0);
         assert_eq!(*ctx.pair_measurements.borrow(), 1);
     }
@@ -23821,6 +23879,46 @@ mod tests {
     }
 
     #[test]
+    fn windows_aligned_tabs_inside_the_line_use_complete_words_on_the_first_line() {
+        let ctx = TestContext::new(10.0);
+        for compatibility_mode in [12, 14, 15] {
+            for (kind, field_start) in [("right", 38.0), ("center", 50.0)] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        compatibility_mode: Some(compatibility_mode),
+                        ..EastAsianLineBreakingRules::default()
+                    },
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(81.0),
+                        leader: None,
+                    }]),
+                    ..ParagraphStyle::default()
+                };
+                for (text, first_line, start) in [
+                    ("TAG\tOne two three four", "TAGOne two", field_start),
+                    ("TAG\tABCDEFGHIJKLMN AV", "TAG", 30.0),
+                ] {
+                    let lines = wrap_text_into_lines(
+                        &ctx,
+                        text,
+                        &[make_run(text)],
+                        0.0,
+                        &paragraph,
+                        0,
+                        120.0,
+                    )
+                    .unwrap();
+                    let infos = collect_line_infos(&lines);
+                    assert_eq!(infos[0].text.trim_end(), first_line, "{kind} {text}");
+                    assert!((lines[0].tab_stops[0].end_x - start).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn positional_tab_ordinal_includes_tabs_outside_visible_runs() {
         let ctx = TestContext::new(2.0);
         let text = "ignored\tA\tB";
@@ -23858,8 +23956,18 @@ mod tests {
         let runs = vec![make_run(text)];
         let paragraph = ParagraphStyle::default();
         let mut snap_cache = FxHashMap::default();
-        let (width, _) =
-            measure_tab_segment(&ctx, text, &runs, 0, 1, 0, &paragraph, &mut snap_cache).unwrap();
+        let (width, _) = measure_tab_segment(
+            &ctx,
+            text,
+            &runs,
+            0,
+            1,
+            0,
+            &paragraph,
+            &mut snap_cache,
+            None,
+        )
+        .unwrap();
         assert_eq!(width, 3.0 * 2.0);
     }
 
@@ -24654,9 +24762,18 @@ mod tests {
         )
         .expect("legacy tab segment width");
         let mut snap_cache = FxHashMap::default();
-        let (current, _) =
-            measure_tab_segment(&ctx, text, &runs, 0, 1, 0, &paragraph, &mut snap_cache)
-                .expect("current tab segment width");
+        let (current, _) = measure_tab_segment(
+            &ctx,
+            text,
+            &runs,
+            0,
+            1,
+            0,
+            &paragraph,
+            &mut snap_cache,
+            None,
+        )
+        .expect("current tab segment width");
 
         assert!(
             (legacy - current).abs() < 1e-9,
@@ -24703,9 +24820,18 @@ mod tests {
         let current_start = Instant::now();
         for _ in 0..ITERS {
             let mut snap_cache = FxHashMap::default();
-            let width =
-                measure_tab_segment(&ctx, &text, &runs, 0, 1, 0, &paragraph, &mut snap_cache)
-                    .expect("current tab benchmark");
+            let width = measure_tab_segment(
+                &ctx,
+                &text,
+                &runs,
+                0,
+                1,
+                0,
+                &paragraph,
+                &mut snap_cache,
+                None,
+            )
+            .expect("current tab benchmark");
             black_box((width, snap_cache));
         }
         let current_elapsed = current_start.elapsed();
