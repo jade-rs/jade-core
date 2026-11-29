@@ -30,17 +30,32 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
     };
     let last = sections.len() - 1;
     for (index, section) in sections.iter().enumerate() {
-        let header = (!section.header.is_empty())
-            .then(|| writer.story_part("header", &section.header, section.page.text_width()));
-        let footer = (!section.footer.is_empty())
-            .then(|| writer.story_part("footer", &section.footer, section.page.text_width()));
-        let properties = section_properties(&section.page, header.as_deref(), footer.as_deref());
+        let preceding_vertical_story =
+            index
+                .checked_sub(1)
+                .map(|index| sections[index])
+                .filter(|previous| {
+                    section.text_direction == Some(TextDirection::TbRl)
+                        || previous.text_direction == Some(TextDirection::TbRl)
+                });
+        let header = (!section.header.is_empty()
+            || preceding_vertical_story.is_some_and(|previous| !previous.header.is_empty()))
+        .then(|| writer.story_part("header", &section.header, section.page.text_width()));
+        let footer = (!section.footer.is_empty()
+            || preceding_vertical_story.is_some_and(|previous| !previous.footer.is_empty()))
+        .then(|| writer.story_part("footer", &section.footer, section.page.text_width()));
+        let properties = section_properties(section, header.as_deref(), footer.as_deref());
+        // A separate empty paragraph takes another column in a vertical section.
+        let end_in_last_paragraph = index != last
+            && section.text_direction == Some(TextDirection::TbRl)
+            && matches!(section.blocks.last(), Some(Block::Paragraph(_)));
         let mut blocks = String::new();
         writer.blocks(
             &section.blocks,
             section.page.text_width(),
             &mut blocks,
             "word/document.xml",
+            end_in_last_paragraph.then_some(properties.as_str()),
         );
         if index == last {
             if section.blocks.is_empty() {
@@ -48,6 +63,8 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
             }
             body.push_str(&blocks);
             body.push_str(&properties);
+        } else if end_in_last_paragraph {
+            body.push_str(&blocks);
         } else {
             body.push_str(&blocks);
             // A section ends at a paragraph carrying its properties.
@@ -63,7 +80,8 @@ pub fn write_docx(document: &FlowDocument) -> Result<Vec<u8>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&str>) -> String {
+fn section_properties(section: &FlowSection, header: Option<&str>, footer: Option<&str>) -> String {
+    let page = &section.page;
     let mut out = String::from("<w:sectPr>");
     if let Some(id) = header {
         let _ = write!(out, r#"<w:headerReference w:type="default" r:id="{id}"/>"#);
@@ -78,7 +96,7 @@ fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&st
     };
     let _ = write!(
         out,
-        r#"<w:pgSz w:w="{}" w:h="{}"{orientation}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/><w:cols w:space="425"/></w:sectPr>"#,
+        r#"<w:pgSz w:w="{}" w:h="{}"{orientation}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/><w:cols w:space="425"/>"#,
         page.width,
         page.height,
         page.top,
@@ -88,6 +106,11 @@ fn section_properties(page: &PageSetup, header: Option<&str>, footer: Option<&st
         page.header,
         page.footer
     );
+    if let Some(direction) = section.text_direction {
+        let value = direction.docx_value();
+        let _ = write!(out, r#"<w:textDirection w:val="{value}"/>"#);
+    }
+    out.push_str("</w:sectPr>");
     out
 }
 
@@ -138,7 +161,10 @@ impl<'document> DocxWriter<'document> {
         let name = format!("{kind}{}.xml", self.stories);
         let part = format!("word/{name}");
         let mut body = String::new();
-        self.blocks(blocks, width, &mut body, &part);
+        self.blocks(blocks, width, &mut body, &part, None);
+        if body.is_empty() {
+            body.push_str("<w:p/>");
+        }
         let root = if kind == "header" { "hdr" } else { "ftr" };
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -158,10 +184,27 @@ impl<'document> DocxWriter<'document> {
         )
     }
 
-    fn blocks(&mut self, blocks: &'document [Block], width: u32, out: &mut String, part: &str) {
+    fn blocks(
+        &mut self,
+        blocks: &'document [Block],
+        width: u32,
+        out: &mut String,
+        part: &str,
+        section_end: Option<&str>,
+    ) {
         for (index, block) in blocks.iter().enumerate() {
             match block {
-                Block::Paragraph(paragraph) => self.paragraph(paragraph, width, out, part),
+                Block::Paragraph(paragraph) => self.paragraph(
+                    paragraph,
+                    width,
+                    out,
+                    part,
+                    if index + 1 == blocks.len() {
+                        section_end
+                    } else {
+                        None
+                    },
+                ),
                 Block::Table(table) => {
                     self.open_list = None;
                     self.table(table, width, out, part);
@@ -181,6 +224,7 @@ impl<'document> DocxWriter<'document> {
         width: u32,
         out: &mut String,
         part: &str,
+        section_end: Option<&str>,
     ) {
         out.push_str("<w:p>");
         let mut properties = String::new();
@@ -291,15 +335,15 @@ impl<'document> DocxWriter<'document> {
             };
             let _ = write!(properties, r#"<w:jc w:val="{value}"/>"#);
         }
+        if let Some(section_end) = section_end {
+            properties.push_str(section_end);
+        }
         if !properties.is_empty() {
             let _ = write!(out, "<w:pPr>{properties}</w:pPr>");
         }
         let mut open_link: Option<String> = None;
         for inline in &paragraph.inlines {
-            let link = match inline {
-                Inline::Text(_, format) => format.link.clone(),
-                _ => None,
-            };
+            let link = inline.link().map(str::to_owned);
             if link != open_link {
                 if open_link.is_some() {
                     out.push_str("</w:hyperlink>");
@@ -373,6 +417,33 @@ impl<'document> DocxWriter<'document> {
                 }
                 flush(&mut current, &mut pieces);
                 let _ = write!(out, "<w:r>{properties}{pieces}</w:r>");
+            }
+            Inline::Ruby(ruby) => {
+                out.push_str("<w:r><w:ruby><w:rubyPr>");
+                if let Some(alignment) = &ruby.alignment {
+                    let _ = write!(out, r#"<w:rubyAlign w:val="{}"/>"#, escape(alignment));
+                }
+                for (name, value) in [
+                    ("hps", ruby.size),
+                    ("hpsRaise", ruby.raise),
+                    ("hpsBaseText", ruby.base_size),
+                ] {
+                    if let Some(value) = value {
+                        let _ = write!(out, r#"<w:{name} w:val="{value}"/>"#);
+                    }
+                }
+                if let Some(language) = &ruby.language {
+                    let _ = write!(out, r#"<w:lid w:val="{}"/>"#, escape(language));
+                }
+                out.push_str("</w:rubyPr><w:rt>");
+                for inline in &ruby.guide {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rt><w:rubyBase>");
+                for inline in &ruby.base {
+                    self.inline(inline, width, out, part);
+                }
+                out.push_str("</w:rubyBase></w:ruby></w:r>");
             }
             Inline::Tab => out.push_str("<w:r><w:tab/></w:r>"),
             Inline::LineBreak => out.push_str("<w:r><w:br/></w:r>"),
@@ -458,7 +529,7 @@ impl<'document> DocxWriter<'document> {
                 }
                 out.push_str("</w:tcPr>");
                 let mut blocks = String::new();
-                self.blocks(&cell.blocks, cell_width.max(360), &mut blocks, part);
+                self.blocks(&cell.blocks, cell_width.max(360), &mut blocks, part, None);
                 // A cell has to end in a paragraph.
                 if !matches!(cell.blocks.last(), Some(Block::Paragraph(_)))
                     && !blocks.ends_with("<w:p/>")

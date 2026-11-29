@@ -1082,11 +1082,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1096,9 +1094,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1419,7 +1419,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "jade-opc",
- "lopdf 0.39.0",
+ "lopdf 0.47.0",
  "quick-xml 0.41.0",
  "zip",
 ]
@@ -1489,7 +1489,7 @@ dependencies = [
  "jade-xlsx-layout",
  "jade-xlsx-reader",
  "js-sys",
- "lopdf 0.39.0",
+ "lopdf 0.47.0",
  "png 0.17.16",
  "quick-xml 0.41.0",
  "resvg",

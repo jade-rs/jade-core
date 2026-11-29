@@ -96,6 +96,139 @@ fn rewrite_document_xml(xml: impl FnOnce(String) -> String) -> Vec<u8> {
 }
 
 #[test]
+fn vertical_body_keeps_paragraph_indent_and_column_spacing() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let origins = |after, indent| {
+        let source = rewrite_document_xml(|_| {
+            format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                <w:p><w:pPr><w:spacing w:after="{after}" w:line="240" w:lineRule="exact"/></w:pPr>
+                    <w:r><w:rPr><w:sz w:val="24"/><w:color w:val="0000FF"/></w:rPr><w:t>あいう</w:t></w:r></w:p>
+                <w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/><w:ind w:left="{indent}"/></w:pPr>
+                    <w:r><w:rPr><w:sz w:val="24"/><w:color w:val="FF0000"/></w:rPr><w:t>あいう</w:t></w:r></w:p>
+                <w:sectPr><w:pgSz w:w="6000" w:h="8000"/>
+                    <w:pgMar w:top="800" w:bottom="800" w:left="800" w:right="800"/>
+                    <w:textDirection w:val="tbRl"/>
+                </w:sectPr></w:body></w:document>"#
+            )
+        });
+        let doc = common::open_bytes(&source);
+        assert_eq!(doc.page_count(), 1);
+        let (pixels, width, height) = doc.page_pixels(0).unwrap();
+        let mut starts = [(width, height); 2];
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let color = match pixel {
+                [b, g, r, _] if *b > 200 && *g < 130 && *r < 130 => 0,
+                [b, g, r, _] if *r > 200 && *g < 130 && *b < 130 => 1,
+                _ => continue,
+            };
+            starts[color].0 = starts[color].0.min(index as i32 % width);
+            starts[color].1 = starts[color].1.min(index as i32 / width);
+        }
+        assert!(starts.iter().all(|&(x, y)| x < width && y < height));
+        starts
+    };
+    let baseline = origins(0, 0);
+    let authored = origins(200, 240);
+    assert_eq!(authored[0], baseline[0], "first column remains anchored");
+    // Paragraph spacing moves the next column 10 points to the left at 96 dpi.
+    assert!(
+        (baseline[1].0 - authored[1].0 - 13).abs() <= 1,
+        "{baseline:?} -> {authored:?}"
+    );
+    assert_eq!(authored[1].1 - baseline[1].1, 16, "12-point top indent");
+}
+
+#[test]
+fn vector_pdf_omits_table_editing_guides_on_both_platforms() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+    use jade_docx_native_render::{FaceSpec, NativeDocument, PdfExportOptions, PdfRenderingMode};
+
+    let source = rewrite_document_xml(|_| {
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:tbl>
+              <w:tblPr><w:tblW w:w="4000" w:type="dxa"/>
+                <w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/>
+                  <w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/>
+                </w:tblBorders>
+              </w:tblPr>
+              <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>
+              <w:tr>
+                <w:tc><w:p><w:r><w:t>Label</w:t></w:r></w:p></w:tc>
+                <w:tc>
+                  <w:tcPr><w:tcBorders><w:top w:val="single" w:sz="8" w:color="D52835"/></w:tcBorders></w:tcPr>
+                  <w:p><w:r><w:t>Amount</w:t></w:r></w:p>
+                </w:tc>
+              </w:tr>
+            </w:tbl>
+            <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/></w:sectPr>
+          </w:body>
+        </w:document>"#.to_string()
+    });
+    let regular = common::repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+    let faces = [FaceSpec {
+        family: "Noto Sans JP",
+        weight: 400,
+        path: &regular,
+    }];
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        set_word_layout_platform(platform);
+        let mut editor = NativeDocument::open(&source, 816.0, 1056.0, &faces).unwrap();
+        editor.set_formatting_marks(false).unwrap();
+        editor.set_crop_marks(false).unwrap();
+
+        let vector = Document::load_mem(
+            &editor
+                .export_pdf_with_options(PdfExportOptions {
+                    rendering: PdfRenderingMode::Vector,
+                    ..PdfExportOptions::default()
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        let content = lopdf::content::Content::decode(
+            &vector.get_page_content(vector.get_pages()[&1]).unwrap(),
+        )
+        .unwrap();
+        let has_color = |rgb: [u8; 3]| {
+            let matches_component = |operand: &Object, channel| {
+                operand
+                    .as_float()
+                    .is_ok_and(|actual| (actual * 255.0 - f32::from(channel)).abs() < 0.5)
+            };
+            content.operations.iter().any(|operation| {
+                match (operation.operator.as_str(), operation.operands.as_slice()) {
+                    ("rg" | "RG", [r, g, b]) => [r, g, b]
+                        .into_iter()
+                        .zip(rgb)
+                        .all(|(operand, channel)| matches_component(operand, channel)),
+                    ("g" | "G", [gray]) if rgb.iter().all(|&c| c == rgb[0]) => {
+                        matches_component(gray, rgb[0])
+                    }
+                    _ => false,
+                }
+            })
+        };
+        assert!(
+            has_color([213, 40, 53]),
+            "{platform:?} should keep the authored border"
+        );
+        assert!(
+            !has_color([154, 154, 154]),
+            "{platform:?} vector export should omit gray editing guides"
+        );
+
+        let (pixels, width, height) = editor.page_pixels(0).unwrap();
+        let editor_pdf = Document::load_mem(&editor.export_pdf().unwrap()).unwrap();
+        assert_embedded_editor_pixels(&editor_pdf, 0, &pixels, width, height);
+    }
+}
+
+#[test]
 fn direct_pdf_matches_live_export_and_only_paints_open_for_page_totals() {
     use jade_docx_native_render::document::surface_document_renders;
     use jade_docx_native_render::{FaceSpec, NativeDocument};

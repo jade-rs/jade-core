@@ -108,6 +108,25 @@ fn ruled_tables_come_back_with_their_spans() {
         let expected: Vec<u32> = expected.cells.iter().map(|cell| cell.span).collect();
         assert_eq!(spans, expected);
     }
+    let cell_fonts = table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.blocks)
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(&paragraph.inlines),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|inline| match inline {
+            Inline::Text(_, format) => Some(format.font.as_deref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!cell_fonts.is_empty());
+    assert!(cell_fonts
+        .iter()
+        .all(|font| *font == Some("TsukuBRdGothic")));
     assert!(
         words(&FlowDocument::single(vec![Block::Table(table.clone())]).plain_text())
             .contains(&"Hello".to_string())
@@ -134,15 +153,142 @@ fn pictures_come_back() {
 }
 
 #[test]
+fn highly_compressible_rgb_images_keep_the_full_raster() {
+    let document = read("highly-compressible-rgb-image");
+    let pictures = document
+        .paragraphs()
+        .into_iter()
+        .flat_map(|paragraph| &paragraph.inlines)
+        .filter_map(|inline| match inline {
+            Inline::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].format, ImageFormat::Png);
+    assert_eq!(
+        ImageFormat::pixel_size(&pictures[0].data),
+        Some((816, 1056))
+    );
+}
+
+#[test]
 fn a_file_that_is_not_a_pdf_is_refused() {
     assert!(jade_docx_convert::pdf::read_pdf(b"%PDF-1.4 garbage").is_err());
+}
+
+#[test]
+fn mixed_pdf_keeps_vertical_column_order_and_horizontal_pages() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut pdf = Document::with_version("1.7");
+    let pages = pdf.new_object_id();
+    let cmap = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+          6 beginbfchar\n<41> <3042>\n<42> <3044>\n<43> <3046>\n\
+          <44> <3048>\n<45> <304A>\n<46> <304B>\nendbfchar"
+            .to_vec(),
+    ));
+    let japanese = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+        "Encoding" => "WinAnsiEncoding", "ToUnicode" => cmap,
+    });
+    let latin = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let mut kids = Vec::new();
+    for content in [
+        "BT /F 12 Tf 210 310 Td (D) Tj 0 -12 Td (E) Tj 0 -12 Td (F) Tj ET\n\
+         BT /F 12 Tf 232 322 Td (A) Tj 0 -12 Td (B) Tj 0 -12 Td (C) Tj ET\n\
+         BT /L 12 Tf 40 368 Td (before:) Tj ET\n\
+         BT /L 12 Tf 82 368 Td (BASE) Tj ET\n\
+         BT /L 8 Tf 82 383 Td (ABC) Tj ET\n\
+         BT /L 12 Tf 106 368 Td (tail) Tj ET\n\
+         BT /L 12 Tf 40 24 Td (Vertical footer) Tj ET",
+        "BT /F 12 Tf 42 322 Td (A) Tj 12 0 Td (B) Tj 12 0 Td (C) Tj ET\n\
+         BT /F 12 Tf 42 308 Td (D) Tj 12 0 Td (E) Tj 12 0 Td (F) Tj ET\n\
+         BT /F 12 Tf 42 294 Td (A) Tj 12 0 Td (B) Tj 12 0 Td (C) Tj ET",
+    ] {
+        let content = pdf.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! {"Font" => dictionary! {"F" => japanese, "L" => latin}},
+        });
+        kids.push(Object::Reference(page));
+    }
+    pdf.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => 2,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let flow = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+    let docx = jade_docx_convert::write_docx(&flow).unwrap();
+    let read = jade_docx_convert::read_docx(&docx).unwrap();
+    let [vertical, horizontal] = read.sections.as_slice() else {
+        panic!("expected one vertical and one horizontal section");
+    };
+    assert_eq!(vertical.text_direction, Some(TextDirection::TbRl));
+    assert_eq!(horizontal.text_direction, None);
+    assert_eq!((vertical.page.width, vertical.page.height), (6000, 8000));
+    assert_eq!(
+        (horizontal.page.width, horizontal.page.height),
+        (6000, 8000)
+    );
+    assert_eq!(vertical.blocks.len(), 2);
+    let [Block::Paragraph(right), Block::Paragraph(left)] = vertical.blocks.as_slice() else {
+        panic!("expected two editable columns");
+    };
+    assert_eq!(right.text(), "あいう");
+    assert_eq!(left.text(), "えおか");
+    assert_eq!(right.space_after, Some(200));
+    assert_eq!(left.indent_left, 240);
+    let [Block::Paragraph(header)] = vertical.header.as_slice() else {
+        panic!("expected the editable vertical page header");
+    };
+    assert!(matches!(
+        header.inlines.iter().find(|inline| matches!(inline, Inline::Ruby(_))),
+        Some(Inline::Ruby(ruby))
+            if matches!(ruby.base.as_slice(), [Inline::Text(base, _)] if base == "BASE")
+            && matches!(ruby.guide.as_slice(), [Inline::Text(guide, _)] if guide == "ABC")
+    ));
+    assert!(matches!(&vertical.footer[..], [Block::Paragraph(p)] if p.text() == "Vertical footer"));
+    for later in [&horizontal.header, &horizontal.footer] {
+        assert!(matches!(&later[..], [Block::Paragraph(p)] if p.text().is_empty()));
+    }
+    let horizontal_text = FlowDocument::single(horizontal.blocks.clone()).plain_text();
+    assert_eq!(
+        horizontal_text.split_whitespace().collect::<String>(),
+        "あいうえおかあいう"
+    );
+    pdf.get_object_mut(pages)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Rotate", 90);
+    bytes.clear();
+    pdf.save_to(&mut bytes).unwrap();
+    let rotated = jade_docx_convert::pdf::read_pdf(&bytes).unwrap();
+    assert!(rotated
+        .sections
+        .iter()
+        .all(|section| section.text_direction.is_none()));
 }
 
 /// Word for Mac draws 影付き text twice, the copy a little off: it is read
 /// once, through the fonts' ToUnicode maps.
 #[test]
 fn a_word_for_mac_pdf_reads_shadowed_text_once() {
-    let text = read("char-effects-word-mac").plain_text();
+    let document = read("char-effects-word-mac");
+    let text = document.plain_text();
     assert!(text.contains("Shadowed"), "{text:?}");
     assert!(!text.contains("SShh"), "{text:?}");
     assert!(
@@ -150,6 +296,9 @@ fn a_word_for_mac_pdf_reads_shadowed_text_once() {
         "{text:?}"
     );
     assert!(text.contains("Imprinted"), "{text:?}");
+    assert!(document.paragraphs().iter().flat_map(|p| &p.inlines).any(|inline| {
+        matches!(inline, Inline::Text(text, format) if text.contains("Shadowed") && format.font.as_deref() == Some("Times New Roman"))
+    }));
 }
 
 #[test]

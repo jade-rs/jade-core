@@ -1313,10 +1313,7 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
     out.push('>');
     let mut open_link: Option<&str> = None;
     for inline in &paragraph.inlines {
-        let link = match inline {
-            Inline::Text(_, format) => format.link.as_deref(),
-            _ => None,
-        };
+        let link = inline.link();
         if link != open_link {
             if open_link.is_some() {
                 out.push_str("</a>");
@@ -1326,35 +1323,7 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
             }
             open_link = link;
         }
-        match inline {
-            Inline::Text(text, format) => write_run(
-                text,
-                format,
-                paragraph.kind == ParagraphKind::Preformatted,
-                out,
-            ),
-            Inline::Tab => out.push_str(if paragraph.kind == ParagraphKind::Preformatted {
-                "\t"
-            } else {
-                "&emsp;"
-            }),
-            Inline::LineBreak => out.push_str("<br>"),
-            Inline::PageBreak => {
-                out.push_str("<br style=\"break-before: page; page-break-before: always\">")
-            }
-            Inline::Image(image) => {
-                let encoded =
-                    base64::engine::general_purpose::STANDARD.encode(image.data.as_slice());
-                let _ = write!(
-                    out,
-                    "<img src=\"data:{};base64,{encoded}\" width=\"{}\" height=\"{}\" alt=\"{}\">",
-                    image.format.mime(),
-                    (image.width / EMU_PER_PIXEL).max(1),
-                    (image.height / EMU_PER_PIXEL).max(1),
-                    escape_html(image.description.as_deref().unwrap_or(""))
-                );
-            }
-        }
+        write_inline(inline, paragraph.kind == ParagraphKind::Preformatted, out);
     }
     if open_link.is_some() {
         out.push_str("</a>");
@@ -1363,6 +1332,39 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
         out.push_str("&nbsp;");
     }
     let _ = writeln!(out, "</{tag}>");
+}
+
+fn write_inline(inline: &Inline, preformatted: bool, out: &mut String) {
+    match inline {
+        Inline::Text(text, format) => write_run(text, format, preformatted, out),
+        Inline::Ruby(ruby) => {
+            out.push_str("<ruby>");
+            for inline in &ruby.base {
+                write_inline(inline, preformatted, out);
+            }
+            out.push_str("<rt>");
+            for inline in &ruby.guide {
+                write_inline(inline, preformatted, out);
+            }
+            out.push_str("</rt></ruby>");
+        }
+        Inline::Tab => out.push_str(if preformatted { "\t" } else { "&emsp;" }),
+        Inline::LineBreak => out.push_str("<br>"),
+        Inline::PageBreak => {
+            out.push_str("<br style=\"break-before: page; page-break-before: always\">")
+        }
+        Inline::Image(image) => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(image.data.as_slice());
+            let _ = write!(
+                out,
+                "<img src=\"data:{};base64,{encoded}\" width=\"{}\" height=\"{}\" alt=\"{}\">",
+                image.format.mime(),
+                (image.width / EMU_PER_PIXEL).max(1),
+                (image.height / EMU_PER_PIXEL).max(1),
+                escape_html(image.description.as_deref().unwrap_or(""))
+            );
+        }
+    }
 }
 
 fn write_run(text: &str, format: &CharFormat, preformatted: bool, out: &mut String) {
