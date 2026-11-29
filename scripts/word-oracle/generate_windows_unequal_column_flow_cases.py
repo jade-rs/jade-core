@@ -133,10 +133,39 @@ def unbroken_decimal_tab_cases():
     }
 
 
+def narrow_latin_bracket_cases():
+    samples = ('Alpha: beta (gamma) delta?', 'Alpha: beta [gamma] delta?',
+               'Alpha: beta {gamma} delta?', 'Alpha: beta (gamma delta) epsilon',
+               'Alpha: beta (gamma)')
+
+    def content(text, split):
+        if split and '(' in text:
+            boundary = text.index('(') + 1
+            return run(text[:boundary]) + run(text[boundary:], '<w:b/>')
+        return run(text)
+
+    return {
+        f'narrow-latin-brackets-{name}': (
+            (6000,),
+            ''.join(
+                edge.para(content(text, split),
+                          NO_WIDOW + LINE + f'<w:ind w:right="{6000 - width}"/>' + kinsoku)
+                for width in (750, 1040)
+                for text in samples
+            ),
+        )
+        for name, kinsoku, split in (
+            ('default', '', False), ('kinsoku-off', '<w:kinsoku w:val="0"/>', False),
+            ('split-run', '', True),
+        )
+    }
+
+
 if __name__ == '__main__':
     fixture_cases = (
         cases() | aligned_edge_cases() | aligned_overhang_cases() | long_aligned_overhang_cases()
         | wrapped_aligned_tab_cases() | wrapped_decimal_tab_cases() | unbroken_decimal_tab_cases()
+        | narrow_latin_bracket_cases()
     )
     for mode in MODES:
         for name, (widths, body) in fixture_cases.items():

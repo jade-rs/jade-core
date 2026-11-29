@@ -9545,7 +9545,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
     let windows_latin_opening_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
-        && !paragraph_style.enable_line_break_rules;
+        && !paragraph_style.kinsoku_enabled();
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
@@ -12570,6 +12570,12 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
 
     let mut line_index = 0;
     let mut detached = Vec::new();
+    let windows_left_to_right = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && !paragraph_style.bidi;
+    let windows_latin_wrap = windows_left_to_right
+        && !paragraph_style.kinsoku_enabled()
+        && paragraph_style.float_line_segments.is_empty();
     while line_index < lines.len() {
         let column_shift = paragraph_style.wrapped_line_column(&lines[line_index]);
         let line_available = base_available + column_shift.width_change;
@@ -12842,28 +12848,29 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         .clusters
                         .iter()
                         .all(|cluster| is_arabic_letter_cluster(&cluster.text));
-                // Moving the suffix after a compound's hyphen can overfill
-                // the final line. The Windows 35pt Arial controls require
-                // `electr` / `o-` / `magn` / `etic`, not a clipped `magnetic`.
-                // This continuation was created by word-boundary repair;
-                // it is not evidence of an intrinsically unbreakable word.
-                let follows_windows_compound_hyphen = paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Windows
+                // Width repair can move an entire Latin word to the final
+                // line. Word still emergency-wraps it if it is too wide there.
+                let follows_windows_word_break = windows_left_to_right
                     && paragraph_style.allows_mid_word_break()
-                    && !paragraph_style.bidi
                     && line.break_kind == LineBreakKind::ParagraphEnd
                     && line_index.checked_sub(1).is_some_and(|previous| {
                         let previous = &lines[previous];
                         previous.break_kind == LineBreakKind::Soft
                             && previous.clusters.len() > 1
-                            && previous.clusters.last().is_some_and(|c| c.text == "-")
-                            && is_latin_word_grapheme(
-                                &previous.clusters[previous.clusters.len() - 2].text,
-                            )
+                            && previous.clusters.last().is_some_and(|cluster| {
+                                (windows_latin_wrap && cluster.is_whitespace)
+                                    || (cluster.text == "-"
+                                        && is_latin_word_grapheme(
+                                            &previous.clusters[previous.clusters.len() - 2].text,
+                                        ))
+                            })
                     })
                     && line.clusters.iter().all(|cluster| {
                         cluster.kind == InlineClusterKind::Grapheme
-                            && is_latin_word_grapheme(&cluster.text)
+                            && (is_latin_word_grapheme(&cluster.text)
+                                || (windows_latin_wrap
+                                    && (is_ascii_opening_bracket(&cluster.text)
+                                        || is_ascii_closing_punctuation(&cluster.text))))
                     });
                 let windows_expanded_single_cluster = initially_single_cluster
                     .as_ref()
@@ -12880,7 +12887,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                     && !has_terminal_overflow_punctuation
                     && !has_word_break_opportunity
                     && !follows_arabic_separator
-                    && !follows_windows_compound_hyphen
+                    && !follows_windows_word_break
                 {
                     break;
                 }
@@ -12909,7 +12916,8 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             };
             let mut moved_width = cluster.width;
             detached.push((cluster, segment));
-            moved_width += detach_remaining_split_latin_word(current, &mut detached);
+            moved_width +=
+                detach_remaining_split_latin_word(current, &mut detached, windows_latin_wrap);
             width = if character_borders {
                 apply_character_border_inline_spacing(current);
                 current.clusters.iter().map(|cluster| cluster.width).sum()
@@ -13516,14 +13524,16 @@ fn prevent_mid_word_breaks(
 /// `text.` whole where the period alone overflows (word-compat-comprehensive's
 /// text box).
 fn closes_latin_word(prev: &WrappedLine, next: &WrappedLine) -> bool {
-    next.clusters.first().is_some_and(|cluster| {
-        matches!(
-            cluster.text.as_str(),
-            "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}"
-        )
-    }) && prev.clusters.last().is_some_and(|cluster| {
-        is_latin_word_grapheme(&cluster.text) || is_ascii_digit_grapheme(&cluster.text)
-    })
+    next.clusters
+        .first()
+        .is_some_and(|cluster| is_ascii_closing_punctuation(&cluster.text))
+        && prev.clusters.last().is_some_and(|cluster| {
+            is_latin_word_grapheme(&cluster.text) || is_ascii_digit_grapheme(&cluster.text)
+        })
+}
+
+fn is_ascii_closing_punctuation(text: &str) -> bool {
+    matches!(text, "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}")
 }
 
 fn line_break_splits_latin_word(
@@ -13663,9 +13673,12 @@ fn is_ascii_opening_bracket(text: &str) -> bool {
 fn detach_remaining_split_latin_word(
     current: &mut WrappedLine,
     detached: &mut Vec<(InlineCluster, TextSegment)>,
+    windows_latin_wrap: bool,
 ) -> f64 {
     if !detached.last().is_some_and(|(cluster, _)| {
-        is_latin_word_grapheme(&cluster.text) || is_ascii_digit_grapheme(&cluster.text)
+        is_latin_word_grapheme(&cluster.text)
+            || is_ascii_digit_grapheme(&cluster.text)
+            || (windows_latin_wrap && is_ascii_closing_punctuation(&cluster.text))
     }) || !has_preceding_latin_break_opportunity(current)
     {
         return 0.0;
@@ -30759,7 +30772,10 @@ mod tests {
         let line = &mut lines[1];
         let mut detached = vec![detach_trailing_cluster(line).unwrap()];
 
-        assert_eq!(detach_remaining_split_latin_word(line, &mut detached), 1.0);
+        assert_eq!(
+            detach_remaining_split_latin_word(line, &mut detached, false),
+            1.0
+        );
         assert_eq!(
             detached
                 .iter()

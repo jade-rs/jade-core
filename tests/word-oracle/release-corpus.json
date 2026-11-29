@@ -43002,6 +43002,42 @@
     {
       "fixture": "word-windows-edge-unequal-column-flow-decimal-integer-with-suffix-unbroken-tab-inside-edge-compat15",
       "docx_sha256": "0e15cd18dbea174e98f86229c4a79d83dee9b80ecd3989b3283e1e2aa0ec1227"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-default-compat12",
+      "docx_sha256": "c953c32e86f65adfecffe2ba16a2a0bf0fa76b1c195a9924c32ce7444bb2d0fd"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-default-compat14",
+      "docx_sha256": "30ab62c2159cac2575a32938623da7fb719f222117d96cbb6a1166d4fb91e6a3"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-default-compat15",
+      "docx_sha256": "ffefdb214eae2f6af54d368e079980af7f83ad67ed597e7533cf3f8b51d0bb2b"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-kinsoku-off-compat12",
+      "docx_sha256": "898e6d932cf7faab8b2598513e7f2145180b2c1b0165f0af49a1f2b7539e2e0e"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-kinsoku-off-compat14",
+      "docx_sha256": "b4225b89dd503ff46d803c57c216b3cf4ae06e5f46236016c078f2c31f838c5d"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-kinsoku-off-compat15",
+      "docx_sha256": "778b2b0f2b8209c66969332ee14b185c632a56e2e2f782fbf8aa8a1599091144"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-split-run-compat12",
+      "docx_sha256": "797b0481260fbeb83afbd76ebe4196b174687fdda02e46ef186c7e9820e92ed2"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-split-run-compat14",
+      "docx_sha256": "d8c42118f81a3ad0bd0ff2751c77670080155dab837dcd62108549dc9966fc77"
+    },
+    {
+      "fixture": "word-windows-edge-unequal-column-flow-narrow-latin-brackets-split-run-compat15",
+      "docx_sha256": "4edb2ac69a2d7cbecaa43c9f69173deb8b970a5a6db4e7c711bda9115e0eb742"
     }
   ]
 }
