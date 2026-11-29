@@ -624,7 +624,7 @@ jobs:
         run: |
           python scripts/word-oracle/check_windows_manual_page_breaks.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
           cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked --test manual_page_break --test nested_table_resize
-      - name: Assert versioned Windows Word coordinates for column flow
+      - name: Assert versioned Windows Word coordinates for column flow and aligned tabs
         run: |
           python scripts/word-oracle/check_windows_unequal_column_flow.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-unequal-column-flow
           python scripts/word-oracle/check_windows_equal_column_tabs.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-equal-column-tabs
