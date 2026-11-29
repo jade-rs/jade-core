@@ -27601,8 +27601,11 @@ where
             && paragraph_style.hyphenation.is_none()
             && paragraph_style.oracle_advance_px_by_text_offset.is_none()
             && matches!(paragraph_style.alignment.as_str(), "" | "left" | "start")
-            && self.column_layout.count() == 2
-            && (self.column_layout.width(0) - self.column_layout.width(1)).abs() > 1e-6
+            && self
+                .column_layout
+                .widths
+                .windows(2)
+                .any(|pair| (pair[0] - pair[1]).abs() > 1e-6)
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
@@ -78952,13 +78955,31 @@ mod tests {
                 )
             })
             .collect::<String>();
+        let two_columns = r#"<w:col w:w="1000" w:space="400"/><w:col w:w="3800"/>"#;
+        let three_columns = concat!(
+            r#"<w:col w:w="1000" w:space="400"/><w:col w:w="1000" w:space="400"/>"#,
+            r#"<w:col w:w="2400"/>"#
+        );
+        let four_columns = concat!(
+            r#"<w:col w:w="1000" w:space="400"/><w:col w:w="1000" w:space="400"/>"#,
+            r#"<w:col w:w="1200" w:space="400"/><w:col w:w="800"/>"#
+        );
         for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
-            for (widow, first_column, first, tail) in [
-                (r#"<w:widowControl w:val="0"/>"#, 0, &first, &tail_xml),
-                ("", 1, &first, &tail_xml),
-                ("", 1, &first, &tabbed_xml),
-                ("", 1, &punctuated_first, &tabbed_xml),
+            for (widow, first_column, first, tail, count, columns) in [
+                (
+                    r#"<w:widowControl w:val="0"/>"#,
+                    0,
+                    &first,
+                    &tail_xml,
+                    2,
+                    two_columns,
+                ),
+                ("", 1, &first, &tail_xml, 2, two_columns),
+                ("", 1, &first, &tabbed_xml, 2, two_columns),
+                ("", 1, &punctuated_first, &tabbed_xml, 2, two_columns),
+                ("", 1, &first, &tail_xml, 3, three_columns),
+                ("", 1, &punctuated_first, &tabbed_xml, 4, four_columns),
             ] {
                 let xml = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -78968,7 +78989,7 @@ mod tests {
             <w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{first}</w:t></w:r>
             <w:r><w:rPr><w:sz w:val="28"/></w:rPr>{tail}</w:r></w:p>
             <w:sectPr><w:pgSz w:w="6000" w:h="1800"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
-            <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="3800"/></w:cols></w:sectPr>
+            <w:cols w:num="{count}" w:equalWidth="0">{columns}</w:cols></w:sectPr>
             </w:body></w:document>"#,
                 );
                 let document = jade_docx_reader::DocumentParser::new()
@@ -78993,9 +79014,9 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(lines[0].page, 0);
                 assert_eq!(lines[0].column_index, first_column, "{platform:?}");
-                assert!(lines
+                assert!((0..count).all(|column| lines
                     .iter()
-                    .any(|line| line.page > 0 && line.column_index == 1));
+                    .any(|line| line.page > 0 && line.column_index == column)));
             }
         }
         set_word_layout_platform(previous_platform);
