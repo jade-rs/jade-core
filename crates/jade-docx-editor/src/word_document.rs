@@ -3684,10 +3684,9 @@ impl WordDocument {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
-                    // Every run of a saved result carries the field. A label
-                    // as long as the saved result takes its runs character by
-                    // character, so their formatting and boundaries stay;
-                    // otherwise the first run shows it and the rest nothing.
+                    // Every run of a saved result carries the field, and the
+                    // renderer draws a resolved value for the first of them
+                    // only: that run takes the whole label, the rest nothing.
                     let mut index = 0;
                     while index < paragraph.runs.len() {
                         let Some(kind) = paragraph.runs[index]
@@ -3731,7 +3730,7 @@ impl WordDocument {
     fn spread_ref_value(runs: &mut [Run], value: &str) {
         // What each run shows of the saved result: its text, or the cached
         // result the reader moved out of it.
-        let shown: Vec<String> = runs
+        let saved: String = runs
             .iter()
             .map(|run| {
                 if run.text.is_empty() {
@@ -3744,22 +3743,19 @@ impl WordDocument {
                 }
             })
             .collect();
-        let saved: String = shown.concat();
         if saved == value {
             return;
         }
-        let mut chars = value.chars();
-        let same_length = saved.chars().count() == value.chars().count();
-        for (position, (run, shown)) in runs.iter_mut().zip(&shown).enumerate() {
-            let text = if same_length {
-                chars.by_ref().take(shown.chars().count()).collect()
-            } else if position == 0 {
-                value.to_string()
-            } else {
-                String::new()
-            };
+        // Spread character by character over the runs, a label as long as
+        // the saved result showed its first character alone: `第４５条` read
+        // `第`.
+        for (position, run) in runs.iter_mut().enumerate() {
             if let Some(field) = run.field.as_mut() {
-                field.resolved_value = Some(text);
+                field.resolved_value = Some(if position == 0 {
+                    value.to_string()
+                } else {
+                    String::new()
+                });
             }
         }
     }
@@ -46614,8 +46610,7 @@ mod tests {
         ))
         .expect("load numbered REF fixture");
         let paragraph = word_doc.paragraph(0).expect("first paragraph");
-        // The saved result spans three runs; the label takes them character
-        // by character.
+        // The saved result spans three runs; the first takes the label.
         let values: Vec<_> = paragraph
             .runs
             .iter()
@@ -46623,7 +46618,7 @@ mod tests {
             .filter(|field| matches!(field.kind, RunFieldKind::Ref { .. }))
             .map(|field| field.resolved_value.as_deref())
             .collect();
-        assert_eq!(values, [Some("第"), Some("３"), Some("条")]);
+        assert_eq!(values, [Some("第３条"), Some(""), Some("")]);
     }
 
     fn build_alt_chunk_docx() -> Vec<u8> {

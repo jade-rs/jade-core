@@ -54753,6 +54753,70 @@ mod tests {
         cursor.into_inner()
     }
 
+    /// scroll-offset-repro: `REF _Ref… \n` reads `第４５条` in Word. Its saved
+    /// result spans runs, and only the first run's share of the label was
+    /// drawn: the page read `第第２項`.
+    #[test]
+    fn a_numbered_ref_whose_result_spans_runs_draws_its_whole_label() {
+        use std::io::Write;
+        let package = |saved_result: &str| {
+            let result_runs: String = saved_result
+                .chars()
+                .map(|ch| format!("<w:r><w:t>{ch}</w:t></w:r>"))
+                .collect();
+            let document_xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{result_runs}<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>end</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:bookmarkStart w:id="0" w:name="_Ref1"/><w:r><w:t>three</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+</w:body></w:document>"#
+            );
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cursor);
+                let options = zip::write::SimpleFileOptions::default();
+                for (name, part) in [
+                    (
+                        "[Content_Types].xml",
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#,
+                    ),
+                    (
+                        "_rels/.rels",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                    ),
+                    (
+                        "word/_rels/document.xml.rels",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>"#,
+                    ),
+                    ("word/document.xml", document_xml.as_str()),
+                    (
+                        "word/numbering.xml",
+                        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimalFullWidth"/><w:suff w:val="space"/><w:lvlText w:val="第%1条"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+                    ),
+                ] {
+                    zip.start_file(name, options).unwrap();
+                    zip.write_all(part.as_bytes()).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        // A stale saved result as long as the label, and a longer one.
+        for saved_result in ["第９条", "第１０条"] {
+            let model = futures::executor::block_on(WordDocument::load(
+                &package(saved_result),
+                &Options::default(),
+            ))
+            .expect("load");
+            let painted = painted_document_text(model.document.as_ref().unwrap());
+            assert!(
+                painted.contains("See 第３条end"),
+                "saved {saved_result}: painted {painted:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_field_whose_result_spans_runs_is_drawn_once() {
         // A field's result can be held by several runs: Word saves a result
