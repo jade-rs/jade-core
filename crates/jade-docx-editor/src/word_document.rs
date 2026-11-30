@@ -3705,15 +3705,19 @@ impl WordDocument {
                             index += 1;
                             continue;
                         };
-                        // Distinct adjacent fields can have identical instructions.
+                        // Distinct adjacent fields can have identical
+                        // instructions; their source ids tell them apart. A
+                        // first render loads without the round-trip XML, so
+                        // no run has an id yet and the runs that follow with
+                        // the same instruction are this field's result:
+                        // taken one by one, each run drew the whole label.
                         let end = index
                             + 1
                             + paragraph.runs[index + 1..]
                                 .iter()
                                 .take_while(|run| {
                                     run.field.as_ref().is_some_and(|other| {
-                                        field.source_field_id.is_some()
-                                            && other.source_field_id == field.source_field_id
+                                        other.source_field_id == field.source_field_id
                                             && other.kind == field.kind
                                     })
                                 })
