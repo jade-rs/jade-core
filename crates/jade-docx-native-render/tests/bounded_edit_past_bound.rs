@@ -401,6 +401,49 @@ fn zip_docx(body: &str) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn a_repeated_header_paints_the_entire_merged_cell() {
+    let mut table = String::from(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
+        <w:tr><w:trPr><w:trHeight w:val="900" w:hRule="exact"/><w:tblHeader/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/><w:shd w:val="clear" w:fill="FF00D5"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>Merged header</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>First header row</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:trPr><w:trHeight w:val="900" w:hRule="exact"/><w:tblHeader/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>Second header row</w:t></w:r></w:p></w:tc></w:tr>"#,
+    );
+    for _ in 0..42 {
+        table.push_str(r#"<w:tr><w:trPr><w:trHeight w:val="900" w:hRule="exact"/></w:trPr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>"#);
+    }
+    table.push_str("</w:tbl>");
+    let document = open_bytes(&zip_docx(&table));
+    assert!(document.page_count() >= 3);
+    let shaded_lines = |page| {
+        let (pixels, width, _) = document.page_pixels(page).expect("painted page");
+        pixels
+            .chunks_exact(width as usize * 4)
+            .filter(|line| {
+                line.chunks_exact(4)
+                    .filter(|p| *p == [213, 0, 255, 255])
+                    .count()
+                    > 100
+            })
+            .count()
+    };
+    let original_height = shaded_lines(0);
+    assert!(
+        original_height >= 100,
+        "painted two-row height {original_height}"
+    );
+    for page in 1..document.page_count() {
+        assert_eq!(
+            shaded_lines(page),
+            original_height,
+            "repeated header on page {page}"
+        );
+    }
+}
+
 /// Five paragraphs, then a three-column table of `rows` rows whose first
 /// row is a repeating header (paragraphs 5..8), then 200 paragraphs.
 fn header_table_docx(rows: usize) -> Vec<u8> {

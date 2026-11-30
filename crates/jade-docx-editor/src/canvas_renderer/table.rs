@@ -1286,6 +1286,26 @@ struct TableVisualGrid<'a> {
     bidi_visual: bool,
 }
 
+/// The rows after a repeated header row, bounded by the end of the header.
+#[derive(Clone, Copy, Default)]
+struct FollowingHeaderRows<'a> {
+    cells: &'a [Vec<PreparedCell>],
+    heights: &'a [f64],
+}
+
+impl FollowingHeaderRows<'_> {
+    fn cell_height(self, cell: &PreparedCell, row_height: f64) -> f64 {
+        if self.cells.is_empty() || cell.vertical_merge.as_deref() != Some("restart") {
+            return row_height;
+        }
+        self.cells
+            .iter()
+            .zip(self.heights)
+            .take_while(|(row, _)| vertical_merge_continuation_index(row, cell).is_some())
+            .fold(row_height, |height, (_, next)| height + next)
+    }
+}
+
 /// Maps a normalized `w:vAlign` token to the fraction of leftover vertical
 /// space placed above the cell content. `top` (and absent/unknown) keep content
 /// at the top (Word's default), `center` splits the slack evenly, and `bottom`
@@ -5251,6 +5271,7 @@ where
                         grid,
                         line_height,
                         row_index,
+                        FollowingHeaderRows::default(),
                     )?;
                     cells = Cow::Owned(split.tail_cells);
                     height = split.tail_height;
@@ -5272,7 +5293,15 @@ where
                 draw_headers(self, row_index)?;
                 fresh_frame = true;
             }
-            self.draw_table_row_visual_only(&cells, height, table, grid, line_height, row_index)?;
+            self.draw_table_row_visual_only(
+                &cells,
+                height,
+                table,
+                grid,
+                line_height,
+                row_index,
+                FollowingHeaderRows::default(),
+            )?;
             fresh_frame = false;
         }
         let final_frame = FloatingTableFrame {
@@ -6911,11 +6940,23 @@ where
         line_height: f64,
     ) -> Result<(), JsValue> {
         for (row_index, (row, &height)) in header_rows.iter().zip(header_row_heights).enumerate() {
-            self.draw_table_row_visual_only(row, height, table, grid, line_height, row_index)?;
+            self.draw_table_row_visual_only(
+                row,
+                height,
+                table,
+                grid,
+                line_height,
+                row_index,
+                FollowingHeaderRows {
+                    cells: &header_rows[row_index + 1..],
+                    heights: &header_row_heights[row_index + 1..],
+                },
+            )?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_table_row_visual_only(
         &mut self,
         row_cells: &[PreparedCell],
@@ -6924,6 +6965,7 @@ where
         grid: TableVisualGrid<'_>,
         line_height: f64,
         row_index: usize,
+        following_headers: FollowingHeaderRows<'_>,
     ) -> Result<(), JsValue> {
         if row_height <= 0.0 {
             return Ok(());
@@ -6975,7 +7017,8 @@ where
                     grid.bidi_visual,
                 );
                 let x_start = grid.table_x + (x_start - grid.table_x) * slot_scale;
-                let rect = spaced_cell_border_rect(x_start, y_top, cell_width, row_height, cell);
+                let cell_height = following_headers.cell_height(cell, row_height);
+                let rect = spaced_cell_border_rect(x_start, y_top, cell_width, cell_height, cell);
 
                 let painter = self.host.painter();
                 let context = &painter;
@@ -6987,7 +7030,7 @@ where
                         x: x_start,
                         y: y_top,
                         width: cell_width,
-                        height: row_height,
+                        height: cell_height,
                     },
                     shading_rect,
                 );
@@ -14208,11 +14251,8 @@ fn compute_vertical_merge_row_spans(rows: &[&[PreparedCell]]) -> Vec<Vec<usize>>
                 // Continue cells are matched by both column start and horizontal span so that
                 // vertical merges stay on the same logical grid region even when row structures
                 // differ (e.g. neighboring cells use different spans).
-                let Some(next_cell_index) = next_row.iter().position(|candidate| {
-                    candidate.column_index == cell.column_index
-                        && candidate.span == cell.span
-                        && matches!(candidate.vertical_merge.as_deref(), Some("continue"))
-                }) else {
+                let Some(next_cell_index) = vertical_merge_continuation_index(next_row, cell)
+                else {
                     break;
                 };
                 span += 1;
@@ -14224,6 +14264,15 @@ fn compute_vertical_merge_row_spans(rows: &[&[PreparedCell]]) -> Vec<Vec<usize>>
     }
 
     spans
+}
+
+/// Match the same logical grid region even when neighboring cell spans differ.
+fn vertical_merge_continuation_index(row: &[PreparedCell], cell: &PreparedCell) -> Option<usize> {
+    row.iter().position(|candidate| {
+        candidate.column_index == cell.column_index
+            && candidate.span == cell.span
+            && candidate.vertical_merge.as_deref() == Some("continue")
+    })
 }
 
 /// `(first row, rows spanned, content height)` of every `w:vMerge` owner
@@ -14276,13 +14325,8 @@ fn vertical_merge_continuation_border_sides(
         };
     }
 
-    let continues_below = next_row.is_some_and(|next_row| {
-        next_row.iter().any(|candidate| {
-            candidate.column_index == cell.column_index
-                && candidate.span == cell.span
-                && matches!(candidate.vertical_merge.as_deref(), Some("continue"))
-        })
-    });
+    let continues_below =
+        next_row.is_some_and(|row| vertical_merge_continuation_index(row, cell).is_some());
 
     VerticalMergeContinuationBorderSides {
         top: page_segment_top,
