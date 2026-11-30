@@ -3845,19 +3845,39 @@ impl WordDocument {
         }
         let mut labels = HashMap::new();
         if let Some(numbering) = numbering {
-            let mut counter = NumberingCounter::new();
-            for (index, element) in body.elements.iter().enumerate() {
-                Self::count_list_labels(element, numbering, &mut counter, Some(index), &mut labels);
+            let referenced: HashSet<_> = document
+                .bookmarks
+                .iter()
+                .filter(|bookmark| wanted.contains(bookmark.name.as_str()))
+                .map(|bookmark| bookmark.start_paragraph)
+                .collect();
+            if let Some(&last_reference) = referenced.iter().max() {
+                let mut counter = NumberingCounter::new();
+                // Earlier list items still advance the counters used by a target.
+                for (index, element) in body
+                    .elements
+                    .iter()
+                    .take(last_reference.saturating_add(1))
+                    .enumerate()
+                {
+                    Self::count_list_labels(
+                        element,
+                        numbering,
+                        &mut counter,
+                        referenced.contains(&index).then_some(index),
+                        &mut labels,
+                    );
+                }
             }
         }
-        let values: HashMap<String, String> = document
+        let values: HashMap<&str, &str> = document
             .bookmarks
             .iter()
-            .filter(|bookmark| wanted.contains(&bookmark.name))
+            .filter(|bookmark| wanted.contains(bookmark.name.as_str()))
             .filter_map(|bookmark| {
                 Some((
-                    bookmark.name.clone(),
-                    labels.get(&bookmark.start_paragraph)?.clone(),
+                    bookmark.name.as_str(),
+                    labels.get(&bookmark.start_paragraph)?.as_str(),
                 ))
             })
             .collect();
@@ -3866,7 +3886,7 @@ impl WordDocument {
         }
     }
 
-    fn collect_numbered_ref_names(elements: &[BodyElement], names: &mut HashSet<String>) {
+    fn collect_numbered_ref_names<'a>(elements: &'a [BodyElement], names: &mut HashSet<&'a str>) {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
@@ -3877,7 +3897,7 @@ impl WordDocument {
                             ..
                         } = &field.kind
                         {
-                            names.insert(name.clone());
+                            names.insert(name);
                         }
                     }
                 }
@@ -3892,8 +3912,8 @@ impl WordDocument {
     }
 
     /// Advances the list counters through `element` in document order and
-    /// records the label of a top-level list paragraph whose level text
-    /// names only its own level.
+    /// records the label when this top-level paragraph is referenced and its
+    /// level text names only its own level.
     fn count_list_labels(
         element: &BodyElement,
         numbering: &NumberingPart,
@@ -3923,12 +3943,15 @@ impl WordDocument {
                     numbering.start_value(num_id, level),
                     numbering.has_start_override(num_id, level),
                 );
+                let Some(index) = top_level_index else {
+                    return;
+                };
                 let own_level_only = info.lvl_text.as_deref().is_some_and(|text| {
                     let own = format!("%{}", level + 1);
                     text.match_indices('%')
                         .all(|(at, _)| text[at..].starts_with(&own))
                 });
-                if let Some(index) = top_level_index.filter(|_| own_level_only) {
+                if own_level_only {
                     // The number without the level's suffix (space or tab).
                     let label = numbering.format_number(num_id, level, counter);
                     labels.insert(index, label.trim_end().to_string());
@@ -3950,7 +3973,7 @@ impl WordDocument {
 
     fn apply_numbered_ref_values(
         elements: &mut [BodyElement],
-        values: &HashMap<String, String>,
+        values: &HashMap<&str, &str>,
         provisional_ids: bool,
     ) {
         for element in elements {
@@ -3989,7 +4012,7 @@ impl WordDocument {
                                     })
                                 })
                                 .count();
-                        let value = values.get(name);
+                        let value = values.get(name.as_str());
                         let runs = &mut paragraph.runs[index..end];
                         if let Some(value) = value {
                             Self::spread_ref_value(runs, value);
@@ -48338,10 +48361,11 @@ mod tests {
     #[test]
     fn numbered_ref_shows_the_bookmarked_paragraphs_current_number() {
         let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>第</w:t></w:r><w:r><w:t>９</w:t></w:r><w:r><w:t>条</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
-<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>第</w:t></w:r><w:r><w:t>９</w:t></w:r><w:r><w:t>条</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> then </w:t></w:r><w:fldSimple w:instr=" REF _Ref0 \n "><w:r><w:t>stale</w:t></w:r></w:fldSimple></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:bookmarkStart w:id="1" w:name="_Ref0"/><w:r><w:t>one</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:bookmarkStart w:id="0" w:name="_Ref1"/><w:r><w:t>three</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>four</w:t></w:r></w:p>
 </w:body></w:document>"#;
         let numbering_xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimalFullWidth"/><w:suff w:val="space"/><w:lvlText w:val="第%1条"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#;
         let mut cursor = std::io::Cursor::new(Vec::new());
@@ -48369,21 +48393,24 @@ mod tests {
             }
             zip.finish().expect("finish package");
         }
-        let word_doc = executor::block_on(WordDocument::load(
-            &cursor.into_inner(),
-            &Options::default(),
-        ))
-        .expect("load numbered REF fixture");
-        let paragraph = word_doc.paragraph(0).expect("first paragraph");
-        // The saved result spans three runs, each with its own part of the label.
-        let values: Vec<_> = paragraph
-            .runs
-            .iter()
-            .filter_map(|run| run.field.as_ref())
-            .filter(|field| matches!(field.kind, RunFieldKind::Ref { .. }))
-            .map(|field| field.resolved_value.as_deref())
-            .collect();
-        assert_eq!(values, [Some("第"), Some("３"), Some("条")]);
+        let data = cursor.into_inner();
+        let options = Options::default();
+        let full = executor::block_on(WordDocument::load(&data, &options)).unwrap();
+        let deferred =
+            executor::block_on(WordDocument::load_for_initial_render(&data, &options)).unwrap();
+        for document in [&full, &deferred] {
+            let paragraph = document.paragraph(0).expect("first paragraph");
+            // The first result spans three runs and counts unreferenced item two.
+            let values: Vec<_> = paragraph
+                .runs
+                .iter()
+                .filter_map(|run| run.field.as_ref())
+                .filter(|field| matches!(field.kind, RunFieldKind::Ref { .. }))
+                .map(|field| field.resolved_value.as_deref())
+                .collect();
+            assert_eq!(values, [Some("第"), Some("３"), Some("条"), Some("第１条")]);
+            assert!(document.paragraph(4).is_some());
+        }
     }
 
     fn build_alt_chunk_docx() -> Vec<u8> {
