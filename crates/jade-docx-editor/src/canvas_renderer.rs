@@ -63216,7 +63216,7 @@ mod tests {
     fn a_numbered_ref_whose_result_spans_runs_draws_its_whole_label() {
         use jade_painter::recording::Op;
         use std::io::Write;
-        let package = |saved_result: &str, repeats: usize| {
+        let package = |saved_result: &str, repeats: usize, simple: bool| {
             let result_runs: String = saved_result
                 .chars()
                 .enumerate()
@@ -63227,10 +63227,17 @@ mod tests {
                     )
                 })
                 .collect();
-            let fields = format!(
+            let fields = if simple && saved_result.is_empty() {
+                r#"<w:fldSimple w:instr=" REF _Ref1 \n "/>"#.repeat(repeats)
+            } else if simple {
+                format!(r#"<w:fldSimple w:instr=" REF _Ref1 \n ">{result_runs}</w:fldSimple>"#)
+                    .repeat(repeats)
+            } else {
+                format!(
                 r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{result_runs}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
             )
-            .repeat(repeats);
+            .repeat(repeats)
+            };
             let document_xml = format!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>{fields}<w:hyperlink w:anchor="_Ref1"><w:r><w:t>end</w:t></w:r></w:hyperlink></w:p>
@@ -63273,19 +63280,24 @@ mod tests {
         // saved result, a shorter replacement, and adjacent identical instructions.
         // The browser's first render loads without the round-trip XML tree,
         // so its runs carry no field identity yet.
-        for (deferred_xml, saved_result, repeats, colored_numbers) in [
-            (false, "第9条", 1, "３"),
-            (false, "第３条", 1, "３"),
-            (false, "第１０条", 1, ""),
-            (false, "第9条", 2, "３３"),
-            (true, "第9条", 1, "３"),
-            (true, "第３条", 1, "３"),
-            (true, "第１０条", 1, ""),
-            (true, "第9条", 2, "３３"),
+        for (deferred_xml, saved_result, repeats, colored_numbers, simple) in [
+            (false, "第9条", 1, "３", false),
+            (false, "第３条", 1, "３", false),
+            (false, "第１０条", 1, "", false),
+            (false, "第9条", 2, "３３", false),
+            (true, "第9条", 1, "３", false),
+            (true, "第３条", 1, "３", false),
+            (true, "第１０条", 1, "", false),
+            (true, "第9条", 2, "３３", false),
+            (false, "第9条", 2, "３３", true),
+            (true, "第9条", 1, "３", true),
+            (true, "第9条", 2, "３３", true),
+            (true, "第１０条", 2, "", true),
+            (true, "", 2, "", true),
         ] {
-            let bytes = package(saved_result, repeats);
+            let bytes = package(saved_result, repeats, simple);
             let options = Options::default();
-            let model = futures::executor::block_on(async {
+            let mut model = futures::executor::block_on(async {
                 if deferred_xml {
                     WordDocument::load_for_initial_render(&bytes, &options).await
                 } else {
@@ -63293,7 +63305,8 @@ mod tests {
                 }
             })
             .expect("load");
-            let saved_result = format!("{saved_result} (deferred XML: {deferred_xml})");
+            let saved_result =
+                format!("{saved_result} (deferred XML: {deferred_xml}, simple: {simple})");
             let (mut renderer, painter) = recording_renderer();
             renderer
                 .render(model.document.as_ref().unwrap(), &Options::default())
@@ -63339,6 +63352,41 @@ mod tests {
                 }),
                 "saved {saved_result}: link after the complete field"
             );
+
+            if deferred_xml && simple {
+                let references = |document: &WordDocument| {
+                    document
+                        .paragraph(0)
+                        .unwrap()
+                        .runs
+                        .iter()
+                        .filter_map(|run| run.field.as_ref())
+                        .filter(|field| {
+                            matches!(
+                                field.kind,
+                                RunFieldKind::Ref {
+                                    numbering: true,
+                                    ..
+                                }
+                            )
+                        })
+                        .map(|field| field.source_field_id)
+                        .collect::<Vec<_>>()
+                };
+                assert!(references(&model).iter().all(Option::is_none));
+                assert!(model.ensure_roundtrip_xml().unwrap());
+                let ids = references(&model);
+                assert!(ids.iter().all(Option::is_some));
+                assert_eq!(
+                    ids.into_iter()
+                        .flatten()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    repeats
+                );
+                assert!(painted_document_text(model.document.as_ref().unwrap())
+                    .contains(&format!("See {label}end")));
+            }
         }
     }
 

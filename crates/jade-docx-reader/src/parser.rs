@@ -1,5 +1,5 @@
 use crate::document::*;
-use crate::docx_xml::{DocxXmlDocument, DocxXmlError, DocxXmlTreeBuilder};
+use crate::docx_xml::{DocxXmlDocument, DocxXmlError, DocxXmlTreeBuilder, XmlNodeId};
 use quick_xml::escape::unescape;
 use quick_xml::events::{
     attributes::{AttrError, Attribute, Attributes},
@@ -8,6 +8,7 @@ use quick_xml::events::{
 use quick_xml::Reader;
 use quick_xml::Writer;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufRead, Cursor};
 use std::rc::Rc;
@@ -54,6 +55,8 @@ struct ActiveField {
     kind: Option<RunFieldKind>,
     locked: bool,
     source: FieldSource,
+    // Field wrapper in the normalized source, recorded even when building no raw tree.
+    simple_wrapper_id: Option<XmlNodeId>,
     // Complex-field instructions nest. Storing the buffer on the matching
     // stack frame prevents an inner `begin` from overwriting its parent's IF
     // instruction before the outer `separate` marker is reached.
@@ -166,6 +169,36 @@ impl XmlEventSource for SliceXmlReader<'_> {
         Self: 'b,
     {
         self.0.read_event()
+    }
+}
+
+/// Counts element IDs in the same order as the raw tree builder without
+/// retaining the elements. Subtree readers advance the same counter.
+struct ElementIdReader<'a> {
+    reader: SliceXmlReader<'a>,
+    elements_seen: &'a Cell<usize>,
+}
+
+fn record_element(elements_seen: &Cell<usize>, event: &Event<'_>) {
+    if matches!(event, Event::Start(_) | Event::Empty(_)) {
+        elements_seen.set(elements_seen.get() + 1);
+    }
+}
+
+impl XmlEventSource for ElementIdReader<'_> {
+    fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
+        let event = self.reader.read_event_into(buf)?;
+        record_element(self.elements_seen, &event);
+        Ok(event)
+    }
+
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>>
+    where
+        Self: 'b,
+    {
+        let event = self.reader.next_event(buf)?;
+        record_element(self.elements_seen, &event);
+        Ok(event)
     }
 }
 
@@ -282,10 +315,36 @@ impl DocumentParser {
         &self,
         xml_content: &str,
     ) -> Result<Document, Box<dyn std::error::Error>> {
+        self.parse_semantic_document(xml_content, false)
+    }
+
+    /// Parses the initial-render model with provisional IDs for numbered
+    /// simple REF wrappers in the normalized stream. The editor uses these
+    /// while resolving the results, before it attaches any raw XML IDs.
+    pub fn parse_document_xml_for_initial_render(
+        &self,
+        xml_content: &str,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        self.parse_semantic_document(xml_content, true)
+    }
+
+    fn parse_semantic_document(
+        &self,
+        xml_content: &str,
+        identify_simple_numbered_refs: bool,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
         let xml_content = crate::word_namespaces::normalize(xml_content)?;
         let xml_content = crate::field_runs::normalize(&xml_content)?;
         let mut reader = SliceXmlReader::new(&xml_content);
-        self.parse_document_events(&mut reader)
+        if !identify_simple_numbered_refs || !xml_content.contains("w:fldSimple") {
+            return self.parse_document_events(&mut reader, None);
+        }
+        let elements_seen = Cell::new(0);
+        let mut reader = ElementIdReader {
+            reader,
+            elements_seen: &elements_seen,
+        };
+        self.parse_document_events(&mut reader, Some(&elements_seen))
     }
 
     /// Parses ordinary `word/document.xml` once for both consumers: the layout
@@ -310,21 +369,28 @@ impl DocumentParser {
             if normalized != editable {
                 let semantic = crate::field_runs::normalize(&normalized)?;
                 let mut reader = SliceXmlReader::new(&semantic);
-                let document = self.parse_document_events(&mut reader)?;
+                let document = self.parse_document_events(&mut reader, None)?;
                 let editable = crate::field_runs::normalize(&editable)?;
                 return Ok((document, DocxXmlDocument::parse(&editable)));
             }
         }
         let xml_content = crate::field_runs::normalize(&normalized)?;
         let mut reader = RawTreeTeeReader::new(&xml_content);
-        let document = self.parse_document_events(&mut reader)?;
+        let document = self.parse_document_events(&mut reader, None)?;
         Ok((document, reader.finish()))
     }
 
     fn parse_document_events(
         &self,
         reader: &mut dyn XmlEventSource,
+        elements_seen: Option<&Cell<usize>>,
     ) -> Result<Document, Box<dyn std::error::Error>> {
+        let source_element_id = || {
+            elements_seen
+                .and_then(|count| count.get().checked_sub(1))
+                .and_then(|id| u32::try_from(id).ok())
+                .map(XmlNodeId::new)
+        };
         let mut buf = Vec::new();
         let mut document = Document::default();
         let mut current_paragraph: Option<Paragraph> = None;
@@ -352,6 +418,7 @@ impl DocumentParser {
         let mut container_stack: Vec<ContainerContext> = Vec::new();
         let mut parsing_section_props = false;
         let mut current_run_field: Option<RunFieldKind> = None;
+        let mut current_simple_wrapper_id = None;
         let mut current_run_is_instruction_operand = false;
         // Accumulates the field result text for the current run while a field is
         // active (text that would otherwise be suppressed). Attached to the
@@ -1145,6 +1212,9 @@ impl DocumentParser {
                                 .find_map(|ctx| ctx.kind.clone().map(|kind| (kind, ctx)));
                             current_run_field =
                                 current_field.as_ref().map(|(kind, _)| kind.clone());
+                            current_simple_wrapper_id = current_field
+                                .as_ref()
+                                .and_then(|(_, ctx)| ctx.simple_wrapper_id);
                             current_run_sequence_result = current_field
                                 .as_ref()
                                 .and_then(|(_, ctx)| ctx.sequence_result_run);
@@ -1952,6 +2022,7 @@ impl DocumentParser {
                                 document.body.as_ref().map_or(0, |body| body.elements.len()),
                             ) {
                                 current_run_field = Some(kind);
+                                current_simple_wrapper_id = None;
                                 current_run_field_text.clear();
                             }
                         }
@@ -1983,6 +2054,7 @@ impl DocumentParser {
                                 current_paragraph
                                     .as_ref()
                                     .map_or(0, |paragraph| paragraph.runs.len()),
+                                source_element_id(),
                             );
                         }
                         b"w:pgNum" => {
@@ -2078,6 +2150,7 @@ impl DocumentParser {
                             document.body.as_ref().map_or(0, |body| body.elements.len()),
                         ) {
                             current_run_field = Some(kind);
+                            current_simple_wrapper_id = None;
                             current_run_field_text.clear();
                         }
                     }
@@ -2166,6 +2239,7 @@ impl DocumentParser {
                             current_paragraph
                                 .as_ref()
                                 .map_or(0, |paragraph| paragraph.runs.len()),
+                            source_element_id(),
                         );
                         // An unmodeled empty field must not close its enclosing field.
                         if active_fields.len() > previous_depth {
@@ -3732,7 +3806,7 @@ impl DocumentParser {
                                             word_mac_body_result,
                                             kind,
                                             cached_text,
-                                            source_field_id: None,
+                                            source_field_id: current_simple_wrapper_id,
                                             resolved_value: None,
                                         });
                                     }
@@ -9657,6 +9731,7 @@ impl DocumentParser {
                     kind: None,
                     locked,
                     source: FieldSource::Complex,
+                    simple_wrapper_id: None,
                     instruction: Some(String::new()),
                     is_instruction_operand,
                     operand_result: String::new(),
@@ -9739,6 +9814,7 @@ impl DocumentParser {
         toc_entry_fields: &mut Vec<TocEntryField>,
         paragraph: usize,
         paragraph_run_start: usize,
+        wrapper_id: Option<XmlNodeId>,
     ) {
         let locked = attributes
             .clone()
@@ -9766,6 +9842,18 @@ impl DocumentParser {
                         .rev()
                         .any(|field| field.instruction.is_some());
                     active_fields.push(ActiveField {
+                        simple_wrapper_id: if !locked
+                            && matches!(
+                                kind,
+                                RunFieldKind::Ref {
+                                    numbering: true,
+                                    ..
+                                }
+                            ) {
+                            wrapper_id
+                        } else {
+                            None
+                        },
                         kind: Some(kind.with_lock(locked)),
                         locked,
                         source: FieldSource::Simple,
@@ -9830,7 +9918,7 @@ impl DocumentParser {
                             word_mac_body_result: None,
                             kind,
                             cached_text: None,
-                            source_field_id: None,
+                            source_field_id: field.simple_wrapper_id,
                             resolved_value: None,
                         }),
                         hyperlink,

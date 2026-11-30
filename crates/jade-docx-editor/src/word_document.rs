@@ -2798,7 +2798,7 @@ impl WordDocument {
                 document.raw_document = raw_document.ok();
                 parsed_doc
             } else {
-                parser.parse_document_xml(&doc_part.content)?
+                parser.parse_document_xml_for_initial_render(&doc_part.content)?
             };
             if let Some(body) = parsed_doc.body.as_mut() {
                 Self::capture_direct_run_fonts(&mut body.elements);
@@ -3224,7 +3224,11 @@ impl WordDocument {
                 package_size_bytes,
             );
 
-            Self::resolve_numbered_ref_fields(&mut parsed_doc, document.numbering_part.as_ref());
+            Self::resolve_numbered_ref_fields(
+                &mut parsed_doc,
+                document.numbering_part.as_ref(),
+                !parse_roundtrip_xml,
+            );
             document.document = Some(Rc::new(parsed_doc));
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
@@ -3823,10 +3827,14 @@ impl WordDocument {
     /// saved result is `第４2条`. Where the bookmarked level's text names
     /// only its own level the three switches print the same label, which
     /// replaces the saved result; other forms keep it.
-    fn resolve_numbered_ref_fields(document: &mut Document, numbering: Option<&NumberingPart>) {
-        let Some(numbering) = numbering else {
+    fn resolve_numbered_ref_fields(
+        document: &mut Document,
+        numbering: Option<&NumberingPart>,
+        provisional_ids: bool,
+    ) {
+        if numbering.is_none() && !provisional_ids {
             return;
-        };
+        }
         let Some(body) = document.body.as_ref() else {
             return;
         };
@@ -3835,10 +3843,12 @@ impl WordDocument {
         if wanted.is_empty() {
             return;
         }
-        let mut counter = NumberingCounter::new();
         let mut labels = HashMap::new();
-        for (index, element) in body.elements.iter().enumerate() {
-            Self::count_list_labels(element, numbering, &mut counter, Some(index), &mut labels);
+        if let Some(numbering) = numbering {
+            let mut counter = NumberingCounter::new();
+            for (index, element) in body.elements.iter().enumerate() {
+                Self::count_list_labels(element, numbering, &mut counter, Some(index), &mut labels);
+            }
         }
         let values: HashMap<String, String> = document
             .bookmarks
@@ -3852,7 +3862,7 @@ impl WordDocument {
             })
             .collect();
         if let Some(body) = document.body.as_mut() {
-            Self::apply_numbered_ref_values(&mut body.elements, &values);
+            Self::apply_numbered_ref_values(&mut body.elements, &values, provisional_ids);
         }
     }
 
@@ -3938,7 +3948,11 @@ impl WordDocument {
         }
     }
 
-    fn apply_numbered_ref_values(elements: &mut [BodyElement], values: &HashMap<String, String>) {
+    fn apply_numbered_ref_values(
+        elements: &mut [BodyElement],
+        values: &HashMap<String, String>,
+        provisional_ids: bool,
+    ) {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
@@ -3959,16 +3973,11 @@ impl WordDocument {
                             index += 1;
                             continue;
                         };
-                        let Some(value) = values.get(name) else {
-                            index += 1;
-                            continue;
-                        };
                         // Distinct adjacent fields can have identical
-                        // instructions; their source ids tell them apart. A
-                        // first render loads without the round-trip XML, so
-                        // no run has an id yet and the runs that follow with
-                        // the same instruction are this field's result:
-                        // taken one by one, each run drew the whole label.
+                        // instructions; their source ids tell them apart.
+                        // With the tree deferred, complex fields still have
+                        // marker runs to separate their results, and simple
+                        // numbered refs have the stream's wrapper ids.
                         let end = index
                             + 1
                             + paragraph.runs[index + 1..]
@@ -3980,13 +3989,24 @@ impl WordDocument {
                                     })
                                 })
                                 .count();
-                        Self::spread_ref_value(&mut paragraph.runs[index..end], value);
+                        let value = values.get(name);
+                        let runs = &mut paragraph.runs[index..end];
+                        if let Some(value) = value {
+                            Self::spread_ref_value(runs, value);
+                        }
+                        if provisional_ids {
+                            // These ids belong to the normalized stream, not an
+                            // editable tree. The first edit will attach its ids.
+                            for field in runs.iter_mut().filter_map(|run| run.field.as_mut()) {
+                                field.source_field_id = None;
+                            }
+                        }
                         index = end;
                     }
                 }
                 BodyElement::Table(table) => {
                     for cell in table.rows.iter_mut().flat_map(|row| row.cells.iter_mut()) {
-                        Self::apply_numbered_ref_values(&mut cell.blocks, values);
+                        Self::apply_numbered_ref_values(&mut cell.blocks, values, provisional_ids);
                     }
                 }
                 BodyElement::Math(_) => {}
