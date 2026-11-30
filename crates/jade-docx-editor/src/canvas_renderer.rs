@@ -54821,17 +54821,29 @@ mod tests {
         };
         // Cover an equally long result in a different encoding width, the current
         // saved result, a shorter replacement, and adjacent identical instructions.
-        for (saved_result, repeats, colored_numbers) in [
-            ("第9条", 1, "３"),
-            ("第３条", 1, "３"),
-            ("第１０条", 1, ""),
-            ("第9条", 2, "３３"),
+        // The browser's first render loads without the round-trip XML tree,
+        // so its runs carry no field identity yet.
+        for (deferred_xml, saved_result, repeats, colored_numbers) in [
+            (false, "第9条", 1, "３"),
+            (false, "第３条", 1, "３"),
+            (false, "第１０条", 1, ""),
+            (false, "第9条", 2, "３３"),
+            (true, "第9条", 1, "３"),
+            (true, "第３条", 1, "３"),
+            (true, "第１０条", 1, ""),
+            (true, "第9条", 2, "３３"),
         ] {
-            let model = futures::executor::block_on(WordDocument::load(
-                &package(saved_result, repeats),
-                &Options::default(),
-            ))
+            let bytes = package(saved_result, repeats);
+            let options = Options::default();
+            let model = futures::executor::block_on(async {
+                if deferred_xml {
+                    WordDocument::load_for_initial_render(&bytes, &options).await
+                } else {
+                    WordDocument::load(&bytes, &options).await
+                }
+            })
             .expect("load");
+            let saved_result = format!("{saved_result} (deferred XML: {deferred_xml})");
             let (mut renderer, painter) = recording_renderer();
             renderer
                 .render(model.document.as_ref().unwrap(), &Options::default())
@@ -54883,10 +54895,27 @@ mod tests {
     #[test]
     fn numbered_ref_in_scroll_offset_fixture_matches_the_word_mac_capture() {
         let data = include_bytes!("../../../public/fixtures/scroll-offset-repro.docx");
-        let model = futures::executor::block_on(WordDocument::load(data, &Options::default()))
+        let options = Options::default();
+        for deferred_xml in [false, true] {
+            let model = futures::executor::block_on(async {
+                if deferred_xml {
+                    WordDocument::load_for_initial_render(data, &options).await
+                } else {
+                    WordDocument::load(data, &options).await
+                }
+            })
             .expect("load scroll-offset fixture");
-        let painted = painted_document_text(model.document.as_ref().unwrap());
-        assert!(painted.contains("第４５条第２項に定める懲戒解雇"));
+            let painted = painted_document_text(model.document.as_ref().unwrap());
+            assert!(
+                painted.contains("第４５条第２項に定める懲戒解雇"),
+                "deferred XML: {deferred_xml}"
+            );
+            // Once: the label repeated for each run of the saved result.
+            assert!(
+                !painted.contains("第４５条第４５条"),
+                "deferred XML: {deferred_xml}"
+            );
+        }
     }
 
     #[test]
