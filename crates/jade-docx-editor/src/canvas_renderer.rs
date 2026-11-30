@@ -20344,7 +20344,7 @@ where
                 // resolved value replaces that saved result; it must not be
                 // appended or the field would render twice.
                 if let Some(value) = self.resolve_run_field(field) {
-                    if !continues_field(&paragraph.runs, previous_visible_run, run_index) {
+                    if !is_duplicate_field_value(&paragraph.runs, previous_visible_run, run_index) {
                         segment.push_str(&value);
                     }
                 } else if !run.text.is_empty() {
@@ -29663,15 +29663,18 @@ where
                 inline_maths.insert(start, (run_index, Rc::new(plan)));
                 continue;
             }
-            // As in the body: a resolved value replaces the saved result,
-            // once per field.
+            // As in the body, replace the saved result with the displayed value.
             match run
                 .field
                 .as_ref()
                 .and_then(|field| self.resolve_run_field(field))
             {
                 Some(value) => {
-                    if !continues_field(&paragraph.runs, run_index.checked_sub(1), run_index) {
+                    if !is_duplicate_field_value(
+                        &paragraph.runs,
+                        run_index.checked_sub(1),
+                        run_index,
+                    ) {
                         text.push_str(&value);
                     }
                 }
@@ -37392,7 +37395,7 @@ where
                     offset = offset.saturating_add(
                         self.resolve_run_field(field)
                             .map(|value| {
-                                if continues_field(
+                                if is_duplicate_field_value(
                                     &paragraph.runs,
                                     run_index.checked_sub(1),
                                     run_index,
@@ -41656,14 +41659,10 @@ fn select_header_footer_variant<'a, T: ?Sized>(
     )
 }
 
-/// Whether run `index` holds more of the same identified field as the prior
-/// relevant run. Missing XML identities do not establish a shared field. Word
-/// saves a result formatted two ways as two runs, and an edit splits one
-/// (around a comment's reference, or formatting part of it); each run
-/// carries the field. A value the renderer works out is the whole result, so
-/// it is drawn for the field's first run only: drawn for each, a date showed
-/// two or three times.
-fn continues_field(runs: &[Run], previous_index: Option<usize>, index: usize) -> bool {
+/// Most computed values cover a whole field and should appear once across the
+/// result runs of the same source field. Numbered REF values are stored per run,
+/// including cached fragments, so each run paints its own part of the label.
+fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: usize) -> bool {
     let Some(previous) = previous_index
         .and_then(|previous| runs.get(previous))
         .and_then(|run| run.field.as_ref())
@@ -41674,6 +41673,13 @@ fn continues_field(runs: &[Run], previous_index: Option<usize>, index: usize) ->
         .and_then(|run| run.field.as_ref())
         .is_some_and(|field| {
             field.source_field_id.is_some()
+                && !matches!(
+                    field.kind.base_kind(),
+                    RunFieldKind::Ref {
+                        numbering: true,
+                        ..
+                    }
+                )
                 && field.kind == previous.kind
                 && field.source_field_id == previous.source_field_id
         })
@@ -54758,15 +54764,26 @@ mod tests {
     /// drawn: the page read `第第２項`.
     #[test]
     fn a_numbered_ref_whose_result_spans_runs_draws_its_whole_label() {
+        use jade_painter::recording::Op;
         use std::io::Write;
-        let package = |saved_result: &str| {
+        let package = |saved_result: &str, repeats: usize| {
             let result_runs: String = saved_result
                 .chars()
-                .map(|ch| format!("<w:r><w:t>{ch}</w:t></w:r>"))
+                .enumerate()
+                .map(|(index, ch)| {
+                    let color = if index == 1 { "1234AB" } else { "AB3412" };
+                    format!(
+                        r#"<w:r><w:rPr><w:color w:val="{color}"/></w:rPr><w:t>{ch}</w:t></w:r>"#
+                    )
+                })
                 .collect();
+            let fields = format!(
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{result_runs}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+            )
+            .repeat(repeats);
             let document_xml = format!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Ref1 \n </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{result_runs}<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>end</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>{fields}<w:hyperlink w:anchor="_Ref1"><w:r><w:t>end</w:t></w:r></w:hyperlink></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:bookmarkStart w:id="0" w:name="_Ref1"/><w:r><w:t>three</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
@@ -54802,19 +54819,74 @@ mod tests {
             }
             cursor.into_inner()
         };
-        // A stale saved result as long as the label, and a longer one.
-        for saved_result in ["第９条", "第１０条"] {
+        // Cover an equally long result in a different encoding width, the current
+        // saved result, a shorter replacement, and adjacent identical instructions.
+        for (saved_result, repeats, colored_numbers) in [
+            ("第9条", 1, "３"),
+            ("第３条", 1, "３"),
+            ("第１０条", 1, ""),
+            ("第9条", 2, "３３"),
+        ] {
             let model = futures::executor::block_on(WordDocument::load(
-                &package(saved_result),
+                &package(saved_result, repeats),
                 &Options::default(),
             ))
             .expect("load");
-            let painted = painted_document_text(model.document.as_ref().unwrap());
+            let (mut renderer, painter) = recording_renderer();
+            renderer
+                .render(model.document.as_ref().unwrap(), &Options::default())
+                .unwrap();
+            let mut fill = String::new();
+            let mut saved = Vec::new();
+            let mut painted = String::new();
+            let mut colored = String::new();
+            for op in painter.ops() {
+                match op {
+                    Op::Save => saved.push(fill.clone()),
+                    Op::Restore => fill = saved.pop().unwrap_or_default(),
+                    Op::SetFillStyle(color) => fill = color,
+                    Op::FillText(text, _, _) => {
+                        painted.push_str(&text);
+                        if fill == "#1234AB" {
+                            colored.push_str(&text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let label = "第３条".repeat(repeats);
             assert!(
-                painted.contains("See 第３条end"),
+                painted.contains(&format!("See {label}end")),
                 "saved {saved_result}: painted {painted:?}"
             );
+            assert_eq!(colored, colored_numbers, "saved {saved_result}");
+
+            let (text, _, _) = renderer
+                .text_box_paragraph_layout(model.paragraph(0).unwrap())
+                .unwrap();
+            assert_eq!(text, format!("See {label}end"));
+
+            let link_start = "See ".len() + label.len();
+            let links = renderer.derive_hyperlink_regions_from_document(&model);
+            assert!(
+                links.iter().any(|link| {
+                    link.paragraph == 0
+                        && link.anchor.as_deref() == Some("_Ref1")
+                        && link.start == link_start
+                        && link.end == link_start + "end".len()
+                }),
+                "saved {saved_result}: link after the complete field"
+            );
         }
+    }
+
+    #[test]
+    fn numbered_ref_in_scroll_offset_fixture_matches_the_word_mac_capture() {
+        let data = include_bytes!("../../../public/fixtures/scroll-offset-repro.docx");
+        let model = futures::executor::block_on(WordDocument::load(data, &Options::default()))
+            .expect("load scroll-offset fixture");
+        let painted = painted_document_text(model.document.as_ref().unwrap());
+        assert!(painted.contains("第４５条第２項に定める懲戒解雇"));
     }
 
     #[test]
