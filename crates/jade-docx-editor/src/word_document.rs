@@ -3942,37 +3942,41 @@ impl WordDocument {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
-                    // Every run of a saved result carries the field. A label
-                    // as long as the saved result takes its runs character by
-                    // character, so their formatting and boundaries stay;
-                    // otherwise the first run shows it and the rest nothing.
                     let mut index = 0;
                     while index < paragraph.runs.len() {
-                        let Some(kind) = paragraph.runs[index]
-                            .field
-                            .as_ref()
-                            .map(|field| field.kind.clone())
+                        let Some(
+                            field @ RunField {
+                                kind:
+                                    RunFieldKind::Ref {
+                                        name,
+                                        numbering: true,
+                                        ..
+                                    },
+                                ..
+                            },
+                        ) = paragraph.runs[index].field.as_ref()
                         else {
                             index += 1;
                             continue;
                         };
+                        let Some(value) = values.get(name) else {
+                            index += 1;
+                            continue;
+                        };
+                        // Distinct adjacent fields can have identical instructions.
                         let end = index
-                            + paragraph.runs[index..]
+                            + 1
+                            + paragraph.runs[index + 1..]
                                 .iter()
                                 .take_while(|run| {
-                                    run.field.as_ref().is_some_and(|field| field.kind == kind)
+                                    run.field.as_ref().is_some_and(|other| {
+                                        field.source_field_id.is_some()
+                                            && other.source_field_id == field.source_field_id
+                                            && other.kind == field.kind
+                                    })
                                 })
                                 .count();
-                        if let RunFieldKind::Ref {
-                            name,
-                            numbering: true,
-                            ..
-                        } = &kind
-                        {
-                            if let Some(value) = values.get(name) {
-                                Self::spread_ref_value(&mut paragraph.runs[index..end], value);
-                            }
-                        }
+                        Self::spread_ref_value(&mut paragraph.runs[index..end], value);
                         index = end;
                     }
                 }
@@ -3987,30 +3991,31 @@ impl WordDocument {
     }
 
     fn spread_ref_value(runs: &mut [Run], value: &str) {
-        // What each run shows of the saved result: its text, or the cached
-        // result the reader moved out of it.
-        let shown: Vec<String> = runs
-            .iter()
-            .map(|run| {
-                if run.text.is_empty() {
-                    run.field
-                        .as_ref()
-                        .and_then(|field| field.cached_text.clone())
-                        .unwrap_or_default()
-                } else {
-                    run.text.clone()
-                }
-            })
-            .collect();
-        let saved: String = shown.concat();
-        if saved == value {
+        fn saved_result(run: &Run) -> &str {
+            if run.text.is_empty() {
+                run.field
+                    .as_ref()
+                    .and_then(|field| field.cached_text.as_deref())
+                    .unwrap_or_default()
+            } else {
+                &run.text
+            }
+        }
+
+        let saved_chars = || runs.iter().flat_map(|run| saved_result(run).chars());
+        if saved_chars().eq(value.chars()) {
             return;
         }
+        let same_length = saved_chars().count() == value.chars().count();
         let mut chars = value.chars();
-        let same_length = saved.chars().count() == value.chars().count();
-        for (position, (run, shown)) in runs.iter_mut().zip(&shown).enumerate() {
+        // An equal-length replacement keeps the saved run boundaries and formatting.
+        // A replacement of a different length uses the first result run.
+        for (position, run) in runs.iter_mut().enumerate() {
             let text = if same_length {
-                chars.by_ref().take(shown.chars().count()).collect()
+                chars
+                    .by_ref()
+                    .take(saved_result(run).chars().count())
+                    .collect()
             } else if position == 0 {
                 value.to_string()
             } else {
@@ -48346,8 +48351,7 @@ mod tests {
         ))
         .expect("load numbered REF fixture");
         let paragraph = word_doc.paragraph(0).expect("first paragraph");
-        // The saved result spans three runs; the label takes them character
-        // by character.
+        // The saved result spans three runs, each with its own part of the label.
         let values: Vec<_> = paragraph
             .runs
             .iter()
