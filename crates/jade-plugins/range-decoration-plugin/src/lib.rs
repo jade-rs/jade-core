@@ -30,7 +30,7 @@
 //!     {
 //!       "text": "委託料は月額 550,000 円とする。",
 //!       "ranges": [
-//!         { "start": 0, "end": 9, "style": "underline", "color": "#E53935", "thickness": 2 },
+//!         { "start": 0, "end": 9, "style": "underline", "color": "#E53935" },
 //!         { "start": 18, "end": 25, "style": "highlight", "color": "rgba(30,136,229,0.15)" }
 //!       ]
 //!     }
@@ -39,8 +39,9 @@
 //! ```
 //!
 //! `start` / `end` are UTF-8 byte offsets into `text`. `style` is one of
-//! `underline` (optional `thickness` in CSS px), `highlight`, `squiggly` and
-//! `double_underline`; `color` is any CSS color. Ranges that are empty, run
+//! `underline`, `highlight`, `squiggly` and `double_underline`; `color` is any
+//! CSS color. Line widths follow the font size (the renderer ignores
+//! `thickness_px`, so this format does not offer one). Ranges that are empty, run
 //! past the text or split a character are dropped rather than failing the
 //! whole configuration, because a stale range on one paragraph should not
 //! hide the marks on every other.
@@ -68,9 +69,6 @@ pub struct Range {
     pub end: usize,
     pub style: Style,
     pub color: String,
-    /// Stroke width in CSS px for `underline`. Ignored by the other styles.
-    #[serde(default)]
-    pub thickness: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,9 +103,7 @@ fn decorated(text: &str, range: &Range) -> Option<DecoratedRange> {
     let style = match range.style {
         Style::Underline => DecorationStyle::Underline {
             color,
-            thickness_px: range
-                .thickness
-                .filter(|width| width.is_finite() && *width > 0.0),
+            thickness_px: None,
         },
         Style::Highlight => DecorationStyle::Highlight { color },
         Style::Squiggly => DecorationStyle::Squiggly { color },
@@ -161,7 +157,7 @@ mod tests {
     fn draws_each_style_with_its_color() {
         assert!(configure(
             r##"{"paragraphs":[{"text":"委託料は月額 550,000 円","ranges":[
-                 {"start":0,"end":9,"style":"underline","color":"#E53935","thickness":2},
+                 {"start":0,"end":9,"style":"underline","color":"#E53935"},
                  {"start":9,"end":18,"style":"highlight","color":"rgba(30,136,229,0.15)"},
                  {"start":19,"end":26,"style":"squiggly","color":"#43A047"},
                  {"start":27,"end":30,"style":"double_underline","color":"#6D4C41"}]}]}"##
@@ -172,7 +168,7 @@ mod tests {
             ranges[0].style,
             DecorationStyle::Underline {
                 color: "#E53935".into(),
-                thickness_px: Some(2.0)
+                thickness_px: None
             }
         );
         assert_eq!(
@@ -200,24 +196,6 @@ mod tests {
     fn leaves_unconfigured_text_alone() {
         assert!(configure(r#"{"paragraphs":[]}"#));
         assert!(decorate("何も設定されていない段落").is_empty());
-    }
-
-    #[test]
-    fn an_underline_without_a_usable_thickness_uses_the_host_default() {
-        assert!(configure(
-            r##"{"paragraphs":[{"text":"abc","ranges":[
-                 {"start":0,"end":1,"style":"underline","color":"#000000"},
-                 {"start":1,"end":2,"style":"underline","color":"#000000","thickness":0}]}]}"##
-        ));
-        for range in decorate("abc") {
-            assert_eq!(
-                range.style,
-                DecorationStyle::Underline {
-                    color: "#000000".into(),
-                    thickness_px: None
-                }
-            );
-        }
     }
 
     #[test]
