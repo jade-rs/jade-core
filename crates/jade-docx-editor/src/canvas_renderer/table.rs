@@ -3776,7 +3776,7 @@ where
         // The heights with every owner sizing its first row: a span that
         // crosses the page foot falls back to them below, so the owner's
         // text splits with that row instead of running past the page.
-        let contained_row_heights = row_heights.clone();
+        let contained_row_heights;
         let has_merge_owners;
         // A `w:vMerge` owner spanning rows does not size its first row; the
         // rows take their other cells' heights and only what the owner needs
@@ -3786,6 +3786,7 @@ where
             let spans = compute_vertical_merge_row_spans(&row_refs);
             let owners = merged_cell_owners(&row_refs, &spans);
             has_merge_owners = !owners.is_empty();
+            contained_row_heights = has_merge_owners.then(|| row_heights.clone());
             if has_merge_owners {
                 for (row_index, cells) in prepared_rows.iter().enumerate() {
                     if hidden_rows[row_index]
@@ -3820,8 +3821,7 @@ where
             &column_widths,
             table.bidi_visual,
         );
-        let contained_row_heights = has_merge_owners.then(|| {
-            let mut heights = contained_row_heights;
+        let contained_row_heights = contained_row_heights.map(|mut heights| {
             // Reference only: the old copying path, kept for the differential tests.
             #[cfg(test)]
             if prepared_row_moves::force_copies() {
@@ -14726,16 +14726,17 @@ fn add_border_extents_with(
     let mut last_visible = 0.0;
     let mut first_visible = true;
     let mut previous_row_grows = false;
-    let spans = {
+    let spans = exclude_merge_owners.then(|| {
         let row_refs: Vec<&[PreparedCell]> = prepared_rows.iter().map(Vec::as_slice).collect();
         compute_vertical_merge_row_spans(&row_refs)
-    };
-    let merge_edges = (exclude_merge_owners
-        && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
-        .then(|| vertical_merge_edges(prepared_rows, &spans));
+    });
     let mac = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    // Rows without a merge owner have no vertical edge bands to allocate.
+    let merge_edges = spans
+        .as_ref()
+        .filter(|rows| mac && rows.iter().flatten().any(|&span| span > 1))
+        .map(|rows| vertical_merge_edges(prepared_rows, rows));
     // The last visible row, the bottom border band it added and whether it grows.
     let mut previous: Option<(usize, f64, bool)> = None;
     for (index, (row, cells)) in table.rows.iter().zip(prepared_rows.iter_mut()).enumerate() {
@@ -14776,9 +14777,9 @@ fn add_border_extents_with(
             &mut first_visible,
             &mut previous_row_grows,
             spans
-                .get(index)
-                .map(Vec::as_slice)
-                .filter(|_| exclude_merge_owners),
+                .as_ref()
+                .and_then(|rows| rows.get(index))
+                .map(Vec::as_slice),
             merge_edges
                 .as_ref()
                 .and_then(|rows| rows.get(index))
@@ -14902,11 +14903,11 @@ fn vertical_merge_edges(
 /// without `w:tcMar` makes each row it passes 1.25pt shorter, and 8pt of
 /// continuation bottom margin makes each row 4pt taller.
 /// Returns the bordered row height and the bottom border drawn under it.
-fn mac_row_height_with_vertical_merges(
+fn mac_row_height_with_vertical_merges<'a>(
     cells: &[PreparedCell],
     edges: &[Option<bool>],
     content: f64,
-    content_cells: &[usize],
+    content_cells: impl Iterator<Item = &'a PreparedCell> + Clone,
 ) -> Option<(f64, f64)> {
     let edge = |index: usize| edges.get(index).copied().flatten();
     if !(0..cells.len()).any(|index| edge(index).is_some()) {
@@ -14931,12 +14932,11 @@ fn mac_row_height_with_vertical_merges(
         .map(PreparedCell::bottom_border_extent)
         .fold(drawn_bottom, f64::max);
     let text = content_cells
-        .iter()
-        .map(|&index| cells[index].height - cells[index].padding.bottom)
+        .clone()
+        .map(|cell| cell.height - cell.padding.bottom)
         .fold(0.0_f64, f64::max);
     let ends = content_cells
-        .iter()
-        .map(|&index| cells[index].height + cells[index].bottom_border_extent())
+        .map(|cell| cell.height + cell.bottom_border_extent())
         .chain(merged.map(|cell| text + cell.padding.bottom + cell.bottom_border_extent()))
         .fold(content, f64::max);
     Some((ends - widest_bottom + drawn_bottom, drawn_bottom))
@@ -15023,7 +15023,7 @@ fn add_row_border_extents(
         // only larger measured content grows it here.
         // Vertically stacked text fills whatever height the row has,
         // so those cells do not size it.
-        let content_cells: Vec<usize> = cells
+        let content_cells = cells
             .iter()
             .enumerate()
             .filter(|(cell_index, cell)| {
@@ -15033,11 +15033,10 @@ fn add_row_border_extents(
                         .is_some_and(direction_requires_vertical_stack)
                     && !row_spans.is_some_and(|spans| spans_merged_owner(spans, *cell_index))
             })
-            .map(|(cell_index, _)| cell_index)
-            .collect();
+            .map(|(_, cell)| cell);
         let content = content_cells
-            .iter()
-            .map(|&index| cells[index].height)
+            .clone()
+            .map(|cell| cell.height)
             .fold(0.0_f64, f64::max);
         if row_uses_separate_cell_borders(row, table)
             && (platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -15074,7 +15073,7 @@ fn add_row_border_extents(
             return spacing_frame_width(row, table, TableBorderSide::Bottom);
         }
         match merge_edges.and_then(|edges| {
-            mac_row_height_with_vertical_merges(cells, edges, content, &content_cells)
+            mac_row_height_with_vertical_merges(cells, edges, content, content_cells)
         }) {
             Some((bordered_content, drawn_bottom)) => {
                 // The row was sized from its content: a shorter Word row
