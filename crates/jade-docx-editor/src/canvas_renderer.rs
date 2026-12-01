@@ -489,9 +489,11 @@ impl WordOracleLineXOffsets {
 }
 
 mod math;
+mod model_decoration_text;
 #[cfg(feature = "opentype-math")]
 pub use math::paint_boxed_math as paint_styled_math;
 pub use math::{MathZone, OwnedMathGlyph, OwnedMathPlan, OwnedMathShape};
+use model_decoration_text::ModelDecorationText;
 struct RenderHostSlot<P: Painter>
 where
     P::Error: PainterError,
@@ -5493,6 +5495,12 @@ where
     /// the same paragraph's lines more than once, and another paragraph's
     /// lines must not take them.
     pending_change_marks: (usize, Vec<(usize, usize)>),
+    /// The model text of the paragraph about to be laid out and how it lines
+    /// up with the layout text, handed from the run pass to its lines so that
+    /// decoration plugins are asked with the text hosts read
+    /// (`documentSnapshot`). Keyed by paragraph index like
+    /// `pending_change_marks`. `None` while no decoration plugin is active.
+    pending_model_decoration_text: Option<Rc<ModelDecorationText>>,
     /// The rectangular cell selection this pass paints, read before the pass
     /// rebuilds the cell registry so that every pass decides alike.
     cell_rect_selection: Option<CellRectSelection>,
@@ -11470,6 +11478,7 @@ where
             paragraph_join_surfaces: std::collections::BTreeMap::new(),
             joined_render: None,
             pending_change_marks: (usize::MAX, Vec::new()),
+            pending_model_decoration_text: None,
             cell_rect_selection: None,
             cell_selection_frames: RefCell::new(Vec::new()),
             deferred_cell_selection: RefCell::new(Vec::new()),
@@ -11830,6 +11839,31 @@ where
             .borrow_mut()
             .insert(paragraph_text.to_string());
         Vec::new()
+    }
+
+    /// Plugin decorations for a paragraph being drawn, on layout offsets.
+    ///
+    /// `layout_text` is the paragraph as its line segments hold it. Hosts
+    /// configure text-keyed plugins from `documentSnapshot`, which reads the
+    /// runs' text instead; the two differ on tabs, computed fields and
+    /// revisions the view hides. When they differ the plugins are asked with
+    /// the runs' text and the answer is moved onto layout offsets (see
+    /// `model_decoration_text`).
+    fn plugin_decorations_for_line_text(
+        &self,
+        layout_text: &str,
+        paragraph_index: usize,
+    ) -> Vec<crate::plugins::DecoratedRange> {
+        match self
+            .pending_model_decoration_text
+            .as_ref()
+            .filter(|model| model.paragraph_index == paragraph_index && model.text != layout_text)
+        {
+            Some(model) => {
+                model.to_layout(self.decorations_for_paragraph_text(&model.text, paragraph_index))
+            }
+            None => self.decorations_for_paragraph_text(layout_text, paragraph_index),
+        }
     }
 
     pub(crate) fn spelling_decorations<'a>(
@@ -23778,7 +23812,11 @@ where
         let mut shown_field_codes: Vec<XmlNodeId> = Vec::new();
         let mut previous_visible_run_index = None;
         let mut advance_raise_pt = 0.0_f32;
+        // Where each run's text starts in `layout_text`, to line the model text
+        // up with the layout for decoration plugins (see `model_decoration_text`).
+        let mut run_layout_starts: Vec<usize> = Vec::with_capacity(paragraph.runs.len());
         for (run_index, run) in paragraph.runs.iter().enumerate() {
+            run_layout_starts.push(layout_text.len());
             if let Some(from) = format_change_from.take() {
                 format_change_ranges.push((from, current_pos));
             }
@@ -24370,12 +24408,22 @@ where
                 });
             }
         }
+        let run_layout_end = layout_text.len();
         if let Some(from) = format_change_from.take() {
             format_change_ranges.push((from, current_pos));
         }
         if paragraph_format_changed {
             format_change_ranges.push((0, current_pos.max(1)));
         }
+        let model_decoration_text = self.has_active_decoration_plugins().then(|| {
+            Rc::new(ModelDecorationText::from_runs(
+                paragraph_index,
+                paragraph.runs.iter().map(|run| run.text.as_str()),
+                &run_layout_starts,
+                run_layout_end,
+                &layout_text,
+            ))
+        });
 
         let mut drop_cap_floor = None;
         if let Some(drop_cap) = paragraph
@@ -25021,6 +25069,7 @@ where
                     &paragraph_style
                 };
                 self.pending_change_marks = (paragraph_index, Vec::new());
+                self.pending_model_decoration_text = model_decoration_text.clone();
                 if revision_view.change_bar.is_some() {
                     let start = if resuming { resume_from } else { 0 };
                     self.pending_change_marks.1 = run_styles
@@ -28561,7 +28610,7 @@ where
                     paragraph_text.push_str(&segment.text);
                 }
                 let mut decorations =
-                    self.decorations_for_paragraph_text(&paragraph_text, paragraph_index);
+                    self.plugin_decorations_for_line_text(&paragraph_text, paragraph_index);
                 decorations.extend(
                     self.spelling_decorations(
                         &paragraph_text,
@@ -68594,6 +68643,96 @@ mod tests {
                     "page bitmap must include the prior paragraph's text box"
                 );
             }
+        }
+    }
+
+    /// Hosts configure text-keyed plugins from `documentSnapshot`, which reads
+    /// the runs' text. The layout's text differs on a tab (its segment has no
+    /// text and was padded with a space), on a computed field (the layout draws
+    /// today's date, the run holds the saved result) and on a revision the view
+    /// hides, so those paragraphs were asked about a text no host knew and
+    /// lawgue's / jade-elsa's marks never showed on them.
+    #[test]
+    fn decoration_plugins_are_asked_with_the_runs_text_hosts_read() {
+        use jade_painter::recording::Op;
+        struct NoopPlugin;
+
+        impl crate::plugins::DecorationPlugin for NoopPlugin {
+            fn name(&self) -> &str {
+                "noop"
+            }
+
+            fn decorate(&self, _text: &str) -> Vec<crate::plugins::DecoratedRange> {
+                Vec::new()
+            }
+        }
+
+        let bytes = docx_with_document_xml(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>World</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">Date: </w:t></w:r><w:fldSimple w:instr=" DATE \@ &quot;yyyy/MM/dd&quot; "><w:r><w:t>saved</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> ok</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">keep </w:t></w:r><w:del w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z"><w:r><w:delText xml:space="preserve">old </w:delText></w:r></w:del><w:r><w:t>new</w:t></w:r></w:p>
+</w:body></w:document>"#,
+        );
+        let model = futures::executor::block_on(WordDocument::load(&bytes, &Options::default()))
+            .expect("load");
+        let document = model.document.as_ref().unwrap().as_ref().clone();
+        let texts: Vec<String> = match &document.body.as_ref().unwrap().elements[..] {
+            [BodyElement::Paragraph(tab), BodyElement::Paragraph(field), BodyElement::Paragraph(deleted)] => {
+                [tab, field, deleted]
+                    .iter()
+                    .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+                    .collect()
+            }
+            other => panic!("three paragraphs: {}", other.len()),
+        };
+
+        for render_changes in [true, false] {
+            let options = Options {
+                render_changes,
+                ..Options::default()
+            };
+            let (mut renderer, painter) = recording_renderer();
+            renderer.set_current_datetime(Some(FieldDateTime {
+                year: 2026,
+                month: 5,
+                day: 30,
+                hour: 9,
+                minute: 5,
+                second: 0,
+                weekday: 6,
+            }));
+            renderer.register_plugin(Box::new(NoopPlugin));
+            renderer.render(&document, &options).unwrap();
+            let asked = renderer.take_pending_decorations();
+            for text in &texts {
+                assert!(
+                    asked.contains(text),
+                    "{text:?} not in {asked:?} (render_changes: {render_changes})"
+                );
+            }
+
+            // A mark on "ok" after the field, given in the runs' offsets, is drawn.
+            let field_text = &texts[1];
+            let ok = field_text.find(" ok").unwrap() + 1;
+            assert!(renderer.apply_decoration_result(
+                field_text.clone(),
+                vec![crate::plugins::DecoratedRange {
+                    start: ok,
+                    end: ok + 2,
+                    style: crate::plugins::DecorationStyle::Highlight {
+                        color: "#ab12cd".into()
+                    },
+                }],
+            ));
+            renderer.invalidate_render_cache_for_decoration_texts(std::slice::from_ref(field_text));
+            renderer.mark_full_repaint();
+            painter.clear();
+            renderer.render(&document, &options).unwrap();
+            assert!(
+                painter.ops().contains(&Op::SetFillStyle("#ab12cd".into())),
+                "the mark after the field is drawn (render_changes: {render_changes})"
+            );
         }
     }
 
