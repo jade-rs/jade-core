@@ -106,19 +106,21 @@ wasm-perf-o4-simd:
 # `target/wasm32-unknown-unknown/debug/circle_mark_plugin.wasm` followed by
 # a copy into the public dir.
 plugins:
-	@cargo build -p circle-mark-plugin -p diff-highlight-plugin --target $(WASM_TARGET)
+	@cargo build -p circle-mark-plugin -p diff-highlight-plugin -p range-decoration-plugin --target $(WASM_TARGET)
 	@mkdir -p $(PLUGIN_OUT_DIR)
 	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/debug/circle_mark_plugin.wasm" $(PLUGIN_OUT_DIR)/circle_mark_plugin.wasm
 	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/debug/diff_highlight_plugin.wasm" $(PLUGIN_OUT_DIR)/diff_highlight_plugin.wasm
+	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/debug/range_decoration_plugin.wasm" $(PLUGIN_OUT_DIR)/range_decoration_plugin.wasm
 
 # Size-optimized plugin build. Emits
 # `target/wasm32-unknown-unknown/release/circle_mark_plugin.wasm` and
 # copies it to `$(PLUGIN_OUT_DIR)` for shipping alongside the IDE.
 plugins-release:
-	@cargo build -p circle-mark-plugin -p diff-highlight-plugin --target $(WASM_TARGET) --release
+	@cargo build -p circle-mark-plugin -p diff-highlight-plugin -p range-decoration-plugin --target $(WASM_TARGET) --release
 	@mkdir -p $(PLUGIN_OUT_DIR)
 	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/release/circle_mark_plugin.wasm" $(PLUGIN_OUT_DIR)/circle_mark_plugin.wasm
 	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/release/diff_highlight_plugin.wasm" $(PLUGIN_OUT_DIR)/diff_highlight_plugin.wasm
+	@cp "$(WASM_CARGO_BUILD_DIR)/$(WASM_TARGET)/release/range_decoration_plugin.wasm" $(PLUGIN_OUT_DIR)/range_decoration_plugin.wasm
 
 # Profiling build with debug info
 wasm-profiling:
