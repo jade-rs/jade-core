@@ -59,6 +59,7 @@ members = [
   "crates/jade-xlsx-render",
   "crates/jade-plugins/circle-mark-plugin",
   "crates/jade-plugins/diff-highlight-plugin",
+  "crates/jade-plugins/range-decoration-plugin",
   "crates/jade-docx-perf",
 ]
 # `jade-skia-painter` is an experimental native rasterising backend. It is kept

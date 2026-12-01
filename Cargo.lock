@@ -3529,6 +3529,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "range-decoration-plugin"
+version = "0.1.0"
+dependencies = [
+ "jade-preview-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rangemap"
 version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
