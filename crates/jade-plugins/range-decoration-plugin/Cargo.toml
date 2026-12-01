@@ -1,0 +1,15 @@
+[package]
+name = "range-decoration-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "jade decoration plugin: draws host-chosen underlines and highlights on byte ranges of paragraphs."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+jade-preview-plugin-api = { path = "../../jade-preview-plugin-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
