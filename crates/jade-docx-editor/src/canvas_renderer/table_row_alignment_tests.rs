@@ -1,9 +1,6 @@
 //! A row's own justification (`w:trPr/w:jc`, ECMA-376 Part 1 §17.4.27).
-//! Word justifies a table as a unit by its `w:tblPr/w:jc`; only under the
-//! `alignTablesRowByRow` compatibility option (§17.15.3.2) does each row
-//! go where the whole table would go with that row's `w:jc`. No Word
-//! capture pins these positions: the tests hold each row to the renderer's
-//! own placement of the whole table. They render on a recording painter.
+//! Windows Word uses row justification in compatibility modes before 15.
+//! The recording-painter tests check placement, borders, and hit testing.
 
 use super::recording_host::RecordingHost;
 use super::*;
@@ -235,12 +232,10 @@ fn rows_go_where_the_table_would_on_windows_mode_14_with_an_indent() {
 }
 
 #[test]
-fn rows_go_where_the_table_would_in_mode_15() {
-    for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
-        let _platform = Platform::set(platform);
-        for value in ["center", "right"] {
-            assert_row_goes_where_the_table_would("", value, 15);
-        }
+fn rows_go_where_the_table_would_on_mac_mode_15() {
+    let _platform = Platform::set(WordLayoutPlatform::Mac);
+    for value in ["center", "right"] {
+        assert_row_goes_where_the_table_would("", value, 15);
     }
 }
 
@@ -248,8 +243,13 @@ fn rows_go_where_the_table_would_in_mode_15() {
 fn rows_of_a_right_to_left_table_go_where_the_table_would() {
     for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
         let _platform = Platform::set(platform);
+        let mode = if platform == WordLayoutPlatform::Windows {
+            14
+        } else {
+            15
+        };
         for value in ["center", "right"] {
-            assert_row_goes_where_the_table_would("<w:bidiVisual/>", value, 15);
+            assert_row_goes_where_the_table_would("<w:bidiVisual/>", value, mode);
         }
         assert_row_goes_where_the_table_would("<w:bidiVisual/>", "center", 14);
     }
@@ -257,6 +257,7 @@ fn rows_of_a_right_to_left_table_go_where_the_table_would() {
 
 #[test]
 fn a_nested_row_goes_where_the_nested_table_would() {
+    let _platform = Platform::set(WordLayoutPlatform::Mac);
     let outer = |inner: &str| {
         format!(
             r#"<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>{inner}<w:p/></w:tc></w:tr></w:tbl>"#
@@ -278,25 +279,31 @@ fn a_nested_row_goes_where_the_nested_table_would() {
     assert_eq!(mixed.row(nested, 2), plain.row(nested, 2));
 }
 
-/// Without `alignTablesRowByRow` Word justifies the table as a unit: the
-/// rows' own `w:jc` changes nothing that is painted or hit-tested.
 #[test]
-fn without_row_by_row_alignment_a_rows_jc_changes_nothing() {
+fn effective_compatibility_uses_the_expected_alignment() {
     for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
         let _platform = Platform::set(platform);
-        for mode in [14, 15] {
-            let mixed = render(
-                &table("", &[&jc("left"), &jc("center"), &jc("right")]),
-                mode,
-                "",
-            );
-            let plain = render(&table("", &["", "", ""]), mode, "");
-            assert_eq!(mixed.ops, plain.ops, "mode {mode}");
-            assert_eq!(
-                format!("{:?}", mixed.cells),
-                format!("{:?}", plain.cells),
-                "mode {mode}"
-            );
+        for mode in [11, 12, 14, 15] {
+            for (option, authored) in [
+                ("", false),
+                (ROW_BY_ROW, true),
+                (r#"<w:alignTablesRowByRow w:val="0"/>"#, false),
+            ] {
+                let mixed = render(&table("", &["", &jc("center"), ""]), mode, option);
+                let plain = render(&table("", &["", "", ""]), mode, option);
+                let moves = match platform {
+                    WordLayoutPlatform::Windows => mode < 15,
+                    WordLayoutPlatform::Mac => authored,
+                };
+                assert_eq!(
+                    mixed.row(0, 1) != plain.row(0, 1),
+                    moves,
+                    "{platform:?} mode {mode} {option}"
+                );
+                if !moves {
+                    assert_eq!(mixed.ops, plain.ops, "{platform:?} mode {mode} {option}");
+                }
+            }
         }
     }
 }
@@ -304,9 +311,10 @@ fn without_row_by_row_alignment_a_rows_jc_changes_nothing() {
 /// A click in a moved row lands in that row's cell.
 #[test]
 fn a_click_in_a_moved_row_lands_in_its_cell() {
+    let _platform = Platform::set(WordLayoutPlatform::Windows);
     let word_doc = load(&package(
         &table("", &["", &jc("center"), ""]),
-        15,
+        14,
         ROW_BY_ROW,
     ));
     let painter = RecordingPainter::new();

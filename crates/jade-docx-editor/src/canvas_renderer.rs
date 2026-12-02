@@ -18687,7 +18687,16 @@ where
         self.document_expands_shift_return = !document.compat.do_not_expand_shift_return();
         self.document_underlines_trailing_spaces = document.compat.underline_trailing_spaces();
         self.document_html_auto_spacing = !document.compat.do_not_use_html_paragraph_auto_spacing();
-        self.document_aligns_tables_row_by_row = document.compat.align_tables_row_by_row();
+        // Word for Windows derives row alignment from the layout mode when
+        // opening a DOCX. On Mac the authored compatibility option applies.
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        self.document_aligns_tables_row_by_row = match word_layout_platform() {
+            WordLayoutPlatform::Windows => document
+                .east_asian_line_breaking
+                .compatibility_mode
+                .is_none_or(|mode| mode < 15),
+            WordLayoutPlatform::Mac => document.compat.align_tables_row_by_row(),
+        };
         let override_table_style_font_size = document
             .compat
             .setting_on("overrideTableStyleFontSizeAndJustification");
