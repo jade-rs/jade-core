@@ -5465,6 +5465,8 @@ where
     note_settings_epoch: u32,
     /// Resolved endnote position: the document default, then each section.
     section_endnote_positions: Vec<jade_docx_reader::document::EndnotePosition>,
+    /// Where each section's endnotes print ([`Document::endnote_flush_section`]).
+    section_endnote_flush: Vec<Option<usize>>,
     /// Resolved `w:footnotePr/w:pos` beneath text: the default, then each
     /// section.
     section_footnote_beneath_text: Vec<bool>,
@@ -11524,6 +11526,7 @@ where
             note_order_flags: None,
             note_settings_epoch: 0,
             section_endnote_positions: Vec::new(),
+            section_endnote_flush: Vec::new(),
             section_footnote_beneath_text: Vec::new(),
             note_separator_fingerprint: None,
             column_layout: ColumnLayout::single(page_width - 2.0 * margin, margin),
@@ -18964,15 +18967,17 @@ where
         if let Some(seek) = seek_snapshot.as_ref() {
             // The sections a seek skips already drew their section-end
             // endnotes; the document-end pass must not draw them again.
+            // Notes a suppressed section (`w:noEndnote`) carried past the
+            // seek point have not been drawn yet.
             if options.render_endnotes && seek.notes.endnotes > 0 {
                 rendered_endnotes.extend(
                     self.endnote_order
                         .iter()
                         .filter(|id| {
                             self.endnote_section_map.get(*id).is_some_and(|&section| {
-                                section < seek.section_index
-                                    && document.resolved_endnote_position(Some(section))
-                                        == jade_docx_reader::document::EndnotePosition::SectionEnd
+                                document
+                                    .endnote_flush_section(section)
+                                    .is_some_and(|flush| flush < seek.section_index)
                             })
                         })
                         .cloned(),
@@ -19432,14 +19437,19 @@ where
                         break 'sections;
                     }
                 }
-                if document.resolved_endnote_position(Some(index))
-                    == jade_docx_reader::document::EndnotePosition::SectionEnd
-                    && options.render_endnotes
-                {
+                // A section that suppresses its endnotes (`w:noEndnote`)
+                // hands them on: they print here, in reference order and so
+                // ahead of this section's own, at the next section that
+                // prints endnotes.
+                if document.endnote_flush_section(index) == Some(index) && options.render_endnotes {
                     let selected: HashSet<_> = self
                         .endnote_order
                         .iter()
-                        .filter(|id| self.endnote_section_map.get(*id) == Some(&index))
+                        .filter(|id| {
+                            self.endnote_section_map.get(*id).is_some_and(|&section| {
+                                document.endnote_flush_section(section) == Some(index)
+                            })
+                        })
                         .cloned()
                         .collect();
                     if !selected.is_empty() {
@@ -21044,6 +21054,11 @@ where
             (0..document.sections.len())
                 .map(|index| document.resolved_endnote_position(Some(index))),
         );
+        // A `w:noEndnote` toggle moves notes without changing a position.
+        let endnote_flush_before = std::mem::take(&mut self.section_endnote_flush);
+        self.section_endnote_flush.extend(
+            (0..document.sections.len().max(1)).map(|index| document.endnote_flush_section(index)),
+        );
         // Whether each section's footnotes sit beneath the text or at the page
         // bottom (`w:footnotePr/w:pos`): the default, then each section.
         let footnote_beneath_before = std::mem::take(&mut self.section_footnote_beneath_text);
@@ -21078,6 +21093,7 @@ where
             || note_numbering_before.3.start != self.endnote_number_start
             || note_numbering_before.3.restart != self.endnote_number_restart
             || endnote_positions_before != self.section_endnote_positions
+            || endnote_flush_before != self.section_endnote_flush
             || footnote_beneath_before != self.section_footnote_beneath_text;
         // The first pass compares against nothing laid out.
         if (note_settings_changed && !endnote_positions_before.is_empty()) || separators_changed {

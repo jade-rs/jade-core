@@ -445,6 +445,31 @@ impl Document {
             .unwrap_or(EndnotePosition::DocumentEnd)
     }
 
+    /// The section at whose end the endnotes referenced in `section_index`
+    /// print, or `None` for the document end. With endnotes at section end
+    /// (`w:endnotePr/w:pos w:val="sectEnd"`), a section that sets
+    /// `w:noEndnote` (§17.6.11) prints none: its notes carry forward to the
+    /// next section that does, and to the document end when none does.
+    pub fn endnote_flush_section(&self, section_index: usize) -> Option<usize> {
+        let section_count = self.sections.len().max(1);
+        (section_index..section_count)
+            .take_while(|&index| {
+                self.resolved_endnote_position(Some(index)) == EndnotePosition::SectionEnd
+            })
+            .find(|&index| !self.section_suppresses_endnotes(index))
+    }
+
+    fn section_suppresses_endnotes(&self, section_index: usize) -> bool {
+        let section = if self.sections.is_empty() {
+            self.default_section.as_ref()
+        } else {
+            self.sections
+                .get(section_index)
+                .and_then(|section| section.properties.as_ref())
+        };
+        section.is_some_and(|section| section.no_endnote)
+    }
+
     /// Resolves structural and comparison field values, storing
     /// the result in each field's [`RunField::resolved_value`]. Call once after
     /// parsing (and after `bookmarks` is populated).
@@ -7139,6 +7164,11 @@ pub struct SectionProperties {
     /// the `*_first` header/footer references rather than the default pair.
     #[serde(default)]
     pub title_page: bool,
+    /// Mirrors `<w:noEndnote/>` (ECMA-376 §17.6.11): with endnotes at
+    /// section end, this section prints none of its own; they carry forward
+    /// to the end of the next section that prints endnotes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_endnote: bool,
     pub section_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_direction: Option<TextDirection>,

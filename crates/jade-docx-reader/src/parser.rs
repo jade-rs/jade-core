@@ -1144,6 +1144,13 @@ impl DocumentParser {
                                 }
                             }
                         }
+                        b"w:noEndnote" => {
+                            if parsing_section_props {
+                                if let Some(section) = current_section_props.as_mut() {
+                                    section.no_endnote = Self::parse_on_off_attr(e.attributes());
+                                }
+                            }
+                        }
                         b"w:titlePg" => {
                             if parsing_section_props {
                                 if let Some(section) = current_section_props.as_mut() {
@@ -2441,6 +2448,15 @@ impl DocumentParser {
                         if parsing_section_props {
                             if let Some(section) = current_section_props.as_mut() {
                                 section.rtl_gutter = Self::parse_on_off_attr(e.attributes());
+                            }
+                        }
+                    }
+                    b"w:noEndnote" => {
+                        // `<w:noEndnote/>` (§17.6.11) suppresses this section's
+                        // section-end endnotes; they carry to the next section.
+                        if parsing_section_props {
+                            if let Some(section) = current_section_props.as_mut() {
+                                section.no_endnote = Self::parse_on_off_attr(e.attributes());
                             }
                         }
                     }
@@ -25113,6 +25129,25 @@ mod tests {
             doc.bookmarks.is_empty(),
             "unterminated bookmarks are not emitted — avoids exposing a half-open range that would\n             confuse consumers (hyperlink target resolution, outline widgets)"
         );
+    }
+
+    #[test]
+    fn no_endnote_marks_each_section_that_suppresses_endnotes() {
+        let body = r#"
+            <w:p><w:pPr><w:sectPr><w:noEndnote/></w:sectPr></w:pPr></w:p>
+            <w:p><w:pPr><w:sectPr><w:noEndnote w:val="0"/></w:sectPr></w:pPr></w:p>
+            <w:p><w:pPr><w:sectPr><w:noEndnote></w:noEndnote></w:sectPr></w:pPr></w:p>
+            <w:p/>
+            <w:sectPr><w:titlePg/></w:sectPr>
+        "#;
+        let doc = parse_document_from_body(body);
+        let suppressed: Vec<bool> = doc
+            .sections
+            .iter()
+            .map(|range| range.properties.as_ref().is_some_and(|p| p.no_endnote))
+            .collect();
+        assert_eq!(suppressed, [true, false, true, false]);
+        assert!(!doc.default_section.as_ref().unwrap().no_endnote);
     }
 
     #[test]
