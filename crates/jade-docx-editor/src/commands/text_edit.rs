@@ -97,21 +97,15 @@ fn template_run_for_edit(runs: &[Run], offset: usize) -> Option<Run> {
     previous.or(next).cloned()
 }
 
-/// A neighbour's formatting for a run inserted beside it, without what
-/// belongs to that run alone: its phonetic guide (the new run is not part of
-/// that ruby base) and its tracked formatting change (an edit of that run,
-/// not of the new one).
-pub(crate) fn inherited_run_properties(source: &RunProperties) -> RunProperties {
+/// A neighbour's formatting for a run holding a picture, chart or other
+/// drawing inserted beside it, without what belongs to that run alone: its
+/// phonetic guide (the drawing is not part of that ruby base), its tracked
+/// formatting change (an edit of that run, not of the drawing), and its
+/// fit-text span and combined-characters group.
+pub(crate) fn drawing_run_properties(source: &RunProperties) -> RunProperties {
     let mut properties = source.clone();
     properties.ruby = None;
     properties.change = None;
-    properties
-}
-
-/// [`inherited_run_properties`] for a run holding a picture, chart or other
-/// drawing, which joins no fit-text span or combined-characters group either.
-pub(crate) fn drawing_run_properties(source: &RunProperties) -> RunProperties {
-    let mut properties = inherited_run_properties(source);
     properties.fit_text = None;
     properties.east_asian_layout = None;
     properties
@@ -122,7 +116,11 @@ pub(crate) fn create_run_from_template(template: Option<&Run>, text: &str) -> Ru
         let mut run = source.clone();
         run.text = text.to_string();
         run.text_controls = None;
-        run.properties = source.properties.as_ref().map(inherited_run_properties);
+        // New text takes its neighbour's formatting, not its phonetic guide:
+        // it is not part of that ruby base.
+        if let Some(props) = run.properties.as_mut() {
+            props.ruby = None;
+        }
         run.image = None;
         run.text_box = None;
         run.math = None;

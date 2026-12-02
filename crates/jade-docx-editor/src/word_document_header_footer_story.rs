@@ -295,16 +295,17 @@ impl WordDocument {
     /// stories' ids need not be skipped; skipping them keeps every drawing
     /// the editor adds unique in the whole document.
     pub(crate) fn prime_drawing_object_ids(&mut self) {
-        if self
-            .raw_document
-            .as_ref()
-            .is_none_or(DocxXmlDocument::drawing_object_ids_primed)
-        {
-            return;
+        if let Some(mut raw) = self.raw_document.take() {
+            self.prime_drawing_object_ids_in(&mut raw);
+            self.raw_document = Some(raw);
         }
-        let ceiling = self.story_drawing_id_ceiling();
-        if let Some(raw) = self.raw_document.as_mut() {
-            raw.reserve_drawing_object_ids_through(ceiling);
+    }
+
+    /// [`Self::prime_drawing_object_ids`] for `xml`, a copy of the main
+    /// part's tree an edit works on.
+    pub(crate) fn prime_drawing_object_ids_in(&self, xml: &mut DocxXmlDocument) {
+        if !xml.drawing_object_ids_primed() {
+            xml.reserve_drawing_object_ids_through(self.story_drawing_id_ceiling());
         }
     }
 
