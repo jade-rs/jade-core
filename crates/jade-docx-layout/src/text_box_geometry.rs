@@ -1,7 +1,7 @@
 //! Physical text bounds within a floating shape, before shared line wrapping.
 
-use jade_docx_reader::document::{TextBoxInsets, TextBoxShape};
 use crate::line_metrics::{word_layout_platform, WordLayoutPlatform};
+use jade_docx_reader::document::{TextBoxInsets, TextBoxShape};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextBoxContentBounds {
@@ -49,7 +49,12 @@ pub fn text_box_content_bounds(
         TextBoxShape::Triangle => (width / 4.0, height / 2.0, width * 0.75, height),
         TextBoxShape::Ellipse if word_layout_platform() == WordLayoutPlatform::Windows => {
             let inset = (1.0 - std::f64::consts::FRAC_1_SQRT_2) / 2.0;
-            (width * inset, height * inset, width * (1.0 - inset), height * (1.0 - inset))
+            (
+                width * inset,
+                height * inset,
+                width * (1.0 - inset),
+                height * (1.0 - inset),
+            )
         }
         _ => (0.0, 0.0, width, height),
     };
