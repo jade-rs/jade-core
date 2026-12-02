@@ -162,6 +162,8 @@ pub fn assert_valid_package(bytes: &[u8]) {
     assert!(relationships.contains_key(""), "package root relationships");
     for (name, part) in &xml {
         let mut marker_ids = HashSet::new();
+        // Ends met before any start of their range, in document order.
+        let mut early_ends = Vec::new();
         for node in part
             .descendants()
             .filter(|node| node.tag_name().namespace() == Some(W))
@@ -176,9 +178,18 @@ pub fn assert_valid_package(bytes: &[u8]) {
                 continue;
             };
             let id = node.attribute((W, "id")).unwrap_or_default();
+            if is_end && !marker_ids.contains(&(kind, false, id)) {
+                early_ends.push((kind, id));
+            }
             assert!(
                 marker_ids.insert((kind, is_end, id)),
                 "duplicate {marker} w:id {id} in {name}"
+            );
+        }
+        for (kind, id) in early_ends {
+            assert!(
+                !marker_ids.contains(&(kind, false, id)),
+                "{kind}End w:id {id} comes before its {kind}Start in {name}"
             );
         }
         for &(kind, is_end, id) in &marker_ids {

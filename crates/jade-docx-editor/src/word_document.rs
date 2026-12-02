@@ -37579,6 +37579,26 @@ impl WordDocument {
             matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
         }
 
+        /// The range markers anywhere in `nodes`, in document order.
+        fn collect_range_markers(nodes: &[XmlNode], out: &mut Vec<XmlNode>) {
+            for node in nodes {
+                match node {
+                    node if is_range_marker(node) => out.push(node.clone()),
+                    XmlNode::Element(element) => collect_range_markers(&element.children, out),
+                    _ => {}
+                }
+            }
+        }
+
+        fn strip_range_markers(element: &mut XmlElement) {
+            element.children.retain(|node| !is_range_marker(node));
+            for node in &mut element.children {
+                if let XmlNode::Element(child) = node {
+                    strip_range_markers(child);
+                }
+            }
+        }
+
         fn contains_range_marker(element: &XmlElement) -> bool {
             element.children.iter().any(|node| {
                 is_range_marker(node)
@@ -37736,13 +37756,13 @@ impl WordDocument {
                     let (head_children, tail_children) =
                         split(&field.children, offset, position, tail_starts);
                     let mut field = field.clone();
-                    field.children.retain(|node| !is_range_marker(node));
+                    strip_range_markers(&mut field);
                     for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
                     {
-                        let (ends, starts): (Vec<_>, Vec<_>) = children
-                            .into_iter()
-                            .filter(is_range_marker)
-                            .partition(|node| {
+                        let mut markers = Vec::new();
+                        collect_range_markers(&children, &mut markers);
+                        let (ends, starts): (Vec<_>, Vec<_>) =
+                            markers.into_iter().partition(|node| {
                                 matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
                             });
                         side.extend(starts);
@@ -42870,7 +42890,23 @@ impl WordDocument {
                 None => offset += text_length(child, &run_lengths),
             }
         }
-        for index in misplaced.into_iter().rev() {
+        // Moving one marker shifts the indices of the others: find each by
+        // its node id. A stale index moved the wrong node and left a range's
+        // start after its end.
+        let misplaced: Vec<XmlNodeId> = misplaced
+            .into_iter()
+            .filter_map(|index| match &children[index] {
+                XmlNode::Element(element) => Some(element.id),
+                _ => None,
+            })
+            .collect();
+        for id in misplaced.into_iter().rev() {
+            let Some(index) = children
+                .iter()
+                .position(|child| matches!(child, XmlNode::Element(element) if element.id == id))
+            else {
+                continue;
+            };
             let node = children.remove(index);
             let Some((start, wanted)) = wanted(ranges, &node) else {
                 children.insert(index, node);
