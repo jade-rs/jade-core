@@ -342,13 +342,19 @@ pub fn heading_of(key: &str, language: IndexLanguage) -> String {
 
 /// Page numbers as an index shows them: in physical page order (not the
 /// labels' order, which a restart or a roman front section breaks), each
-/// once, a range with an en dash.
+/// physical page once, a range with an en dash.
 fn page_text(pages: &[PageRef]) -> String {
     let mut sorted: Vec<&PageRef> = pages.iter().collect();
     sorted.sort_by_key(|page| page.0);
     let mut seen: Vec<&PageRef> = Vec::new();
     for page in sorted {
-        if !seen.iter().any(|other| other.1 == page.1) {
+        // Two pages showing the same label across a restart are two
+        // references, as the table of authorities and F9 count them; a
+        // range and a single page starting on one page are two too.
+        if !seen
+            .iter()
+            .any(|other| other.0 == page.0 && other.1 == page.1)
+        {
             seen.push(page);
         }
     }
@@ -792,11 +798,33 @@ pub trait WordIndex: WordSession {
     /// The index's lines as the dialog would build them at the last
     /// layout: each page written as the label its PAGE field displays.
     fn index_preview(&self, dialog: &IndexDialog) -> Vec<FieldBlockLine> {
-        let entries = self.index_entries();
         let labels = page_labels(self);
-        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
-        let range_of = |name: &str| self.bookmark_pages(name, labels.as_ref());
-        index_lines(&entries, dialog, &page_of, &range_of)
+        self.index_lines_with(dialog, &self.index_entries(), labels.as_ref())
+    }
+
+    /// The index's lines for `entries`, with the pages' labels read once
+    /// by the caller ([`page_labels`]).
+    fn index_lines_with(
+        &self,
+        dialog: &IndexDialog,
+        entries: &[IndexEntry],
+        labels: Option<&HashMap<usize, String>>,
+    ) -> Vec<FieldBlockLine> {
+        let page_of = |paragraph: usize| page_at(self, labels, paragraph);
+        let range_of = |name: &str| self.bookmark_pages(name, labels);
+        index_lines(entries, dialog, &page_of, &range_of)
+    }
+
+    /// Lays the document out through its end before an index or a table
+    /// of authorities reads its pages. A session that cannot finish it
+    /// (part of the document stays unlaid, so those pages have no label)
+    /// writes nothing: an entry there would lose its page number.
+    fn complete_layout_for_pages(&mut self) -> Result<(), String> {
+        if self.complete_layout() {
+            Ok(())
+        } else {
+            Err("ページのレイアウトが完了していないため、ページ番号を取得できません".to_string())
+        }
     }
 
     /// A bookmark's first and last pages, with their labels from `labels`
@@ -817,11 +845,16 @@ pub trait WordIndex: WordSession {
 
     /// 索引の挿入, after the caret's paragraph, one undo step. The session
     /// lays the document out through its end first
-    /// ([`WordSession::complete_layout`]), so an entry past a lazy or
-    /// bounded layout gets its page.
+    /// ([`Self::complete_layout_for_pages`]), so an entry past a lazy or
+    /// bounded layout gets its page; one that cannot inserts nothing.
     fn insert_index(&mut self, dialog: &IndexDialog) -> Result<(), String> {
-        self.complete_layout();
-        let lines = self.index_preview(dialog);
+        let entries = self.index_entries();
+        if entries.is_empty() {
+            return Err("索引項目が登録されていません".to_string());
+        }
+        self.complete_layout_for_pages()?;
+        let labels = page_labels(self);
+        let lines = self.index_lines_with(dialog, &entries, labels.as_ref());
         if lines.is_empty() {
             return Err("索引項目が登録されていません".to_string());
         }
@@ -851,9 +884,9 @@ pub trait WordIndex: WordSession {
     }
 
     /// 索引の更新: every index built again under its own instruction, the
-    /// layout completed first as [`Self::insert_index`].
+    /// layout completed first as [`Self::insert_index`]: a session that
+    /// cannot complete it leaves every index as it is.
     fn update_indexes(&mut self) -> Result<usize, String> {
-        self.complete_layout();
         let blocks: Vec<_> = self
             .word_document()
             .field_blocks()
@@ -863,11 +896,15 @@ pub trait WordIndex: WordSession {
         if blocks.is_empty() {
             return Err("更新する索引がありません".to_string());
         }
+        self.complete_layout_for_pages()?;
+        let entries = self.index_entries();
+        let labels = page_labels(self);
         let rebuilt: Vec<_> = blocks
             .iter()
             .map(|block| {
                 let dialog = dialog_from_instruction(&block.instruction);
-                (block.clone(), self.index_preview(&dialog))
+                let lines = self.index_lines_with(&dialog, &entries, labels.as_ref());
+                (block.clone(), lines)
             })
             .collect();
         let count = rebuilt.len();
@@ -897,11 +934,11 @@ pub trait WordIndex: WordSession {
     /// 引用文献一覧の挿入: a `TOA` field per category, one undo step, the
     /// layout completed first as [`Self::insert_index`].
     fn insert_table_of_authorities(&mut self, dialog: &AuthoritiesDialog) -> Result<(), String> {
-        self.complete_layout();
         let entries = authority_entries(self.word_document());
         if entries.is_empty() {
             return Err("引用文が登録されていません".to_string());
         }
+        self.complete_layout_for_pages()?;
         let categories: Vec<u8> = match dialog.category {
             Some(category) => vec![category],
             None => {
@@ -947,9 +984,8 @@ pub trait WordIndex: WordSession {
     }
 
     /// 引用文献一覧の更新: each table built again under its instruction,
-    /// the layout completed first as [`Self::insert_index`].
+    /// the layout completed first as [`Self::update_indexes`].
     fn update_tables_of_authorities(&mut self) -> Result<usize, String> {
-        self.complete_layout();
         let entries = authority_entries(self.word_document());
         let blocks: Vec<_> = self
             .word_document()
@@ -960,6 +996,7 @@ pub trait WordIndex: WordSession {
         if blocks.is_empty() {
             return Err("更新する引用文献一覧がありません".to_string());
         }
+        self.complete_layout_for_pages()?;
         let labels = page_labels(self);
         let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
         let rebuilt: Vec<_> = blocks
@@ -1190,6 +1227,29 @@ mod tests {
             &|_| None,
         );
         assert_eq!(run_in[0].text, "契約, 1: 解除, 2");
+    }
+
+    /// Physical pages 1 and 3 both show "1" after a restart: two
+    /// references, written in physical order, as the TOA and F9 count them.
+    #[test]
+    fn the_same_label_on_two_physical_pages_is_two_references() {
+        let labels = |paragraph: usize| match paragraph {
+            1 => Some((1, "1".to_string())),
+            2 => Some((2, "i".to_string())),
+            _ => Some((3, "1".to_string())),
+        };
+        let entries = [
+            entry("A", None, None, 3),
+            entry("A", None, None, 1),
+            entry("A", None, None, 2),
+            entry("A", None, None, 1),
+        ];
+        let dialog = IndexDialog {
+            headings: false,
+            ..IndexDialog::default()
+        };
+        let lines = index_lines(&entries, &dialog, &labels, &|_| None);
+        assert_eq!(lines[0].page.as_deref(), Some("1, i, 1"));
     }
 
     #[test]

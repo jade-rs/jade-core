@@ -570,7 +570,9 @@ impl OffscreenDocumentView {
         use crate::word::references::index::{AuthoritiesDialog, WordIndex};
         // The layout completed first, as for a table of contents: the
         // session reads its pages' labels from the facts taken before the
-        // action, and cannot lay the document out itself.
+        // action, and cannot lay the document out itself. A layout still
+        // incomplete is reported by those facts, and the command refuses
+        // (`WordIndex::complete_layout_for_pages`).
         if self.document_commands_allowed() {
             self.complete_layout()?;
         }
