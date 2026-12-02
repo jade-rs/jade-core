@@ -255,3 +255,44 @@ fn drawing_extras_are_read() {
         Some((7, 0))
     );
 }
+
+/// "Resize shape to fit text" is Word's to keep: moving a fitted box writes
+/// its frame and leaves `a:spAutoFit`, `a:noAutofit` and VML's
+/// `mso-fit-shape-to-text:t` where they were, and the reopened boxes still
+/// fit their text.
+#[test]
+fn moving_a_fitted_text_box_keeps_resize_shape_to_fit_text() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/textbox-autofit.docx"),
+    )
+    .expect("read the autofit fixture");
+    let mut session = Session::new(load(&bytes));
+    session.run(Box::new(TransformObjectCommand::new(
+        FloatingObjectTarget {
+            paragraph_index: 0,
+            run_index: 0,
+            kind: FloatingObjectKind::TextBox,
+        },
+        FloatingObjectTransform {
+            x: 120.0,
+            y: 90.0,
+            width: 240.0,
+            height: 24.0,
+            rotation_deg: 0.0,
+        },
+    )));
+    let xml = session.xml();
+    assert_eq!(xml.matches("<a:spAutoFit/>").count(), 2, "{xml}");
+    assert_eq!(xml.matches("<a:noAutofit/>").count(), 1, "{xml}");
+    assert!(xml.contains(r#"style="mso-fit-shape-to-text:t""#), "{xml}");
+
+    let reopened = session.reopened();
+    let fits = (0..reopened.paragraph_count())
+        .filter_map(|index| reopened.paragraph(index))
+        .flat_map(|paragraph| paragraph.runs.clone())
+        .filter_map(|run| run.text_box)
+        .map(|text_box| text_box.fits_shape_to_text)
+        .collect::<Vec<_>>();
+    assert_eq!(fits, [true, true, false, true]);
+}

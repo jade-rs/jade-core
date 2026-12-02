@@ -511,6 +511,10 @@
       "schema_repair_source_sha256": "2c40e7367933f260f27845604d6fc1161970bd208cb3e364e2529e01b06c6c69"
     },
     {
+      "fixture": "textbox-autofit",
+      "docx_sha256": "5e93db4d3143c71d2daf45efe8a3e43867d7b4a6c678f64cb13e7f44b61b2467"
+    },
+    {
       "fixture": "textbox-body-properties",
       "docx_sha256": "a360a8668dc3d745f0d617be078ca16197ab6d58e7c1aee7687802d74e1182cc"
     },

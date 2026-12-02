@@ -5050,6 +5050,7 @@ impl DocumentParser {
         let mut text_box_fill_theme_transforms = Vec::new();
         let mut text_box_insets = TextBoxInsets::default();
         let mut text_box_vertical_alignment = TextBoxVerticalAlignment::Top;
+        let mut text_box_fits_shape_to_text = false;
         let mut has_wordprocessing_shape = false;
         let mut text_box_shape = TextBoxShape::Rectangle;
         let mut text_box_preset: Option<String> = None;
@@ -5221,6 +5222,7 @@ impl DocumentParser {
                             line_tail_arrow = Self::drawingml_arrow_end(e);
                             current_border.tail_end = line_tail_arrow;
                         }
+                        b"a:spAutoFit" => text_box_fits_shape_to_text = true,
                         b"wps:bodyPr" | b"a:bodyPr" => {
                             Self::populate_text_box_body_properties(
                                 &mut text_box_insets,
@@ -5553,6 +5555,7 @@ impl DocumentParser {
                             current_border.tail_end = line_tail_arrow;
                             text_box_border = Some(current_border.clone());
                         }
+                        b"a:spAutoFit" => text_box_fits_shape_to_text = true,
                         b"wps:bodyPr" | b"a:bodyPr" => {
                             Self::populate_text_box_body_properties(
                                 &mut text_box_insets,
@@ -5944,6 +5947,7 @@ impl DocumentParser {
                 fill_theme_transforms: text_box_fill_theme_transforms,
                 insets: text_box_insets,
                 vertical_alignment: text_box_vertical_alignment,
+                fits_shape_to_text: text_box_fits_shape_to_text,
                 shape: text_box_shape,
                 effect_ref: text_box_effect_ref,
                 ..Default::default()
@@ -7279,6 +7283,27 @@ impl DocumentParser {
         }
     }
 
+    /// `mso-fit-shape-to-text:t` in a `v:textbox` style: VML's "Resize
+    /// shape to fit text".
+    fn vml_text_box_fits_shape_to_text(element: &BytesStart<'_>) -> bool {
+        element
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == b"style")
+            .and_then(|attr| {
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .ok()
+            })
+            .is_some_and(|style| {
+                style.split(';').any(|declaration| {
+                    declaration.split_once(':').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("mso-fit-shape-to-text")
+                            && matches!(value.trim().to_ascii_lowercase().as_str(), "t" | "true")
+                    })
+                })
+            })
+    }
+
     fn populate_vml_text_box_insets(insets: &mut TextBoxInsets, element: &BytesStart<'_>) {
         let Some(value) = element
             .attributes()
@@ -7334,6 +7359,7 @@ impl DocumentParser {
         let mut fill_enabled = true;
         let mut insets = TextBoxInsets::default();
         let mut vertical_alignment = TextBoxVerticalAlignment::Top;
+        let mut fits_shape_to_text = false;
         let mut wrap = WrapMode::None;
         let mut dist_top = None;
         let mut dist_bottom = None;
@@ -7433,6 +7459,7 @@ impl DocumentParser {
                         }
                         b"v:textbox" => {
                             Self::populate_vml_text_box_insets(&mut insets, e);
+                            fits_shape_to_text |= Self::vml_text_box_fits_shape_to_text(e);
                         }
                         b"v:stroke" => {
                             // Legacy VML fallback (used for older Office compatibility). The
@@ -7606,6 +7633,7 @@ impl DocumentParser {
                         }
                         b"v:textbox" => {
                             Self::populate_vml_text_box_insets(&mut insets, e);
+                            fits_shape_to_text |= Self::vml_text_box_fits_shape_to_text(e);
                         }
                         b"v:stroke" => {
                             for attr in e.attributes().flatten() {
@@ -7765,6 +7793,7 @@ impl DocumentParser {
             fill_theme_transforms: Vec::new(),
             insets,
             vertical_alignment,
+            fits_shape_to_text,
             shape: TextBoxShape::Rectangle,
             ..Default::default()
         })))
@@ -18045,6 +18074,83 @@ mod tests {
             assert_eq!(text_box.border.width_px, Some(width), "{xml}");
             assert_eq!(text_box.border.style, style, "{xml}");
             assert_eq!(text_box.border.color.as_deref(), color, "{xml}");
+        }
+    }
+
+    #[test]
+    fn reads_resize_shape_to_fit_text_from_drawingml_and_vml() {
+        fn first_text_box(body: &str) -> RunTextBox {
+            let document = parse_document_from_body(body);
+            document
+                .body
+                .expect("body")
+                .elements
+                .into_iter()
+                .find_map(|element| match element {
+                    BodyElement::Paragraph(paragraph) => {
+                        paragraph.runs.into_iter().find_map(|run| run.text_box)
+                    }
+                    _ => None,
+                })
+                .expect("text box")
+        }
+        let drawing = |body_pr: &str| {
+            format!(
+                r#"<w:p><w:r><w:drawing>
+                  <wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                             xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                    <wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                    <wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>
+                    <wp:extent cx="1828800" cy="228600"/><wp:wrapNone/><wp:docPr id="1" name="Text Box 1"/>
+                    <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                      <wps:wsp><wps:cNvSpPr txBox="1"/>
+                        <wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="228600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>
+                        <wps:txbx><w:txbxContent><w:p><w:r><w:t>Fit</w:t></w:r></w:p></w:txbxContent></wps:txbx>
+                        {body_pr}
+                      </wps:wsp>
+                    </a:graphicData></a:graphic>
+                  </wp:anchor>
+                </w:drawing></w:r></w:p>"#
+            )
+        };
+        for (body_pr, fits) in [
+            (
+                r#"<wps:bodyPr rot="0" vert="horz"><a:spAutoFit/></wps:bodyPr>"#,
+                true,
+            ),
+            (
+                r#"<wps:bodyPr><a:spAutoFit></a:spAutoFit></wps:bodyPr>"#,
+                true,
+            ),
+            (r#"<wps:bodyPr><a:noAutofit/></wps:bodyPr>"#, false),
+            (r#"<wps:bodyPr/>"#, false),
+        ] {
+            let text_box = first_text_box(&drawing(body_pr));
+            assert_eq!(text_box.fits_shape_to_text, fits, "{body_pr}");
+            assert_eq!(text_box.height_px, Some(24.0), "{body_pr}");
+        }
+
+        let vml = |textbox_style: &str| {
+            format!(
+                r##"<w:p><w:r><w:pict>
+                  <v:shape id="_x0000_s1" type="#_x0000_t202" style="position:absolute;width:144pt;height:18pt">
+                    <v:textbox {textbox_style}><w:txbxContent><w:p><w:r><w:t>Fit</w:t></w:r></w:p></w:txbxContent></v:textbox>
+                  </v:shape>
+                </w:pict></w:r></w:p>"##
+            )
+        };
+        for (textbox_style, fits) in [
+            (r#"style="mso-fit-shape-to-text:t""#, true),
+            (
+                r#"style="layout-flow:horizontal; mso-fit-shape-to-text: true""#,
+                true,
+            ),
+            (r#"style="mso-fit-shape-to-text:f""#, false),
+            ("", false),
+        ] {
+            let text_box = first_text_box(&vml(textbox_style));
+            assert_eq!(text_box.fits_shape_to_text, fits, "{textbox_style}");
         }
     }
 

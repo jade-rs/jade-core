@@ -14949,6 +14949,7 @@ where
                 text_box.text.hash(&mut hasher);
                 text_box.width_px.map(|v| v.to_bits()).hash(&mut hasher);
                 text_box.height_px.map(|v| v.to_bits()).hash(&mut hasher);
+                text_box.fits_shape_to_text.hash(&mut hasher);
                 text_box.fill_color.as_deref().hash(&mut hasher);
                 text_box.fill_opacity.map(f64::to_bits).hash(&mut hasher);
                 text_box.border.opacity.map(f64::to_bits).hash(&mut hasher);
@@ -24060,10 +24061,11 @@ where
                 layout_text.push('\u{fffc}');
                 current_pos = layout_text.len();
                 let width = text_box.width_px.unwrap_or(200.0).max(1.0);
-                let height = text_box
+                let saved_height = text_box
                     .height_px
                     .unwrap_or(line_height * 2.0)
-                    .max(line_height)
+                    .max(line_height);
+                let height = self.text_box_frame_height(text_box, width, saved_height)
                     + self.inline_text_box_outline_space_px(text_box);
                 inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
                 run_styles.push(RunStyle {
@@ -24493,10 +24495,13 @@ where
                 run_index: *run_index,
                 kind: FloatingObjectKind::TextBox,
             };
+            let width = text_box.width_px.unwrap_or(line_height).max(1.0);
+            let height = text_box.height_px.unwrap_or(line_height).max(1.0);
+            let height = self.text_box_frame_height(text_box, width, height);
             if let Some(bounds) = self.floating_object_wrap_exclusion_in_column(
                 target,
-                text_box.width_px.unwrap_or(line_height).max(1.0),
-                text_box.height_px.unwrap_or(line_height).max(1.0),
+                width,
+                height,
                 &text_box.layout,
                 float_anchor_top,
                 line_height,
@@ -33967,6 +33972,7 @@ where
         } else {
             text_box.width_px.unwrap_or(200.0).max(1.0)
         };
+        let height = self.text_box_frame_height(text_box, width, height);
         let transform = self.resolve_floating_object_transform(
             target,
             width,
@@ -33986,6 +33992,63 @@ where
         self.dark_mode_text_suppressed = previous_suppression;
         self.automatic_text_background = previous_background;
         result
+    }
+
+    /// The height Word gives a text box `width` wide: `saved_height`, or with
+    /// "Resize shape to fit text" its text's height plus what the shape
+    /// keeps around it (the insets and half its outline), growing or
+    /// shrinking. Measured through the same pass the box renders with.
+    pub(super) fn text_box_frame_height(
+        &mut self,
+        text_box: &RunTextBox,
+        width: f64,
+        saved_height: f64,
+    ) -> f64 {
+        // A linked box's text flows on through the chain, and a warped
+        // WordArt's text is fitted to the shape, so neither fits its text.
+        if !text_box.fits_shape_to_text
+            || text_box.shape.is_line()
+            || text_box.extras().link.is_some()
+            || text_box
+                .extras()
+                .text_warp
+                .as_ref()
+                .is_some_and(|warp| warp.preset != "textNoShape")
+        {
+            return saved_height;
+        }
+        let border = &text_box.border;
+        let bounds = jade_docx_layout::text_box_geometry::text_box_content_bounds(
+            text_box.shape,
+            width,
+            saved_height,
+            text_box.insets,
+            if border.style == TextBoxBorderStyle::None {
+                0.0
+            } else {
+                border
+                    .width_px
+                    .unwrap_or(DEFAULT_TEXT_BOX_BORDER_WIDTH_PX)
+                    .max(0.5)
+            },
+        );
+        let Ok(layout) = self.measure_text_box_blocks(
+            &text_box.blocks,
+            bounds.left,
+            bounds.right,
+            &mut NumberingCounter::new(),
+        ) else {
+            return saved_height;
+        };
+        let content_height = if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            layout.height
+        } else {
+            layout.height.max(TEXT_BOX_LINE_HEIGHT)
+        };
+        let reserved = saved_height - (bounds.bottom - bounds.top);
+        (content_height + reserved).max(1.0)
     }
 
     fn render_inline_text_box(
@@ -58659,6 +58722,164 @@ mod tests {
                 comment_markers: Vec::new(),
             })],
             ..RunTextBox::default()
+        }
+    }
+
+    /// The last `rect` traced before the last stroke: the text box frame.
+    fn stroked_frame(painter: &jade_painter::recording::RecordingPainter) -> (f64, f64, f64, f64) {
+        let ops = painter.ops();
+        let stroke = ops
+            .iter()
+            .rposition(|op| matches!(op, jade_painter::recording::Op::Stroke))
+            .expect("the frame is stroked");
+        ops[..stroke]
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                jade_painter::recording::Op::Rect(x, y, width, height) => {
+                    Some((*x, *y, *width, *height))
+                }
+                _ => None,
+            })
+            .expect("the frame is a traced rectangle")
+    }
+
+    /// A one-pixel framed box of two paragraphs, saved `saved_height` tall.
+    fn fitted_text_box(saved_height: f64, fits_shape_to_text: bool) -> RunTextBox {
+        let mut text_box = page_anchored_text_box(None, vec![text_box_run("First line", None)]);
+        text_box.blocks.push(BodyElement::from_paragraph(Paragraph {
+            runs: vec![text_box_run("Second line", None)],
+            properties: None,
+            node_id: None,
+            comment_ranges: Vec::new(),
+            comment_markers: Vec::new(),
+        }));
+        text_box.height_px = Some(saved_height);
+        text_box.border.width_px = Some(1.0);
+        text_box.fits_shape_to_text = fits_shape_to_text;
+        text_box
+    }
+
+    /// Word's "Resize shape to fit text" (`a:spAutoFit`,
+    /// `mso-fit-shape-to-text:t`) sizes the box to its text plus the insets
+    /// and half the outline each side, whether it saved a height a line too
+    /// short or far too tall. The frame, the hit region and the paragraphs'
+    /// room all follow that height.
+    #[test]
+    fn resize_shape_to_fit_text_sizes_the_frame_to_its_content() {
+        let probe = fitted_text_box(60.0, true);
+        let (mut renderer, _) = recording_renderer();
+        let bounds = jade_docx_layout::text_box_geometry::text_box_content_bounds(
+            probe.shape,
+            200.0,
+            60.0,
+            probe.insets,
+            1.0,
+        );
+        let content = renderer
+            .measure_text_box_blocks(
+                &probe.blocks,
+                bounds.left,
+                bounds.right,
+                &mut NumberingCounter::new(),
+            )
+            .expect("measure the text")
+            .height;
+        assert!(content > TEXT_BOX_LINE_HEIGHT, "two lines: {content}");
+        let expected = content + probe.insets.top_px + probe.insets.bottom_px + 1.0;
+
+        for saved_height in [content / 2.0, expected + 120.0] {
+            let (mut renderer, painter) = recording_renderer();
+            let text_box = fitted_text_box(saved_height, true);
+            let bottom = renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render the fitted box")
+                .expect("a floating box reports its bottom");
+
+            let (x, y, width, height) = stroked_frame(&painter);
+            assert_eq!((x, y, width), (40.0, 50.0, 200.0), "saved {saved_height}");
+            assert!(
+                (height - expected).abs() < 1e-6,
+                "saved {saved_height}: frame {height}, content {content} + insets = {expected}"
+            );
+            let region = renderer
+                .hit_test_object(140.0, 50.0 + expected - 1.0)
+                .expect("the fitted box is hit at its bottom");
+            assert!((region.height - expected).abs() < 1e-6);
+            assert!(renderer
+                .hit_test_object(140.0, 50.0 + expected + 1.0)
+                .is_none());
+            let outset = text_box_wrap_bottom_outset_px(&text_box.border);
+            assert!((bottom - (50.0 + expected + outset)).abs() < 1e-6);
+        }
+    }
+
+    /// An inline box that fits its text sets its line by the fitted height:
+    /// the line, the frame and the hit region all take it.
+    #[test]
+    fn an_inline_text_box_that_fits_its_text_sizes_its_line() {
+        let render = |fits_shape_to_text: bool| {
+            let mut document = doc_with_paragraph_texts(&["host"]);
+            let BodyElement::Paragraph(paragraph) =
+                &mut document.body.as_mut().expect("body").elements[0]
+            else {
+                panic!("paragraph");
+            };
+            let mut text_box = fitted_text_box(300.0, fits_shape_to_text);
+            text_box.layout = RunImageLayout {
+                kind: RunImageKind::Inline,
+                ..RunImageLayout::default()
+            };
+            let template = paragraph.runs[0].clone();
+            paragraph.runs.push(Run {
+                text: String::new(),
+                text_box: Some(text_box),
+                ..template
+            });
+            let (mut renderer, painter) = recording_renderer();
+            renderer
+                .render(&document, &Options::default())
+                .expect("render the inline box");
+            let region = renderer
+                .object_region(FloatingObjectTarget {
+                    paragraph_index: 0,
+                    run_index: 1,
+                    kind: FloatingObjectKind::TextBox,
+                })
+                .expect("the inline box registers a region");
+            let (_, _, _, frame_height) = stroked_frame(&painter);
+            let expected = renderer.text_box_frame_height(
+                &fitted_text_box(300.0, fits_shape_to_text),
+                200.0,
+                300.0,
+            );
+            (region.height, frame_height, expected)
+        };
+        let (region, frame, expected) = render(true);
+        assert!(
+            expected < 100.0,
+            "two lines, not the saved 300px: {expected}"
+        );
+        assert!((region - expected).abs() < 1e-6, "{region} vs {expected}");
+        assert!((frame - expected).abs() < 1e-6, "{frame} vs {expected}");
+        let (region, frame, _) = render(false);
+        assert_eq!((region, frame), (300.0, 300.0));
+    }
+
+    #[test]
+    fn a_text_box_without_resize_to_fit_keeps_its_saved_height() {
+        for saved_height in [10.0, 300.0] {
+            let (mut renderer, painter) = recording_renderer();
+            let text_box = fitted_text_box(saved_height, false);
+            renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render the control box");
+            let (_, _, _, height) = stroked_frame(&painter);
+            assert_eq!(height, saved_height.max(14.0));
+            assert_eq!(
+                renderer.text_box_frame_height(&text_box, 200.0, saved_height),
+                saved_height
+            );
         }
     }
 

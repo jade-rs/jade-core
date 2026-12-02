@@ -3959,6 +3959,11 @@ pub struct RunTextBox {
     /// Vertical placement of the text body inside the shape.
     #[serde(default)]
     pub vertical_alignment: TextBoxVerticalAlignment,
+    /// Word's "Resize shape to fit text": DrawingML `a:spAutoFit` in
+    /// `wps:bodyPr`, or VML `mso-fit-shape-to-text:t` on `v:textbox`. The
+    /// box is as tall as its text plus the insets, whatever height it saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fits_shape_to_text: bool,
     /// DrawingML preset geometry. The historical model called all
     /// WordprocessingShapes text boxes; retaining geometry here also lets it
     /// represent shapes that do not contain `wps:txbx`.
