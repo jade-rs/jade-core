@@ -79872,9 +79872,17 @@ mod tests {
         assert!(renderer.auxiliary_story_debug_lines().is_empty());
     }
 
+    /// Word for Mac honours a section's own `w:endnotePr/w:pos`; Windows
+    /// Word applies the settings.xml placement to every section instead
+    /// (`Document::word_endnote_position`).
     #[test]
     fn section_endnote_position_overrides_defaults_without_flushing_deferred_notes() {
         use jade_docx_reader::document::{EndnotePosition, Note, SectionRange};
+        use jade_docx_reader::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous_platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         for pageless in [false, true] {
             let mut document =
                 doc_with_paragraph_texts(&["First section", "Second section", "Third section"]);
@@ -79954,6 +79962,7 @@ mod tests {
                 );
             }
         }
+        set_word_layout_platform(previous_platform);
     }
 
     #[test]
