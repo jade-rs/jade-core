@@ -744,9 +744,18 @@ impl WordDocument {
             (None, Some(mut text_box)) => {
                 let previous = run.text_box.take();
                 let keep_text = previous.is_some() && !content_changed;
+                // A fitted box's text keeps what it was fitted to; new text
+                // (or a new box, or fitting just turned on) is fitted again.
+                let mut baseline = jade_docx_reader::TextFitBaseline::Refit;
                 if let Some(previous) = previous.filter(|_| keep_text) {
+                    if previous.extras().fits_shape_to_text {
+                        baseline = previous.extras().fit_baseline;
+                    }
                     text_box.blocks = previous.blocks;
                     text_box.text = previous.text;
+                }
+                if text_box.extras().fits_shape_to_text {
+                    text_box.extras_mut().fit_baseline = baseline;
                 }
                 run.text_box = Some(text_box);
                 run.image = None;

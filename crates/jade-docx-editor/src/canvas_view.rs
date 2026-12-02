@@ -2677,7 +2677,12 @@ impl OffscreenDocumentView {
                 layout: layout.to_string(),
                 wrap_side: wrap_side.to_string(),
                 width_px: text_box.width_px.unwrap_or(0.0),
-                height_px: text_box.height_px.unwrap_or(0.0),
+                // A box that refits its text reports the height it is drawn at.
+                height_px: if crate::canvas_renderer::refits_to_text(text_box) {
+                    region.height
+                } else {
+                    text_box.height_px.unwrap_or(0.0)
+                },
                 dist_top: text_box.layout.dist_top.unwrap_or(0.0),
                 dist_bottom: text_box.layout.dist_bottom.unwrap_or(0.0),
                 dist_left: text_box.layout.dist_left.unwrap_or(0.0),

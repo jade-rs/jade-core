@@ -423,6 +423,7 @@ impl DrawingExtras {
             text_warp: self.text_warp,
             link: self.link,
             wordart: self.wordart,
+            ..ShapeExtras::default()
         };
         text_box.extras = (!extras.is_empty()).then(|| Box::new(extras));
     }

@@ -43,6 +43,7 @@ pub mod serializer;
 pub mod shortcuts;
 pub mod smartart;
 pub(crate) mod snapshot_plan;
+pub(crate) mod text_box_fit;
 pub(crate) mod typed_autoformat;
 pub mod word_document;
 pub(crate) mod wordart_paint;

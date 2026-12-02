@@ -5051,6 +5051,7 @@ impl DocumentParser {
         let mut text_box_insets = TextBoxInsets::default();
         let mut text_box_vertical_alignment = TextBoxVerticalAlignment::Top;
         let mut text_box_fits_shape_to_text = false;
+        let mut text_box_vertical_text = false;
         let mut has_wordprocessing_shape = false;
         let mut text_box_shape = TextBoxShape::Rectangle;
         let mut text_box_preset: Option<String> = None;
@@ -5224,6 +5225,7 @@ impl DocumentParser {
                         }
                         b"a:spAutoFit" => text_box_fits_shape_to_text = true,
                         b"wps:bodyPr" | b"a:bodyPr" => {
+                            text_box_vertical_text = Self::body_text_is_vertical(e);
                             Self::populate_text_box_body_properties(
                                 &mut text_box_insets,
                                 &mut text_box_vertical_alignment,
@@ -5557,6 +5559,7 @@ impl DocumentParser {
                         }
                         b"a:spAutoFit" => text_box_fits_shape_to_text = true,
                         b"wps:bodyPr" | b"a:bodyPr" => {
+                            text_box_vertical_text = Self::body_text_is_vertical(e);
                             Self::populate_text_box_body_properties(
                                 &mut text_box_insets,
                                 &mut text_box_vertical_alignment,
@@ -5929,6 +5932,7 @@ impl DocumentParser {
             extras.apply_to_image(&mut image, format);
             Ok(Some(DrawingObject::Image(image)))
         } else if text_box_text.is_some() || has_wordprocessing_shape {
+            let has_text_story = text_box_text.is_some();
             let text_box = RunTextBox {
                 width_px: image.width_px,
                 height_px: image.height_px,
@@ -5947,13 +5951,18 @@ impl DocumentParser {
                 fill_theme_transforms: text_box_fill_theme_transforms,
                 insets: text_box_insets,
                 vertical_alignment: text_box_vertical_alignment,
-                fits_shape_to_text: text_box_fits_shape_to_text,
                 shape: text_box_shape,
                 effect_ref: text_box_effect_ref,
                 ..Default::default()
             };
             let mut text_box = text_box;
             extras.apply_to_text_box(&mut text_box);
+            // Without a text story there is no text to fit.
+            if text_box_fits_shape_to_text && has_text_story {
+                let extras = text_box.extras_mut();
+                extras.fits_shape_to_text = true;
+                extras.vertical_text = text_box_vertical_text;
+            }
             Ok(Some(DrawingObject::TextBox(text_box)))
         } else {
             Ok(None)
@@ -7283,10 +7292,10 @@ impl DocumentParser {
         }
     }
 
-    /// `mso-fit-shape-to-text:t` in a `v:textbox` style: VML's "Resize
-    /// shape to fit text".
-    fn vml_text_box_fits_shape_to_text(element: &BytesStart<'_>) -> bool {
-        element
+    /// A `v:textbox` style's `mso-fit-shape-to-text:t` (VML's "Resize shape
+    /// to fit text") and whether its `layout-flow` sets the text vertically.
+    fn vml_text_box_fit_and_flow(element: &BytesStart<'_>) -> (bool, bool) {
+        let Some(style) = element
             .attributes()
             .flatten()
             .find(|attr| attr.key.as_ref() == b"style")
@@ -7294,14 +7303,37 @@ impl DocumentParser {
                 attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .ok()
             })
-            .is_some_and(|style| {
-                style.split(';').any(|declaration| {
-                    declaration.split_once(':').is_some_and(|(name, value)| {
-                        name.trim().eq_ignore_ascii_case("mso-fit-shape-to-text")
-                            && matches!(value.trim().to_ascii_lowercase().as_str(), "t" | "true")
-                    })
-                })
+        else {
+            return (false, false);
+        };
+        let mut fits = false;
+        let mut vertical = false;
+        for (name, value) in style
+            .split(';')
+            .filter_map(|declaration| declaration.split_once(':'))
+        {
+            let value = value.trim().to_ascii_lowercase();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "mso-fit-shape-to-text" => fits = matches!(value.as_str(), "t" | "true"),
+                "layout-flow" => vertical = value.starts_with("vertical"),
+                _ => {}
+            }
+        }
+        (fits, vertical)
+    }
+
+    /// `bodyPr@vert` other than `horz` (`vert`, `vert270`, `eaVert`,
+    /// `wordArtVert`, ...): the text runs vertically.
+    fn body_text_is_vertical(element: &BytesStart<'_>) -> bool {
+        element
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == b"vert")
+            .and_then(|attr| {
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .ok()
             })
+            .is_some_and(|value| value.trim() != "horz")
     }
 
     fn populate_vml_text_box_insets(insets: &mut TextBoxInsets, element: &BytesStart<'_>) {
@@ -7360,6 +7392,7 @@ impl DocumentParser {
         let mut insets = TextBoxInsets::default();
         let mut vertical_alignment = TextBoxVerticalAlignment::Top;
         let mut fits_shape_to_text = false;
+        let mut vertical_text = false;
         let mut wrap = WrapMode::None;
         let mut dist_top = None;
         let mut dist_bottom = None;
@@ -7459,7 +7492,9 @@ impl DocumentParser {
                         }
                         b"v:textbox" => {
                             Self::populate_vml_text_box_insets(&mut insets, e);
-                            fits_shape_to_text |= Self::vml_text_box_fits_shape_to_text(e);
+                            let (fits, vertical) = Self::vml_text_box_fit_and_flow(e);
+                            fits_shape_to_text |= fits;
+                            vertical_text |= vertical;
                         }
                         b"v:stroke" => {
                             // Legacy VML fallback (used for older Office compatibility). The
@@ -7633,7 +7668,9 @@ impl DocumentParser {
                         }
                         b"v:textbox" => {
                             Self::populate_vml_text_box_insets(&mut insets, e);
-                            fits_shape_to_text |= Self::vml_text_box_fits_shape_to_text(e);
+                            let (fits, vertical) = Self::vml_text_box_fit_and_flow(e);
+                            fits_shape_to_text |= fits;
+                            vertical_text |= vertical;
                         }
                         b"v:stroke" => {
                             for attr in e.attributes().flatten() {
@@ -7775,7 +7812,8 @@ impl DocumentParser {
             ..RunImageLayout::default()
         };
 
-        Ok(Some(DrawingObject::TextBox(RunTextBox {
+        let has_text_story = blocks.is_some();
+        let mut text_box = RunTextBox {
             width_px,
             height_px,
             text: text.unwrap_or_default(),
@@ -7793,10 +7831,15 @@ impl DocumentParser {
             fill_theme_transforms: Vec::new(),
             insets,
             vertical_alignment,
-            fits_shape_to_text,
             shape: TextBoxShape::Rectangle,
             ..Default::default()
-        })))
+        };
+        if fits_shape_to_text && has_text_story {
+            let extras = text_box.extras_mut();
+            extras.fits_shape_to_text = true;
+            extras.vertical_text = vertical_text;
+        }
+        Ok(Some(DrawingObject::TextBox(text_box)))
     }
 
     fn parse_vml_ole_object(
@@ -18127,9 +18170,26 @@ mod tests {
             (r#"<wps:bodyPr/>"#, false),
         ] {
             let text_box = first_text_box(&drawing(body_pr));
-            assert_eq!(text_box.fits_shape_to_text, fits, "{body_pr}");
+            assert_eq!(text_box.extras().fits_shape_to_text, fits, "{body_pr}");
+            assert!(!text_box.extras().vertical_text, "{body_pr}");
             assert_eq!(text_box.height_px, Some(24.0), "{body_pr}");
         }
+        // Vertical text fits the box's width, which the flag records.
+        for vert in ["vert", "vert270", "eaVert", "wordArtVert", "mongolianVert"] {
+            let body_pr = format!(r#"<wps:bodyPr vert="{vert}"><a:spAutoFit/></wps:bodyPr>"#);
+            let text_box = first_text_box(&drawing(&body_pr));
+            assert!(
+                text_box.extras().fits_shape_to_text && text_box.extras().vertical_text,
+                "{vert}"
+            );
+        }
+        // A shape without a text story has no text to fit.
+        let shape = drawing("<wps:bodyPr><a:spAutoFit/></wps:bodyPr>").replace(
+            "<wps:txbx><w:txbxContent><w:p><w:r><w:t>Fit</w:t></w:r></w:p></w:txbxContent></wps:txbx>",
+            "",
+        );
+        let text_box = first_text_box(&shape);
+        assert!(!text_box.extras().fits_shape_to_text);
 
         let vml = |textbox_style: &str| {
             format!(
@@ -18150,7 +18210,20 @@ mod tests {
             ("", false),
         ] {
             let text_box = first_text_box(&vml(textbox_style));
-            assert_eq!(text_box.fits_shape_to_text, fits, "{textbox_style}");
+            assert_eq!(
+                text_box.extras().fits_shape_to_text,
+                fits,
+                "{textbox_style}"
+            );
+            assert!(!text_box.extras().vertical_text, "{textbox_style}");
+        }
+        for flow in ["vertical", "vertical-ideographic"] {
+            let style = format!(r#"style="layout-flow:{flow};mso-fit-shape-to-text:t""#);
+            let text_box = first_text_box(&vml(&style));
+            assert!(
+                text_box.extras().fits_shape_to_text && text_box.extras().vertical_text,
+                "{flow}"
+            );
         }
     }
 

@@ -3229,6 +3229,9 @@ impl WordDocument {
                 document.numbering_part.as_ref(),
                 !parse_roundtrip_xml,
             );
+            // Last, once the styles and the theme have filled the text in:
+            // a fitted box keeps Word's extent until its text changes.
+            crate::text_box_fit::record_fit_baselines(&mut parsed_doc);
             document.document = Some(Rc::new(parsed_doc));
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
@@ -5665,6 +5668,7 @@ impl WordDocument {
     /// synthesize a document rather than loading it from disk.
     pub fn from_document(mut document: Document) -> Self {
         Self::give_textless_shapes_an_inner_paragraph(&mut document);
+        crate::text_box_fit::record_fit_baselines(&mut document);
         let mut doc = Self {
             package: None,
             settings_protection_mention_cache: RefCell::new(None),

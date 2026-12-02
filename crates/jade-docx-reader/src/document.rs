@@ -3959,11 +3959,6 @@ pub struct RunTextBox {
     /// Vertical placement of the text body inside the shape.
     #[serde(default)]
     pub vertical_alignment: TextBoxVerticalAlignment,
-    /// Word's "Resize shape to fit text": DrawingML `a:spAutoFit` in
-    /// `wps:bodyPr`, or VML `mso-fit-shape-to-text:t` on `v:textbox`. The
-    /// box is as tall as its text plus the insets, whatever height it saved.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fits_shape_to_text: bool,
     /// DrawingML preset geometry. The historical model called all
     /// WordprocessingShapes text boxes; retaining geometry here also lets it
     /// represent shapes that do not contain `wps:txbx`.
@@ -3978,6 +3973,24 @@ pub struct RunTextBox {
     /// text box links — kept apart so a run without them stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras: Option<Box<ShapeExtras>>,
+}
+
+/// The text a "Resize shape to fit text" box's saved extent was fitted to
+/// ([`ShapeExtras::fit_baseline`]).
+///
+/// Word saves the fitted extent and shows it as saved until the box's text
+/// changes. With other fonts than Word's, refitting an untouched box would
+/// move it and the text that wraps around it, so a box keeps its saved
+/// height until its content differs from what it was opened with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextFitBaseline {
+    /// Keep the saved extent: nothing recorded the content it was fitted to.
+    #[default]
+    Saved,
+    /// Keep the saved extent while the box's content hashes to this value.
+    Content(u64),
+    /// The content changed in this session (or the box is new): fit it.
+    Refit,
 }
 
 /// Text box inner margins in CSS pixels. The defaults mirror Word's standard

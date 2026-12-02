@@ -292,7 +292,7 @@ fn moving_a_fitted_text_box_keeps_resize_shape_to_fit_text() {
         .filter_map(|index| reopened.paragraph(index))
         .flat_map(|paragraph| paragraph.runs.clone())
         .filter_map(|run| run.text_box)
-        .map(|text_box| text_box.fits_shape_to_text)
+        .map(|text_box| text_box.extras().fits_shape_to_text)
         .collect::<Vec<_>>();
     assert_eq!(fits, [true, true, false, true]);
 }

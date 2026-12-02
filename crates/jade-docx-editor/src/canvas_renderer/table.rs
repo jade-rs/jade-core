@@ -21719,7 +21719,7 @@ where
                         kind: FloatingObjectKind::TextBox,
                     };
                     let (width, height) = cell_floating_text_box_size(text_box, frame.line_height);
-                    let height = self.text_box_frame_height(text_box, width, height);
+                    let height = self.fitted_text_box_height(text_box).unwrap_or(height);
                     let ((x, y), (origin_x, origin_y)) =
                         cell_floating_origin(layout, frame, width, height, page_number);
                     let transform = self
