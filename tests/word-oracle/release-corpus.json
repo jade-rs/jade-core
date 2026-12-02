@@ -46142,6 +46142,222 @@
     {
       "fixture": "word-windows-edge-wmf-placeable-logical-window-polygon-compat15",
       "docx_sha256": "ad9d5acc55cc2f6e2438fc612d2eb323baf14af692481ef73ecdf244957ee6f5"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-rectangle-compat12",
+      "docx_sha256": "c4dc7d6141ed2ccaad9a348ec08a9a91b0532b5789a972e5ff10d5a5e6dbc1b8"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-ellipse-compat12",
+      "docx_sha256": "d4bc4edce35cf27f99d8750bc50801e910ba0d9b85db0473bf9ea2f83efa6f73"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-polygon-compat12",
+      "docx_sha256": "5b0c0e9ff6f2635994da27ffc517ce70f96491245615e63bbaa849a43d76dae4"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-rectangle-compat12",
+      "docx_sha256": "d97b4b64f77b55407c9c5815b35d0cb2866473b98592fe329331333a96eabea7"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-ellipse-compat12",
+      "docx_sha256": "337008a131ca756102b1d24cc4a37df45fc43b15ef3ba73e07dff5bac93c5cff"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-polygon-compat12",
+      "docx_sha256": "903063f2ed6ed9bc7ab1cacd4aa53fe515fd7ed5cfd43b1bab4fb235da2aef71"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-rectangle-compat12",
+      "docx_sha256": "c888908648a17a284315fa87510a6ac3c9152de96c819557b41d15e3c0a4cc02"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-ellipse-compat12",
+      "docx_sha256": "42b4538adba76d72d652027683bbf66367f4c27b32e631423d6f30dec032dc1f"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-polygon-compat12",
+      "docx_sha256": "b79ed3743784148c049098f2277c576e7665152e32b773d5b8a1a2da8e623512"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-physical-compat12",
+      "docx_sha256": "4af889e268a0efa26ad47b40c3fcf4762d974a7df6f905f58f1de05cabeefcd9"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-default-units-compat12",
+      "docx_sha256": "208a1cfce059417f0acec64acc72878538eacc4dfef0dbf6ea772c754ea6b3a6"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-logical-window-compat12",
+      "docx_sha256": "f01c624fd898a4aec88fc0a650e3338c6828ff6b10bd816613693f19428d05e3"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-standard-compat12",
+      "docx_sha256": "7394cb370409bc07baf2b92f35f9efd31dfc4564b49116ed27428bc035ad5c19"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-stretched-compat12",
+      "docx_sha256": "8e4cd21d34a0526ba6b5b9a3e986c51b52ae7f5d016b3d87173237cc16fe1867"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-offset-compat12",
+      "docx_sha256": "897853c5db1da3cb4988cd8eabbda1f74bbcf18deb6b2ac4caec3fca60749808"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-equal-compat12",
+      "docx_sha256": "b233524b0050eaae384d040e607f105803a4e74b3b92365d0c95e976ac1a5d4d"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-zero-compat12",
+      "docx_sha256": "0002f5f3f848efd371d02b3599d31062a725ac46380d70a90963bfdec0a4cf15"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-too-wide-compat12",
+      "docx_sha256": "c609285648ed534b68cc75ef7394142ebc0d34df9246c06a76bc1aeeba8ee2ef"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-rectangle-compat14",
+      "docx_sha256": "9ca0c804276e2d263411254e861205c8405b4db3d3632b0313858679e49d0497"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-ellipse-compat14",
+      "docx_sha256": "69c24bf2c9f81313c0787aaea2edc865af6d99daf3a7a8d216b96434fa730b34"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-polygon-compat14",
+      "docx_sha256": "c844b5adbaa452ed325603fce406393cd405cf5971e16bd36cf2d9fe5e729304"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-rectangle-compat14",
+      "docx_sha256": "6c65687bf2a3b51b164d6cba9b9db887149b0c79af7c601428e4f95b754962ca"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-ellipse-compat14",
+      "docx_sha256": "8211f87e444525850f6213cc72871fccddf9d6e2b4e0c903a6adcf4beee9a1b5"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-polygon-compat14",
+      "docx_sha256": "3031f9577d480e02686b018014fe38612f9ff65e7402d7d21255d4f95119d4c1"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-rectangle-compat14",
+      "docx_sha256": "fe64938ae9ac7132190adf0f6251f22e6dc24ffa282a3391704c24d367a78413"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-ellipse-compat14",
+      "docx_sha256": "0fee083b2f355acfa08f2b61f1d34f510050e148c9ca28db94a4fa9e0f2a4e62"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-polygon-compat14",
+      "docx_sha256": "97a9100acfe06f219fdbc252b0a39757d76bc12fca07000f0949bd5852cbb594"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-physical-compat14",
+      "docx_sha256": "b4ecbcdbd3ae1337ea625da2d811682dccd75f242f2c9db519482d501d2ad914"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-default-units-compat14",
+      "docx_sha256": "1d666d103d8c7a83798a16f081896fc840484c2f59f309c27d03b36cb4130040"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-logical-window-compat14",
+      "docx_sha256": "d5b66d1301da512ed1649b29e3eba8e362622794f0d8421d881246e79324cefd"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-standard-compat14",
+      "docx_sha256": "8d07206637e185efe4b8b81338e4a1cd5d14fd62c8bfa323abf97bdc543ecef5"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-stretched-compat14",
+      "docx_sha256": "795c1836bd94f790fd9e5514e67dc8f634bc31bddbba4d651086fb766151100c"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-offset-compat14",
+      "docx_sha256": "0fe6d1c96198a4a406ae5364c6a5d6ac9b0bda0e31e9208967494ca460bdfa06"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-equal-compat14",
+      "docx_sha256": "c87294a77a554499ddafe543233c42785deca759c45b6e9a3f406a4198186c6f"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-zero-compat14",
+      "docx_sha256": "e65828d35e7ffc381fc4fe77d52527a799d3643cb6a2817f6090ebc2bc0c621b"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-too-wide-compat14",
+      "docx_sha256": "724f6e22ff8534d9d1b8abf97d4ebfb305c73574227bf5161b0b4b653ac863a3"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-rectangle-compat15",
+      "docx_sha256": "db28ee7c790b9a2dee5f0cebf962e29bc123d838fcb9f5342b02df57cd990edf"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-ellipse-compat15",
+      "docx_sha256": "f5147249998d2848dcf12347dc5ed41cb796d6fc45c56629538d9bd3b7f4d570"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-small-polygon-compat15",
+      "docx_sha256": "b7e1d948243b765ca528b4d64a0acd034a4f176e9348ddeef860d6d1f8ce9bf2"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-rectangle-compat15",
+      "docx_sha256": "7e4750203fefd3ddb673f0a0bf25eeece8f113676e85809997ffc02a2e8344ef"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-ellipse-compat15",
+      "docx_sha256": "803ffcda2f8bdbbf4b8560fe346bf92e707c23d074020b9330bd427b85d747c0"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-wide-polygon-compat15",
+      "docx_sha256": "220a6f0e4204523a30f5978c7ee7010898f7615e31acbe23b9969136a8f8aced"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-rectangle-compat15",
+      "docx_sha256": "8c2b5fd4c360f1f7fbdd9f0b8bcf801a793280644df46fddeab55123f11e1e9e"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-ellipse-compat15",
+      "docx_sha256": "2e880d737deb04bae2a7bb46bc1e4abbba128cc18169b25f8d7f049a4ea39b5a"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-headerless-large-polygon-compat15",
+      "docx_sha256": "fd27e9c9124a99bbb3895147b2969d2de31f91449ca25ac48efb29d313b1f1fb"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-physical-compat15",
+      "docx_sha256": "6acf84152a18442efcefd494c79aca46aeb78b43279f84dd91e1999e715958b8"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-default-units-compat15",
+      "docx_sha256": "31d7f8c948e83ea2d9207a8ab2f3fd17994322a628d7c06b012c77e56f983412"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-wmf-round-rectangle-logical-window-compat15",
+      "docx_sha256": "a7e8f43d43b1de7d5e3a17faa3581c71aa16238db1bab60fa8b0fcdb56ae29e5"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-standard-compat15",
+      "docx_sha256": "0b9e977c2e9f785ce24e9ef1c1f160430e8363567d21d467d8881a0c0973802e"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-stretched-compat15",
+      "docx_sha256": "cdeda0805ca361483442ec9ad7440d5bf580d14f5d029067ae8ebfac2bbc0bf2"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-offset-compat15",
+      "docx_sha256": "5570bc5e32fa03eecb928e284ebfbea92b563703fc5420f4b0c11ae7bd229424"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-equal-compat15",
+      "docx_sha256": "d992b2c30e390b0ba4183e1ed6c1830f55d32d75498bb248ac1b74b3641a5218"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-zero-compat15",
+      "docx_sha256": "e51d5218638b0efbc6a1c53513c48fba870c48564b52a2c31f4009c8311ee903"
+    },
+    {
+      "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-too-wide-compat15",
+      "docx_sha256": "85b00683053fae7b5817481cf4f85ac81a0ff5906d84cb907e242f9354569e09"
     }
   ]
 }

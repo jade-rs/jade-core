@@ -15,6 +15,7 @@ pub mod draw_command;
 pub mod format_convert;
 pub mod headless_api;
 pub(crate) mod legal_structure;
+mod metafile_round_rect;
 pub(crate) mod number_format;
 pub mod plugins;
 pub mod revision_clock;

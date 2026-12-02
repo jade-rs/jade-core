@@ -37,17 +37,22 @@ def record(kind, *fields):
     return struct.pack(f'<II{len(fields)}I', kind, 8 + 4 * len(fields), *fields)
 
 
-def metafile(frame, micrometers):
+def metafile(frame, micrometers, *, corner=None):
+    def shape(*bounds):
+        if corner is None:
+            return record(43, *bounds)
+        return record(44, *bounds, *corner)
+
     records = (
         record(37, 0x80000008),  # Select the stock null pen.
         record(39, 1, 0, 0x2050D0, 0),  # COLORREF stores BGR.
         record(37, 1),
-        record(43, 10, 10, 89, 44),
+        shape(10, 10, 89, 44),
         record(37, 0x80000000),
         record(40, 1),
         record(39, 1, 0, 0xD05020, 0),
         record(37, 1),
-        record(43, 45, 25, 79, 52),
+        shape(45, 25, 79, 52),
         record(37, 0x80000000),
         record(40, 1),
         record(14, 0, 16, 20),
