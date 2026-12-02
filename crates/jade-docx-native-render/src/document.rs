@@ -167,22 +167,26 @@ impl Default for PdfExportOptions {
     }
 }
 
-/// Header/footer package and model state, including rich story XML.
-#[derive(Clone)]
-struct HeaderFooterEdit {
-    previous: jade_docx_editor::word_document::WordDocumentSnapshot,
-}
-
-/// Which undo stack a step is on.
+/// One undoable user action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryStep {
     /// A command on the executor's stack, and how many of the executor's own
     /// entries it takes. Usually one, but replace-all runs an insert per match:
     /// one user action, so one undo has to take all of them back.
-    Command {
-        executor_steps: usize,
-    },
-    HeaderFooter,
+    Command { executor_steps: usize },
+    /// A header or footer edit: one executor entry, kept out of
+    /// [`NativeDocument::merge_history_since`]'s groups like any edit of
+    /// another story.
+    Story,
+}
+
+impl HistoryStep {
+    fn executor_steps(self) -> usize {
+        match self {
+            Self::Command { executor_steps } => executor_steps,
+            Self::Story => 1,
+        }
+    }
 }
 
 /// A floating object (image or shape) and where it sits on the page.
@@ -256,16 +260,8 @@ pub struct NativeDocument {
     /// Edit history. Edits go through this so they can be undone; the
     /// executor records the inverse of each command as it applies it.
     executor: CommandExecutor,
-    /// Header and footer edits, newest last.
-    ///
-    /// They bypass `CommandExecutor` — the headless API applies them straight
-    /// to the document part — so they leave nothing on its undo stack. The
-    /// browser runtime keeps a separate stack for exactly this reason; this
-    /// mirrors it, and `history` records which stack each step came from so
-    /// undo pops them in the order they happened.
-    header_footer_undo: Vec<HeaderFooterEdit>,
-    header_footer_redo: Vec<HeaderFooterEdit>,
-    /// Which stack each undoable step is on, newest last.
+    /// The user's undoable steps, newest last: how many executor entries
+    /// each one took. Header and footer edits are executor commands too.
     history: Vec<HistoryStep>,
     /// Steps taken off `history` by undo, so redo can group the same way.
     redo_history: Vec<HistoryStep>,
@@ -559,8 +555,6 @@ impl NativeDocument {
             page_width,
             page_height,
             executor: CommandExecutor::default(),
-            header_footer_undo: Vec::new(),
-            header_footer_redo: Vec::new(),
             history: Vec::new(),
             redo_history: Vec::new(),
             selection: None,
@@ -1206,26 +1200,17 @@ impl NativeDocument {
 
     /// Makes every command step taken since `mark` one step, so a single
     /// undo takes them all back — what formatting several ranges at once,
-    /// or a drag-and-drop made of several edits, needs. Steps of another
-    /// kind (a header edit) are left as they are.
+    /// or a drag-and-drop made of several edits, needs. A header or footer
+    /// edit among them leaves them as they are.
     pub fn merge_history_since(&mut self, mark: usize) {
         if mark >= self.history.len() {
             return;
         }
         let tail = &self.history[mark..];
-        if !tail
-            .iter()
-            .all(|step| matches!(step, HistoryStep::Command { .. }))
-        {
+        if tail.contains(&HistoryStep::Story) {
             return;
         }
-        let executor_steps = tail
-            .iter()
-            .map(|step| match step {
-                HistoryStep::Command { executor_steps } => *executor_steps,
-                HistoryStep::HeaderFooter => 0,
-            })
-            .sum();
+        let executor_steps = tail.iter().map(|step| step.executor_steps()).sum();
         self.history.truncate(mark);
         self.history.push(HistoryStep::Command { executor_steps });
     }
@@ -1244,41 +1229,6 @@ impl NativeDocument {
 
     fn step_history(&mut self, backwards: bool) -> Result<Option<(usize, usize)>, String> {
         self.build_roundtrip_xml()?;
-        // Header and footer edits are on their own stack, so undo has to pop
-        // whichever stack the last step came from.
-        let step = if backwards {
-            self.history.last()
-        } else {
-            self.redo_history.last()
-        };
-        if matches!(step, Some(HistoryStep::HeaderFooter)) {
-            let current = self
-                .word_document
-                .snapshot_including_package()
-                .ok_or_else(|| "document went missing".to_string())?;
-            let edit = if backwards {
-                self.header_footer_undo.pop()
-            } else {
-                self.header_footer_redo.pop()
-            }
-            .ok_or_else(|| "header/footer history went missing".to_string())?;
-            self.word_document.restore_snapshot(edit.previous);
-            self.renderer.note_style_reference_edit();
-            if backwards {
-                self.history.pop();
-                self.redo_history.push(HistoryStep::HeaderFooter);
-                self.header_footer_redo
-                    .push(HeaderFooterEdit { previous: current });
-            } else {
-                self.redo_history.pop();
-                self.history.push(HistoryStep::HeaderFooter);
-                self.header_footer_undo
-                    .push(HeaderFooterEdit { previous: current });
-            }
-            self.repaint_all()?;
-            return Ok(None);
-        }
-
         // How many executor entries this one user action left behind. Undoing
         // one of a replace-all's inserts would leave the document half replaced
         // and the rest of the group waiting for further undos.
@@ -1287,8 +1237,8 @@ impl NativeDocument {
         } else {
             self.redo_history.last()
         } {
-            Some(HistoryStep::Command { executor_steps }) => (*executor_steps).max(1),
-            _ => 1,
+            Some(step) => step.executor_steps().max(1),
+            None => 1,
         };
 
         let mut selection = self.selection.take();
@@ -1693,10 +1643,7 @@ impl NativeDocument {
         text: &str,
     ) -> Result<(), String> {
         self.build_roundtrip_xml()?;
-        let previous = self
-            .word_document
-            .snapshot_including_package()
-            .ok_or_else(|| "document went missing".to_string())?;
+        let recorded = self.executor.history_revision();
         let command = if footer {
             HeadlessCommand::SetFooterParagraphText {
                 paragraph,
@@ -1718,27 +1665,16 @@ impl NativeDocument {
                 },
             )
         });
-        self.selection = match after {
-            Ok(after) => after,
-            Err(error) => {
-                // Creating a missing story can change the package before an
-                // invalid paragraph is rejected. Failed edits keep both the
-                // original package and the selection, without losing redo.
-                self.edit_in_place(|this| this.word_document.restore_snapshot(previous));
-                self.repaint_all()?;
-                return Err(format!("header/footer edit failed: {error:?}"));
-            }
-        };
+        // The command is an executor step like any other edit, so it shares
+        // the one history; a failed one restores the package itself (a
+        // missing story can be created before an invalid paragraph is
+        // rejected) and records nothing.
+        self.selection = after.map_err(|error| format!("header/footer edit failed: {error:?}"))?;
         self.repaint_all()?;
-        self.header_footer_undo.push(HeaderFooterEdit { previous });
-        self.header_footer_redo.clear();
-        self.redo_history.clear();
-        // This edit bypasses the executor's command stack, but forks its redo
-        // branch just as an ordinary body command does.
-        while self.executor.can_redo() {
-            self.executor.discard_newest_redo();
+        if self.executor.history_revision() != recorded {
+            self.redo_history.clear();
+            self.history.push(HistoryStep::Story);
         }
-        self.history.push(HistoryStep::HeaderFooter);
         Ok(())
     }
 

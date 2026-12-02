@@ -1683,3 +1683,169 @@ fn sections_linked_to_an_unlinked_story_follow_its_copy() {
         run_saved(&bytes, &[Op::UnlinkEdit(1, 0, "two".into(), false)]);
     }
 }
+
+/// Five paragraphs `W`, `o`, `r`, `l`, `d` with a footnote on `W`, whose
+/// paragraph is listed right after `W`'s.
+fn footnoted_paragraphs() -> Vec<u8> {
+    let mut bytes = SEEDS[0].to_vec();
+    for op in [
+        Op::Split(0, 1),
+        Op::Split(1, 1),
+        Op::Split(2, 1),
+        Op::Split(3, 1),
+        Op::Note(0, 1, "note".into(), false),
+    ] {
+        let before = inspect(&bytes);
+        let mut session = Session::open(&bytes);
+        session.apply(&before, &op).unwrap();
+        bytes = session.save();
+    }
+    assert_eq!(inspect(&bytes).paragraphs, ["W", "o", "r", "l", "d"]);
+    bytes
+}
+
+/// Regression: a snapshot batch planned a join as the paragraph after in
+/// the paragraph list, which is the footnote's: Delete at the end of `W`
+/// followed by typing at the start of `r` (both in snapshot coordinates)
+/// typed into `l`.
+#[test]
+fn snapshot_batches_join_past_a_footnote() {
+    use jade_docx_document_core::headless_api::apply_snapshot_headless_commands_with_executor_to_document;
+    let bytes = footnoted_paragraphs();
+    for delete in [
+        // Delete at the end of `W`, Backspace at the start of `o`, a range.
+        |s: &Session| HeadlessCommand::DeleteText {
+            paragraph: s.surface(0),
+            offset: s.doc.rendered_paragraph_len(s.surface(0)),
+            direction: HeadlessDeleteDirection::Forward,
+            count: 1,
+        },
+        |s: &Session| HeadlessCommand::DeleteText {
+            paragraph: s.surface(1),
+            offset: 0,
+            direction: HeadlessDeleteDirection::Backward,
+            count: 1,
+        },
+        |s: &Session| HeadlessCommand::ReplaceRange {
+            start_paragraph: s.surface(0),
+            start_offset: s.doc.rendered_paragraph_len(s.surface(0)),
+            end_paragraph: s.surface(1),
+            end_offset: 0,
+            text: String::new(),
+        },
+    ] {
+        let mut session = Session::open(&bytes);
+        let commands = vec![
+            delete(&session),
+            HeadlessCommand::InsertText {
+                paragraph: session.surface(2),
+                offset: 0,
+                text: "Z".into(),
+            },
+            // The footnote's own paragraph stays where it is.
+            HeadlessCommand::InsertText {
+                paragraph: 1,
+                offset: session.doc.rendered_paragraph_len(1),
+                text: "N".into(),
+            },
+        ];
+        apply_snapshot_headless_commands_with_executor_to_document(
+            &mut session.doc,
+            &mut session.executor,
+            None,
+            &HeadlessEditRequest { commands },
+        )
+        .unwrap();
+        let after = inspect(&session.save());
+        assert_eq!(after.paragraphs, ["Wo", "Zr", "l", "d"]);
+        assert_eq!(after.note_texts(), [(NoteKind::Foot, "noteN".to_string())]);
+    }
+}
+
+/// Regression: with changes tracked, Delete at the end of a paragraph
+/// holding a footnote reference (or Backspace at the next one's start)
+/// failed instead of marking the paragraph mark deleted, as Word does.
+#[test]
+fn tracked_join_past_a_footnote_marks_the_paragraph_mark_deleted() {
+    for backward in [false, true] {
+        let mut session = Session::open(&footnoted_paragraphs());
+        session
+            .run(HeadlessCommand::StartChangeTracking {
+                author: Some("Reviewer".into()),
+                initials: None,
+                date: Some("2026-12-01T00:00:00Z".into()),
+                date_utc: None,
+            })
+            .unwrap();
+        session
+            .run(if backward {
+                HeadlessCommand::DeleteText {
+                    paragraph: session.surface(1),
+                    offset: 0,
+                    direction: HeadlessDeleteDirection::Backward,
+                    count: 1,
+                }
+            } else {
+                HeadlessCommand::DeleteText {
+                    paragraph: session.surface(0),
+                    offset: session.doc.rendered_paragraph_len(session.surface(0)),
+                    direction: HeadlessDeleteDirection::Forward,
+                    count: 1,
+                }
+            })
+            .unwrap();
+        let tracked = session.save();
+        let snapshot = inspect(&tracked);
+        assert_eq!(snapshot.paragraphs, ["W", "o", "r", "l", "d"]);
+        let document = roxmltree::Document::parse(&parts(&tracked)["word/document.xml"])
+            .unwrap()
+            .descendants()
+            .find(|n| n.has_tag_name((W, "p")))
+            .map(|p| {
+                p.descendants().any(|n| {
+                    n.has_tag_name((W, "del"))
+                        && n.parent().is_some_and(|r| r.has_tag_name((W, "rPr")))
+                })
+            });
+        assert_eq!(document, Some(true), "W's paragraph mark is a deletion");
+        session
+            .run(HeadlessCommand::AcceptRevisions {
+                kind: None,
+                start_paragraph: None,
+                end_paragraph: None,
+                revision_id: None,
+                revision_ids: None,
+                revision_targets: None,
+            })
+            .unwrap();
+        let accepted = inspect(&session.save());
+        assert_eq!(accepted.paragraphs, ["Wo", "r", "l", "d"]);
+        assert_eq!(
+            accepted.note_texts(),
+            [(NoteKind::Foot, "note".to_string())]
+        );
+    }
+}
+
+/// Regression: undoing a settings switch turned off in a package without
+/// `word/settings.xml` wrote a settings part nothing referenced.
+#[test]
+fn undoing_a_setting_in_a_package_without_settings() {
+    for enabled in [false, true] {
+        let mut session = Session::open(SEEDS[1]);
+        session
+            .run(HeadlessCommand::SetDocumentSetting {
+                name: "w:mirrorMargins".into(),
+                enabled,
+            })
+            .unwrap();
+        while session.undo() {}
+        let saved = session.save();
+        inspect(&saved);
+        let parts = parts(&saved);
+        if let Some(settings) = parts.get("word/settings.xml") {
+            assert!(!settings.contains("mirrorMargins"));
+            assert!(parts["word/_rels/document.xml.rels"].contains("relationships/settings"));
+        }
+    }
+}

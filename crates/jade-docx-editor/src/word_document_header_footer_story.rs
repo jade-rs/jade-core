@@ -416,22 +416,14 @@ impl WordDocument {
         // copy, not the story of the sections before it. Left on the old
         // part, a later section shared a story with an earlier one it was not
         // linked to, and unlinking and editing it changed that one's too.
-        if !followers.is_empty() {
-            let reference = self
-                .document
-                .as_deref()
-                .and_then(|document| hf_reference_for_section(document, section, role, variant))
-                .ok_or_else(|| "the unlinked story has no reference".to_string())?;
-            let edit_section = self.hf_edit_section;
-            let result = followers.into_iter().try_for_each(|follower| {
-                self.hf_edit_section = Some(follower);
-                self.ensure_raw_section_has_hf_reference(role, variant, &reference)?;
-                self.set_document_hf_reference(role, variant, reference.clone());
-                Ok::<(), String>(())
-            });
-            self.hf_edit_section = edit_section;
-            result?;
-        }
+        // Linked, as Word writes it, is no reference of their own.
+        let edit_section = self.hf_edit_section;
+        let result = followers.into_iter().try_for_each(|follower| {
+            self.hf_edit_section = Some(follower);
+            self.link_story_to_previous(follower, role, variant)
+        });
+        self.hf_edit_section = edit_section;
+        result?;
         Ok(())
     }
 
