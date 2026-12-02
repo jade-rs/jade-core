@@ -1757,6 +1757,7 @@ fn automatic_note_separator_width_px(
     paragraph_style: Option<&ParagraphStyle>,
     text_offset: Option<usize>,
     font_descriptor: &str,
+    style: &ResolvedRunStyle,
 ) -> Option<f64> {
     if grapheme != " " {
         return None;
@@ -1782,9 +1783,10 @@ fn automatic_note_separator_width_px(
         && paragraph.automatic_note_separator_offset == Some(offset)
         && paragraph.windows_note_separator_uses_font_average
     {
-        if let Some(metrics) =
-            crate::line_metrics::word_windows_latin_auto_space_metrics(font_descriptor, false)
-        {
+        if let Some(metrics) = crate::line_metrics::word_windows_latin_auto_space_metrics(
+            &style.font_descriptor_latin_ascii,
+            false,
+        ) {
             return Some(2.0 * metrics.trailing_gap_px(false));
         }
     }
@@ -4466,18 +4468,24 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             run_letter_spacing: style.letter_spacing_px,
         },
         style,
-        automatic_note_separator_width_px(grapheme, paragraph_style, text_offset, font_descriptor)
-            .or_else(|| {
-                requested_space_width_px(
-                    grapheme,
-                    paragraph_style,
-                    style,
-                    state,
-                    next_grapheme,
-                    font_descriptor,
-                )
-            })
-            .or(requested_ascii_measure),
+        automatic_note_separator_width_px(
+            grapheme,
+            paragraph_style,
+            text_offset,
+            font_descriptor,
+            style,
+        )
+        .or_else(|| {
+            requested_space_width_px(
+                grapheme,
+                paragraph_style,
+                style,
+                state,
+                next_grapheme,
+                font_descriptor,
+            )
+        })
+        .or(requested_ascii_measure),
     );
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
         adjust_mac_leading_auto_space(

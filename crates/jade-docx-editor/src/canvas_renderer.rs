@@ -24497,7 +24497,13 @@ where
                     paragraph_style.windows_note_separator_uses_font_average = run
                         .properties
                         .as_ref()
-                        .and_then(|properties| properties.fonts.as_ref())
+                        .and_then(|properties| {
+                            if properties.direct_font_properties.known {
+                                properties.direct_font_properties.fonts.as_ref()
+                            } else {
+                                properties.fonts.as_ref()
+                            }
+                        })
                         .is_some_and(|fonts| {
                             fonts.hint.is_none()
                                 && fonts.complex.is_none()
@@ -66731,7 +66737,7 @@ mod tests {
     }
 
     #[test]
-    fn document_note_numbering_is_inherited_per_property_without_final_section_leakage() {
+    fn document_note_numbering_uses_platform_defaults_without_final_section_leakage() {
         use jade_docx_reader::document::{NoteNumbering, SectionProperties, SectionRange};
         let document = Document {
             footnote_properties: Some(NoteNumbering {
@@ -66786,26 +66792,41 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut renderer = test_renderer();
-        renderer.apply_document_page_settings(&document).unwrap();
-        for (section, footnote, endnote) in [(0, "VIII", "iii"), (1, "IV", "C"), (2, "8", "iii")] {
-            assert_eq!(
-                renderer.format_note_number_for_section(1, true, section),
-                footnote
-            );
-            assert_eq!(
-                renderer.format_note_number_for_section(1, false, section),
-                endnote
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(true, section).restart,
-                NoteRestart::EachSection
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(false, section).restart,
-                NoteRestart::Continuous
-            );
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let old_platform = word_layout_platform();
+        for (platform, endnote_marks) in [
+            (WordLayoutPlatform::Mac, ["iii", "C", "iii"]),
+            (WordLayoutPlatform::Windows, ["i", "A", "i"]),
+        ] {
+            set_word_layout_platform(platform);
+            let mut renderer = test_renderer();
+            renderer.apply_document_page_settings(&document).unwrap();
+            for (section, (footnote, endnote)) in ["VIII", "IV", "8"]
+                .into_iter()
+                .zip(endnote_marks)
+                .enumerate()
+            {
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, true, section),
+                    footnote
+                );
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, false, section),
+                    endnote
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(true, section).restart,
+                    NoteRestart::EachSection
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(false, section).restart,
+                    NoteRestart::Continuous
+                );
+            }
         }
+        set_word_layout_platform(old_platform);
     }
 
     #[test]
