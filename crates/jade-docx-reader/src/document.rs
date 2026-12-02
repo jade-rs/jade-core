@@ -3982,7 +3982,7 @@ pub struct RunTextBox {
 /// changes. With other fonts than Word's, refitting an untouched box would
 /// move it and the text that wraps around it, so a box keeps its saved
 /// height until its content differs from what it was opened with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TextFitBaseline {
     /// Keep the saved extent: nothing recorded the content it was fitted to.
     #[default]

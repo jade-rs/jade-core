@@ -12,26 +12,91 @@ use std::hash::{Hash, Hasher};
 use crate::docx_xml::{XmlElement, XmlNode};
 use jade_docx_reader::{BodyElement, Document, RunTextBox, TextFitBaseline};
 
-/// A hash of what the box's text is laid out from: its blocks' text and
-/// formatting. XML ids are not serialized; comment anchors are dropped.
+/// A hash of what the box's text is laid out from: its paragraphs' text,
+/// and the formatting of each stretch of it. It does not depend on where
+/// runs split, so a comment, a bookmark or any other edit that splits runs
+/// without changing what they show leaves it as it was; comment anchors and
+/// marker-only runs are left out, and XML ids are not serialized.
 pub(crate) fn content_fingerprint(text_box: &RunTextBox) -> u64 {
-    fn strip(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                for key in ["comment_ranges", "comment_markers", "comment_reference_ids"] {
-                    map.remove(key);
-                }
-                map.values_mut().for_each(strip);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_blocks(&text_box.blocks, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_json(value: &impl serde::Serialize, hasher: &mut impl Hasher) {
+    serde_json::to_string(value)
+        .unwrap_or_default()
+        .hash(hasher);
+}
+
+fn hash_blocks(blocks: &[BodyElement], hasher: &mut impl Hasher) {
+    for block in blocks {
+        match block {
+            BodyElement::Paragraph(paragraph) => {
+                0_u8.hash(hasher);
+                hash_json(&paragraph.properties, hasher);
+                hash_runs(&paragraph.runs, hasher);
             }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
+            BodyElement::Table(table) => {
+                1_u8.hash(hasher);
+                // The table's own formatting, then each cell's text.
+                let mut frame = (**table).clone();
+                for cell in frame.rows.iter_mut().flat_map(|row| row.cells.iter_mut()) {
+                    cell.blocks.clear();
+                }
+                hash_json(&frame, hasher);
+                for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                    2_u8.hash(hasher);
+                    hash_blocks(&cell.blocks, hasher);
+                }
+            }
+            BodyElement::Math(math) => {
+                3_u8.hash(hasher);
+                hash_json(math, hasher);
+            }
         }
     }
-    let mut value = serde_json::to_value(&text_box.blocks).unwrap_or_default();
-    strip(&mut value);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.to_string().hash(&mut hasher);
-    hasher.finish()
+}
+
+/// A paragraph's runs as stretches of text that share their formatting:
+/// adjacent runs formatted alike hash as one, and a run that shows nothing
+/// (a comment reference, an empty split) not at all.
+fn hash_runs(runs: &[jade_docx_reader::Run], hasher: &mut impl Hasher) {
+    let mut stretch: Option<String> = None;
+    for run in runs {
+        let shows_something = !run.text.is_empty()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+            || run.field.is_some()
+            || run.note_separator.is_some()
+            || !run.footnote_reference_ids.is_empty()
+            || !run.endnote_reference_ids.is_empty();
+        if !shows_something {
+            continue;
+        }
+        let format = serde_json::to_string(&(
+            &run.properties,
+            &run.image,
+            &run.text_box,
+            &run.math,
+            &run.field,
+            &run.hyperlink,
+            &run.revision,
+            &run.footnote_reference_ids,
+            &run.endnote_reference_ids,
+            &run.note_separator,
+        ))
+        .unwrap_or_default();
+        if stretch.as_deref() != Some(format.as_str()) {
+            0xff_u8.hash(hasher);
+            format.hash(hasher);
+            stretch = Some(format);
+        }
+        // Raw bytes, with no terminator: a split inside a stretch hashes
+        // the same as the whole.
+        hasher.write(run.text.as_bytes());
+    }
 }
 
 /// Whether the box takes its text's height rather than the one it saved: it
@@ -139,16 +204,22 @@ fn vml_style_with_height(style: &str, height: &str) -> Option<String> {
 }
 
 /// Applies `edit` to every attribute that saves a text box run's height:
-/// `wp:extent@cy`, the shape's `a:xfrm/a:ext@cy`, and the VML shape's
-/// style `height`.
+/// `wp:extent@cy`, the shape's `a:xfrm/a:ext@cy`, and the style `height`
+/// of the VML shape holding the `v:textbox`.
 fn edit_heights(run: &mut XmlElement, height_px: f64, mut edit: impl FnMut(&mut String, String)) {
     let (emu, points) = (emu(height_px), points(height_px));
     visit_frame(run, "", &mut |element, parent| {
         let cy = element.name == "wp:extent" || (element.name == "a:ext" && parent == "a:xfrm");
+        // The VML shape that holds the text box, not a group around it.
+        let vml_shape = element.name.starts_with("v:")
+            && element
+                .children
+                .iter()
+                .any(|child| matches!(child, XmlNode::Element(child) if child.name == "v:textbox"));
         for attribute in &mut element.attributes {
             if cy && attribute.name == "cy" {
                 edit(&mut attribute.value, emu.clone());
-            } else if element.name.starts_with("v:") && attribute.name == "style" {
+            } else if vml_shape && attribute.name == "style" {
                 if let Some(style) = vml_style_with_height(&attribute.value, &points) {
                     edit(&mut attribute.value, style);
                 }
@@ -206,4 +277,45 @@ pub(crate) fn refitting_runs(
         visit(&body.elements, &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docx_xml::DocxXmlDocument;
+
+    fn style_of<'a>(element: &'a XmlElement, name: &str) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        if element.name == name {
+            found.extend(
+                element
+                    .attributes
+                    .iter()
+                    .filter(|attribute| attribute.name == "style")
+                    .map(|attribute| attribute.value.as_str()),
+            );
+        }
+        for child in &element.children {
+            if let XmlNode::Element(child) = child {
+                found.extend(style_of(child, name));
+            }
+        }
+        found
+    }
+
+    /// A refitted VML box saves its height on the shape that holds the
+    /// `v:textbox`: not on a group around it, nor on a shape inside its text.
+    #[test]
+    fn a_refitted_vml_box_saves_its_height_on_its_own_shape() {
+        let xml = r#"<w:r xmlns:w="w" xmlns:v="v"><w:pict><v:group style="width:200pt;height:50pt"><v:shape style="width:180pt;height:18pt;z-index:1"><v:textbox style="mso-fit-shape-to-text:t"><w:txbxContent><w:p><w:r><w:pict><v:shape style="width:9pt;height:9pt"/></w:pict></w:r></w:p></w:txbxContent></v:textbox></v:shape></v:group></w:pict></w:r>"#;
+        let mut run = DocxXmlDocument::parse(xml).unwrap().root().clone();
+        assert!(writes_height(&run, 48.0));
+        write_height(&mut run, 48.0);
+        assert_eq!(style_of(&run, "v:group"), ["width:200pt;height:50pt"]);
+        assert_eq!(
+            style_of(&run, "v:shape"),
+            ["width:180pt;height:36pt;z-index:1", "width:9pt;height:9pt"]
+        );
+        assert!(!writes_height(&run, 48.0));
+    }
 }

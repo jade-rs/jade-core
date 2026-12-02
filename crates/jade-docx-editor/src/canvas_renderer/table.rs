@@ -509,6 +509,9 @@ fn cell_inline_picture(run: &Run, run_index: usize) -> Option<CellPicture> {
 #[derive(Clone, Debug)]
 pub(super) struct CellFloatingObject {
     run_index: usize,
+    /// The run's XML id, which a refitted text box's saved height is noted
+    /// under.
+    run_id: Option<XmlNodeId>,
     /// Byte offset of the anchor in the paragraph's layout text, which picks
     /// the line (and so the page fragment) the object belongs to.
     offset: usize,
@@ -556,6 +559,7 @@ fn cell_floating_object(
     };
     let object = CellFloatingObject {
         run_index,
+        run_id: run.node_id,
         offset,
         surface_offset,
         kind,
@@ -21709,6 +21713,9 @@ where
                 }
             }
             CellFloatingKind::TextBox(text_box) => {
+                // A refitted box saves the height it is drawn at, in the cell
+                // or not.
+                self.note_fitted_text_box_height(object.run_id, text_box);
                 // The box's own paragraphs follow its host's in the model.
                 let saved_counter = self.paragraph_counter;
                 self.paragraph_counter = paragraph_index + 1 + object.surface_offset;
