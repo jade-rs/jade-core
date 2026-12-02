@@ -4558,11 +4558,33 @@ fn windows_word_text_story(text_box: &RunTextBox) -> bool {
             .all(|block| block.as_paragraph().is_some())
 }
 
-fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
-    matches!(
-        text_box.shape.hand_traced(),
-        TextBoxShape::Rectangle | TextBoxShape::Ellipse
-    ) && windows_word_text_story(text_box)
+/// Which lines of a text-box story are drawn once the story reaches the
+/// bottom of its text rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextBoxLineAdmission {
+    /// Only lines whose baseline fits.
+    Baseline,
+    /// Every line that starts inside (Word for Mac).
+    LineTop,
+    /// Windows Word lays out every line and clips the drawing to the text
+    /// rectangle (`ETO_CLIPPED` in its print EMFs): a line shows when some
+    /// of its ink can fall inside that clip. Glyph ink starts below the top
+    /// of the font's ascent; the captures in `textbox-autofit-presets`
+    /// bound where. The short triangle's second line starts 0.6pt above the
+    /// clip edge and shows no ink; the short ellipse's starts 7.2pt above it
+    /// and shows its upper part. A quarter of the ascent lies between both.
+    VisibleInk,
+}
+
+impl TextBoxLineAdmission {
+    fn admits(self, line_top: f64, line_ascent: f64, box_bottom: f64) -> bool {
+        let limit = match self {
+            Self::Baseline => line_top + line_ascent,
+            Self::LineTop => line_top,
+            Self::VisibleInk => line_top + line_ascent / 4.0,
+        };
+        limit <= box_bottom
+    }
 }
 
 fn windows_word_text_box_fits_when_opened(text_box: &RunTextBox) -> bool {
@@ -4922,6 +4944,8 @@ where
     valign_gap_applied: (usize, f64),
     /// Page whose empty section mark uses the unaligned cursor for pagination.
     section_mark_flow_page: Option<usize>,
+    /// Word's empty boundary for a section-end note stays out of body flow.
+    rendering_endnote_section_mark: bool,
     deferred_section_page_break: bool,
     /// Natural per-page used body-content heights recorded during the current
     /// full repaint (index = `page_number - 1`). Fed into
@@ -5467,6 +5491,9 @@ where
     note_settings_epoch: u32,
     /// Resolved endnote position: the document default, then each section.
     section_endnote_positions: Vec<jade_docx_reader::document::EndnotePosition>,
+    /// Where each section's endnotes print
+    /// ([`Document::endnote_flush_sections`]), resolved once per pass.
+    section_endnote_flush: Vec<Option<usize>>,
     /// Resolved `w:footnotePr/w:pos` beneath text: the default, then each
     /// section.
     section_footnote_beneath_text: Vec<bool>,
@@ -11328,6 +11355,7 @@ where
             valign_pending_gap_slot: None,
             valign_gap_applied: (0, 0.0),
             section_mark_flow_page: None,
+            rendering_endnote_section_mark: false,
             deferred_section_page_break: false,
             valign_used_heights: Vec::new(),
             valign_available_heights: Vec::new(),
@@ -11529,6 +11557,7 @@ where
             note_order_flags: None,
             note_settings_epoch: 0,
             section_endnote_positions: Vec::new(),
+            section_endnote_flush: Vec::new(),
             section_footnote_beneath_text: Vec::new(),
             note_separator_fingerprint: None,
             column_layout: ColumnLayout::single(page_width - 2.0 * margin, margin),
@@ -12993,6 +13022,9 @@ where
         if let Some(offset) = paragraph_style.automatic_note_separator_offset {
             1_u8.hash(&mut hasher);
             offset.hash(&mut hasher);
+            paragraph_style
+                .windows_note_separator_uses_font_average
+                .hash(&mut hasher);
         }
 
         if !paragraph_style.inline_note_separator_offsets.is_empty() {
@@ -18665,7 +18697,16 @@ where
         self.document_expands_shift_return = !document.compat.do_not_expand_shift_return();
         self.document_underlines_trailing_spaces = document.compat.underline_trailing_spaces();
         self.document_html_auto_spacing = !document.compat.do_not_use_html_paragraph_auto_spacing();
-        self.document_aligns_tables_row_by_row = document.compat.align_tables_row_by_row();
+        // Word for Windows derives row alignment from the layout mode when
+        // opening a DOCX. On Mac the authored compatibility option applies.
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        self.document_aligns_tables_row_by_row = match word_layout_platform() {
+            WordLayoutPlatform::Windows => document
+                .east_asian_line_breaking
+                .compatibility_mode
+                .is_none_or(|mode| mode < 15),
+            WordLayoutPlatform::Mac => document.compat.align_tables_row_by_row(),
+        };
         let override_table_style_font_size = document
             .compat
             .setting_on("overrideTableStyleFontSizeAndJustification");
@@ -18971,15 +19012,19 @@ where
         if let Some(seek) = seek_snapshot.as_ref() {
             // The sections a seek skips already drew their section-end
             // endnotes; the document-end pass must not draw them again.
+            // Notes a suppressed section (`w:noEndnote`) carried past the
+            // seek point have not been drawn yet.
             if options.render_endnotes && seek.notes.endnotes > 0 {
                 rendered_endnotes.extend(
                     self.endnote_order
                         .iter()
                         .filter(|id| {
                             self.endnote_section_map.get(*id).is_some_and(|&section| {
-                                section < seek.section_index
-                                    && document.resolved_endnote_position(Some(section))
-                                        == jade_docx_reader::document::EndnotePosition::SectionEnd
+                                self.section_endnote_flush
+                                    .get(section)
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|flush| flush < seek.section_index)
                             })
                         })
                         .cloned(),
@@ -19206,6 +19251,11 @@ where
                     continue;
                 }
 
+                let windows_section_endnotes = word_layout_platform()
+                    == WordLayoutPlatform::Windows
+                    && options.render_endnotes
+                    && !document.endnotes.is_empty()
+                    && document.word_endnote_position(Some(index)) == EndnotePosition::SectionEnd;
                 if index > start_section_index {
                     // ECMA-376 §17.6.22: `w:type` in a section's own `sectPr`
                     // says how *that* section starts relative to the previous
@@ -19359,25 +19409,32 @@ where
                         0,
                         options,
                     );
-                    // Word omits empty continuous section marks from vertical
-                    // flow on both platforms. Mac also excludes them from page
-                    // vAlign. Keep their layout available for editing.
-                    let empty_section_mark = body_element_index + 1 == end
-                        && sections.get(index + 1).is_some_and(|next| {
-                            next.properties
-                                .as_ref()
-                                .and_then(|props| props.section_type.as_deref())
-                                == Some("continuous")
-                                || (self.section_valign_enabled()
-                                    && jade_docx_layout::line_metrics::word_layout_platform()
-                                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
-                        })
+                    let next_section = sections.get(index + 1);
+                    let empty_boundary = body_element_index + 1 == end
                         && matches!(element, BodyElement::Paragraph(paragraph)
                             if paragraph.runs.is_empty()
                                 && paragraph.properties.as_ref().is_some_and(|props|
                                     props.section.is_some() && props.numbering.is_none()));
+                    // Keep the boundary's editable paragraph surface. In Word
+                    // for Windows the section-end notes and the following
+                    // continuous section ignore its height.
+                    let endnote_section_mark =
+                        empty_boundary && windows_section_endnotes && next_section.is_some();
+                    let empty_section_mark = empty_boundary
+                        && next_section.is_some_and(|next| {
+                            endnote_section_mark
+                                || next
+                                    .properties
+                                    .as_ref()
+                                    .and_then(|props| props.section_type.as_deref())
+                                    == Some("continuous")
+                                || (self.section_valign_enabled()
+                                    && word_layout_platform() == WordLayoutPlatform::Mac)
+                        });
                     let flow_before = (self.current_page_number, self.column_index);
                     let y_before = self.current_y;
+                    let baseline_before = self.last_line_baseline;
+                    let body_line_before = self.last_body_line_px;
                     if empty_section_mark {
                         if self.valign_justify_active {
                             self.valign_section_mark_surfaces
@@ -19402,6 +19459,7 @@ where
                             self.section_mark_flow_page = Some(self.current_page_number);
                         }
                     }
+                    self.rendering_endnote_section_mark = endnote_section_mark;
                     let result = self.render_body_element(
                         element,
                         options,
@@ -19411,12 +19469,18 @@ where
                         body_element_index,
                         index,
                     );
+                    self.rendering_endnote_section_mark = false;
                     self.section_mark_flow_page = None;
                     result?;
                     if empty_section_mark
                         && flow_before == (self.current_page_number, self.column_index)
                     {
                         section_mark_top = Some(y_before);
+                        if endnote_section_mark {
+                            self.current_y = y_before;
+                            self.last_line_baseline = baseline_before;
+                            self.last_body_line_px = body_line_before;
+                        }
                     }
                     self.float_lookahead = None;
                     if self
@@ -19439,14 +19503,21 @@ where
                         break 'sections;
                     }
                 }
-                if document.resolved_endnote_position(Some(index))
-                    == jade_docx_reader::document::EndnotePosition::SectionEnd
+                // A section that suppresses its endnotes (`w:noEndnote`,
+                // Word's "Suppress endnotes") hands them on: they print here,
+                // in reference order and so ahead of this section's own, at
+                // the next section that prints endnotes.
+                if self.section_endnote_flush.get(index) == Some(&Some(index))
                     && options.render_endnotes
                 {
                     let selected: HashSet<_> = self
                         .endnote_order
                         .iter()
-                        .filter(|id| self.endnote_section_map.get(*id) == Some(&index))
+                        .filter(|id| {
+                            self.endnote_section_map.get(*id).is_some_and(|&section| {
+                                self.section_endnote_flush.get(section) == Some(&Some(index))
+                            })
+                        })
                         .cloned()
                         .collect();
                     if !selected.is_empty() {
@@ -21029,27 +21100,56 @@ where
                 ))
             })
             .collect();
-        let endnote_props = document.resolved_note_numbering(None, false);
-        self.endnote_number_format = endnote_props.number_format.clone();
-        self.endnote_number_start = endnote_props.number_start;
-        self.endnote_number_restart = NoteRestart::parse(endnote_props.number_restart.as_deref());
+        // Windows Word loads endnote numbering from each section's endnotePr.
+        // A section without numbering uses the built-in defaults even if
+        // settings.xml supplies numbering. Placement still has a global default.
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let endnote_numbering = if windows {
+            ResolvedNoteNumbering::from_properties(
+                document
+                    .default_section
+                    .as_ref()
+                    .and_then(|section| section.endnote_properties.as_ref()),
+            )
+        } else {
+            ResolvedNoteNumbering::from_properties(Some(
+                &document.resolved_note_numbering(None, false),
+            ))
+        };
+        self.endnote_number_format = endnote_numbering.format;
+        self.endnote_number_start = endnote_numbering.start;
+        self.endnote_number_restart = endnote_numbering.restart;
         self.section_endnote_numbering = document
             .sections
             .iter()
             .enumerate()
-            .map(|(index, _)| {
-                ResolvedNoteNumbering::from_properties(Some(
-                    &document.resolved_note_numbering(Some(index), false),
-                ))
+            .map(|(index, section)| {
+                if windows {
+                    ResolvedNoteNumbering::from_properties(
+                        section
+                            .properties
+                            .as_ref()
+                            .and_then(|properties| properties.endnote_properties.as_ref()),
+                    )
+                } else {
+                    ResolvedNoteNumbering::from_properties(Some(
+                        &document.resolved_note_numbering(Some(index), false),
+                    ))
+                }
             })
             .collect();
         // Where each section's endnotes go (document end, or section end).
         let endnote_positions_before = std::mem::take(&mut self.section_endnote_positions);
         self.section_endnote_positions
-            .push(document.resolved_endnote_position(None));
+            .push(document.word_endnote_position(None));
         self.section_endnote_positions.extend(
-            (0..document.sections.len())
-                .map(|index| document.resolved_endnote_position(Some(index))),
+            (0..document.sections.len()).map(|index| document.word_endnote_position(Some(index))),
+        );
+        // A `w:noEndnote` toggle moves notes without changing a position.
+        let endnote_flush_before = std::mem::replace(
+            &mut self.section_endnote_flush,
+            document.endnote_flush_sections(),
         );
         // Whether each section's footnotes sit beneath the text or at the page
         // bottom (`w:footnotePr/w:pos`): the default, then each section.
@@ -21085,6 +21185,7 @@ where
             || note_numbering_before.3.start != self.endnote_number_start
             || note_numbering_before.3.restart != self.endnote_number_restart
             || endnote_positions_before != self.section_endnote_positions
+            || endnote_flush_before != self.section_endnote_flush
             || footnote_beneath_before != self.section_footnote_beneath_text;
         // The first pass compares against nothing laid out.
         if (note_settings_changed && !endnote_positions_before.is_empty()) || separators_changed {
@@ -24389,6 +24490,34 @@ where
                 .unwrap_or(false);
 
             if !segment.is_empty() {
+                if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && paragraph_style.automatic_note_separator_offset == Some(current_pos)
+                    && segment.starts_with(' ')
+                {
+                    // The direct Latin and East Asian slots in this run can
+                    // share a proportional cell when no other slot is authored.
+                    paragraph_style.windows_note_separator_uses_font_average = run
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| {
+                            if properties.direct_font_properties.known {
+                                properties.direct_font_properties.fonts.as_ref()
+                            } else {
+                                properties.fonts.as_ref()
+                            }
+                        })
+                        .is_some_and(|fonts| {
+                            fonts.hint.is_none()
+                                && fonts.complex.is_none()
+                                && fonts.complex_theme.is_none()
+                                && fonts
+                                    .ascii
+                                    .as_deref()
+                                    .zip(fonts.east_asia.as_deref())
+                                    .is_some_and(|(latin, east)| latin.eq_ignore_ascii_case(east))
+                        });
+                }
                 let follows_windows_note_break = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && (self.rendering_note_story || self.measuring_notes)
@@ -29519,11 +29648,11 @@ where
             };
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
-            let section_only_mark =
-                defer_page_advance && prepared_segments.is_empty() && !has_inline_object;
+            let section_only_mark = self.rendering_endnote_section_mark
+                || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
-            let needs_vertical_space =
-                !section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3;
+            let needs_vertical_space = !self.rendering_endnote_section_mark
+                && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
                 self.ensure_space(fit_height)?;
             }
@@ -34701,6 +34830,22 @@ where
                 )?;
             }
         }
+        // Windows Word draws a horizontal paragraph story clipped to its text
+        // rectangle, whatever the shape and whether or not it fits its text:
+        // a line admitted past the bottom shows only its part inside.
+        let clip_story = !mac_layout && chain.is_none() && windows_word_text_story(text_box);
+        if clip_story {
+            let context = self.host.painter();
+            context.save();
+            context.begin_path();
+            context.rect(
+                draw_x,
+                content_top,
+                width.max(1.0),
+                (box_bottom - content_top).max(0.0),
+            );
+            context.clip();
+        }
         let rendered = if chain.as_ref().is_some_and(|(link, _)| link.sequence > 0) {
             // Its text is the chain's, drawn above; it has none of its own.
             true
@@ -34715,8 +34860,15 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                (mac_layout || windows_word_text_story_admits_partial_line(text_box))
-                    && chain.is_none(),
+                if chain.is_some() {
+                    TextBoxLineAdmission::Baseline
+                } else if mac_layout {
+                    TextBoxLineAdmission::LineTop
+                } else if clip_story {
+                    TextBoxLineAdmission::VisibleInk
+                } else {
+                    TextBoxLineAdmission::Baseline
+                },
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
                 &mut remaining_line_gaps,
@@ -34726,6 +34878,10 @@ where
 
         if !rendered {
             self.render_empty_text_box_paragraph(content_left, &mut cursor_y, box_bottom)?;
+        }
+        if clip_story {
+            self.host.painter().restore();
+            self.invalidate_context_state_tracking();
         }
         if chain.is_some() {
             self.host.painter().restore();
@@ -35056,7 +35212,7 @@ where
             content_right,
             &mut cursor_y,
             bottom,
-            false,
+            TextBoxLineAdmission::Baseline,
             &mut NumberingCounter::new(),
             0.0,
             &mut remaining_gaps,
@@ -35694,7 +35850,7 @@ where
         content_right: f64,
         cursor_y: &mut f64,
         box_bottom: f64,
-        allow_line_overflow: bool,
+        line_admission: TextBoxLineAdmission,
         numbering_counter: &mut NumberingCounter,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
@@ -35720,7 +35876,7 @@ where
                         content_right,
                         cursor_y,
                         box_bottom,
-                        allow_line_overflow,
+                        line_admission,
                         true,
                         line_gap,
                         remaining_line_gaps,
@@ -35736,7 +35892,7 @@ where
                                 content_right,
                                 cursor_y,
                                 box_bottom,
-                                allow_line_overflow,
+                                line_admission,
                                 numbering_counter,
                                 line_gap,
                                 remaining_line_gaps,
@@ -35885,7 +36041,7 @@ where
         content_right: f64,
         cursor_y: &mut f64,
         box_bottom: f64,
-        allow_line_overflow: bool,
+        line_admission: TextBoxLineAdmission,
         record_layout: bool,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
@@ -35956,13 +36112,8 @@ where
                 let baseline = *cursor_y + line_ascent;
                 // Word can admit a line whose top is within the text area
                 // and whose baseline extends into the inset.
-                let line_limit = if allow_line_overflow {
-                    *cursor_y
-                } else {
-                    baseline
-                };
-                if line_limit > box_bottom {
-                    clipped_nonempty_paragraph = allow_line_overflow;
+                if !line_admission.admits(*cursor_y, line_ascent, box_bottom) {
+                    clipped_nonempty_paragraph = line_admission != TextBoxLineAdmission::Baseline;
                     break;
                 }
 
@@ -36502,7 +36653,7 @@ where
             }
 
             start_offset += chunk.len();
-            let next_line_limit = if allow_line_overflow {
+            let next_line_limit = if line_admission != TextBoxLineAdmission::Baseline {
                 *cursor_y
             } else {
                 *cursor_y + TEXT_BOX_FONT_ASCENT
@@ -37185,7 +37336,7 @@ where
             content_right,
             &mut cursor_y,
             box_bottom,
-            false,
+            TextBoxLineAdmission::Baseline,
             true,
             vertical_layout.line_gap,
             &mut remaining_line_gaps,
@@ -57020,7 +57171,7 @@ mod tests {
                     10.0 + width,
                     &mut y,
                     2000.0,
-                    false,
+                    TextBoxLineAdmission::Baseline,
                     &mut NumberingCounter::new(),
                     0.0,
                     &mut 0,
@@ -57110,7 +57261,7 @@ mod tests {
                         410.0,
                         &mut y,
                         1000.0,
-                        false,
+                        TextBoxLineAdmission::Baseline,
                         &mut NumberingCounter::new(),
                         0.0,
                         &mut 0,
@@ -57155,7 +57306,7 @@ mod tests {
                 250.0,
                 &mut y,
                 300.0,
-                false,
+                TextBoxLineAdmission::Baseline,
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
@@ -57742,7 +57893,7 @@ mod tests {
                 410.0,
                 &mut y,
                 1000.0,
-                false,
+                TextBoxLineAdmission::Baseline,
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
@@ -59400,6 +59551,110 @@ mod tests {
                 (bounds.bottom - bounds.top - content).abs() < 0.01,
                 "{label}: a fixed point, {bounds:?} holds {content}"
             );
+        }
+    }
+
+    /// Each line the painter filled as text: its text, its baseline and
+    /// the top and bottom of the clip it was drawn in.
+    fn clipped_lines(
+        painter: &jade_painter::recording::RecordingPainter,
+    ) -> Vec<(String, f64, (f64, f64))> {
+        use jade_painter::recording::Op;
+        let open = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut stack = Vec::new();
+        let mut clip = open;
+        let mut path = open;
+        let mut lines: Vec<(String, f64, (f64, f64))> = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::Save => stack.push(clip),
+                Op::Restore => clip = stack.pop().unwrap_or(open),
+                Op::BeginPath => path = open,
+                Op::Rect(_, y, _, height) => path = (y, y + height),
+                Op::Clip => clip = (clip.0.max(path.0), clip.1.min(path.1)),
+                Op::FillText(text, _, y) | Op::FillShapedText(text, _, y) => match lines.last_mut()
+                {
+                    Some(line) if line.1 == y && line.2 == clip => line.0.push_str(&text),
+                    _ => lines.push((text, y, clip)),
+                },
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// Windows Word fits an unedited box when it opens it from the stored
+    /// frame, so a stale, short roundRect can open shorter than its text
+    /// rectangle needs. Word lays out every line and clips the drawing to
+    /// the text rectangle, so the last line shows cut off rather than not
+    /// at all. (No Word capture of this case yet.)
+    #[test]
+    fn an_unedited_rounded_rectangle_shows_every_line_when_opened() {
+        let four = ["Alpha", "Bravo", "Charlie", "Delta"];
+        for saved_height in [10.0, 24.0] {
+            let mut text_box = fitted_text_box(saved_height, true, &four);
+            text_box.shape = TextBoxShape::RoundedRectangle;
+            text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Content(
+                crate::text_box_fit::content_fingerprint(&text_box),
+            );
+            let (mut renderer, painter) = recording_renderer();
+            let height = renderer
+                .fitted_text_box_height(&text_box, None)
+                .expect("Windows fits the box when it opens");
+            renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render the opened box");
+            let drawn = clipped_lines(&painter);
+            let texts: Vec<&str> = drawn.iter().map(|(text, ..)| text.as_str()).collect();
+            assert_eq!(texts, four, "saved {saved_height} ({height}px)");
+            let (_, baseline, (_, clip_bottom)) = &drawn[3];
+            assert!(
+                baseline > clip_bottom && *clip_bottom < 50.0 + height,
+                "saved {saved_height}: the last line is clipped at the text rectangle, {drawn:?}"
+            );
+        }
+    }
+
+    /// A fixed-height box whose text overflows: Windows Word clips the story
+    /// to its text rectangle and shows no line that would leave no ink in
+    /// it. Nothing is drawn below the frame.
+    #[test]
+    fn an_overflowing_fixed_box_draws_nothing_below_its_frame() {
+        let four = ["Alpha", "Bravo", "Charlie", "Delta"];
+        for shape in [
+            TextBoxShape::Rectangle,
+            TextBoxShape::RoundedRectangle,
+            TextBoxShape::Ellipse,
+            TextBoxShape::Triangle,
+        ] {
+            for saved_height in [40.0, 53.0, 60.0] {
+                let mut text_box = fitted_text_box(saved_height, false, &four);
+                text_box.shape = shape;
+                let (mut renderer, painter) = recording_renderer();
+                renderer
+                    .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                    .expect("render the box");
+                let drawn = clipped_lines(&painter);
+                assert!(
+                    drawn.len() < four.len(),
+                    "{shape:?} {saved_height}: {drawn:?}"
+                );
+                let Some((_, first_baseline, (clip_top, _))) = drawn.first() else {
+                    continue;
+                };
+                let ascent = first_baseline - clip_top;
+                for (text, baseline, (_, clip_bottom)) in &drawn {
+                    assert!(
+                        *clip_bottom <= 50.0 + saved_height,
+                        "{shape:?} {saved_height}: {text} drawn outside the frame"
+                    );
+                    // Some of the line's ink lies inside the clip.
+                    assert!(
+                        baseline - ascent * 0.75 <= *clip_bottom,
+                        "{shape:?} {saved_height}: {text} at {baseline} shows no ink above {clip_bottom}"
+                    );
+                }
+            }
         }
     }
 
@@ -65986,7 +66241,7 @@ mod tests {
                         600.0,
                         &mut cursor_y,
                         600.0,
-                        false,
+                        TextBoxLineAdmission::Baseline,
                         true,
                         0.0,
                         &mut 0,
@@ -66485,7 +66740,7 @@ mod tests {
     }
 
     #[test]
-    fn document_note_numbering_is_inherited_per_property_without_final_section_leakage() {
+    fn document_note_numbering_uses_platform_defaults_without_final_section_leakage() {
         use jade_docx_reader::document::{NoteNumbering, SectionProperties, SectionRange};
         let document = Document {
             footnote_properties: Some(NoteNumbering {
@@ -66540,26 +66795,41 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut renderer = test_renderer();
-        renderer.apply_document_page_settings(&document).unwrap();
-        for (section, footnote, endnote) in [(0, "VIII", "iii"), (1, "IV", "C"), (2, "8", "iii")] {
-            assert_eq!(
-                renderer.format_note_number_for_section(1, true, section),
-                footnote
-            );
-            assert_eq!(
-                renderer.format_note_number_for_section(1, false, section),
-                endnote
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(true, section).restart,
-                NoteRestart::EachSection
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(false, section).restart,
-                NoteRestart::Continuous
-            );
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let old_platform = word_layout_platform();
+        for (platform, endnote_marks) in [
+            (WordLayoutPlatform::Mac, ["iii", "C", "iii"]),
+            (WordLayoutPlatform::Windows, ["i", "A", "i"]),
+        ] {
+            set_word_layout_platform(platform);
+            let mut renderer = test_renderer();
+            renderer.apply_document_page_settings(&document).unwrap();
+            for (section, (footnote, endnote)) in ["VIII", "IV", "8"]
+                .into_iter()
+                .zip(endnote_marks)
+                .enumerate()
+            {
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, true, section),
+                    footnote
+                );
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, false, section),
+                    endnote
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(true, section).restart,
+                    NoteRestart::EachSection
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(false, section).restart,
+                    NoteRestart::Continuous
+                );
+            }
         }
+        set_word_layout_platform(old_platform);
     }
 
     #[test]

@@ -382,9 +382,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # The actual synthetic-merge tree and its PR parent are both bound
-          # into the downloadable renderer's provenance record.
-          fetch-depth: 2
+          # Pin the source checked by the provenance recorder. A queued PR
+          # run can start after a squash merge moves its default ref to main.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -630,6 +630,12 @@ jobs:
           python scripts/word-oracle/check_windows_equal_column_tabs.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-equal-column-tabs
       - name: Assert versioned Windows text box autofit
         run: python scripts/word-oracle/check_windows_textbox_autofit.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-textbox-autofit
+      - name: Assert versioned Windows table row justification
+        run: python scripts/word-oracle/check_windows_table_rows.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-justification
+      - name: Assert versioned Windows section endnote printing
+        run: python scripts/word-oracle/check_windows_section_endnotes.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-endnotes
+      - name: Assert versioned Windows EMF picture frames
+        run: python scripts/word-oracle/check_windows_emf_frame.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-emf-frame
       - name: Assert versioned Windows floating break clearance
         run: python scripts/word-oracle/check_windows_floating_clear.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-floating-clear
       - name: Upload versioned Windows ZWNJ table results

@@ -8830,16 +8830,130 @@ impl WordDocument {
         if bytes.len() < 4 {
             return None;
         }
+        let convert = |data: &[u8]| {
+            let wmf_player = wmf_core::converter::SVGPlayer::new();
+            let emf_player = emf_core::converter::SVGPlayer::new();
+            let svg = emf_core::converter::EMFConverter::new(data, emf_player, wmf_player)
+                .run()
+                .ok()?;
+            if svg.is_empty() {
+                return None;
+            }
+            Some(Self::emf_svg_with_picture_frame(&svg, data).map_or(svg, String::into_bytes))
+        };
+        // Word writes the original EMF into a WMF comment when importing an
+        // EMZ image. Drawing the accompanying WMF preview loses its geometry.
+        let svg = Self::embedded_emf_from_wmf(bytes)
+            .and_then(|enhanced| convert(&enhanced))
+            .or_else(|| convert(bytes))?;
+        Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    }
 
-        let wmf_player = wmf_core::converter::SVGPlayer::new();
-        let emf_player = emf_core::converter::SVGPlayer::new();
-        let converter = emf_core::converter::EMFConverter::new(bytes, emf_player, wmf_player);
-        let svg = converter.run().ok()?;
-        if svg.is_empty() {
+    fn emf_svg_with_picture_frame(svg: &[u8], data: &[u8]) -> Option<String> {
+        use emf_core::parser::{Header, RecordType};
+
+        // The common 80-byte header starts after EMR_HEADER's type and size.
+        if data.get(..4)? != (RecordType::EMR_HEADER as u32).to_le_bytes() {
             return None;
         }
+        let (header, _) = Header::parse(&mut data.get(8..88)?).ok()?;
+        if header.device.cx == 0
+            || header.device.cy == 0
+            || header.millimeters.cx == 0
+            || header.millimeters.cy == 0
+        {
+            return None;
+        }
+        let frame = header.frame;
+        if frame.right <= frame.left || frame.bottom <= frame.top {
+            return Some(r#"<svg viewBox="0 0 1 1" xmlns="http://www.w3.org/2000/svg"/>"#.into());
+        }
+        let x = f64::from(header.device.cx) / (f64::from(header.millimeters.cx) * 100.0);
+        let y = f64::from(header.device.cy) / (f64::from(header.millimeters.cy) * 100.0);
+        let left = f64::from(frame.left);
+        let top = f64::from(frame.top);
+        let width = (f64::from(frame.right) - left) * x + 1.0;
+        let height = (f64::from(frame.bottom) - top) * y + 1.0;
+        let (left, top) = (left * x, top * y);
+        let (before, viewport) = std::str::from_utf8(svg).ok()?.split_once(" viewBox=\"")?;
+        let (_, after) = viewport.split_once('"')?;
+        // GDI includes both endpoint pixels and maps each axis to the image
+        // extent. Paint outside the declared frame can remain visible.
+        Some(format!(
+            "{before} viewBox=\"{left} {top} {width} {height}\" preserveAspectRatio=\"none\" overflow=\"visible\"{after}"
+        ))
+    }
 
-        Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    fn embedded_emf_from_wmf(mut records: &[u8]) -> Option<Vec<u8>> {
+        use wmf_core::parser::{MetafileEscapes, MetafileHeader, RecordSize, RecordType};
+
+        MetafileHeader::parse(&mut records).ok()?;
+        let container_size = records.len();
+        let mut emf = Vec::new();
+        let mut expected = None;
+        let mut chunks = 0;
+        while !records.is_empty() {
+            let mut payload = records;
+            let size = RecordSize::parse(&mut payload).ok()?;
+            let (record, rest) = records.split_at_checked(size.byte_count())?;
+            records = rest;
+            let function = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
+            if function == RecordType::META_EOF as u16 {
+                return None;
+            }
+            let body = &record[6..];
+            if function != RecordType::META_ESCAPE as u16
+                || !body.starts_with(
+                    &(MetafileEscapes::META_ESCAPE_ENHANCED_METAFILE as u16).to_le_bytes(),
+                )
+            {
+                // Windows writes the enhanced metafile as consecutive comments.
+                if expected.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            // Windows stores the size of this comment's chunk in ByteCount.
+            // The total EMF size is repeated in every comment.
+            let (header, data) = body.split_at_checked(38)?;
+            let read_u32 = |offset| {
+                let field: [u8; 4] = header.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(field))
+            };
+            if read_u32(4)? != 0x43464d57 || read_u32(8)? != 1 || read_u32(18)? != 0 {
+                return None;
+            }
+            let byte_count = usize::from(u16::from_le_bytes(header[2..4].try_into().ok()?));
+            let count = usize::try_from(read_u32(22)?).ok()?;
+            let current = usize::try_from(read_u32(26)?).ok()?;
+            let remaining = usize::try_from(read_u32(30)?).ok()?;
+            let total = usize::try_from(read_u32(34)?).ok()?;
+            if current == 0
+                || current > 8192
+                || byte_count != 34 + current
+                || data.len() != current + current % 2
+            {
+                return None;
+            }
+            let spec = (count, total);
+            let received = total.checked_sub(remaining)?;
+            if expected.is_some_and(|value| value != spec)
+                || total > container_size
+                || emf.len().checked_add(current)? != received
+            {
+                return None;
+            }
+            expected = Some(spec);
+            chunks += 1;
+            emf.extend_from_slice(&data[..current]);
+            if chunks == count && remaining == 0 {
+                return emf.starts_with(&1_u32.to_le_bytes()).then_some(emf);
+            }
+            if chunks >= count || remaining == 0 {
+                return None;
+            }
+        }
+        None
     }
 
     fn get_relationships_path(&self, path: &str) -> String {
@@ -11528,7 +11642,7 @@ impl WordDocument {
         Ok(true)
     }
 
-    /// Effective placement for a named section, or the final/default section.
+    /// Effective endnote placement for the selected Word target.
     pub fn endnote_position(
         &self,
         section: Option<usize>,
@@ -11539,7 +11653,7 @@ impl WordDocument {
                 return Err(format!("section {index} is out of range"));
             }
         }
-        Ok(document.resolved_endnote_position(section))
+        Ok(document.word_endnote_position(section))
     }
 
     /// Changes only the placement child, preserving numbering and extensions.
@@ -11550,6 +11664,13 @@ impl WordDocument {
     ) -> Result<bool, String> {
         if self.endnote_position(section)? == position {
             return Ok(false);
+        }
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+        if word_layout_platform() == WordLayoutPlatform::Windows {
+            // Even Range.Endnotes.Location sets the document-wide location
+            // in Windows Word. Preserve section numbering and suppression.
+            self.set_document_endnote_position(position)?;
+            return Ok(true);
         }
         self.ensure_roundtrip_xml()
             .map_err(|error| error.to_string())?;
@@ -11593,6 +11714,87 @@ impl WordDocument {
             properties.endnote_position = Some(position)
         });
         Ok(true)
+    }
+
+    fn set_document_endnote_position(
+        &mut self,
+        position: crate::document::EndnotePosition,
+    ) -> Result<(), String> {
+        use crate::document::EndnotePosition;
+        let value = match position {
+            EndnotePosition::SectionEnd => "sectEnd",
+            EndnotePosition::DocumentEnd => "docEnd",
+        };
+        let path = self.tracking_settings_path();
+        let xml = self.read_xml_part_content(&path).unwrap_or_else(|| {
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+                .into()
+        });
+        let mut settings = DocxXmlDocument::parse(&xml).map_err(|error| error.to_string())?;
+        let root_id = settings.root().id;
+        let existing = settings
+            .root()
+            .children
+            .iter()
+            .find_map(|child| match child {
+                XmlNode::Element(element) if Self::xml_local_name(&element.name) == "endnotePr" => {
+                    Some((element.id, element.name.clone()))
+                }
+                _ => None,
+            });
+        let parent_name = existing
+            .as_ref()
+            .map_or(settings.root().name.as_str(), |(_, name)| name.as_str());
+        let prefix = parent_name
+            .split_once(':')
+            .map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
+        let pos_name = format!("{prefix}pos");
+        let val_name = format!("{prefix}val");
+        let fresh = settings.create_element(
+            pos_name.clone(),
+            vec![XmlAttribute {
+                name: val_name.clone(),
+                value: value.into(),
+            }],
+            Vec::new(),
+        );
+        if let Some((properties, _)) = existing {
+            let note = settings
+                .element_mut(properties)
+                .ok_or("endnote properties are missing")?;
+            if let Some(XmlNode::Element(element)) = note.children.iter_mut().find(
+                |child| matches!(child, XmlNode::Element(element) if element.name == pos_name),
+            ) {
+                Self::set_element_attr(element, &val_name, Some(value.into()));
+            } else {
+                note.children.insert(0, XmlNode::Element(fresh));
+            }
+        } else {
+            let note = settings.create_element(
+                format!("{prefix}endnotePr"),
+                Vec::new(),
+                vec![XmlNode::Element(fresh)],
+            );
+            let root = settings
+                .element_mut(root_id)
+                .ok_or("settings root is missing")?;
+            let index = root
+                .children
+                .iter()
+                .position(|child| {
+                    matches!(child, XmlNode::Element(element)
+                    if Self::xml_local_name(&element.name) == "compat")
+                })
+                .unwrap_or(root.children.len());
+            root.children.insert(index, XmlNode::Element(note));
+        }
+        settings.rebuild_index();
+        let content = settings.to_string().map_err(|error| error.to_string())?;
+        self.write_tracking_settings_xml(&path, content)?;
+        self.document_mut()
+            .ok_or("document is unavailable")?
+            .endnote_position = Some(position);
+        Ok(())
     }
 
     /// Effective numbering for a named section, or the final/default section.
@@ -72181,8 +72383,13 @@ mod tests {
     }
 
     #[test]
-    fn authored_endnote_position_is_isolated_preserves_xml_and_reopens() {
+    fn mac_authored_endnote_position_is_isolated_preserves_xml_and_reopens() {
         use crate::document::EndnotePosition;
+        use jade_docx_reader::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous_platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:test"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr x:keep="outer"><w:pos w:val="docEnd" x:keep="position"/><w:numFmt w:val="upperRoman"/><x:extra/></w:endnotePr></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr><w:endnotePr><w:pos w:val="docEnd"/></w:endnotePr></w:sectPr></w:body></w:document>"#;
         let bytes = build_document_docx(xml);
         let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
@@ -72235,6 +72442,74 @@ mod tests {
             reopened.endnote_position(None).unwrap(),
             EndnotePosition::SectionEnd
         );
+        set_word_layout_platform(previous_platform);
+    }
+
+    #[test]
+    fn windows_endnote_position_changes_settings_for_every_section() {
+        use crate::document::EndnotePosition::{DocumentEnd, SectionEnd};
+        use jade_docx_reader::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous_platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="upperRoman"/></w:endnotePr><w:noEndnote/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let bytes = build_document_docx(xml);
+        let mut document =
+            executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let before = exported_document_xml(&document);
+        assert!(document.settings_xml_content().is_none());
+        assert_eq!(document.endnote_position(Some(0)).unwrap(), DocumentEnd);
+        assert!(document.set_endnote_position(SectionEnd, Some(0)).unwrap());
+        assert!(!document.set_endnote_position(SectionEnd, Some(1)).unwrap());
+        let saved = document.export_docx().unwrap();
+        let mut reopened =
+            executor::block_on(WordDocument::load(&saved, &Options::default())).unwrap();
+        for candidate in [&document, &reopened] {
+            assert_eq!(candidate.endnote_position(None).unwrap(), SectionEnd);
+            assert_eq!(candidate.endnote_position(Some(0)).unwrap(), SectionEnd);
+            assert_eq!(candidate.endnote_position(Some(1)).unwrap(), SectionEnd);
+            assert_eq!(exported_document_xml(candidate), before);
+            assert!(candidate
+                .settings_xml_content()
+                .unwrap()
+                .contains(r#"<w:pos w:val="sectEnd"/>"#));
+        }
+        assert!(reopened.set_endnote_position(DocumentEnd, Some(1)).unwrap());
+        assert_eq!(reopened.endnote_position(Some(0)).unwrap(), DocumentEnd);
+        assert_eq!(exported_document_xml(&reopened), before);
+        set_word_layout_platform(previous_platform);
+    }
+
+    /// `w:noEndnote` (Word's "Suppress endnotes") survives a save, and a section property
+    /// written later lands around it in schema order (`w:vAlign`,
+    /// `w:noEndnote`, `w:titlePg`).
+    #[test]
+    fn no_endnote_round_trips_in_schema_order() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr><w:vAlign w:val="top"/><w:noEndnote/><w:docGrid w:linePitch="360"/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr></w:sectPr></w:body></w:document>"#;
+        let bytes = build_document_docx(xml);
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        assert!(doc
+            .set_header_footer_variants(true, false, Some(0))
+            .expect("set the first section's title page"));
+        let saved = doc.export_docx().unwrap();
+        let reopened = executor::block_on(WordDocument::load(&saved, &Options::default())).unwrap();
+        let sections = section_properties_xml(&exported_document_xml(&reopened));
+        assert!(
+            sections[0].contains(r#"<w:vAlign w:val="top"/><w:noEndnote/><w:titlePg/>"#),
+            "{}",
+            sections[0]
+        );
+        assert!(!sections[1].contains("<w:noEndnote"), "{}", sections[1]);
+        let suppressed: Vec<bool> = reopened
+            .document
+            .as_deref()
+            .unwrap()
+            .sections
+            .iter()
+            .map(|range| range.properties.as_ref().is_some_and(|p| p.no_endnote))
+            .collect();
+        assert_eq!(suppressed, [true, false]);
     }
 
     #[test]
