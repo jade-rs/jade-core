@@ -21070,18 +21070,43 @@ where
                 ))
             })
             .collect();
-        let endnote_props = document.resolved_note_numbering(None, false);
-        self.endnote_number_format = endnote_props.number_format.clone();
-        self.endnote_number_start = endnote_props.number_start;
-        self.endnote_number_restart = NoteRestart::parse(endnote_props.number_restart.as_deref());
+        // Windows Word loads endnote numbering from each section's endnotePr.
+        // A section without numbering uses the built-in defaults even if
+        // settings.xml supplies numbering. Placement still has a global default.
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let endnote_numbering = if windows {
+            ResolvedNoteNumbering::from_properties(
+                document
+                    .default_section
+                    .as_ref()
+                    .and_then(|section| section.endnote_properties.as_ref()),
+            )
+        } else {
+            ResolvedNoteNumbering::from_properties(Some(
+                &document.resolved_note_numbering(None, false),
+            ))
+        };
+        self.endnote_number_format = endnote_numbering.format;
+        self.endnote_number_start = endnote_numbering.start;
+        self.endnote_number_restart = endnote_numbering.restart;
         self.section_endnote_numbering = document
             .sections
             .iter()
             .enumerate()
-            .map(|(index, _)| {
-                ResolvedNoteNumbering::from_properties(Some(
-                    &document.resolved_note_numbering(Some(index), false),
-                ))
+            .map(|(index, section)| {
+                if windows {
+                    ResolvedNoteNumbering::from_properties(
+                        section
+                            .properties
+                            .as_ref()
+                            .and_then(|properties| properties.endnote_properties.as_ref()),
+                    )
+                } else {
+                    ResolvedNoteNumbering::from_properties(Some(
+                        &document.resolved_note_numbering(Some(index), false),
+                    ))
+                }
             })
             .collect();
         // Where each section's endnotes go (document end, or section end).
