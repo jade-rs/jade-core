@@ -11192,7 +11192,10 @@ fn compute_inline_body_table_x_inner(
     let trailing = alignment.is_some_and(|value| {
         value.eq_ignore_ascii_case("right") || value.eq_ignore_ascii_case("end")
     });
+    // Captured for contiguous (non-separated) tables only; spaced tables keep
+    // their indent until separately measured.
     let ignores_numeric_indent = !table.bidi_visual
+        && !separated
         && (centered || trailing)
         && compatibility_mode.is_some_and(|mode| mode >= 15)
         && !automatic_indent
@@ -31568,12 +31571,26 @@ mod tests {
                     compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode),
                     92.0
                 );
-                table.style.insert("margin-left".into(), "18pt".into());
+                table.style.remove("margin-left");
                 table.style.insert("text-align".into(), "right".into());
+                let unindented_right =
+                    compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode);
+                table.style.insert("margin-left".into(), "18pt".into());
                 let base = compute_table_x(100.0, 400.0, 240.0, &table, 8.0);
+                // Windows Word ignores a numeric indent on a right table: modes
+                // 12/14 add the leading inset instead, and from mode 15 the
+                // table lands exactly where an unindented right table does.
+                let modern_windows =
+                    platform == WordLayoutPlatform::Windows && mode.is_some_and(|mode| mode >= 15);
                 assert_eq!(
                     compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode),
-                    if legacy_windows { 268.0 } else { base }
+                    if legacy_windows {
+                        268.0
+                    } else if modern_windows {
+                        unindented_right
+                    } else {
+                        base
+                    }
                 );
                 // Captures establish ordinary, contiguous inline body tables.
                 // Other contexts retain their policy until separately measured.
