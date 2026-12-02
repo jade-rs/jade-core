@@ -530,3 +530,97 @@ fn typing_over_a_text_watermark_matches_a_full_repaint() {
     }
     assert!(taken > 0, "a watermark keeps the band");
 }
+
+/// Empty spacers whose lines are shorter than the default font without
+/// exact spacing: Word's spacer idiom of a 1 pt paragraph mark on an
+/// auto-spaced line, the same at least 1 pt, and a tenth of a line. An
+/// empty paragraph's mark is drawn in the default font at its baseline,
+/// outside its line's clip, so it rises past the line into the edited
+/// line's descenders, as an exact spacer's does.
+#[test]
+fn typing_above_short_empty_spacers_matches_a_full_repaint() {
+    let point_mark = r#"<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>"#;
+    let tenth = r#"<w:spacing w:before="0" w:after="0" w:line="24" w:lineRule="auto"/>"#;
+    for ppr in [
+        format!(r#"<w:spacing w:before="0" w:after="0"/>{point_mark}"#),
+        format!(
+            r#"<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="atLeast"/>{point_mark}"#
+        ),
+        tenth.to_string(),
+        format!("{tenth}{point_mark}"),
+    ] {
+        let spacer = format!("<w:p><w:pPr>{ppr}</w:pPr></w:p>");
+        let body = format!(
+            "{}{}{spacer}{spacer}{}{}",
+            text_paragraph("", "0 Body text before, gypsy"),
+            text_paragraph("", "jig gypsy quay jog"),
+            text_paragraph("", "after the spacers, gypsy quay"),
+            text_paragraph("", "and the last paragraph"),
+        );
+        let taken = check_edits("short spacers", &package(&body, ""), 1, &TYPING);
+        assert!(taken > 0, "the spacers' marks keep the band");
+    }
+}
+
+/// Lines with no visible text on a tenth of a line: a manual break and a
+/// tab. Their marks are drawn at their baselines past their short boxes.
+#[test]
+fn typing_above_short_lines_without_text_matches_a_full_repaint() {
+    let tenth = r#"<w:spacing w:before="0" w:after="0" w:line="24" w:lineRule="auto"/>"#;
+    for content in ["<w:br/>", "<w:tab/>"] {
+        let spacer = format!("<w:p><w:pPr>{tenth}</w:pPr><w:r>{content}</w:r></w:p>");
+        let body = format!(
+            "{}{}{}{}{}",
+            text_paragraph("", "0 Body text before, gypsy"),
+            text_paragraph("", "jig gypsy quay jog"),
+            spacer.repeat(2),
+            text_paragraph("", "after the spacers, gypsy quay"),
+            text_paragraph("", "and the last paragraph"),
+        );
+        let taken = check_edits("short lines", &package(&body, ""), 1, &TYPING);
+        assert!(taken > 0, "the lines' marks keep the band");
+    }
+}
+
+/// Typing into a 1 pt exact spacer and deleting it again. The spacer's own
+/// mark rises past its line: the band covers it where the last paint drew
+/// it.
+#[test]
+fn typing_into_an_exact_spacer_matches_a_full_repaint() {
+    let body = format!(
+        "{}{}<w:p><w:pPr>{}</w:pPr></w:p>{}{}",
+        text_paragraph("", "0 Body text before, gypsy"),
+        text_paragraph("", "1 jig gypsy quay jog"),
+        exact(20),
+        text_paragraph("", "after the target, gypsy quay"),
+        text_paragraph("", "and the last paragraph"),
+    );
+    check_edits("exact spacer", &package(&body, ""), 2, &TYPING);
+}
+
+/// Deleting the only character of a 1 pt paragraph, then typing it again.
+/// The emptied paragraph's mark is drawn in the default font, far taller
+/// than the 1 pt line the band was planned around, so the repaint must not
+/// keep the band.
+#[test]
+fn emptying_a_one_point_paragraph_matches_a_full_repaint() {
+    let point = r#"<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>"#;
+    let body = format!(
+        r#"{}{}<w:p><w:pPr><w:spacing w:before="0" w:after="0"/>{point}</w:pPr><w:r>{point}<w:t>x</w:t></w:r></w:p>{}{}"#,
+        text_paragraph("", "0 Body text before, gypsy"),
+        text_paragraph("", "1 jig gypsy quay jog"),
+        text_paragraph("", "after the target, gypsy quay"),
+        text_paragraph("", "and the last paragraph"),
+    );
+    check_edits(
+        "one point paragraph",
+        &package(&body, ""),
+        2,
+        &[
+            Edit::Delete(1),
+            Edit::Insert("x"),
+            Edit::Delete(1),
+            Edit::Insert("g"),
+        ],
+    );
+}
