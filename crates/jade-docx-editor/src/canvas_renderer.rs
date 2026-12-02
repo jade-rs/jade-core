@@ -4544,6 +4544,42 @@ impl ParagraphRenderCache {
     }
 }
 
+fn windows_word_text_story(text_box: &RunTextBox) -> bool {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && !text_box.extras().vertical_text
+        && !text_box.blocks.is_empty()
+        && text_box
+            .blocks
+            .iter()
+            .all(|block| block.as_paragraph().is_some())
+}
+
+fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
+    matches!(
+        text_box.shape.hand_traced(),
+        TextBoxShape::Rectangle | TextBoxShape::Ellipse
+    ) && windows_word_text_story(text_box)
+}
+
+fn windows_word_text_box_fits_when_opened(text_box: &RunTextBox) -> bool {
+    text_box.extras().fits_shape_to_text
+        && matches!(
+            text_box.shape.hand_traced(),
+            TextBoxShape::Rectangle
+                | TextBoxShape::RoundedRectangle
+                | TextBoxShape::Triangle
+                | TextBoxShape::Ellipse
+        )
+        && windows_word_text_story(text_box)
+}
+
+pub(crate) fn lays_out_text_box_at_fitted_height(text_box: &RunTextBox) -> bool {
+    windows_word_text_box_fits_when_opened(text_box)
+        || crate::text_box_fit::refits_to_text(text_box)
+}
+
 /// Word for Mac swaps the inline extents of pictures at a quarter-turn.
 fn mac_inline_picture_swaps_extents(image: &RunImage) -> bool {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
@@ -34187,7 +34223,7 @@ where
     pub(super) fn fitted_text_box_height(&mut self, text_box: &RunTextBox) -> Option<f64> {
         // A linked box's text flows on through the chain, and a warped
         // WordArt's text is drawn to its shape, so neither fits its text.
-        if !crate::text_box_fit::lays_out_at_fitted_height(text_box)
+        if !lays_out_text_box_at_fitted_height(text_box)
             || text_box.shape.is_line()
             || text_box.extras().link.is_some()
             || text_box
@@ -34214,7 +34250,7 @@ where
         let mac = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let fit_from_saved_frame = text_box.shape.hand_traced() != TextBoxShape::Rectangle
-            && crate::text_box_fit::fits_when_opened(text_box)
+            && windows_word_text_box_fits_when_opened(text_box)
             && !crate::text_box_fit::refits_to_text(text_box);
         // The text rectangle's width can depend on the height (a rounded
         // corner is inset by the shorter side): settle the two together. A
@@ -34543,8 +34579,7 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                (mac_layout
-                    || crate::text_box_fit::windows_word_text_story_admits_partial_line(text_box))
+                (mac_layout || windows_word_text_story_admits_partial_line(text_box))
                     && chain.is_none(),
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
@@ -59144,9 +59179,7 @@ mod tests {
                     .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
                     .expect("render the box");
                 let (_, _, _, height) = stroked_frame(&painter);
-                if label == "unedited"
-                    && crate::text_box_fit::fits_when_opened(&text_box)
-                {
+                if label == "unedited" && windows_word_text_box_fits_when_opened(&text_box) {
                     assert!(height > 14.0 && height < 300.0, "{label}: {height}");
                     assert_eq!(renderer.fitted_text_box_height(&text_box), Some(height));
                 } else {
@@ -59507,7 +59540,10 @@ mod tests {
             .undo(&mut CommandContext::new(&mut word_doc, &mut selection))
             .expect("undo the typing");
         let undone = short(&text_box_regions(&word_doc));
-        assert!((undone.height - opened.height).abs() < 0.01, "undone: {undone:?}");
+        assert!(
+            (undone.height - opened.height).abs() < 0.01,
+            "undone: {undone:?}"
+        );
     }
 
     fn fill_styles_applied(painter: &jade_painter::recording::RecordingPainter) -> Vec<String> {

@@ -10533,12 +10533,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 };
                 let empty_float_segment = current_width <= f64::EPSILON
                     && float_word_width > effective_available + WRAP_FIT_TOLERANCE_PX
-                    && float_word_width <= (paragraph_style.available_width_for_line(
-                        frame_available,
-                        current_index + 1,
-                    ) - WRAP_SAFETY_PX)
-                        .max(1.0)
-                        + WRAP_FIT_TOLERANCE_PX;
+                    && float_word_width
+                        <= (paragraph_style
+                            .available_width_for_line(frame_available, current_index + 1)
+                            - WRAP_SAFETY_PX)
+                            .max(1.0)
+                            + WRAP_FIT_TOLERANCE_PX;
 
                 // Word breaks at the preceding space before emergency-wrapping
                 // an Arabic word, even when that word exceeds a full line.

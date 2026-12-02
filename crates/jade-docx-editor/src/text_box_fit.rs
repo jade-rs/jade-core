@@ -1,44 +1,12 @@
 //! Word's "Resize shape to fit text" (`a:spAutoFit`,
 //! `mso-fit-shape-to-text:t`): when a box takes its text's height.
 //!
-//! The opened content is the edit baseline for saving. On Windows, horizontal
-//! text stories in supported shapes are also fitted when the document opens.
+//! The opened content is the edit baseline for saving.
 
 use std::hash::{Hash, Hasher};
 
 use crate::docx_xml::{XmlElement, XmlNode};
-use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-use jade_docx_reader::{BodyElement, Document, RunTextBox, TextBoxShape, TextFitBaseline};
-
-fn windows_word_text_story(text_box: &RunTextBox) -> bool {
-    word_layout_platform() == WordLayoutPlatform::Windows
-        && !text_box.extras().vertical_text
-        && !text_box.blocks.is_empty()
-        && text_box.blocks.iter().all(|block| block.as_paragraph().is_some())
-}
-
-pub(crate) fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
-    matches!(
-        text_box.shape.hand_traced(),
-        TextBoxShape::Rectangle | TextBoxShape::Ellipse
-    ) && windows_word_text_story(text_box)
-}
-
-pub(crate) fn fits_when_opened(text_box: &RunTextBox) -> bool {
-    text_box.extras().fits_shape_to_text
-        && matches!(
-            text_box.shape.hand_traced(),
-            TextBoxShape::Rectangle
-                | TextBoxShape::RoundedRectangle
-                | TextBoxShape::Triangle
-                | TextBoxShape::Ellipse
-        )
-        && windows_word_text_story(text_box)
-}
-
-pub(crate) fn lays_out_at_fitted_height(text_box: &RunTextBox) -> bool {
-    fits_when_opened(text_box) || refits_to_text(text_box)
-}
+use jade_docx_reader::{BodyElement, Document, RunTextBox, TextFitBaseline};
 
 /// A hash of what the box's text is laid out from: its blocks' text and
 /// formatting. XML ids are not serialized; comment anchors are dropped.
