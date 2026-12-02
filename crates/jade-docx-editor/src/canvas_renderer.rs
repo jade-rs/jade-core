@@ -4944,6 +4944,8 @@ where
     valign_gap_applied: (usize, f64),
     /// Page whose empty section mark uses the unaligned cursor for pagination.
     section_mark_flow_page: Option<usize>,
+    /// Word's empty boundary for a section-end note stays out of body flow.
+    rendering_endnote_section_mark: bool,
     deferred_section_page_break: bool,
     /// Natural per-page used body-content heights recorded during the current
     /// full repaint (index = `page_number - 1`). Fed into
@@ -11353,6 +11355,7 @@ where
             valign_pending_gap_slot: None,
             valign_gap_applied: (0, 0.0),
             section_mark_flow_page: None,
+            rendering_endnote_section_mark: false,
             deferred_section_page_break: false,
             valign_used_heights: Vec::new(),
             valign_available_heights: Vec::new(),
@@ -13019,6 +13022,9 @@ where
         if let Some(offset) = paragraph_style.automatic_note_separator_offset {
             1_u8.hash(&mut hasher);
             offset.hash(&mut hasher);
+            paragraph_style
+                .windows_note_separator_uses_font_average
+                .hash(&mut hasher);
         }
 
         if !paragraph_style.inline_note_separator_offsets.is_empty() {
@@ -19245,6 +19251,12 @@ where
                     continue;
                 }
 
+                let windows_section_endnotes = word_layout_platform()
+                    == WordLayoutPlatform::Windows
+                    && options.render_endnotes
+                    && !document.endnotes.is_empty()
+                    && document.resolved_endnote_position(Some(index))
+                        == EndnotePosition::SectionEnd;
                 if index > start_section_index {
                     // ECMA-376 §17.6.22: `w:type` in a section's own `sectPr`
                     // says how *that* section starts relative to the previous
@@ -19398,25 +19410,32 @@ where
                         0,
                         options,
                     );
-                    // Word omits empty continuous section marks from vertical
-                    // flow on both platforms. Mac also excludes them from page
-                    // vAlign. Keep their layout available for editing.
-                    let empty_section_mark = body_element_index + 1 == end
-                        && sections.get(index + 1).is_some_and(|next| {
-                            next.properties
-                                .as_ref()
-                                .and_then(|props| props.section_type.as_deref())
-                                == Some("continuous")
-                                || (self.section_valign_enabled()
-                                    && jade_docx_layout::line_metrics::word_layout_platform()
-                                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
-                        })
+                    let next_section = sections.get(index + 1);
+                    let empty_boundary = body_element_index + 1 == end
                         && matches!(element, BodyElement::Paragraph(paragraph)
                             if paragraph.runs.is_empty()
                                 && paragraph.properties.as_ref().is_some_and(|props|
                                     props.section.is_some() && props.numbering.is_none()));
+                    // Keep the boundary's editable paragraph surface. In Word
+                    // for Windows the section-end notes and the following
+                    // continuous section ignore its height.
+                    let endnote_section_mark =
+                        empty_boundary && windows_section_endnotes && next_section.is_some();
+                    let empty_section_mark = empty_boundary
+                        && next_section.is_some_and(|next| {
+                            endnote_section_mark
+                                || next
+                                    .properties
+                                    .as_ref()
+                                    .and_then(|props| props.section_type.as_deref())
+                                    == Some("continuous")
+                                || (self.section_valign_enabled()
+                                    && word_layout_platform() == WordLayoutPlatform::Mac)
+                        });
                     let flow_before = (self.current_page_number, self.column_index);
                     let y_before = self.current_y;
+                    let baseline_before = self.last_line_baseline;
+                    let body_line_before = self.last_body_line_px;
                     if empty_section_mark {
                         if self.valign_justify_active {
                             self.valign_section_mark_surfaces
@@ -19441,6 +19460,7 @@ where
                             self.section_mark_flow_page = Some(self.current_page_number);
                         }
                     }
+                    self.rendering_endnote_section_mark = endnote_section_mark;
                     let result = self.render_body_element(
                         element,
                         options,
@@ -19450,12 +19470,18 @@ where
                         body_element_index,
                         index,
                     );
+                    self.rendering_endnote_section_mark = false;
                     self.section_mark_flow_page = None;
                     result?;
                     if empty_section_mark
                         && flow_before == (self.current_page_number, self.column_index)
                     {
                         section_mark_top = Some(y_before);
+                        if endnote_section_mark {
+                            self.current_y = y_before;
+                            self.last_line_baseline = baseline_before;
+                            self.last_body_line_px = body_line_before;
+                        }
                     }
                     self.float_lookahead = None;
                     if self
@@ -21075,18 +21101,43 @@ where
                 ))
             })
             .collect();
-        let endnote_props = document.resolved_note_numbering(None, false);
-        self.endnote_number_format = endnote_props.number_format.clone();
-        self.endnote_number_start = endnote_props.number_start;
-        self.endnote_number_restart = NoteRestart::parse(endnote_props.number_restart.as_deref());
+        // Windows Word loads endnote numbering from each section's endnotePr.
+        // A section without numbering uses the built-in defaults even if
+        // settings.xml supplies numbering. Placement still has a global default.
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let endnote_numbering = if windows {
+            ResolvedNoteNumbering::from_properties(
+                document
+                    .default_section
+                    .as_ref()
+                    .and_then(|section| section.endnote_properties.as_ref()),
+            )
+        } else {
+            ResolvedNoteNumbering::from_properties(Some(
+                &document.resolved_note_numbering(None, false),
+            ))
+        };
+        self.endnote_number_format = endnote_numbering.format;
+        self.endnote_number_start = endnote_numbering.start;
+        self.endnote_number_restart = endnote_numbering.restart;
         self.section_endnote_numbering = document
             .sections
             .iter()
             .enumerate()
-            .map(|(index, _)| {
-                ResolvedNoteNumbering::from_properties(Some(
-                    &document.resolved_note_numbering(Some(index), false),
-                ))
+            .map(|(index, section)| {
+                if windows {
+                    ResolvedNoteNumbering::from_properties(
+                        section
+                            .properties
+                            .as_ref()
+                            .and_then(|properties| properties.endnote_properties.as_ref()),
+                    )
+                } else {
+                    ResolvedNoteNumbering::from_properties(Some(
+                        &document.resolved_note_numbering(Some(index), false),
+                    ))
+                }
             })
             .collect();
         // Where each section's endnotes go (document end, or section end).
@@ -24441,6 +24492,34 @@ where
                 .unwrap_or(false);
 
             if !segment.is_empty() {
+                if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && paragraph_style.automatic_note_separator_offset == Some(current_pos)
+                    && segment.starts_with(' ')
+                {
+                    // The direct Latin and East Asian slots in this run can
+                    // share a proportional cell when no other slot is authored.
+                    paragraph_style.windows_note_separator_uses_font_average = run
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| {
+                            if properties.direct_font_properties.known {
+                                properties.direct_font_properties.fonts.as_ref()
+                            } else {
+                                properties.fonts.as_ref()
+                            }
+                        })
+                        .is_some_and(|fonts| {
+                            fonts.hint.is_none()
+                                && fonts.complex.is_none()
+                                && fonts.complex_theme.is_none()
+                                && fonts
+                                    .ascii
+                                    .as_deref()
+                                    .zip(fonts.east_asia.as_deref())
+                                    .is_some_and(|(latin, east)| latin.eq_ignore_ascii_case(east))
+                        });
+                }
                 let follows_windows_note_break = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && (self.rendering_note_story || self.measuring_notes)
@@ -29571,11 +29650,11 @@ where
             };
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
-            let section_only_mark =
-                defer_page_advance && prepared_segments.is_empty() && !has_inline_object;
+            let section_only_mark = self.rendering_endnote_section_mark
+                || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
-            let needs_vertical_space =
-                !section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3;
+            let needs_vertical_space = !self.rendering_endnote_section_mark
+                && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
                 self.ensure_space(fit_height)?;
             }
@@ -66663,7 +66742,7 @@ mod tests {
     }
 
     #[test]
-    fn document_note_numbering_is_inherited_per_property_without_final_section_leakage() {
+    fn document_note_numbering_uses_platform_defaults_without_final_section_leakage() {
         use jade_docx_reader::document::{NoteNumbering, SectionProperties, SectionRange};
         let document = Document {
             footnote_properties: Some(NoteNumbering {
@@ -66718,26 +66797,41 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut renderer = test_renderer();
-        renderer.apply_document_page_settings(&document).unwrap();
-        for (section, footnote, endnote) in [(0, "VIII", "iii"), (1, "IV", "C"), (2, "8", "iii")] {
-            assert_eq!(
-                renderer.format_note_number_for_section(1, true, section),
-                footnote
-            );
-            assert_eq!(
-                renderer.format_note_number_for_section(1, false, section),
-                endnote
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(true, section).restart,
-                NoteRestart::EachSection
-            );
-            assert_eq!(
-                renderer.note_numbering_for_section(false, section).restart,
-                NoteRestart::Continuous
-            );
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let old_platform = word_layout_platform();
+        for (platform, endnote_marks) in [
+            (WordLayoutPlatform::Mac, ["iii", "C", "iii"]),
+            (WordLayoutPlatform::Windows, ["i", "A", "i"]),
+        ] {
+            set_word_layout_platform(platform);
+            let mut renderer = test_renderer();
+            renderer.apply_document_page_settings(&document).unwrap();
+            for (section, (footnote, endnote)) in ["VIII", "IV", "8"]
+                .into_iter()
+                .zip(endnote_marks)
+                .enumerate()
+            {
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, true, section),
+                    footnote
+                );
+                assert_eq!(
+                    renderer.format_note_number_for_section(1, false, section),
+                    endnote
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(true, section).restart,
+                    NoteRestart::EachSection
+                );
+                assert_eq!(
+                    renderer.note_numbering_for_section(false, section).restart,
+                    NoteRestart::Continuous
+                );
+            }
         }
+        set_word_layout_platform(old_platform);
     }
 
     #[test]

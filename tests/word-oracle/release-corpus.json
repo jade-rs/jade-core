@@ -45210,6 +45210,198 @@
     {
       "fixture": "word-windows-edge-textbox-clipping-ellipse-fixed-38-compat15",
       "docx_sha256": "b6dc45d70a24ea9efc30f922024208c999583aacf7168c1d2543039c942592f2"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-compat12",
+      "docx_sha256": "1fad722401abfc4db696603a2eeada22d9b13310da59a13d10755a33ea3bfdc5"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-start-compat12",
+      "docx_sha256": "a73d34fa4637af8dc45e08822fa1f754865a263388ed7c353f42aaeb9c90f1d7"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-suppressed-compat12",
+      "docx_sha256": "affdee4e26a4cf522dc735899a56385425e10b0341f3e1aad83158110c9b60d8"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-last-suppressed-compat12",
+      "docx_sha256": "c67f7655db0df4dc264035436bf7dcb03503147c2617ec614171c5db9745b9f7"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-enabled-compat12",
+      "docx_sha256": "4179222c74cfc78315600af957bf54a58ec6c9284b69d1c10e8ee0ec03c9db2f"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-continuous-compat12",
+      "docx_sha256": "fb71b5160114da73a22b7e6589786708468011491272a3b0257796aee90e7ed5"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-restarts-compat12",
+      "docx_sha256": "b0a076dd554a781fb0bdc572636302112f4281a42c75d02aec4e7f4f9c99023b"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-doc-end-control-compat12",
+      "docx_sha256": "965686f8f335177fc609ee21f5b62cba97270fc1888ddaca361153f311efb841"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-compat12",
+      "docx_sha256": "5eb57c57320b6f429b02ff534c2aabc659d752c61337a9c8096daebd4697e61d"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-start-compat12",
+      "docx_sha256": "80451e8d58e59c02e25d6e1337aa0f905b4fc2711fe2b8d50a11196150ffaaae"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-compat12",
+      "docx_sha256": "24bf283a322fc3fa5a5dddc84783f1ffd5dae73ee242f8f0a483323fc9e7ac26"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-start-compat12",
+      "docx_sha256": "8e8dacd058d2e8503f03c1c52358c5bbd5ae66749eb02d3c61e00c4d3a2ebd18"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-compat12",
+      "docx_sha256": "d6440333b1fecb5a7d90349169f557c4285d1ac4007326aec2a41d700d2371af"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-start-compat12",
+      "docx_sha256": "fa7e9844cceedc9fb2f263d66fe5d1bf3b342bf3dbf17f13a4007a8f2c7c170f"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-compat12",
+      "docx_sha256": "a396d82c9617bfeb5a235370fd6ac2a53fe75d5efdc8a475d3caf8202e16ec00"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-start-compat12",
+      "docx_sha256": "efe99057b05418351058149a27eb79713ef89242e53459ec3561924b950b598a"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-compat14",
+      "docx_sha256": "00aa4e4a2603e7419be3e8a5cfd522402ef9783e496adefffc73dc47677c7032"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-start-compat14",
+      "docx_sha256": "2885a2284e9bd24c7cfe7081bd26262690c5316a8e6a4780f74ea51f9a4edfc0"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-suppressed-compat14",
+      "docx_sha256": "b950f1d167a6abb756a616121ff8b74ca097d2c1aca979688d62e31db635c95b"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-last-suppressed-compat14",
+      "docx_sha256": "dee0fb8c015d7e2b2bea9e1bca223b7fe6afdb9038c193ddd05119541c3ebe1f"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-enabled-compat14",
+      "docx_sha256": "a1b32cef120f2f25d8c6608177dc2e0bf95852b8703026e769564fbd27408499"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-continuous-compat14",
+      "docx_sha256": "acea3a65dd8854b7283510a7a9d258b50a09ff4b71c2a77d1d0cb76e38af4b24"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-restarts-compat14",
+      "docx_sha256": "e6ecc2dffa39305ae3a606300f44c45eb78ca7aa6bffefbc610637720304565a"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-doc-end-control-compat14",
+      "docx_sha256": "946d916e2d0ef3baf435747e455034f2b3dbcd4185a89113ac916c9b3a795657"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-compat14",
+      "docx_sha256": "c69a47bdaee67d6307b9c46a061a884fdccbeb78022cddf61624777a81e38347"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-start-compat14",
+      "docx_sha256": "f3c1704d61cd66d874304358edae95853a9a41f58703144f15947471cd60e0a0"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-compat14",
+      "docx_sha256": "fb11f1a37c8132f3e36875cf93b435fd3007eb0632ac18d56fe75e6bb587f196"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-start-compat14",
+      "docx_sha256": "ff8c552d3ab40ab9205ad12eceb4794723c16c8bfccbd6cb885af62879e1f2c0"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-compat14",
+      "docx_sha256": "9cbfa2e5b7ffe7bdaec40404064a46102d3689b56d04cc4e7898d6f2a28ff29a"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-start-compat14",
+      "docx_sha256": "ea8e9ed8f579ea31a6e59b29665ada7a8068e40dc1f00364d63b743bfd65eaaa"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-compat14",
+      "docx_sha256": "8508d9c00d73394621211e36bf4b2044b12defaac7a142ca838367956058b5bc"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-start-compat14",
+      "docx_sha256": "43eea0fec979760cd317bcd84eac7d4978378217c92e2754a711b714ccf7f884"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-compat15",
+      "docx_sha256": "ebfd24961510bb622cf52c5c27cd9d43e01246a6524ebba0b9194b976534fec6"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-suppressed-start-compat15",
+      "docx_sha256": "66f0f90be050b2a2bb115599a3b8f701903993b8ba970392c9ff4c6837a73ac3"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-suppressed-compat15",
+      "docx_sha256": "6c7075d6998c9279969332608434541f3cb157427d3aa54689f645aa19075f36"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-last-suppressed-compat15",
+      "docx_sha256": "9feb48e844885825554be6c9ce99a8ef45a9bee7241e4b96c61a699ad733415c"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-enabled-compat15",
+      "docx_sha256": "d9e52ba6bba7b00793b037c10f0946313dc07b6430718a1af9623fb125554dd7"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-continuous-compat15",
+      "docx_sha256": "60509c88c71d65da7dc3c31bc6c57487a6f2dede76e14dd937cff250f5859539"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-middle-restarts-compat15",
+      "docx_sha256": "38bd44797bf1c6ea3e5530531be8abd5d3810415b596cf882ab4f176a92cdd5b"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-doc-end-control-compat15",
+      "docx_sha256": "f9cb62350c0648785206b46357b3847974601728377a9c7c22c35815afdf9d5e"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-compat15",
+      "docx_sha256": "29059be619b527b8fe1d312ad6c81613c88caefcd26bcf5acc8812eeeb12f520"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-restarts-start-compat15",
+      "docx_sha256": "8bcb61bce2ee67bc38b65284a06774d89fc539dc085ccc45f13ad8423a115d01"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-compat15",
+      "docx_sha256": "f6290ec37a9b0b4c6a8797cdde3d343a0033784c542f704d88bd6d83e5e04697"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-first-local-restart-start-compat15",
+      "docx_sha256": "b9a17a4952896de1c52f8bae2ff3fe4c4d097183b248f4ba66e428c6f7e5829d"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-compat15",
+      "docx_sha256": "66d4e7536162a13be93aba174f14c39973ef2c0890d7547a8d3b2da0fd6ee3cd"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-last-local-restart-start-compat15",
+      "docx_sha256": "49c3e0247297e07cd22491c78a07e522bdede3cc68fb2f6c6ff0239274d283ba"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-compat15",
+      "docx_sha256": "be8a06f1af9b8fe16602e6acd6f90853dd71b8ac00d776882687142d809b1b93"
+    },
+    {
+      "fixture": "word-windows-edge-section-endnotes-local-decimal-start-compat15",
+      "docx_sha256": "0e472b585147b4249d0f34ed4c098c9731302a4f3cdf529fbb28f31086fc3214"
     }
   ]
 }
