@@ -1445,3 +1445,68 @@ fn an_unstable_edit_without_cells_leaves_no_tail_parked() {
     assert!(renderer.take_edit_downstream().is_none());
     assert!(!renderer.selection_manager().has_parked_selection_suffix());
 }
+
+/// `public/fixtures/index-toa-page-labels.docx`, laid out only through
+/// page 1 as a lazily opened document is: a two-page front section in
+/// lower-roman numerals, then a decimal section restarting at 1 over three
+/// pages. "Alpha" is marked on page ii and on page 3, "Beta" over the
+/// bookmark `span` (pages 1–2), and the citation "Smith v. Jones" on
+/// page ii. The INDEX and the TOA close the document.
+fn lazy_index_session() -> LaidOutSession {
+    let data = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/index-toa-page-labels.docx"),
+    )
+    .expect("read the fixture");
+    let document =
+        futures::executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&document);
+    let model = document.document.clone().expect("document");
+    renderer.set_layout_page_limit(Some(1));
+    renderer
+        .render(&model, &Options::default())
+        .expect("render page 1");
+    assert!(!renderer.last_layout_complete());
+    LaidOutSession {
+        document,
+        renderer,
+        selection: Some(jade_selection::SelectionRange::collapsed(
+            jade_selection::TextPosition::new(0, 0),
+        )),
+        executor: crate::commands::CommandExecutor::new(),
+        labels: true,
+        can_layout: true,
+    }
+}
+
+/// Updating the index lays the rest of the document out first and writes
+/// each page's displayed label, in physical page order: "ii, 3" (not the
+/// physical "2, 5", nor the labels' own order "3, ii"), and the bookmarked
+/// range as "1–2".
+#[test]
+fn an_index_update_in_a_lazy_layout_writes_the_displayed_labels() {
+    use crate::word::references::index::WordIndex;
+    let mut session = lazy_index_session();
+    assert_eq!(session.update_indexes(), Ok(1));
+    let paragraphs = exported_paragraphs(&session.document);
+    assert_eq!(
+        paragraphs[5..7],
+        ["Alpha, ii, 3", "Beta, 1–2"],
+        "{paragraphs:?}"
+    );
+}
+
+/// The table of authorities the same: the citation on page ii says "ii".
+#[test]
+fn a_toa_update_in_a_lazy_layout_writes_the_displayed_label() {
+    use crate::word::references::index::WordIndex;
+    let mut session = lazy_index_session();
+    assert_eq!(session.update_tables_of_authorities(), Ok(1));
+    let paragraphs = exported_paragraphs(&session.document);
+    assert_eq!(
+        paragraphs[6..8],
+        ["判例", "Smith v. Jones\tii"],
+        "{paragraphs:?}"
+    );
+}

@@ -568,6 +568,12 @@ impl OffscreenDocumentView {
         passim: bool,
     ) -> Result<JsValue, JsValue> {
         use crate::word::references::index::{AuthoritiesDialog, WordIndex};
+        // The layout completed first, as for a table of contents: the
+        // session reads its pages' labels from the facts taken before the
+        // action, and cannot lay the document out itself.
+        if self.document_commands_allowed() {
+            self.complete_layout()?;
+        }
         self.run_word_session("word_table_of_authorities", move |session| {
             session.insert_table_of_authorities(&AuthoritiesDialog {
                 category,
@@ -581,6 +587,9 @@ impl OffscreenDocumentView {
     #[wasm_bindgen(js_name = updateTablesOfAuthorities)]
     pub fn update_tables_of_authorities_js(&self) -> Result<JsValue, JsValue> {
         use crate::word::references::index::WordIndex;
+        if self.document_commands_allowed() {
+            self.complete_layout()?;
+        }
         self.run_word_session("word_update_authorities", move |session| {
             session.update_tables_of_authorities()
         })

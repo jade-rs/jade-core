@@ -5,16 +5,23 @@
 //! headings; citations marked with `TA` and the table of authorities built
 //! by category (`TOA \h \c \p \e`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::word_document::{FieldBlockLine, WordDocument};
 use jade_selection::TextPosition;
 
 use super::edit_document;
+use super::toc::WordToc;
 use crate::word::{Position, WordSession};
 
-/// A page reference: the page's text, and whether it is bold and italic.
-type PageRef = (String, bool, bool);
+/// A page as an index or a table of authorities writes it: the physical
+/// page (1-based), which orders and merges references, and the label its
+/// PAGE field displays there (its section's restart, number format and
+/// chapter prefix), which is the text written.
+pub type PageAt = (usize, String);
+/// A page reference: the physical page it sorts by, its text, and whether
+/// it is bold and italic.
+type PageRef = (usize, String, bool, bool);
 /// A subentry's reading, page references and cross-references (see).
 type SubEntry = (Option<String>, Vec<PageRef>, Vec<String>);
 
@@ -333,17 +340,20 @@ pub fn heading_of(key: &str, language: IndexLanguage) -> String {
     first.to_string()
 }
 
-/// Page numbers as an index shows them: ascending, each once, a range with
-/// an en dash.
-fn page_text(pages: &[(String, bool, bool)]) -> String {
-    let mut seen: Vec<&(String, bool, bool)> = Vec::new();
-    for page in pages {
-        if !seen.iter().any(|other| other.0 == page.0) {
+/// Page numbers as an index shows them: in physical page order (not the
+/// labels' order, which a restart or a roman front section breaks), each
+/// once, a range with an en dash.
+fn page_text(pages: &[PageRef]) -> String {
+    let mut sorted: Vec<&PageRef> = pages.iter().collect();
+    sorted.sort_by_key(|page| page.0);
+    let mut seen: Vec<&PageRef> = Vec::new();
+    for page in sorted {
+        if !seen.iter().any(|other| other.1 == page.1) {
             seen.push(page);
         }
     }
     seen.iter()
-        .map(|(text, _, _)| text.clone())
+        .map(|(_, text, _, _)| text.clone())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -353,8 +363,8 @@ fn page_text(pages: &[(String, bool, bool)]) -> String {
 pub fn index_lines(
     entries: &[IndexEntry],
     dialog: &IndexDialog,
-    page_of: &dyn Fn(usize) -> Option<usize>,
-    range_of: &dyn Fn(&str) -> Option<(usize, usize)>,
+    page_of: &dyn Fn(usize) -> Option<PageAt>,
+    range_of: &dyn Fn(&str) -> Option<(PageAt, PageAt)>,
 ) -> Vec<FieldBlockLine> {
     // main → (reading, main pages, sub → (reading, pages), see)
     #[derive(Default)]
@@ -367,14 +377,17 @@ pub fn index_lines(
     let mut mains: BTreeMap<String, Main> = BTreeMap::new();
     for entry in entries {
         let page = match &entry.range {
-            Some(bookmark) => range_of(bookmark).map(|(first, last)| {
+            // A range on one physical page collapses to it. One that
+            // crosses a numbering restart ("ii–1") is written as is: what
+            // Word writes there is unverified.
+            Some(bookmark) => range_of(bookmark).map(|((first, from), (last, to))| {
                 if first == last {
-                    first.to_string()
+                    (first, from)
                 } else {
-                    format!("{first}–{last}")
+                    (first, format!("{from}–{to}"))
                 }
             }),
-            None => page_of(entry.paragraph).map(|page| page.to_string()),
+            None => page_of(entry.paragraph),
         };
         let main = mains.entry(entry.main.clone()).or_default();
         if main.reading.is_none() {
@@ -397,8 +410,8 @@ pub fn index_lines(
                 }
             }
             None => {
-                if let Some(page) = page {
-                    pages.push((page, entry.bold, entry.italic));
+                if let Some((physical, text)) = page {
+                    pages.push((physical, text, entry.bold, entry.italic));
                 }
             }
         }
@@ -418,7 +431,7 @@ pub fn index_lines(
     } else {
         Some(", ".to_string())
     };
-    let numbers = |pages: &[(String, bool, bool)], see: &[String]| -> Option<String> {
+    let numbers = |pages: &[PageRef], see: &[String]| -> Option<String> {
         let mut text = page_text(pages);
         for target in see {
             if !text.is_empty() {
@@ -603,12 +616,13 @@ impl Default for AuthoritiesDialog {
 }
 
 /// The table of authorities' blocks: one per category, each its heading
-/// (`\h`) and its citations, long form, with their pages.
+/// (`\h`) and its citations, long form, with their pages' labels in
+/// physical page order.
 pub fn authorities_lines(
     entries: &[AuthorityEntry],
     category: u8,
     dialog: &AuthoritiesDialog,
-    page_of: &dyn Fn(usize) -> Option<usize>,
+    page_of: &dyn Fn(usize) -> Option<PageAt>,
 ) -> Vec<FieldBlockLine> {
     // A short-form citation (`TA \s`) counts for the long one it shortens.
     let mut long_of_short: BTreeMap<String, String> = BTreeMap::new();
@@ -617,7 +631,7 @@ pub fn authorities_lines(
             long_of_short.insert(short.clone(), long.clone());
         }
     }
-    let mut citations: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut citations: BTreeMap<String, Vec<PageAt>> = BTreeMap::new();
     for entry in entries {
         let long = entry.long.clone().or_else(|| {
             entry
@@ -637,7 +651,7 @@ pub fn authorities_lines(
         }
         let pages = citations.entry(long).or_default();
         if let Some(page) = page_of(entry.paragraph) {
-            if !pages.contains(&page) {
+            if !pages.iter().any(|(physical, _)| *physical == page.0) {
                 pages.push(page);
             }
         }
@@ -653,13 +667,13 @@ pub fn authorities_lines(
         ..FieldBlockLine::default()
     }];
     for (long, mut pages) in citations {
-        pages.sort_unstable();
+        pages.sort_unstable_by_key(|(physical, _)| *physical);
         let page = if dialog.passim && pages.len() >= 5 {
             "前掲".to_string()
         } else {
             pages
-                .iter()
-                .map(usize::to_string)
+                .into_iter()
+                .map(|(_, label)| label)
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -674,6 +688,31 @@ pub fn authorities_lines(
         });
     }
     lines
+}
+
+/// Each laid-out paragraph's page label ([`WordToc::paragraph_page_labels`]),
+/// or `None` in a session without labels.
+fn page_labels<S: WordSession + ?Sized>(session: &S) -> Option<HashMap<usize, String>> {
+    session
+        .has_page_labels()
+        .then(|| session.paragraph_page_labels())
+}
+
+/// The page `paragraph` starts on at the last layout, with its label from
+/// `labels` ([`page_labels`]); the physical number when there are none.
+/// `None` for a paragraph the layout did not reach, or on a page the
+/// layout has no label for.
+fn page_at<S: WordSession + ?Sized>(
+    session: &S,
+    labels: Option<&HashMap<usize, String>>,
+    paragraph: usize,
+) -> Option<PageAt> {
+    let page = session.paragraph_page(paragraph)?;
+    let label = match labels {
+        Some(labels) => labels.get(&paragraph)?.clone(),
+        None => page.to_string(),
+    };
+    Some((page, label))
 }
 
 fn field_entries(document: &WordDocument) -> Vec<IndexEntry> {
@@ -750,27 +789,38 @@ pub trait WordIndex: WordSession {
         Ok(count)
     }
 
-    /// The index's lines as the dialog would build them now.
+    /// The index's lines as the dialog would build them at the last
+    /// layout: each page written as the label its PAGE field displays.
     fn index_preview(&self, dialog: &IndexDialog) -> Vec<FieldBlockLine> {
         let entries = self.index_entries();
-        let page_of = |paragraph: usize| self.paragraph_page(paragraph);
-        let range_of = |name: &str| self.bookmark_pages(name);
+        let labels = page_labels(self);
+        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
+        let range_of = |name: &str| self.bookmark_pages(name, labels.as_ref());
         index_lines(&entries, dialog, &page_of, &range_of)
     }
 
-    /// A bookmark's first and last pages.
-    fn bookmark_pages(&self, name: &str) -> Option<(usize, usize)> {
+    /// A bookmark's first and last pages, with their labels from `labels`
+    /// (see [`page_at`]).
+    fn bookmark_pages(
+        &self,
+        name: &str,
+        labels: Option<&HashMap<usize, String>>,
+    ) -> Option<(PageAt, PageAt)> {
         let document = self.word_document();
         let start = document.bookmark_position(name)?;
         let end = document.bookmark_end_position(name).unwrap_or(start);
         Some((
-            self.paragraph_page(start.paragraph)?,
-            self.paragraph_page(end.paragraph)?,
+            page_at(self, labels, start.paragraph)?,
+            page_at(self, labels, end.paragraph)?,
         ))
     }
 
-    /// 索引の挿入, after the caret's paragraph, one undo step.
+    /// 索引の挿入, after the caret's paragraph, one undo step. The session
+    /// lays the document out through its end first
+    /// ([`WordSession::complete_layout`]), so an entry past a lazy or
+    /// bounded layout gets its page.
     fn insert_index(&mut self, dialog: &IndexDialog) -> Result<(), String> {
+        self.complete_layout();
         let lines = self.index_preview(dialog);
         if lines.is_empty() {
             return Err("索引項目が登録されていません".to_string());
@@ -800,8 +850,10 @@ pub trait WordIndex: WordSession {
         })
     }
 
-    /// 索引の更新: every index built again under its own instruction.
+    /// 索引の更新: every index built again under its own instruction, the
+    /// layout completed first as [`Self::insert_index`].
     fn update_indexes(&mut self) -> Result<usize, String> {
+        self.complete_layout();
         let blocks: Vec<_> = self
             .word_document()
             .field_blocks()
@@ -842,8 +894,10 @@ pub trait WordIndex: WordSession {
         })
     }
 
-    /// 引用文献一覧の挿入: a `TOA` field per category, one undo step.
+    /// 引用文献一覧の挿入: a `TOA` field per category, one undo step, the
+    /// layout completed first as [`Self::insert_index`].
     fn insert_table_of_authorities(&mut self, dialog: &AuthoritiesDialog) -> Result<(), String> {
+        self.complete_layout();
         let entries = authority_entries(self.word_document());
         if entries.is_empty() {
             return Err("引用文が登録されていません".to_string());
@@ -857,7 +911,8 @@ pub trait WordIndex: WordSession {
                 categories
             }
         };
-        let page_of = |paragraph: usize| self.paragraph_page(paragraph);
+        let labels = page_labels(self);
+        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
         let blocks: Vec<(String, Vec<FieldBlockLine>)> = categories
             .iter()
             .map(|category| {
@@ -891,8 +946,10 @@ pub trait WordIndex: WordSession {
         )
     }
 
-    /// 引用文献一覧の更新: each table built again under its instruction.
+    /// 引用文献一覧の更新: each table built again under its instruction,
+    /// the layout completed first as [`Self::insert_index`].
     fn update_tables_of_authorities(&mut self) -> Result<usize, String> {
+        self.complete_layout();
         let entries = authority_entries(self.word_document());
         let blocks: Vec<_> = self
             .word_document()
@@ -903,7 +960,8 @@ pub trait WordIndex: WordSession {
         if blocks.is_empty() {
             return Err("更新する引用文献一覧がありません".to_string());
         }
-        let page_of = |paragraph: usize| self.paragraph_page(paragraph);
+        let labels = page_labels(self);
+        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
         let rebuilt: Vec<_> = blocks
             .into_iter()
             .map(|block| {
@@ -1084,7 +1142,12 @@ mod tests {
             entry("API", None, None, 4),
         ];
         let dialog = IndexDialog::default();
-        let lines = index_lines(&entries, &dialog, &|paragraph| Some(paragraph), &|_| None);
+        let lines = index_lines(
+            &entries,
+            &dialog,
+            &|paragraph| Some((paragraph, paragraph.to_string())),
+            &|_| None,
+        );
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -1108,8 +1171,8 @@ mod tests {
                 headings: false,
                 ..IndexDialog::default()
             },
-            &|paragraph| Some(paragraph),
-            &|_| Some((3, 5)),
+            &|paragraph| Some((paragraph, paragraph.to_string())),
+            &|_| Some(((3, "3".to_string()), (5, "5".to_string()))),
         );
         assert_eq!(lines[0].page.as_deref(), Some("3–5"));
         assert_eq!(lines[1].page.as_deref(), Some("→ 期間"));
@@ -1123,7 +1186,7 @@ mod tests {
                 headings: false,
                 ..IndexDialog::default()
             },
-            &|paragraph| Some(paragraph),
+            &|paragraph| Some((paragraph, paragraph.to_string())),
             &|_| None,
         );
         assert_eq!(run_in[0].text, "契約, 1: 解除, 2");
@@ -1160,7 +1223,9 @@ mod tests {
                 paragraph,
             });
         }
-        let lines = authorities_lines(&entries, 1, &AuthoritiesDialog::default(), &|p| Some(p));
+        let lines = authorities_lines(&entries, 1, &AuthoritiesDialog::default(), &|p| {
+            Some((p, p.to_string()))
+        });
         assert_eq!(lines[0].text, "判例");
         assert_eq!(lines[1].text, "最判平成元年1月1日");
         assert_eq!(lines[1].page.as_deref(), Some("前掲"));
@@ -1171,7 +1236,7 @@ mod tests {
                 passim: false,
                 ..AuthoritiesDialog::default()
             },
-            &|p| Some(p),
+            &|p| Some((p, p.to_string())),
         );
         assert_eq!(lines[1].page.as_deref(), Some("1, 2, 3, 4, 5, 6"));
     }
