@@ -485,7 +485,8 @@ def pdf_page_sizes(path):
 def check_capture(capture_path, capture_hash, remaining, output_dir,
                   native_executable, system_fonts, native_options, *,
                   page_size_tolerance=0.0, require_pdf_reading_order=False,
-                  compare_vector_shapes=None, project_text_clipping=False):
+                  compare_vector_shapes=None, project_text_clipping=False,
+                  independent_print_layout=False):
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
     failures = []
     fixtures = pages = glyphs = 0
@@ -524,7 +525,7 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
         'leading-aligned-tabs', 'tab-anchor-mixed-controls',
         'aligned-tab-leaders', 'tab-leader-variants', 'tab-leader-gap-boundaries',
         'tab-leader-alignment-grid', 'tab-leader-decimal-grid', 'tab-leader-decimal-metrics',
-        'textbox-autofit',
+        'textbox-autofit', 'textbox-autofit-presets', 'floating-clear-breaks', 'floating-clear-centered',
     )
     with ZipFile(capture_path) as bundle:
         capture = json.loads(bundle.read('word/capture.json').decode('utf-8-sig'))
@@ -623,7 +624,7 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                     # those extra glyphs by page and origin, and assert the
                     # printed reading order using the visible projection.
                     compare(full_word, full_painted, f'{name} unclipped vector PDF')
-                else:
+                elif not (independent_print_layout and check_screen):
                     compare(word, snapshot, f'{name} layout origins')
                 if check_screen:
                     # Body text and floating content are painted separately.

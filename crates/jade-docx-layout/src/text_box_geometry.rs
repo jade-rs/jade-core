@@ -1,6 +1,7 @@
 //! Physical text bounds within a floating shape, before shared line wrapping.
 
 use jade_docx_reader::document::{TextBoxInsets, TextBoxShape};
+use crate::line_metrics::{word_layout_platform, WordLayoutPlatform};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextBoxContentBounds {
@@ -16,9 +17,8 @@ pub struct TextBoxContentBounds {
 /// `roundRect` and `triangle` follow ECMA-376 Part 1's accompanying
 /// `presetShapeDefinitions.xml`: roundRect's `il = ss * 16667/100000 *
 /// 29289/100000`; triangle's rectangle is `(wd4, vc, 3*wd4, b)`.
-/// Other presets retain the outer-rectangle fallback until their text
-/// rectangles and adjustments are represented. Visible stroke clearance is
-/// supported by the original Word PDFs across these three shape families.
+/// Windows also uses the ellipse's inscribed rectangle. Other presets use
+/// the outer rectangle until their text bounds are represented.
 /// This function neither measures text nor decides line breaks.
 pub fn text_box_content_bounds(
     shape: TextBoxShape,
@@ -47,6 +47,10 @@ pub fn text_box_content_bounds(
             (inset, inset, width - inset, height - inset)
         }
         TextBoxShape::Triangle => (width / 4.0, height / 2.0, width * 0.75, height),
+        TextBoxShape::Ellipse if word_layout_platform() == WordLayoutPlatform::Windows => {
+            let inset = (1.0 - std::f64::consts::FRAC_1_SQRT_2) / 2.0;
+            (width * inset, height * inset, width * (1.0 - inset), height * (1.0 - inset))
+        }
         _ => (0.0, 0.0, width, height),
     };
     let half_stroke = visible_stroke_width.max(0.0) / 2.0;
@@ -100,6 +104,9 @@ pub fn text_box_height_for_content(
         }
         // The text rectangle is the lower half.
         TextBoxShape::Triangle => 2.0 * fixed,
+        TextBoxShape::Ellipse if word_layout_platform() == WordLayoutPlatform::Windows => {
+            std::f64::consts::SQRT_2 * fixed
+        }
         _ => fixed,
     }
 }
