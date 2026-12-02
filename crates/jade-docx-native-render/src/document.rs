@@ -838,7 +838,7 @@ impl NativeDocument {
             Vec::new()
         };
         self.word_document
-            .export_docx_with_table_grids(&grids)
+            .export_docx_with_layout(&grids, &self.renderer.resolved_text_box_heights_for_docx())
             .map_err(|err| format!("export failed: {err:?}"))
     }
 
@@ -891,7 +891,10 @@ impl NativeDocument {
             &self.options,
         )?;
         document
-            .export_docx_with_table_grids(&renderer.resolved_table_grids_for_docx())
+            .export_docx_with_layout(
+                &renderer.resolved_table_grids_for_docx(),
+                &renderer.resolved_text_box_heights_for_docx(),
+            )
             .map_err(|err| format!("export failed: {err:?}"))
     }
 
