@@ -692,6 +692,10 @@ struct PreservedTableRowXml {
     cells: Vec<Option<PreservedTableCellXml>>,
 }
 
+/// A settings part with nothing set, what a package without one is read as.
+const EMPTY_SETTINGS_XML: &str =
+    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+
 /// Previous page dimensions captured before a page-setup edit, so the change
 /// (orientation/size) can be undone by re-applying these values.
 #[derive(Debug, Clone)]
@@ -12859,13 +12863,27 @@ impl WordDocument {
     /// `enabled = true` inserts a bare `<name/>` (OOXML on/off elements default
     /// to true) if absent; `enabled = false` removes the element. The edited
     /// settings part is stashed into [`Self::parts`] so [`Self::export_docx`]
-    /// emits it. Returns the previous settings XML for undo, or an error string
-    /// if the settings part is missing or cannot be parsed/serialized.
+    /// emits it. A package without a settings part (Word always writes one,
+    /// generated documents may not) gets an empty one, reached from the main
+    /// document as Word reaches it, when a flag is turned on. Returns the
+    /// previous settings XML for undo — empty when there was no settings
+    /// part, which [`Self::restore_settings_xml`] restores as an empty one —
+    /// or an error string if the settings part cannot be parsed/serialized.
     pub fn set_settings_flag(&mut self, name: &str, enabled: bool) -> Result<String, String> {
         const SETTINGS_PATH: &str = "word/settings.xml";
-        let previous = self
-            .settings_xml_content()
-            .ok_or_else(|| "settings.xml is not present in this package".to_string())?;
+        let previous = match self.settings_xml_content() {
+            Some(previous) => previous,
+            None => {
+                if !enabled {
+                    return Ok(String::new());
+                }
+                let path = self.tracking_settings_path();
+                self.write_tracking_settings_xml(&path, EMPTY_SETTINGS_XML.to_string())?;
+                // Edited below as any settings part is; undo leaves the new
+                // part, reached from the document, empty.
+                EMPTY_SETTINGS_XML.to_string()
+            }
+        };
 
         let mut doc = DocxXmlDocument::parse(&previous)
             .map_err(|err| format!("failed to parse settings.xml: {err:?}"))?;
@@ -12930,8 +12948,16 @@ impl WordDocument {
     }
 
     /// Restores `word/settings.xml` to a previously captured snapshot (used by
-    /// the settings-toggle command's undo).
+    /// the settings-toggle command's undo). Empty content is a package that
+    /// had no settings part: nothing is written unless one has been added
+    /// since, which is left empty rather than unreferenced or dangling.
     pub fn restore_settings_xml(&mut self, content: String) {
+        if content.is_empty() {
+            if self.settings_xml_content().is_none() {
+                return;
+            }
+            return self.restore_settings_xml(EMPTY_SETTINGS_XML.to_string());
+        }
         let path = self.tracking_settings_path();
         self.upsert_xml_part_content(&path, content);
     }
@@ -13393,11 +13419,11 @@ impl WordDocument {
                 continue;
             }
             if ids.len() != 1
-                || index + 1 >= self.paragraph_count()
-                || (!self.paragraphs_share_a_container(index, index + 1)
-                    && self
-                        .paragraph_after_removed_tables(index, &removed_tables)
-                        .is_none())
+                || (!self.joins_next_paragraph(index)
+                    && (index + 1 >= self.paragraph_count()
+                        || self
+                            .paragraph_after_removed_tables(index, &removed_tables)
+                            .is_none()))
             {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
@@ -13766,9 +13792,9 @@ impl WordDocument {
         if self.revision_session.is_none() {
             return Err("paragraph break has no revision session".into());
         }
-        if paragraph_index + 1 >= self.paragraph_count()
-            || !self.paragraphs_share_a_container(paragraph_index, paragraph_index + 1)
-        {
+        // The next paragraph of the story: footnotes the paragraph lists
+        // after itself are not in the way, as for an untracked join.
+        if !self.joins_next_paragraph(paragraph_index) {
             return Err("paragraph break does not join sibling paragraphs".into());
         }
         if self.is_own_inserted_paragraph_break(paragraph_index) {
@@ -14459,8 +14485,14 @@ impl WordDocument {
                 }
                 return Err("paragraph selected for revision join was lost".into());
             };
-            let position =
-                self.model_to_rendered_text_position(TextPosition::new(index, model_offset));
+            // After the note numbers that end the paragraph: Delete in front
+            // of one deletes the note, not the paragraph mark.
+            let position = TextPosition::new(
+                index,
+                self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
+                    .offset
+                    .max(self.rendered_paragraph_len(index)),
+            );
             let range = SelectionRange::collapsed(position);
             let mut selection = Some(range);
             let mut context = CommandContext::new(self, &mut selection);
@@ -21504,6 +21536,39 @@ impl WordDocument {
                 },
             ) => left_host == right_host && left_run == right_run && same_parent(left, right),
             _ => false,
+        }
+    }
+
+    /// Whether deleting the mark of paragraph `index` joins it with the next
+    /// paragraph of its story ([`Self::story_neighbor`]).
+    pub(crate) fn joins_next_paragraph(&self, index: usize) -> bool {
+        self.story_neighbor(index, true)
+            .is_some_and(|next| self.paragraphs_share_a_container(index, next))
+    }
+
+    /// The paragraph that `index` joins with when its mark (`forward`) or the
+    /// previous paragraph's mark is deleted: the neighbouring surface, past
+    /// the stories other paragraphs host between the two — the footnotes
+    /// listed after the paragraph that references them, the text boxes after
+    /// their host. Those are not part of this story; a body paragraph holding
+    /// a footnote reference still joins the body paragraph after it.
+    pub fn story_neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        let hosted = |surface: &ParagraphSurface| match surface {
+            ParagraphSurface::Note { .. } | ParagraphSurface::TextBox { .. } => true,
+            ParagraphSurface::Math { text_box, note, .. } => text_box.is_some() || note.is_some(),
+            ParagraphSurface::Body { .. } => false,
+        };
+        let mut neighbor = index;
+        loop {
+            neighbor = if forward {
+                neighbor + 1
+            } else {
+                neighbor.checked_sub(1)?
+            };
+            let surface = self.paragraph_surfaces.get(neighbor)?;
+            if !hosted(surface) || self.paragraphs_share_a_container(index, neighbor) {
+                return Some(neighbor);
+            }
         }
     }
 

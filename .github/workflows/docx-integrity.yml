@@ -38,7 +38,9 @@ jobs:
         env:
           PROPTEST_CASES: '512'
           DOCX_SCHEMA_CORPUS: ${{ runner.temp }}/docx-schema-corpus
-        run: cargo test --locked -p jade-docx-headless-editor --test edit_integrity
+        # Every tests/edit_integrity*.rs target (sections and notes, tables,
+        # pictures, …) writes its saved states into the corpus validated below.
+        run: cargo test --locked -p jade-docx-headless-editor --test 'edit_integrity*'
       - name: Validate every saved property and structural history state against OOXML
         run: dotnet tools/docx-validator/bin/Release/net8.0/DocxValidator.dll "${{ runner.temp }}/docx-schema-corpus"
       - name: Related DOCX regression tests

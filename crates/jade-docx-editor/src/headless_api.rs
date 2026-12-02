@@ -569,6 +569,31 @@ struct SnapshotCommand {
     command: HeadlessCommand,
     effect: SnapshotEffect,
     inserted_len: Option<usize>,
+    /// For a replacement, the surfaces it removes
+    /// ([`snapshot_removed_surfaces`]), read before anything is applied.
+    removed: std::rc::Rc<[usize]>,
+}
+
+impl SnapshotCommand {
+    /// Whether `other` lies wholly in a paragraph this replacement spans but
+    /// keeps: a footnote or text box paragraph listed between the paragraphs
+    /// it joins, which is another story.
+    fn leaves_alone(&self, other: SnapshotEffect) -> bool {
+        let SnapshotEffect::Replace { start, end } = self.effect else {
+            return false;
+        };
+        let kept = |position: SnapshotPosition| {
+            start.paragraph < position.paragraph
+                && position.paragraph < end.paragraph
+                && self.removed.binary_search(&position.paragraph).is_err()
+        };
+        match other {
+            SnapshotEffect::None(position) | SnapshotEffect::Insert(position) => kept(position),
+            SnapshotEffect::Observe { start, end } | SnapshotEffect::Replace { start, end } => {
+                start.paragraph == end.paragraph && kept(start)
+            }
+        }
+    }
 }
 
 fn citation_source_info(source: &HeadlessCitationSource) -> CitationSourceInfo {
@@ -698,12 +723,16 @@ fn snapshot_delete_effect(
                         break;
                     }
                     start.offset = previous;
-                } else if start.paragraph > 0
-                    && word_doc.paragraphs_share_a_container(start.paragraph - 1, start.paragraph)
+                } else if let Some(previous) = word_doc
+                    .story_neighbor(start.paragraph, false)
+                    .filter(|&previous| {
+                        word_doc.paragraphs_share_a_container(previous, start.paragraph)
+                    })
                 {
-                    start.paragraph -= 1;
-                    start.offset =
-                        paragraph_text(word_doc, start.paragraph).map_or(0, |text| text.len());
+                    // Past the footnotes the previous paragraph lists after
+                    // itself, as the join itself goes.
+                    start.paragraph = previous;
+                    start.offset = word_doc.rendered_paragraph_len(previous);
                 } else {
                     break;
                 }
@@ -733,10 +762,11 @@ fn snapshot_delete_effect(
                         break;
                     }
                     end.offset = next;
-                } else if end.paragraph + 1 < word_doc.paragraph_count()
-                    && word_doc.paragraphs_share_a_container(end.paragraph, end.paragraph + 1)
+                } else if let Some(next) = word_doc
+                    .story_neighbor(end.paragraph, true)
+                    .filter(|&next| word_doc.paragraphs_share_a_container(end.paragraph, next))
                 {
-                    end.paragraph += 1;
+                    end.paragraph = next;
                     end.offset = 0;
                 } else {
                     break;
@@ -1023,7 +1053,7 @@ fn snapshot_effects_overlap(left: SnapshotEffect, right: SnapshotEffect) -> bool
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum AppliedSnapshotTransform {
     TextInsert {
         original_at: SnapshotPosition,
@@ -1041,7 +1071,68 @@ enum AppliedSnapshotTransform {
         current_start: SnapshotPosition,
         current_end: SnapshotPosition,
         inserted_len: usize,
+        /// The paragraph surfaces the edit removes, by their original index:
+        /// [`snapshot_removed_surfaces`].
+        removed: std::rc::Rc<[usize]>,
     },
+}
+
+/// The paragraph surfaces a replacement from `start` to `end` removes: the
+/// paragraphs of the story it joins onto the first (not the footnotes or
+/// text boxes other paragraphs list between them, which stay), and the
+/// paragraphs of the notes whose references it deletes. Sorted.
+fn snapshot_removed_surfaces(
+    word_doc: &WordDocument,
+    start: SnapshotPosition,
+    end: SnapshotPosition,
+) -> Vec<usize> {
+    let mut removed = Vec::new();
+    if start.paragraph != end.paragraph {
+        let mut paragraph = start.paragraph;
+        while paragraph < end.paragraph {
+            match word_doc.story_neighbor(paragraph, true) {
+                Some(next)
+                    if next <= end.paragraph
+                        && word_doc.paragraphs_share_a_container(start.paragraph, next) =>
+                {
+                    removed.push(next);
+                    paragraph = next;
+                }
+                _ => break,
+            }
+        }
+        if paragraph != end.paragraph {
+            // Across containers nothing is folded together; the paragraphs
+            // keep the accounting they always had.
+            removed = (start.paragraph + 1..=end.paragraph).collect();
+        }
+    }
+    let notes = crate::commands::range_notes::notes_in_rendered_range(
+        word_doc,
+        SelectionRange::new(
+            TextPosition::new(start.paragraph, start.offset),
+            TextPosition::new(end.paragraph, end.offset),
+        ),
+    );
+    if !notes.is_empty() {
+        for surface in 0..word_doc.paragraph_count() {
+            let note = match word_doc.paragraph_story(surface) {
+                Some(crate::word_document::ParagraphStory::Footnote { note_id, .. }) => {
+                    Some((note_id, true))
+                }
+                Some(crate::word_document::ParagraphStory::Endnote { note_id, .. }) => {
+                    Some((note_id, false))
+                }
+                _ => None,
+            };
+            if note.is_some_and(|note| notes.contains(&note)) {
+                removed.push(surface);
+            }
+        }
+    }
+    removed.sort_unstable();
+    removed.dedup();
+    removed
 }
 
 fn rebase_snapshot_position(
@@ -1052,6 +1143,55 @@ fn rebase_snapshot_position(
 ) -> Result<SnapshotPosition, HeadlessApiApplyError> {
     for transform in transforms {
         match *transform {
+            AppliedSnapshotTransform::Replace {
+                original_start,
+                original_end,
+                current_start,
+                current_end,
+                inserted_len,
+                ref removed,
+            } => {
+                if original <= original_start {
+                    continue;
+                }
+                let removed_here = removed.binary_search(&original.paragraph).is_ok();
+                // A footnote or text box paragraph listed between the two
+                // joined paragraphs is another story and stays where it is.
+                if original < original_end
+                    && original.paragraph > original_start.paragraph
+                    && original.paragraph < original_end.paragraph
+                    && !removed_here
+                {
+                    continue;
+                }
+                if original < original_end
+                    || (removed_here && original.paragraph != original_end.paragraph)
+                {
+                    return Err(snapshot_error(
+                        index,
+                        format!(
+                            "snapshot coordinate at paragraph {}, offset {} was removed or \
+                             replaced by an earlier command",
+                            original.paragraph, original.offset,
+                        ),
+                    ));
+                }
+
+                if current.paragraph == current_end.paragraph {
+                    current.paragraph = current_start.paragraph;
+                    current.offset = current_start
+                        .offset
+                        .saturating_add(inserted_len)
+                        .saturating_add(current.offset.saturating_sub(current_end.offset));
+                } else if current.paragraph > current_end.paragraph {
+                    current.paragraph = current.paragraph.saturating_sub(
+                        removed
+                            .iter()
+                            .filter(|&&surface| surface < original.paragraph)
+                            .count(),
+                    );
+                }
+            }
             AppliedSnapshotTransform::TextInsert {
                 original_at,
                 current_at,
@@ -1073,41 +1213,6 @@ fn rebase_snapshot_position(
                     } else if current.paragraph > current_at.paragraph {
                         current.paragraph = current.paragraph.saturating_add(count);
                     }
-                }
-            }
-            AppliedSnapshotTransform::Replace {
-                original_start,
-                original_end,
-                current_start,
-                current_end,
-                inserted_len,
-            } => {
-                if original <= original_start {
-                    continue;
-                }
-                if original < original_end {
-                    return Err(snapshot_error(
-                        index,
-                        format!(
-                            "snapshot coordinate at paragraph {}, offset {} was removed or \
-                             replaced by an earlier command",
-                            original.paragraph, original.offset,
-                        ),
-                    ));
-                }
-
-                if current.paragraph == current_end.paragraph {
-                    current.paragraph = current_start.paragraph;
-                    current.offset = current_start
-                        .offset
-                        .saturating_add(inserted_len)
-                        .saturating_add(current.offset.saturating_sub(current_end.offset));
-                } else if current.paragraph > current_end.paragraph {
-                    current.paragraph = current.paragraph.saturating_sub(
-                        current_end
-                            .paragraph
-                            .saturating_sub(current_start.paragraph),
-                    );
                 }
             }
         }
@@ -1642,6 +1747,7 @@ fn applied_snapshot_transform(
     current: SnapshotEffect,
     command: &HeadlessCommand,
     inserted_len: Option<usize>,
+    removed: std::rc::Rc<[usize]>,
 ) -> Option<AppliedSnapshotTransform> {
     match (original, current) {
         (SnapshotEffect::None(_), SnapshotEffect::None(_)) => None,
@@ -1700,6 +1806,7 @@ fn applied_snapshot_transform(
                 HeadlessCommand::InsertCitation { .. } => inserted_len.unwrap_or_default(),
                 _ => 0,
             },
+            removed,
         }),
         _ => None,
     }
@@ -1795,11 +1902,18 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
             ),
             _ => None,
         };
+        let removed = match effect {
+            SnapshotEffect::Replace { start, end } => {
+                snapshot_removed_surfaces(word_doc, start, end).into()
+            }
+            _ => std::rc::Rc::from([]),
+        };
         commands.push(SnapshotCommand {
             original_index,
             command,
             effect,
             inserted_len,
+            removed,
         });
     }
 
@@ -1807,7 +1921,10 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
         for left_index in 0..right_index {
             let left = &commands[left_index];
             let right = &commands[right_index];
-            if snapshot_effects_overlap(left.effect, right.effect) {
+            if snapshot_effects_overlap(left.effect, right.effect)
+                && !left.leaves_alone(right.effect)
+                && !right.leaves_alone(left.effect)
+            {
                 return Err(snapshot_error(
                     right.original_index,
                     format!(
@@ -1841,6 +1958,7 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
             current_effect,
             &command,
             snapshot_command.inserted_len,
+            snapshot_command.removed,
         ) {
             transforms.push(transform);
         }
@@ -4228,21 +4346,39 @@ fn apply_headless_command(
                     move |doc| doc.resolve_comment(&comment_id, resolved),
                 )?;
             }
-            HeadlessCommand::SetHeaderParagraphText { paragraph, text } => {
-                word_doc
-                    .replace_header_paragraph_text(*paragraph, text)
-                    .map_err(|message| HeadlessApiApplyError::Command {
-                        index,
-                        source: CommandError::Custom(message),
-                    })?;
-            }
-            HeadlessCommand::SetFooterParagraphText { paragraph, text } => {
-                word_doc
-                    .replace_footer_paragraph_text(*paragraph, text)
-                    .map_err(|message| HeadlessApiApplyError::Command {
-                        index,
-                        source: CommandError::Custom(message),
-                    })?;
+            HeadlessCommand::SetHeaderParagraphText { paragraph, text }
+            | HeadlessCommand::SetFooterParagraphText { paragraph, text } => {
+                // A history step like any other edit: left outside it, undoing
+                // the edit before it restored a snapshot from before this one
+                // and silently took the header text back too. Redo replays it
+                // in the section the header/footer session edited.
+                let header = matches!(command, HeadlessCommand::SetHeaderParagraphText { .. });
+                let (paragraph, text) = (*paragraph, text.clone());
+                let section = word_doc.hf_edit_section;
+                let mut ctx = CommandContext::new(word_doc, &mut selection);
+                command_executor
+                    .execute(
+                        Box::new(SnapshotEditCommand::new(
+                            if header {
+                                "set_header_paragraph_text"
+                            } else {
+                                "set_footer_paragraph_text"
+                            },
+                            move |document| {
+                                let previous =
+                                    std::mem::replace(&mut document.hf_edit_section, section);
+                                let result = if header {
+                                    document.replace_header_paragraph_text(paragraph, &text)
+                                } else {
+                                    document.replace_footer_paragraph_text(paragraph, &text)
+                                };
+                                document.hf_edit_section = previous;
+                                result
+                            },
+                        )),
+                        &mut ctx,
+                    )
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::InsertTable {
                 after_paragraph,
