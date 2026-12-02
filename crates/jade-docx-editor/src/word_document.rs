@@ -72218,6 +72218,37 @@ mod tests {
         );
     }
 
+    /// `w:noEndnote` (Word's "Suppress endnotes") survives a save, and a section property
+    /// written later lands around it in schema order (`w:vAlign`,
+    /// `w:noEndnote`, `w:titlePg`).
+    #[test]
+    fn no_endnote_round_trips_in_schema_order() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr><w:vAlign w:val="top"/><w:noEndnote/><w:docGrid w:linePitch="360"/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr></w:sectPr></w:body></w:document>"#;
+        let bytes = build_document_docx(xml);
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        assert!(doc
+            .set_header_footer_variants(true, false, Some(0))
+            .expect("set the first section's title page"));
+        let saved = doc.export_docx().unwrap();
+        let reopened = executor::block_on(WordDocument::load(&saved, &Options::default())).unwrap();
+        let sections = section_properties_xml(&exported_document_xml(&reopened));
+        assert!(
+            sections[0].contains(r#"<w:vAlign w:val="top"/><w:noEndnote/><w:titlePg/>"#),
+            "{}",
+            sections[0]
+        );
+        assert!(!sections[1].contains("<w:noEndnote"), "{}", sections[1]);
+        let suppressed: Vec<bool> = reopened
+            .document
+            .as_deref()
+            .unwrap()
+            .sections
+            .iter()
+            .map(|range| range.properties.as_ref().is_some_and(|p| p.no_endnote))
+            .collect();
+        assert_eq!(suppressed, [true, false]);
+    }
+
     #[test]
     fn authored_note_numbering_preserves_existing_placement_and_extensions() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:test"><w:body><w:p><w:r><w:t>Notes</w:t></w:r></w:p><w:sectPr><w:footnotePr x:keep="outer"><w:pos w:val="beneathText"/><w:numFmt w:val="decimal" x:keep="format"/><x:extra x:keep="child"/></w:footnotePr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>"#;

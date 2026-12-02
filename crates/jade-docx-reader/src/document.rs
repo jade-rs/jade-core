@@ -445,6 +445,50 @@ impl Document {
             .unwrap_or(EndnotePosition::DocumentEnd)
     }
 
+    /// For each section, the section at whose end the endnotes it references
+    /// print, or `None` for the document end.
+    ///
+    /// This follows Word's "Suppress endnotes" (Page Setup > Layout;
+    /// `PageSetup.SuppressEndnotes`), which Word writes as `w:noEndnote`:
+    /// with endnotes at section end (`w:endnotePr/w:pos w:val="sectEnd"`), a
+    /// suppressed section prints none, and its notes print at the end of
+    /// the next section that does, ahead of that section's own. With no such
+    /// section they go to the document end. ECMA-376's text for `noEndnote`
+    /// differs (it describes suppressing every endnote in the document and
+    /// ignoring the element past the first section); Word does not do that.
+    pub fn endnote_flush_sections(&self) -> Vec<Option<usize>> {
+        let count = self.sections.len().max(1);
+        let mut flush = vec![None; count];
+        // Walking back, `carried` is where a suppressed section just before
+        // `index` hands its notes: `index`'s own flush target (`None` once a
+        // section puts its endnotes at the document end).
+        let mut carried = None;
+        for index in (0..count).rev() {
+            let section_end =
+                self.resolved_endnote_position(Some(index)) == EndnotePosition::SectionEnd;
+            flush[index] = if !section_end {
+                None
+            } else if self.section_suppresses_endnotes(index) {
+                carried
+            } else {
+                Some(index)
+            };
+            carried = flush[index];
+        }
+        flush
+    }
+
+    fn section_suppresses_endnotes(&self, section_index: usize) -> bool {
+        let section = if self.sections.is_empty() {
+            self.default_section.as_ref()
+        } else {
+            self.sections
+                .get(section_index)
+                .and_then(|section| section.properties.as_ref())
+        };
+        section.is_some_and(|section| section.no_endnote)
+    }
+
     /// Resolves structural and comparison field values, storing
     /// the result in each field's [`RunField::resolved_value`]. Call once after
     /// parsing (and after `bookmarks` is populated).
@@ -4300,6 +4344,52 @@ mod tests {
     }
 
     #[test]
+    fn endnote_flush_sections_follow_word_suppress_endnotes() {
+        use super::{Document, EndnotePosition, SectionProperties, SectionRange};
+        use EndnotePosition::{DocumentEnd, SectionEnd};
+        // (position, suppressed) per section.
+        let layout = [
+            (SectionEnd, true),   // 0 -> 2 (1 suppresses too)
+            (SectionEnd, true),   // 1 -> 2
+            (SectionEnd, false),  // 2 prints
+            (SectionEnd, true),   // 3 -> document end (4 is docEnd)
+            (DocumentEnd, false), // 4 -> document end
+            (SectionEnd, false),  // 5 prints
+            (SectionEnd, true),   // 6 -> document end (nothing later)
+        ];
+        let document = Document {
+            sections: layout
+                .iter()
+                .enumerate()
+                .map(|(index, &(position, suppressed))| SectionRange {
+                    start: index,
+                    end: index + 1,
+                    properties: Some(SectionProperties {
+                        endnote_position: Some(position),
+                        no_endnote: suppressed,
+                        ..Default::default()
+                    }),
+                })
+                .collect(),
+            ..Document::default()
+        };
+        assert_eq!(
+            document.endnote_flush_sections(),
+            [Some(2), Some(2), Some(2), None, None, Some(5), None]
+        );
+        // Without sections the default section stands for the one section.
+        let single = Document {
+            endnote_position: Some(SectionEnd),
+            default_section: Some(SectionProperties {
+                no_endnote: true,
+                ..Default::default()
+            }),
+            ..Document::default()
+        };
+        assert_eq!(single.endnote_flush_sections(), [None]);
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn locked_field_metadata_keeps_existing_inline_run_sizes_and_shares_clones() {
         use super::{Run, RunField, RunFieldKind};
@@ -7139,6 +7229,13 @@ pub struct SectionProperties {
     /// the `*_first` header/footer references rather than the default pair.
     #[serde(default)]
     pub title_page: bool,
+    /// `<w:noEndnote/>`, Word's "Suppress endnotes": with endnotes at
+    /// section end, this section prints none of its own; they print at the
+    /// end of the next section that prints endnotes. This is Word's
+    /// behaviour and differs from the ECMA-376 text for the element (see
+    /// [`Document::endnote_flush_sections`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_endnote: bool,
     pub section_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_direction: Option<TextDirection>,

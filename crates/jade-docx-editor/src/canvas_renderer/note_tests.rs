@@ -1474,3 +1474,206 @@ fn page_rerenders_past_notes_paint_like_a_walk_from_the_start() {
         eprintln!("{name}: {seeks} of {} page rerenders seeked", pages - 1);
     }
 }
+
+fn plain_paragraph(text: &str, endnote: Option<&str>) -> Paragraph {
+    Paragraph {
+        runs: vec![Run {
+            text: text.to_string(),
+            properties: None,
+            image: None,
+            text_box: None,
+            math: None,
+            field: None,
+            hyperlink: None,
+            node_id: None,
+            text_node_id: None,
+            text_controls: None,
+            revision_node_id: None,
+            comment_reference_ids: Vec::new(),
+            footnote_reference_ids: Vec::new(),
+            endnote_reference_ids: endnote.map(str::to_string).into_iter().collect(),
+            note_separator: None,
+            has_footnote_ref: false,
+            has_endnote_ref: false,
+            revision: None,
+        }],
+        properties: None,
+        node_id: None,
+        comment_ranges: Vec::new(),
+        comment_markers: Vec::new(),
+    }
+}
+
+/// Three one-paragraph sections, each referencing one endnote; `suppressed`
+/// lists the sections that set `w:noEndnote`.
+fn three_section_endnote_document(
+    position: jade_docx_reader::document::EndnotePosition,
+    break_type: &str,
+    suppressed: &[usize],
+) -> Document {
+    use jade_docx_reader::document::{Note, SectionRange};
+    let mut document = Document {
+        body: Some(Body {
+            elements: (1..=3)
+                .map(|index| {
+                    BodyElement::from_paragraph(plain_paragraph(
+                        &format!("Section {index} body"),
+                        Some(&index.to_string()),
+                    ))
+                })
+                .collect(),
+        }),
+        endnote_position: Some(position),
+        ..Document::default()
+    };
+    for index in 1..=3 {
+        let id = index.to_string();
+        document.endnotes.insert(
+            id.clone(),
+            Note {
+                id: id.clone(),
+                body: vec![BodyElement::from_paragraph(plain_paragraph(
+                    &format!("Note {id}"),
+                    None,
+                ))],
+                ..Default::default()
+            },
+        );
+        document.sections.push(SectionRange {
+            start: index - 1,
+            end: index,
+            properties: Some(SectionProperties {
+                section_type: (index > 1).then(|| break_type.to_string()),
+                no_endnote: suppressed.contains(&(index - 1)),
+                ..Default::default()
+            }),
+        });
+    }
+    document
+}
+
+fn render_endnote_document(
+    document: &Document,
+    pageless: bool,
+) -> (CanvasRenderer<RecordingPainter>, RecordingPainter) {
+    let painter = RecordingPainter::new();
+    let mut renderer = CanvasRenderer::with_host(
+        Box::new(RecordingHost {
+            painter: painter.clone(),
+        }),
+        pageless,
+    )
+    .expect("recording renderer");
+    let mut options = Options {
+        render_endnotes: true,
+        render_footnotes: false,
+        ..Default::default()
+    };
+    options.set_pageless(pageless);
+    renderer.render(document, &options).expect("render");
+    (renderer, painter)
+}
+
+/// `w:noEndnote`, Word's "Suppress endnotes" (`PageSetup.SuppressEndnotes`):
+/// with endnotes at section end, a suppressed section prints none of its
+/// own. They print at the end of the next section that prints endnotes,
+/// ahead of that section's own notes. This is Word's behaviour; the ECMA-376
+/// text for the element says something different.
+#[test]
+fn suppressed_section_endnotes_print_after_the_next_section() {
+    use jade_docx_reader::document::EndnotePosition;
+    for (break_type, pageless) in [
+        ("nextPage", false),
+        ("continuous", false),
+        ("continuous", true),
+    ] {
+        let context = format!("{break_type}, pageless={pageless}");
+        let document =
+            three_section_endnote_document(EndnotePosition::SectionEnd, break_type, &[1]);
+        let (mut renderer, _) = render_endnote_document(&document, pageless);
+        let snapshot = renderer.capture_full_layout_debug().expect("full capture");
+        assert!(snapshot.complete, "{context}");
+        let body = |text: &str| {
+            snapshot
+                .body_lines
+                .iter()
+                .find(|line| line.text.starts_with(text))
+                .unwrap_or_else(|| panic!("{context}: {text}"))
+                .absolute_top
+        };
+        let notes: Vec<_> = snapshot
+            .auxiliary_lines
+            .iter()
+            .filter(|entry| entry.story == "endnote")
+            .collect();
+        assert_eq!(notes.len(), 3, "{context}: each endnote renders once");
+        let note = |text: &str| {
+            notes
+                .iter()
+                .find(|entry| entry.line.text.contains(text))
+                .unwrap_or_else(|| panic!("{context}: {text}"))
+                .line
+                .absolute_top
+        };
+        assert!(note("Note 1") > body("Section 1 body"), "{context}");
+        assert!(
+            note("Note 1") < body("Section 2 body"),
+            "{context}: section 1 prints its own note"
+        );
+        assert!(
+            note("Note 2") > body("Section 3 body"),
+            "{context}: the suppressed section's note waits for section 3"
+        );
+        assert!(
+            note("Note 2") < note("Note 3"),
+            "{context}: the carried note precedes section 3's own"
+        );
+    }
+}
+
+/// A suppressed last section has no later section to hand its notes to:
+/// they print at the document end, after the body.
+#[test]
+fn suppressed_trailing_sections_print_their_endnotes_at_document_end() {
+    use jade_docx_reader::document::EndnotePosition;
+    let document = three_section_endnote_document(EndnotePosition::SectionEnd, "nextPage", &[1, 2]);
+    let (mut renderer, _) = render_endnote_document(&document, false);
+    let snapshot = renderer.capture_full_layout_debug().expect("full capture");
+    let last_body = snapshot
+        .body_lines
+        .iter()
+        .find(|line| line.text.starts_with("Section 3 body"))
+        .unwrap();
+    let notes: Vec<_> = snapshot
+        .auxiliary_lines
+        .iter()
+        .filter(|entry| entry.story == "endnote")
+        .collect();
+    assert_eq!(notes.len(), 3);
+    let top = |text: &str| {
+        notes
+            .iter()
+            .find(|entry| entry.line.text.contains(text))
+            .unwrap()
+            .line
+            .absolute_top
+    };
+    assert!(top("Note 1") < last_body.absolute_top);
+    assert!(top("Note 2") > last_body.absolute_top);
+    assert!(top("Note 2") < top("Note 3"));
+}
+
+/// `w:noEndnote` only matters for section-end endnotes: with endnotes at
+/// the document end the flag paints nothing differently.
+#[test]
+fn no_endnote_leaves_document_end_endnotes_alone() {
+    use jade_docx_reader::document::EndnotePosition;
+    for break_type in ["nextPage", "continuous"] {
+        let plain = three_section_endnote_document(EndnotePosition::DocumentEnd, break_type, &[]);
+        let flagged =
+            three_section_endnote_document(EndnotePosition::DocumentEnd, break_type, &[0, 1, 2]);
+        let (_, plain_painter) = render_endnote_document(&plain, false);
+        let (_, flagged_painter) = render_endnote_document(&flagged, false);
+        assert_eq!(plain_painter.ops(), flagged_painter.ops(), "{break_type}");
+    }
+}
