@@ -7,7 +7,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::docx_xml::{XmlElement, XmlNode};
-use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
 use jade_docx_reader::{BodyElement, Document, RunTextBox, TextBoxShape, TextFitBaseline};
 
 fn windows_word_text_story(text_box: &RunTextBox) -> bool {
