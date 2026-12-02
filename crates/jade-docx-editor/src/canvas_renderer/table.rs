@@ -3,8 +3,8 @@ use crate::commands::resize_table_column::{
     fit_nested_columns_to_content, shrink_nested_text_to_frame, NestedColumnResizeGeometry,
 };
 use crate::document::{
-    resolve_cell_margin_edge_points, TableStyleCellFormat, TableStyleCellPosition, TextDirection,
-    DEFAULT_VERTICAL_CELL_MARGIN_PT,
+    resolve_cell_margin_edge_points, TableRowAlignment, TableStyleCellFormat,
+    TableStyleCellPosition, TextDirection, DEFAULT_VERTICAL_CELL_MARGIN_PT,
 };
 use crate::word_document::DEFAULT_HORIZONTAL_CELL_MARGIN_PT as CELL_HORIZONTAL_PADDING_PT;
 use jade_docx_layout::font_resolver::{resolve_run_style_for_wrap, ResolvedRunStyle};
@@ -1284,6 +1284,9 @@ impl HorizontalBorderBands {
 #[derive(Clone, Copy)]
 struct TableVisualGrid<'a> {
     table_x: f64,
+    /// Frame width the table leaves free, which a row's own `w:trPr/w:jc`
+    /// distributes (see [`table_row_alignment_shift`]).
+    alignment_slack: f64,
     column_positions: &'a [f64],
     column_widths: &'a [f64],
     content_width: Option<f64>,
@@ -3673,6 +3676,19 @@ where
             (x, x, x + frame_width)
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
+        // The frame width a row's own `w:trPr/w:jc` distributes. A floating
+        // table keeps its rows in the one frame its text wrap excludes.
+        let row_alignment_slack = |renderer: &Self, row_width: f64| {
+            if floating_table_x.is_some() {
+                return 0.0;
+            }
+            let frame = if use_column_frame {
+                renderer.current_column_width()
+            } else {
+                available_width
+            };
+            frame - row_width
+        };
         let at_table_frame_top = |renderer: &Self| {
             let top = if use_column_frame {
                 renderer.current_column_top()
@@ -4226,6 +4242,7 @@ where
                 table,
                 TableVisualGrid {
                     table_x,
+                    alignment_slack: row_alignment_slack(renderer, paint_width),
                     column_positions: positions,
                     column_widths: widths,
                     content_width,
@@ -4562,6 +4579,11 @@ where
                             let mut head_cells = split.head_cells;
                             let slot_scale =
                                 prepared_spacing_slot_scale(row, table, &head_cells, table_width);
+                            let row_shift = table_row_alignment_shift(
+                                table,
+                                row,
+                                row_alignment_slack(self, right_edge - left_edge),
+                            );
                             self.render_prepared_table_row_segment(
                                 &mut head_cells,
                                 &prepared_rows,
@@ -4570,9 +4592,9 @@ where
                                 row_start,
                                 at_table_frame_top(self),
                                 table_index,
-                                table_x,
-                                left_edge,
-                                right_edge,
+                                table_x + row_shift,
+                                left_edge + row_shift,
+                                right_edge + row_shift,
                                 column_count,
                                 &col_positions,
                                 &column_widths,
@@ -4601,7 +4623,7 @@ where
                                 row,
                                 SpacedTableFrameSegment {
                                     legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                                    x: left_edge,
+                                    x: left_edge + row_shift,
                                     y: self.current_y,
                                     width: right_edge - left_edge,
                                     // The last row reserves its trailing cell spacing
@@ -4693,12 +4715,17 @@ where
                 {
                     if let Some((previous_row, page, bottom)) = previous_spaced_frame {
                         if page == self.current_page_number {
+                            let previous_shift = table_row_alignment_shift(
+                                table,
+                                &table.rows[previous_row],
+                                row_alignment_slack(self, right_edge - left_edge),
+                            );
                             self.draw_spaced_table_frame_segment(
                                 table,
                                 &table.rows[previous_row],
                                 SpacedTableFrameSegment {
                                     legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                                    x: left_edge,
+                                    x: left_edge + previous_shift,
                                     y: bottom,
                                     width: right_edge - left_edge,
                                     height: 0.0,
@@ -4853,6 +4880,11 @@ where
                     };
                 let slot_scale =
                     prepared_spacing_slot_scale(row, table, &render_cells, table_width);
+                let row_shift = table_row_alignment_shift(
+                    table,
+                    row,
+                    row_alignment_slack(self, right_edge - left_edge),
+                );
                 let absolute_bottom = self.render_prepared_table_row_segment(
                     &mut render_cells,
                     &prepared_rows,
@@ -4861,9 +4893,9 @@ where
                     row_start,
                     segment_starts_page,
                     table_index,
-                    table_x,
-                    left_edge,
-                    right_edge,
+                    table_x + row_shift,
+                    left_edge + row_shift,
+                    right_edge + row_shift,
                     column_count,
                     paint_positions,
                     paint_widths,
@@ -4901,7 +4933,7 @@ where
                     row,
                     SpacedTableFrameSegment {
                         legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                        x: left_edge,
+                        x: left_edge + row_shift,
                         y: self.current_y,
                         width: right_edge - left_edge,
                         height: pending_height
@@ -5047,6 +5079,7 @@ where
                     header_row_count,
                     TableVisualGrid {
                         table_x,
+                        alignment_slack: 0.0,
                         column_positions: &col_positions,
                         column_widths: &column_widths,
                         content_width: None,
@@ -6944,11 +6977,17 @@ where
         line_height: f64,
     ) -> Result<(), JsValue> {
         for (row_index, (row, &height)) in header_rows.iter().zip(header_row_heights).enumerate() {
+            let shift = table.rows.get(row_index).map_or(0.0, |source| {
+                table_row_alignment_shift(table, source, grid.alignment_slack)
+            });
             self.draw_table_row_visual_only(
                 row,
                 height,
                 table,
-                grid,
+                TableVisualGrid {
+                    table_x: grid.table_x + shift,
+                    ..grid
+                },
                 line_height,
                 row_index,
                 FollowingHeaderRows {
@@ -9491,6 +9530,22 @@ where
                 continue;
             }
             last_visible_row_index = Some(row.source_index);
+            let table_x = table_x
+                + if is_floating_table {
+                    0.0
+                } else {
+                    layout
+                        .table
+                        .rows
+                        .get(row.source_index)
+                        .map_or(0.0, |source| {
+                            table_row_alignment_shift(
+                                &layout.table,
+                                source,
+                                available_width - layout.width,
+                            )
+                        })
+                };
 
             let y_top = current_y;
             let absolute_top = self.page_offset_y + y_top;
@@ -11265,6 +11320,35 @@ fn table_leading_indent(table: &Table) -> (Option<f64>, bool) {
         .map(|twips| f64::from(twips) / 15.0)
     });
     (pixels, false)
+}
+
+/// Canvas shift of a row whose own `w:trPr/w:jc` (ECMA-376 Part 1 §17.4.28)
+/// differs from the table's `w:tblPr/w:jc`. Word places that row as the table
+/// would be placed with the row's justification, in the same frame, so the
+/// row moves by the difference of the two justified offsets within `slack`,
+/// the frame width the table leaves free. Indentation is common to both.
+fn table_row_alignment_shift(table: &Table, row: &TableRow, slack: f64) -> f64 {
+    let Some(row_alignment) = row.alignment else {
+        return 0.0;
+    };
+    let table_alignment = match table.style.get("text-align").map(|value| value.trim()) {
+        Some(value)
+            if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
+        {
+            TableRowAlignment::Center
+        }
+        Some(value) if value.eq_ignore_ascii_case("right") || value.eq_ignore_ascii_case("end") => {
+            TableRowAlignment::Right
+        }
+        _ => TableRowAlignment::Left,
+    };
+    // `w:bidiVisual` measures justification from the physical right margin.
+    let fraction = |alignment| match (alignment, table.bidi_visual) {
+        (TableRowAlignment::Center, _) => 0.5,
+        (TableRowAlignment::Left, false) | (TableRowAlignment::Right, true) => 0.0,
+        (TableRowAlignment::Right, false) | (TableRowAlignment::Left, true) => 1.0,
+    };
+    (fraction(row_alignment) - fraction(table_alignment)) * slack
 }
 
 fn compute_table_x(
@@ -30472,6 +30556,7 @@ mod tests {
                             &table,
                             TableVisualGrid {
                                 table_x: 100.0,
+                                alignment_slack: 0.0,
                                 column_positions: &layout.column_positions,
                                 column_widths: &layout.column_widths,
                                 content_width: None,
@@ -30691,6 +30776,7 @@ mod tests {
                                 &table,
                                 TableVisualGrid {
                                     table_x: 100.0,
+                                    alignment_slack: 0.0,
                                     column_positions: &layout.column_positions,
                                     column_widths: &layout.column_widths,
                                     content_width: None,
@@ -30869,6 +30955,7 @@ mod tests {
                             &table,
                             TableVisualGrid {
                                 table_x: 100.0,
+                                alignment_slack: 0.0,
                                 column_positions: &layout.column_positions,
                                 column_widths: &layout.column_widths,
                                 content_width: None,
@@ -31040,6 +31127,7 @@ mod tests {
                                 &table,
                                 TableVisualGrid {
                                     table_x: 100.0,
+                                    alignment_slack: 0.0,
                                     column_positions: &layout.column_positions,
                                     column_widths: &layout.column_widths,
                                     content_width: None,
@@ -31253,6 +31341,7 @@ mod tests {
                 &spaced_table,
                 TableVisualGrid {
                     table_x: 100.0,
+                    alignment_slack: 0.0,
                     column_positions: &spaced.column_positions,
                     column_widths: &spaced.column_widths,
                     content_width: None,

@@ -588,6 +588,8 @@ pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
 mod table_footer_tests;
 #[cfg(test)]
+mod table_row_alignment_tests;
+#[cfg(test)]
 mod table_row_clone_tests;
 #[cfg(test)]
 mod valign_justified_tests;

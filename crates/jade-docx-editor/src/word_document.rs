@@ -28147,6 +28147,7 @@ impl WordDocument {
                 row.height = template.height;
                 row.height_rule = template.height_rule;
                 row.grid_before = template.grid_before;
+                row.alignment = template.alignment;
                 row.grid_after = template.grid_after;
                 row.width_before = template.width_before.clone();
                 row.width_after = template.width_after.clone();
@@ -28456,6 +28457,7 @@ impl WordDocument {
                 appended.height = last.height;
                 appended.height_rule = last.height_rule;
                 appended.grid_before = last.grid_before;
+                appended.alignment = last.alignment;
                 appended.grid_after = last.grid_after;
                 appended.width_before = last.width_before.clone();
                 appended.width_after = last.width_after.clone();
@@ -29536,6 +29538,7 @@ impl WordDocument {
                     cant_split: false,
                     grid_before: None,
                     grid_after: None,
+                    alignment: None,
                     width_before: None,
                     width_after: None,
                     cell_spacing: None,
@@ -29756,6 +29759,16 @@ impl WordDocument {
             {
                 children.push(width);
             }
+        }
+        if let Some(alignment) = row.alignment {
+            children.push(XmlNode::Element(raw.create_element(
+                "w:jc",
+                vec![XmlAttribute {
+                    name: "w:val".to_string(),
+                    value: alignment.as_ooxml().to_string(),
+                }],
+                Vec::new(),
+            )));
         }
         raw.create_element("w:trPr", Vec::new(), children)
     }
@@ -45867,8 +45880,8 @@ mod tests {
     use crate::document::{
         Body, BodyElement, Document, ImageSimplePosition, MathElement, MathElementKind,
         MathParagraph, Paragraph, Run, RunFonts, RunHyperlink, RunImage, RunImageKind,
-        RunImageLayout, RunProperties, TableColumn, TextBoxBorder, WrapPolygon, WrapPolygonPoint,
-        WrapTextSide, PAGE_BREAK_STR,
+        RunImageLayout, RunProperties, TableColumn, TableRowAlignment, TextBoxBorder, WrapPolygon,
+        WrapPolygonPoint, WrapTextSide, PAGE_BREAK_STR,
     };
     use crate::parser::DocumentParser;
     use crate::Options;
@@ -46570,6 +46583,33 @@ mod tests {
             .iter()
             .map(|run| run.text.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_rows_own_justification_survives_a_save_and_carries_to_an_inserted_row() {
+        let mut doc = load_body_document(
+            r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:trPr><w:jc w:val="center"/></w:trPr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        );
+        doc.insert_table_row(0, 1, Some(0)).expect("insert row");
+        let exported = doc.export_docx().expect("export");
+        let reloaded =
+            futures::executor::block_on(WordDocument::load(&exported, &Options::default()))
+                .expect("reload");
+        let alignments = reloaded
+            .table_by_order(0)
+            .expect("table")
+            .rows
+            .iter()
+            .map(|row| row.alignment)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            alignments,
+            vec![
+                Some(TableRowAlignment::Center),
+                Some(TableRowAlignment::Center),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -69043,6 +69083,7 @@ mod tests {
                 cant_split: false,
                 grid_before: None,
                 grid_after: None,
+                alignment: None,
                 width_before: None,
                 width_after: None,
                 cell_spacing: None,
