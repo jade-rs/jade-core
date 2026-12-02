@@ -306,17 +306,16 @@ where
             if object.kind != FloatingObjectKind::TextBox {
                 continue;
             }
-            let Some(text_box) = anchor
-                .runs
-                .get(object.run_index)
-                .and_then(|run| run.text_box.as_ref())
-            else {
+            let Some(run) = anchor.runs.get(object.run_index) else {
+                continue;
+            };
+            let Some(text_box) = run.text_box.as_ref() else {
                 continue;
             };
             if text_box.layout.wrap == WrapMode::None {
                 continue;
             }
-            if let Some(height) = self.fitted_text_box_height(text_box) {
+            if let Some(height) = self.fitted_text_box_height(text_box, run.node_id) {
                 object.height = Some(height);
             }
         }
@@ -508,7 +507,7 @@ mod tests {
         };
         renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);
         let fitted = renderer
-            .fitted_text_box_height(&text_box)
+            .fitted_text_box_height(&text_box, None)
             .expect("the box refits");
         assert!(fitted > 24.0 + 14.0, "three lines: {fitted}");
         assert_eq!(lookahead.objects[0].height, Some(fitted));

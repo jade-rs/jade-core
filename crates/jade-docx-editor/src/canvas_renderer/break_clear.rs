@@ -82,7 +82,9 @@ where
                             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     })
                     .map(|segment| {
-                        let legacy = paragraph_style.east_asian_rules.compatibility_mode
+                        let legacy = paragraph_style
+                            .east_asian_rules
+                            .compatibility_mode
                             .is_some_and(|mode| mode < 15);
                         (legacy, segment)
                     });
@@ -142,7 +144,9 @@ fn clearance(
         .filter(|bounds| {
             let full_width = bounds.left == f64::NEG_INFINITY || bounds.right == f64::INFINITY;
             if let Some((legacy, frame)) = windows_frame.filter(|_| {
-                !full_width && bounds.wrap_text == WrapTextSide::BothSides && bounds.polygon.is_none()
+                !full_width
+                    && bounds.wrap_text == WrapTextSide::BothSides
+                    && bounds.polygon.is_none()
             }) {
                 // Word clears the object on the side of the text fragment
                 // ending at the break. Compatibility modes below 15 only

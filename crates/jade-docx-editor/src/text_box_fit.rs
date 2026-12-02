@@ -14,7 +14,10 @@ fn windows_word_text_story(text_box: &RunTextBox) -> bool {
     word_layout_platform() == WordLayoutPlatform::Windows
         && !text_box.extras().vertical_text
         && !text_box.blocks.is_empty()
-        && text_box.blocks.iter().all(|block| block.as_paragraph().is_some())
+        && text_box
+            .blocks
+            .iter()
+            .all(|block| block.as_paragraph().is_some())
 }
 
 pub(crate) fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
