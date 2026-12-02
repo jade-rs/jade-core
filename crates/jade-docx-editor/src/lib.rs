@@ -46,10 +46,10 @@ pub mod smartart;
 pub(crate) mod snapshot_plan;
 pub(crate) mod text_box_fit;
 pub(crate) mod typed_autoformat;
-pub mod word_document;
-pub(crate) mod wordart_paint;
 #[cfg(windows)]
 mod windows_wmf;
+pub mod word_document;
+pub(crate) mod wordart_paint;
 
 use crate::canvas_view::OffscreenDocumentView;
 use crate::shortcuts::{ShortcutBinding, ShortcutConfig};
