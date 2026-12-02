@@ -1531,6 +1531,7 @@ mod tests {
         let mut run = text_run("日\u{ad}a\u{ad}b\u{ad}c");
         run.text_controls = Some(Box::new(crate::document::RunTextControls {
             literal_soft_hyphens: vec![3, 9],
+            ..Default::default()
         }));
         let mut expected: Vec<(char, bool)> = run
             .text

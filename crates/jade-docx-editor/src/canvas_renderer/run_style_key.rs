@@ -13,6 +13,10 @@ pub(super) fn hash_windows_source_controls<H: Hasher>(run: &Run, start: usize, h
     let Some(controls) = run.text_controls.as_ref() else {
         return;
     };
+    // `w:clear` moves lines on every platform.
+    for &(offset, clear) in &controls.break_clears {
+        (start + offset, clear).hash(hasher);
+    }
     if jade_docx_layout::line_metrics::word_layout_platform()
         != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
     {

@@ -43628,6 +43628,7 @@ impl WordDocument {
         // break; cloning only the first piece changes later literal hyphens
         // into optional controls when the edited document is reopened.
         let mut literal_offsets = Vec::new();
+        let mut break_clears = Vec::new();
         let mut start = 0;
         for run in &runs[..pieces.len()] {
             for (offset, _) in run.text.match_indices('\u{ad}') {
@@ -43635,13 +43636,21 @@ impl WordDocument {
                     literal_offsets.push(start + offset);
                 }
             }
+            for (offset, _) in run.text.match_indices('\n') {
+                let clear = run.break_clear_at(offset);
+                if clear != crate::document::BreakClear::None {
+                    break_clears.push((start + offset, clear));
+                }
+            }
             start += run.text.len();
         }
-        combined.text_controls = (!literal_offsets.is_empty()).then(|| {
-            Box::new(crate::document::RunTextControls {
-                literal_soft_hyphens: literal_offsets,
-            })
-        });
+        combined.text_controls =
+            (!literal_offsets.is_empty() || !break_clears.is_empty()).then(|| {
+                Box::new(crate::document::RunTextControls {
+                    literal_soft_hyphens: literal_offsets,
+                    break_clears,
+                })
+            });
         Some((combined, pieces.len()))
     }
 

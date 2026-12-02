@@ -28,7 +28,7 @@ pub use table_conditional::{
 };
 
 mod run_text_controls;
-pub use run_text_controls::RunTextControls;
+pub use run_text_controls::{BreakClear, RunTextControls};
 
 /// Top-level representation of a DOCX document after parsing.
 ///

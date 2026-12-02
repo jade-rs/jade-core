@@ -2165,6 +2165,7 @@ impl DocumentParser {
                     b"w:br" => {
                         let mut break_type: Option<String> = None;
                         let mut has_clear = false;
+                        let mut clear = crate::document::BreakClear::None;
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
                                 b"w:type" => {
@@ -2172,7 +2173,10 @@ impl DocumentParser {
                                         String::from_utf8_lossy(&attr.value).to_ascii_lowercase(),
                                     );
                                 }
-                                b"w:clear" => has_clear = true,
+                                b"w:clear" => {
+                                    has_clear = true;
+                                    clear = crate::document::BreakClear::from_xml(&attr.value);
+                                }
                                 _ => {}
                             }
                         }
@@ -2192,13 +2196,14 @@ impl DocumentParser {
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
-                                run.text.push(character);
-                                paragraph_text_len += character.len_utf8();
                                 if character == '\n' {
                                     // Preserve clear attributes on editable
                                     // soft breaks when synchronizing raw XML.
                                     current_run_has_attributed_soft_break |= has_clear;
+                                    run.push_break_clear(run.text.len(), clear);
                                 }
+                                run.text.push(character);
+                                paragraph_text_len += character.len_utf8();
                             } else {
                                 current_run_field_text.push(character);
                             }
@@ -13328,6 +13333,61 @@ mod tests {
 
         assert_eq!(paragraph.runs.len(), 1);
         assert_eq!(paragraph.runs[0].text, "Above\nBelow");
+        assert_eq!(
+            paragraph.runs[0].break_clear_at(5),
+            crate::document::BreakClear::All
+        );
+    }
+
+    #[test]
+    fn text_wrapping_breaks_keep_their_clear_side() {
+        use crate::document::BreakClear;
+        let body = r#"
+    <w:p>
+      <w:r>
+        <w:t>A</w:t>
+        <w:br w:clear="left"/>
+        <w:t>B</w:t>
+        <w:br w:type="textWrapping" w:clear="none"/>
+        <w:t>C</w:t>
+        <w:br w:type="textWrapping" w:clear="right"/>
+        <w:t>D</w:t>
+        <w:br/>
+        <w:t>E</w:t>
+      </w:r>
+    </w:p>
+"#;
+        let document = parse_document_from_body(body);
+        let body = document.body.expect("body");
+        let BodyElement::Paragraph(paragraph) = &body.elements[0] else {
+            panic!("expected paragraph");
+        };
+        let run = &paragraph.runs[0];
+        assert_eq!(run.text, "A\nB\nC\nD\nE");
+        let clears: Vec<_> = run
+            .text
+            .match_indices('\n')
+            .map(|(offset, _)| run.break_clear_at(offset))
+            .collect();
+        assert_eq!(
+            clears,
+            [
+                BreakClear::Left,
+                BreakClear::None,
+                BreakClear::Right,
+                BreakClear::None
+            ]
+        );
+        // Editing before a break moves its clear with it.
+        let mut edited = run.clone();
+        edited.replace_text_range(0..1, "Start");
+        assert_eq!(edited.break_clear_at(5), BreakClear::Left);
+        assert_eq!(
+            edited
+                .with_text_range(9..edited.text.len())
+                .break_clear_at(0),
+            BreakClear::Right
+        );
     }
 
     #[test]
