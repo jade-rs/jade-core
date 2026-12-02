@@ -4,14 +4,15 @@
 //! reader and checks Word's table invariants on every saved state: grid
 //! accounting, vertical merge chains, cell-final paragraphs and leading
 //! repeat-header blocks. Each edit also carries its own expectation (merge
-//! regions after row inserts/deletes, split-table halves, merge/unmerge
-//! round trips, text conversions).
+//! regions, header flags and heights after row inserts/deletes, columns
+//! shifted up by cell deletes, split-table halves, merge/unmerge round
+//! trips, text conversions).
 #[path = "support/package_integrity.rs"]
 mod package_integrity;
 
 use futures::executor::block_on;
 use jade_docx_document_core::commands::CommandExecutor;
-use jade_docx_document_core::document::{BodyElement, Document, Paragraph};
+use jade_docx_document_core::document::{BodyElement, Document, Paragraph, TableRowHeightRule};
 use jade_docx_document_core::headless_api::apply_headless_commands_with_executor_to_document;
 use jade_docx_document_core::{word_document::WordDocument, Options};
 use jade_docx_headless_api::{
@@ -29,13 +30,16 @@ fn cell(text: &str, tc_pr: &str) -> String {
     )
 }
 
+const SHADED: &str = r#"<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>"#;
+
 fn table_properties() -> &'static str {
     r#"<w:tblPr><w:tblW w:w="0" w:type="auto"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>"#
 }
 
 /// Table A: 5 x 4 with a header row, a vertical merge in column 0 over rows
-/// 1-3 and a horizontal span in row 4. Table B: 3 x 3 with gridBefore and
-/// gridAfter rows.
+/// 1-3, an exact-height row 2, a horizontal span in row 4 and a shaded cell
+/// at its start. Table B: 3 x 3 with gridBefore and gridAfter rows, the
+/// gridAfter one with an at-least height.
 fn seed_body() -> String {
     let grid = |n: usize| {
         format!(
@@ -46,14 +50,17 @@ fn seed_body() -> String {
     let mut a = format!("<w:tbl>{}{}", table_properties(), grid(4));
     for row in 0..5 {
         a.push_str("<w:tr>");
-        if row == 0 {
-            a.push_str("<w:trPr><w:tblHeader/></w:trPr>");
+        match row {
+            0 => a.push_str("<w:trPr><w:tblHeader/></w:trPr>"),
+            2 => a.push_str(r#"<w:trPr><w:trHeight w:val="1200" w:hRule="exact"/></w:trPr>"#),
+            _ => {}
         }
         for column in 0..4 {
             let text = format!("a{row}{column}");
             match (row, column) {
                 (1, 0) => a.push_str(&cell(&text, r#"<w:vMerge w:val="restart"/>"#)),
                 (2 | 3, 0) => a.push_str(&cell("", "<w:vMerge/>")),
+                (4, 0) => a.push_str(&cell(&text, SHADED)),
                 (4, 1) => a.push_str(&cell(&text, r#"<w:gridSpan w:val="2"/>"#)),
                 (4, 2) => {}
                 _ => a.push_str(&cell(&text, "")),
@@ -72,7 +79,7 @@ fn seed_body() -> String {
                 b.push_str(&cell("b12", ""));
             }
             2 => {
-                b.push_str(r#"<w:trPr><w:gridAfter w:val="1"/><w:wAfter w:w="2000" w:type="dxa"/></w:trPr>"#);
+                b.push_str(r#"<w:trPr><w:gridAfter w:val="1"/><w:wAfter w:w="2000" w:type="dxa"/><w:trHeight w:val="400"/></w:trPr>"#);
                 b.push_str(&cell("b20", ""));
                 b.push_str(&cell("b21", ""));
             }
@@ -149,12 +156,16 @@ struct XCell {
     ends_with_paragraph: bool,
 }
 
+/// A row height in twips and its rule, `atLeast` when `w:hRule` is absent.
+type Height = Option<(u32, String)>;
+
 #[derive(Clone, Debug, PartialEq)]
 struct XRow {
     before: usize,
     after: usize,
     header: bool,
     cant_split: bool,
+    height: Height,
     cells: Vec<XCell>,
 }
 
@@ -306,6 +317,12 @@ fn parse_table(tbl: roxmltree::Node) -> XTable {
                 after,
                 header: on(tr_pr.and_then(|p| w(p, "tblHeader"))),
                 cant_split: on(tr_pr.and_then(|p| w(p, "cantSplit"))),
+                height: tr_pr.and_then(|p| w(p, "trHeight")).map(|h| {
+                    (
+                        number(Some(h), 0) as u32,
+                        h.attribute((W, "hRule")).unwrap_or("atLeast").to_string(),
+                    )
+                }),
                 cells,
             }
         })
@@ -501,6 +518,7 @@ struct MRow {
     after: usize,
     header: bool,
     cant_split: bool,
+    height: Height,
     cells: Vec<MCell>,
 }
 
@@ -530,6 +548,17 @@ fn model_blocks(document: &Document, context: &str) -> Vec<MBlock> {
                         after: row.grid_after.unwrap_or(0) as usize,
                         header: row.is_header,
                         cant_split: row.cant_split,
+                        height: row.height.map(|height| {
+                            (
+                                (height * 20.0).round() as u32,
+                                match row.height_rule.unwrap_or(TableRowHeightRule::AtLeast) {
+                                    TableRowHeightRule::Auto => "auto",
+                                    TableRowHeightRule::AtLeast => "atLeast",
+                                    TableRowHeightRule::Exact => "exact",
+                                }
+                                .to_string(),
+                            )
+                        }),
                         cells: row
                             .cells
                             .iter()
@@ -580,6 +609,7 @@ fn xml_blocks(body: &XBody) -> Vec<MBlock> {
                         after: row.after,
                         header: row.header,
                         cant_split: row.cant_split,
+                        height: row.height.clone(),
                         cells: row
                             .cells
                             .iter()
@@ -639,10 +669,12 @@ fn save_and_check(doc: &WordDocument, context: &str) -> (Vec<u8>, XBody) {
 
 #[derive(Clone, Debug)]
 enum Op {
+    /// Insert above or below row `r`, from row `r` or any `template`.
     InsertRow {
         t: usize,
         r: usize,
         above: bool,
+        template: Option<usize>,
     },
     DeleteRow {
         t: usize,
@@ -726,7 +758,7 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     let i = || 0usize..64;
     prop_oneof![
-        4 => (i(), i(), any::<bool>()).prop_map(|(t, r, above)| Op::InsertRow { t, r, above }),
+        4 => (i(), i(), any::<bool>(), prop::option::of(i())).prop_map(|(t, r, above, template)| Op::InsertRow { t, r, above, template }),
         3 => (i(), i()).prop_map(|(t, r)| Op::DeleteRow { t, r }),
         3 => (i(), i(), i(), 1usize..4, 1usize..4).prop_map(|(t, r, c, h, w)| Op::Merge { t, r, c, h, w }),
         3 => (i(), i(), i(), 1usize..4, 1usize..4).prop_map(|(t, r, c, h, w)| Op::MergeUnmerge { t, r, c, h, w }),
@@ -752,6 +784,7 @@ enum Expect {
     RowInserted {
         t: usize,
         index: usize,
+        template: usize,
     },
     RowDeleted {
         t: usize,
@@ -772,6 +805,13 @@ enum Expect {
     },
     TableToText {
         t: usize,
+    },
+    /// The column's cells from row `r` down moved up one row; its last cell
+    /// is blank and every other cell is where it was.
+    CellsShiftedUp {
+        t: usize,
+        r: usize,
+        column: usize,
     },
 }
 
@@ -814,19 +854,23 @@ fn plan(body: &XBody, op: &Op) -> Option<(Vec<HeadlessCommand>, Expect)> {
     let row_of = |t: usize, r: usize| r % table(t).rows.len();
     let column_of = |t: usize, c: usize| c % grid_width(table(t));
     Some(match *op {
-        Op::InsertRow { t, r, above } => {
+        Op::InsertRow {
+            t,
+            r,
+            above,
+            template,
+        } => {
             let t = pick(t)?;
             let r = row_of(t, r);
-            // A row inserted above a header row is recorded separately.
-            let above = above && !(r == 0 && table(t).rows[0].header);
             let index = if above { r } else { r + 1 };
+            let template = template.map_or(r, |template| row_of(t, template));
             (
                 vec![HeadlessCommand::InsertTableRow {
                     table_order_index: t,
                     row_index: index,
-                    template_row: Some(r),
+                    template_row: Some(template),
                 }],
-                Expect::RowInserted { t, index },
+                Expect::RowInserted { t, index, template },
             )
         }
         Op::DeleteRow { t, r } => {
@@ -947,7 +991,11 @@ fn plan(body: &XBody, op: &Op) -> Option<(Vec<HeadlessCommand>, Expect)> {
                         HeadlessTableCellDeleteDirection::ShiftLeft
                     },
                 }],
-                Expect::Nothing,
+                if up {
+                    Expect::CellsShiftedUp { t, r, column }
+                } else {
+                    Expect::Nothing
+                },
             )
         }
         Op::CloneRow {
@@ -1100,7 +1148,7 @@ fn plan(body: &XBody, op: &Op) -> Option<(Vec<HeadlessCommand>, Expect)> {
 fn check_expectation(before: &XBody, after: &XBody, expect: &Expect, context: &str) {
     match *expect {
         Expect::Nothing => {}
-        Expect::RowInserted { t, index } => {
+        Expect::RowInserted { t, index, template } => {
             let old = before.tables()[t];
             let new = after.tables()[t];
             assert_eq!(new.rows.len(), old.rows.len() + 1, "{context}: row count");
@@ -1123,12 +1171,16 @@ fn check_expectation(before: &XBody, after: &XBody, expect: &Expect, context: &s
             }
             // Header flags: a row inserted inside the header block is a header.
             let headers = old.rows.iter().take_while(|row| row.header).count();
-            if 0 < index && index < headers {
+            if index < headers {
                 assert!(
                     new.rows[index].header,
                     "{context}: row inserted inside the header block is not a header"
                 );
             }
+            assert_eq!(
+                new.rows[index].height, old.rows[template].height,
+                "{context}: the new row's height is not its template's"
+            );
         }
         Expect::RowDeleted { t, index } => {
             let old = before.tables()[t];
@@ -1247,6 +1299,66 @@ fn check_expectation(before: &XBody, after: &XBody, expect: &Expect, context: &s
                 assert_eq!(cells, expected, "{context}: cell texts");
             }
         }
+        Expect::CellsShiftedUp { t, r, column } => {
+            let old = before.tables()[t];
+            let new = after.tables()[t];
+            assert_eq!(new.grid, old.grid, "{context}: grid changed");
+            assert_eq!(new.rows.len(), old.rows.len(), "{context}: row count");
+            let last = old.rows.len() - 1;
+            for (row, (old_row, new_row)) in old.rows.iter().zip(&new.rows).enumerate() {
+                assert_eq!(
+                    (new_row.before, new_row.after),
+                    (old_row.before, old_row.after),
+                    "{context}: row {row} grid accounting changed"
+                );
+                let shape = |row: &XRow| -> Vec<(usize, usize)> {
+                    row.cells.iter().map(|c| (c.start, c.span)).collect()
+                };
+                assert_eq!(shape(new_row), shape(old_row), "{context}: row {row} cells");
+                for (old_cell, new_cell) in old_row.cells.iter().zip(&new_row.cells) {
+                    if row < r || old_cell.start != column {
+                        assert_eq!(
+                            new_cell.paragraphs, old_cell.paragraphs,
+                            "{context}: row {row} cell at {} moved",
+                            old_cell.start
+                        );
+                    } else if row == last {
+                        assert_eq!(new_cell.paragraphs, [""], "{context}: last cell not blank");
+                        assert_eq!(new_cell.vmerge, None, "{context}: blank cell merged");
+                    } else {
+                        let below = cell_at(&old.rows[row + 1], column).unwrap();
+                        assert_eq!(
+                            new_cell.paragraphs, below.paragraphs,
+                            "{context}: row {row} did not take the cell below"
+                        );
+                    }
+                }
+            }
+            // Merges in the column move up with their cells; the others stay.
+            let (mut moved, others): (Vec<_>, Vec<_>) = merge_regions(new)
+                .into_iter()
+                .partition(|&(start, ..)| start == column);
+            let (old_moved, old_others): (Vec<_>, Vec<_>) = merge_regions(old)
+                .into_iter()
+                .partition(|&(start, ..)| start == column);
+            assert_eq!(others, old_others, "{context}: other merges changed");
+            let mut expected: Vec<_> = old_moved
+                .into_iter()
+                .map(|(start, span, top, bottom)| {
+                    if top > r {
+                        (start, span, top - 1, bottom - 1)
+                    } else {
+                        (start, span, top, bottom)
+                    }
+                })
+                .collect();
+            expected.sort();
+            moved.sort();
+            assert_eq!(
+                moved, expected,
+                "{context}: merges in the column after shifting it up"
+            );
+        }
         Expect::TableToText { t } => {
             let old = before.tables()[t];
             let block = before.table_block(t);
@@ -1258,28 +1370,31 @@ fn check_expectation(before: &XBody, after: &XBody, expect: &Expect, context: &s
                     XBlock::Table(_) => panic!("{context}: table left after conversion"),
                 })
                 .collect();
-            // One paragraph per row, plus each cell's extra paragraphs, which
-            // Word keeps as paragraphs. Merge continuations are skipped, so a
-            // row of nothing else gives no paragraph.
-            let expected: usize = old
-                .rows
-                .iter()
-                .map(|row| {
-                    let kept: Vec<_> = row
-                        .cells
-                        .iter()
-                        .filter(|c| c.vmerge != Some(VMerge::Continue))
-                        .collect();
-                    usize::from(!kept.is_empty())
-                        + kept
-                            .iter()
-                            .map(|c| c.paragraphs.len().max(1) - 1)
-                            .sum::<usize>()
-                })
-                .sum();
-            assert_eq!(produced.len(), expected, "{context}: paragraphs per row");
-            let joined: String = produced.concat().replace('\t', "");
-            assert_eq!(joined, texts(old).concat(), "{context}: converted text");
+            // Each row's cells joined by tabs, a cell's last paragraph to the
+            // next one's first; a cell's other paragraphs stay paragraphs.
+            // Merge continuations are cells of their rows in Word's text, so
+            // they give (empty) fields too.
+            let mut expected = Vec::new();
+            for row in &old.rows {
+                let mut current: Option<String> = None;
+                for cell in &row.cells {
+                    for (k, paragraph) in cell.paragraphs.iter().enumerate() {
+                        match (k, current.as_mut()) {
+                            (0, Some(line)) => {
+                                line.push('\t');
+                                line.push_str(paragraph);
+                            }
+                            (0, None) => current = Some(paragraph.clone()),
+                            _ => {
+                                expected.extend(current.take());
+                                current = Some(paragraph.clone());
+                            }
+                        }
+                    }
+                }
+                expected.extend(current);
+            }
+            assert_eq!(produced, expected, "{context}: converted text");
         }
     }
 }
@@ -1543,65 +1658,204 @@ fn splitting_a_table_through_a_merge_restarts_it_in_the_second_table() {
     assert_eq!(merge_regions(second), [(0, 1, 0, 1)]);
 }
 
-/// Shift-up deletion shortens the last row, moving its later cells one grid
-/// column left; a vertical merge among them lost its restart above.
+fn unmerge(table_order_index: usize, row: usize, column: usize) -> HeadlessCommand {
+    HeadlessCommand::UnmergeTableCells {
+        table_order_index,
+        target_cells: vec![HeadlessTableCellSelection {
+            row,
+            column,
+            column_span: 1,
+        }],
+    }
+}
+
+fn merge(table_order_index: usize, rows: &[usize], columns: &[usize]) -> HeadlessCommand {
+    HeadlessCommand::MergeTableCells {
+        table_order_index,
+        selected_cells: rows
+            .iter()
+            .flat_map(|&row| {
+                columns
+                    .iter()
+                    .map(move |&column| HeadlessTableCellSelection {
+                        row,
+                        column,
+                        column_span: 1,
+                    })
+            })
+            .collect(),
+    }
+}
+
+fn delete_shift_up(table_order_index: usize, row: usize, column: usize) -> HeadlessCommand {
+    HeadlessCommand::DeleteTableCell {
+        table_order_index,
+        row,
+        column,
+        direction: HeadlessTableCellDeleteDirection::ShiftUp,
+    }
+}
+
+fn column_texts(table: &XTable, column: usize) -> Vec<String> {
+    table
+        .rows
+        .iter()
+        .map(|row| cell_at(row, column).unwrap().paragraphs.concat())
+        .collect()
+}
+
+/// Whether the saved cell at (`row`, grid `column`) of table 0 is shaded.
+fn shaded(saved: &[u8], row: usize, column: usize) -> bool {
+    let xml = document_xml(saved);
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let tr = parsed
+        .descendants()
+        .find(|n| n.has_tag_name((W, "tbl")))
+        .unwrap()
+        .children()
+        .filter(|n| n.has_tag_name((W, "tr")))
+        .nth(row)
+        .unwrap();
+    let tc = tr
+        .children()
+        .filter(|n| n.has_tag_name((W, "tc")))
+        .nth(column)
+        .unwrap();
+    w(tc, "tcPr").and_then(|p| w(p, "shd")).is_some()
+}
+
+/// Shift-up deletion took the column's last cell out of the last row and
+/// gave the row a gridAfter, moving its later cells one grid column left
+/// (and was refused when that misaligned a merge). Word keeps the grid
+/// rectangular: the column moves up and its last cell is left blank, with
+/// the formatting it had.
 #[test]
-fn shift_up_deletion_refuses_to_misalign_merges_in_the_last_row() {
+fn shift_up_deletion_blanks_the_columns_last_cell_and_keeps_the_grid() {
     let mut session = Session::new(&seed());
-    for command in [
-        HeadlessCommand::UnmergeTableCells {
-            table_order_index: 0,
-            target_cells: vec![HeadlessTableCellSelection {
-                row: 1,
-                column: 0,
-                column_span: 1,
-            }],
-        },
-        HeadlessCommand::MergeTableCells {
-            table_order_index: 0,
-            selected_cells: [3, 4]
-                .map(|row| HeadlessTableCellSelection {
-                    row,
-                    column: 3,
-                    column_span: 1,
-                })
-                .to_vec(),
-        },
-    ] {
+    for command in [unmerge(0, 1, 0), merge(0, &[3, 4], &[3])] {
         session.apply(&command).unwrap();
     }
     let before = save_and_check(&session.doc, "merged").1;
-    let delete = HeadlessCommand::DeleteTableCell {
-        table_order_index: 0,
-        row: 0,
-        column: 0,
-        direction: HeadlessTableCellDeleteDirection::ShiftUp,
-    };
-    assert!(session.apply(&delete).is_err());
+    session.apply(&delete_shift_up(0, 0, 0)).unwrap();
+    let (saved, body) = save_and_check(&session.doc, "deleted");
+    let table = body.tables()[0];
+    assert!(table
+        .rows
+        .iter()
+        .all(|row| row.after == 0 && row.before == 0));
     assert_eq!(
-        save_and_check(&session.doc, "refused").1.blocks,
-        before.blocks
+        column_texts(table, 0),
+        ["a10", "", "", "a40", ""],
+        "the column moved up"
     );
+    assert_eq!(merge_regions(table), merge_regions(before.tables()[0]));
+    assert!(shaded(&saved, 3, 0), "the moved cell keeps its shading");
+    assert!(shaded(&saved, 4, 0), "the blank cell keeps the last cell's");
 }
 
-/// Recorded, not asserted: Word's Insert Above from a repeat-header row.
-/// The editor copies the template row's trPr, header flag included.
+/// A vertical merge in the column moves up with its cells.
 #[test]
-fn record_whether_a_row_inserted_above_a_header_row_inherits_the_flag() {
-    // Either answer breaks no other rule, so only the package is checked.
-    let mut session = Session::new(&seed());
-    session
-        .apply(&HeadlessCommand::InsertTableRow {
+fn shift_up_deletion_moves_a_merge_in_the_column_up() {
+    let body = edited(vec![delete_shift_up(0, 0, 0)]);
+    let table = body.tables()[0];
+    assert_eq!(merge_regions(table), [(0, 1, 0, 2)]);
+    assert_eq!(column_texts(table, 0), ["a10", "", "", "a40", ""]);
+    // A single-column table works too: every row keeps its one cell.
+    let body = edited(vec![
+        HeadlessCommand::InsertTable {
+            after_paragraph: 0,
+            rows: 2,
+            columns: 1,
+            column_widths: vec![],
+            caret_offset: None,
+        },
+        delete_shift_up(0, 0, 0),
+    ]);
+    assert!(body.tables()[0].rows.iter().all(|row| row.cells.len() == 1));
+}
+
+/// Inserting a row (or cloning one) wrote no `w:trHeight`: the new row was
+/// 60pt Exact in memory and had no height after reopening.
+#[test]
+fn inserted_and_cloned_rows_keep_their_templates_height() {
+    let exact = Some((1200, "exact".to_string()));
+    let body = edited(vec![
+        HeadlessCommand::InsertTableRow {
+            table_order_index: 0,
+            row_index: 3,
+            template_row: Some(2),
+        },
+        HeadlessCommand::CloneTableRow {
+            table_order_index: 0,
+            source_row: 2,
+            target_row: 6,
+            clear_text: true,
+        },
+        HeadlessCommand::InsertTableRow {
+            table_order_index: 1,
+            row_index: 3,
+            template_row: Some(2),
+        },
+    ]);
+    let heights = |t: usize| -> Vec<Height> {
+        body.tables()[t]
+            .rows
+            .iter()
+            .map(|row| row.height.clone())
+            .collect()
+    };
+    assert_eq!(
+        heights(0),
+        [None, None, exact.clone(), exact.clone(), None, None, exact]
+    );
+    let at_least = Some((400, "atLeast".to_string()));
+    assert_eq!(heights(1), [None, None, at_least.clone(), at_least]);
+}
+
+/// A row inserted inside a merge from a template away from the insertion
+/// point continued the merge at its full span after the template's
+/// gridAfter: [1, 2] + gridAfter 1 = 4 columns in a 3-column grid.
+#[test]
+fn a_row_continuing_a_merge_fills_the_grid_whatever_its_template() {
+    let body = edited(vec![
+        merge(1, &[0, 1], &[1, 2]),
+        HeadlessCommand::InsertTableRow {
+            table_order_index: 1,
+            row_index: 1,
+            template_row: Some(2),
+        },
+    ]);
+    let table = body.tables()[1];
+    let row = &table.rows[1];
+    let spans: Vec<usize> = row.cells.iter().map(|cell| cell.span).collect();
+    assert_eq!((row.before, spans, row.after), (0, vec![1, 2], 0));
+    assert_eq!(merge_regions(table), [(1, 2, 0, 2)]);
+}
+
+/// A body row used as the template inside the header block made a gap in
+/// it; a header row inserted above the first one stays a header.
+#[test]
+fn rows_inserted_into_the_header_block_are_header_rows() {
+    let body = edited(vec![
+        set_header(0, 1),
+        HeadlessCommand::InsertTableRow {
+            table_order_index: 0,
+            row_index: 1,
+            template_row: Some(3),
+        },
+        HeadlessCommand::InsertTableRow {
             table_order_index: 0,
             row_index: 0,
             template_row: Some(0),
-        })
-        .unwrap();
-    let saved = session.doc.export_docx().unwrap();
-    package_integrity::assert_valid_package(&saved);
-    let body = parse_body(&saved);
-    eprintln!(
-        "row inserted above a header row inherits the header flag: {}",
-        body.tables()[0].rows[0].header
+        },
+        HeadlessCommand::InsertTableRow {
+            table_order_index: 0,
+            row_index: 6,
+            template_row: Some(0),
+        },
+    ]);
+    assert_eq!(
+        header_flags(body.tables()[0]),
+        [true, true, true, true, false, false, false, false]
     );
 }
