@@ -3229,6 +3229,9 @@ impl WordDocument {
                 document.numbering_part.as_ref(),
                 !parse_roundtrip_xml,
             );
+            // Last, once the styles and the theme have filled the text in:
+            // a fitted box keeps Word's extent until its text changes.
+            crate::text_box_fit::record_fit_baselines(&mut parsed_doc);
             document.document = Some(Rc::new(parsed_doc));
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
@@ -5665,6 +5668,7 @@ impl WordDocument {
     /// synthesize a document rather than loading it from disk.
     pub fn from_document(mut document: Document) -> Self {
         Self::give_textless_shapes_an_inner_paragraph(&mut document);
+        crate::text_box_fit::record_fit_baselines(&mut document);
         let mut doc = Self {
             package: None,
             settings_protection_mention_cache: RefCell::new(None),
@@ -12683,6 +12687,18 @@ impl WordDocument {
         &self,
         grids: &[(XmlNodeId, Vec<i32>)],
     ) -> Result<Vec<u8>, DocxExportError> {
+        self.export_docx_with_layout(grids, &[])
+    }
+
+    /// [`Self::export_docx_with_table_grids`], also saving the heights
+    /// "Resize shape to fit text" boxes were refitted to, by their run's XML
+    /// id (`CanvasRenderer::resolved_text_box_heights_for_docx`): Word saves
+    /// a fitted box's extent and opens it at that size.
+    pub fn export_docx_with_layout(
+        &self,
+        grids: &[(XmlNodeId, Vec<i32>)],
+        text_box_heights: &[(XmlNodeId, f64)],
+    ) -> Result<Vec<u8>, DocxExportError> {
         #[cfg(debug_assertions)]
         self.debug_check_section_ranges_are_derived();
         let package = self
@@ -12751,6 +12767,30 @@ impl WordDocument {
                     Self::apply_table_cell_width_element(cell, Some(twips), ids);
                 }
                 raw.rebuild_index();
+            }
+        }
+
+        // Only for boxes that refit now: a height noted for a box since
+        // undone, or another document, is not this box's.
+        let refitting = if text_box_heights.is_empty() {
+            Default::default()
+        } else {
+            self.document
+                .as_deref()
+                .map(crate::text_box_fit::refitting_runs)
+                .unwrap_or_default()
+        };
+        for &(run_id, height_px) in text_box_heights
+            .iter()
+            .filter(|(run_id, _)| refitting.contains(run_id))
+        {
+            let unchanged = raw_document
+                .element(run_id)
+                .is_none_or(|run| !crate::text_box_fit::writes_height(run, height_px));
+            if !unchanged {
+                if let Some(run) = raw_document.to_mut().element_mut(run_id) {
+                    crate::text_box_fit::write_height(run, height_px);
+                }
             }
         }
 

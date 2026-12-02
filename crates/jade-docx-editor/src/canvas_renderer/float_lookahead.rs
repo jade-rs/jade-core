@@ -288,6 +288,40 @@ where
         Ok(required <= available + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
     }
 
+    /// Gives the look-ahead's text boxes that fit their text the height
+    /// they are drawn at (see [`Self::fitted_text_box_height`]), which
+    /// `float_lookahead_for` cannot measure.
+    pub(super) fn fit_lookahead_text_boxes(
+        &mut self,
+        lookahead: &mut FloatLookahead,
+        elements: &[BodyElement],
+    ) {
+        let Some(anchor) = elements
+            .get(lookahead.anchor_element)
+            .and_then(BodyElement::as_paragraph)
+        else {
+            return;
+        };
+        for object in &mut lookahead.objects {
+            if object.kind != FloatingObjectKind::TextBox {
+                continue;
+            }
+            let Some(text_box) = anchor
+                .runs
+                .get(object.run_index)
+                .and_then(|run| run.text_box.as_ref())
+            else {
+                continue;
+            };
+            if text_box.layout.wrap == WrapMode::None {
+                continue;
+            }
+            if let Some(height) = self.fitted_text_box_height(text_box) {
+                object.height = Some(height);
+            }
+        }
+    }
+
     /// Wrap exclusions for the next paragraph's objects that this paragraph
     /// must wrap around, given its lines laid out without them. `None` when
     /// none applies.
@@ -399,5 +433,97 @@ where
                     && pin.column_index == self.column_index
             })
             .map_or(paragraph_top_y, |pin| paragraph_top_y - pin.shift)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The paragraph before a fitted box's anchor wraps around the box as it
+    /// is drawn: the look-ahead carries the fitted height, not the saved one.
+    #[test]
+    fn look_ahead_takes_a_fitted_box_at_its_fitted_height() {
+        let mut renderer = super::super::recording_host::recording_renderer();
+        let paragraph = |text: &str| Paragraph {
+            runs: vec![Run {
+                text: text.to_string(),
+                properties: None,
+                image: None,
+                text_box: None,
+                math: None,
+                field: None,
+                hyperlink: None,
+                node_id: None,
+                text_node_id: None,
+                text_controls: None,
+                revision_node_id: None,
+                comment_reference_ids: Vec::new(),
+                footnote_reference_ids: Vec::new(),
+                endnote_reference_ids: Vec::new(),
+                note_separator: None,
+                has_footnote_ref: false,
+                has_endnote_ref: false,
+                revision: None,
+            }],
+            properties: None,
+            node_id: None,
+            comment_ranges: Vec::new(),
+            comment_markers: Vec::new(),
+        };
+        let mut text_box = RunTextBox {
+            width_px: Some(200.0),
+            height_px: Some(24.0),
+            blocks: ["First line", "Second line", "Third line"]
+                .into_iter()
+                .map(|text| BodyElement::from_paragraph(paragraph(text)))
+                .collect(),
+            ..RunTextBox::default()
+        };
+        text_box.extras_mut().fits_shape_to_text = true;
+        text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Refit;
+        text_box.layout.kind = RunImageKind::Floating;
+        text_box.layout.wrap = WrapMode::Square;
+        let mut anchor = paragraph("");
+        anchor.runs[0].text_box = Some(text_box.clone());
+        let elements = vec![
+            BodyElement::from_paragraph(paragraph("before")),
+            BodyElement::from_paragraph(anchor),
+        ];
+        let mut lookahead = FloatLookahead {
+            anchor_element: 1,
+            anchor_gap: 0.0,
+            anchor_spacing: 0.0,
+            anchor_line_height: 14.0,
+            section_end: 2,
+            space_after: 0.0,
+            modern: true,
+            objects: vec![LookaheadObject {
+                run_index: 0,
+                kind: FloatingObjectKind::TextBox,
+                width: text_box.width_px,
+                height: text_box.height_px,
+                layout: text_box.layout.clone(),
+            }],
+        };
+        renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);
+        let fitted = renderer
+            .fitted_text_box_height(&text_box)
+            .expect("the box refits");
+        assert!(fitted > 24.0 + 14.0, "three lines: {fitted}");
+        assert_eq!(lookahead.objects[0].height, Some(fitted));
+
+        // A box text runs over has no exclusion to size.
+        lookahead.objects[0].height = Some(24.0);
+        lookahead.objects[0].layout.wrap = WrapMode::None;
+        let BodyElement::Paragraph(anchor) = &elements[1] else {
+            unreachable!()
+        };
+        let mut elements = elements.clone();
+        let mut over = (**anchor).clone();
+        over.runs[0].text_box.as_mut().unwrap().layout.wrap = WrapMode::None;
+        elements[1] = BodyElement::from_paragraph(over);
+        renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);
+        assert_eq!(lookahead.objects[0].height, Some(24.0));
     }
 }

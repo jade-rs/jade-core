@@ -60,6 +60,50 @@ pub fn text_box_content_bounds(
     }
 }
 
+/// The height at which a `width`-wide shape's text rectangle
+/// ([`text_box_content_bounds`]) is exactly `content_height` tall: the
+/// height "Resize shape to fit text" gives it. Solved from the shape's own
+/// text rectangle, not from a saved height, so it holds however small the
+/// saved height was or however large the insets are.
+pub fn text_box_height_for_content(
+    shape: TextBoxShape,
+    width: f64,
+    content_height: f64,
+    insets: TextBoxInsets,
+    visible_stroke_width: f64,
+) -> f64 {
+    let width = width.max(0.0);
+    let fixed = content_height.max(0.0)
+        + insets.top_px.max(0.0)
+        + insets.bottom_px.max(0.0)
+        + visible_stroke_width.max(0.0);
+    match shape.hand_traced() {
+        TextBoxShape::RoundedRectangle => {
+            let corner = match shape {
+                TextBoxShape::Preset(id) => id
+                    .geometry()
+                    .adjustments
+                    .iter()
+                    .find(|(name, _)| name == "adj")
+                    .map_or(16667.0, |(_, value)| *value as f64)
+                    .clamp(0.0, 50000.0),
+                _ => 16667.0,
+            };
+            // The text rectangle is inset `min(width, height) * k` each side.
+            let k = (corner / 100000.0) * (29289.0 / 100000.0);
+            let narrow = fixed / (1.0 - 2.0 * k);
+            if narrow <= width {
+                narrow
+            } else {
+                fixed + 2.0 * width * k
+            }
+        }
+        // The text rectangle is the lower half.
+        TextBoxShape::Triangle => 2.0 * fixed,
+        _ => fixed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +114,30 @@ mod tests {
         right_px: 0.0,
         bottom_px: 0.0,
     };
+
+    #[test]
+    fn fitted_height_leaves_exactly_the_content_inside_the_text_rectangle() {
+        let insets = TextBoxInsets {
+            left_px: 9.6,
+            top_px: 28.8,
+            right_px: 9.6,
+            bottom_px: 28.8,
+        };
+        for shape in [
+            TextBoxShape::Rectangle,
+            TextBoxShape::RoundedRectangle,
+            TextBoxShape::Triangle,
+        ] {
+            for (width, content) in [(240.0, 18.0), (240.0, 72.0), (40.0, 300.0)] {
+                let height = text_box_height_for_content(shape, width, content, insets, 0.75);
+                let bounds = text_box_content_bounds(shape, width, height, insets, 0.75);
+                assert!(
+                    (bounds.bottom - bounds.top - content).abs() < 1e-9,
+                    "{shape:?} {width}x{height}: {bounds:?} holds {content}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn preset_text_rectangles_follow_the_standard_and_scale_with_the_shape() {

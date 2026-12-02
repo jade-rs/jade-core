@@ -3975,6 +3975,24 @@ pub struct RunTextBox {
     pub extras: Option<Box<ShapeExtras>>,
 }
 
+/// The text a "Resize shape to fit text" box's saved extent was fitted to
+/// ([`ShapeExtras::fit_baseline`]).
+///
+/// Word saves the fitted extent and shows it as saved until the box's text
+/// changes. With other fonts than Word's, refitting an untouched box would
+/// move it and the text that wraps around it, so a box keeps its saved
+/// height until its content differs from what it was opened with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextFitBaseline {
+    /// Keep the saved extent: nothing recorded the content it was fitted to.
+    #[default]
+    Saved,
+    /// Keep the saved extent while the box's content hashes to this value.
+    Content(u64),
+    /// The content changed in this session (or the box is new): fit it.
+    Refit,
+}
+
 /// Text box inner margins in CSS pixels. The defaults mirror Word's standard
 /// 0.1 inch horizontal and 0.05 inch vertical text-box insets.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

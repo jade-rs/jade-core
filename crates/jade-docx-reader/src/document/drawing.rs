@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     RunImage, RunImageLayout, RunTextBox, ShapeGlow, ShapeShadow, TextBoxBorder, TextBoxShape,
-    ThemeColorTransform,
+    TextFitBaseline, ThemeColorTransform,
 };
 
 /// A DrawingML colour: explicit (`a:srgbClr`, `a:prstClr`, `a:sysClr`) or a
@@ -402,6 +402,20 @@ pub struct ShapeExtras {
     /// WordArt's text effects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wordart: Option<WordArtText>,
+    /// Word's "Resize shape to fit text": DrawingML `a:spAutoFit` in
+    /// `wps:bodyPr`, or VML `mso-fit-shape-to-text:t` on `v:textbox`, on a
+    /// shape with a text story. Word saves the fitted extent and keeps it
+    /// until the text changes; see [`TextFitBaseline`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fits_shape_to_text: bool,
+    /// A fitted box's text runs vertically (`bodyPr@vert` other than
+    /// `horz`, or VML `layout-flow:vertical*`): it fits its width, not its
+    /// height.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertical_text: bool,
+    /// Whether a fitted box's saved extent still holds.
+    #[serde(skip)]
+    pub fit_baseline: TextFitBaseline,
 }
 
 impl ShapeExtras {
