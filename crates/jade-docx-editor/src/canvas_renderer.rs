@@ -588,6 +588,8 @@ pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
 mod table_footer_tests;
 #[cfg(test)]
+mod table_row_alignment_tests;
+#[cfg(test)]
 mod table_row_clone_tests;
 #[cfg(test)]
 mod valign_justified_tests;
@@ -4556,11 +4558,33 @@ fn windows_word_text_story(text_box: &RunTextBox) -> bool {
             .all(|block| block.as_paragraph().is_some())
 }
 
-fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
-    matches!(
-        text_box.shape.hand_traced(),
-        TextBoxShape::Rectangle | TextBoxShape::Ellipse
-    ) && windows_word_text_story(text_box)
+/// Which lines of a text-box story are drawn once the story reaches the
+/// bottom of its text rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextBoxLineAdmission {
+    /// Only lines whose baseline fits.
+    Baseline,
+    /// Every line that starts inside (Word for Mac).
+    LineTop,
+    /// Windows Word lays out every line and clips the drawing to the text
+    /// rectangle (`ETO_CLIPPED` in its print EMFs): a line shows when some
+    /// of its ink can fall inside that clip. Glyph ink starts below the top
+    /// of the font's ascent; the captures in `textbox-autofit-presets`
+    /// bound where. The short triangle's second line starts 0.6pt above the
+    /// clip edge and shows no ink; the short ellipse's starts 7.2pt above it
+    /// and shows its upper part. A quarter of the ascent lies between both.
+    VisibleInk,
+}
+
+impl TextBoxLineAdmission {
+    fn admits(self, line_top: f64, line_ascent: f64, box_bottom: f64) -> bool {
+        let limit = match self {
+            Self::Baseline => line_top + line_ascent,
+            Self::LineTop => line_top,
+            Self::VisibleInk => line_top + line_ascent / 4.0,
+        };
+        limit <= box_bottom
+    }
 }
 
 fn windows_word_text_box_fits_when_opened(text_box: &RunTextBox) -> bool {
@@ -5597,6 +5621,9 @@ where
     /// `doNotUseHTMLParagraphAutoSpacing`, see
     /// [`html_auto_spacing_suppression`]).
     document_html_auto_spacing: bool,
+    /// `alignTablesRowByRow`: a row's own `w:trPr/w:jc` places it, rather
+    /// than the table's justification placing every row as a unit.
+    document_aligns_tables_row_by_row: bool,
     document_override_table_style_font_size: bool,
     /// `w:adjustLineHeightInTable`: table cells keep the section's line grid.
     document_adjust_line_height_in_table: bool,
@@ -11590,6 +11617,7 @@ where
             document_expands_shift_return: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
+            document_aligns_tables_row_by_row: false,
             document_override_table_style_font_size: false,
             document_adjust_line_height_in_table: false,
             word_oracle_active: Cell::new(false),
@@ -18662,6 +18690,16 @@ where
         self.document_expands_shift_return = !document.compat.do_not_expand_shift_return();
         self.document_underlines_trailing_spaces = document.compat.underline_trailing_spaces();
         self.document_html_auto_spacing = !document.compat.do_not_use_html_paragraph_auto_spacing();
+        // Word for Windows derives row alignment from the layout mode when
+        // opening a DOCX. On Mac the authored compatibility option applies.
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        self.document_aligns_tables_row_by_row = match word_layout_platform() {
+            WordLayoutPlatform::Windows => document
+                .east_asian_line_breaking
+                .compatibility_mode
+                .is_none_or(|mode| mode < 15),
+            WordLayoutPlatform::Mac => document.compat.align_tables_row_by_row(),
+        };
         let override_table_style_font_size = document
             .compat
             .setting_on("overrideTableStyleFontSizeAndJustification");
@@ -34710,6 +34748,22 @@ where
                 )?;
             }
         }
+        // Windows Word draws a horizontal paragraph story clipped to its text
+        // rectangle, whatever the shape and whether or not it fits its text:
+        // a line admitted past the bottom shows only its part inside.
+        let clip_story = !mac_layout && chain.is_none() && windows_word_text_story(text_box);
+        if clip_story {
+            let context = self.host.painter();
+            context.save();
+            context.begin_path();
+            context.rect(
+                draw_x,
+                content_top,
+                width.max(1.0),
+                (box_bottom - content_top).max(0.0),
+            );
+            context.clip();
+        }
         let rendered = if chain.as_ref().is_some_and(|(link, _)| link.sequence > 0) {
             // Its text is the chain's, drawn above; it has none of its own.
             true
@@ -34724,8 +34778,15 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                (mac_layout || windows_word_text_story_admits_partial_line(text_box))
-                    && chain.is_none(),
+                if chain.is_some() {
+                    TextBoxLineAdmission::Baseline
+                } else if mac_layout {
+                    TextBoxLineAdmission::LineTop
+                } else if clip_story {
+                    TextBoxLineAdmission::VisibleInk
+                } else {
+                    TextBoxLineAdmission::Baseline
+                },
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
                 &mut remaining_line_gaps,
@@ -34735,6 +34796,10 @@ where
 
         if !rendered {
             self.render_empty_text_box_paragraph(content_left, &mut cursor_y, box_bottom)?;
+        }
+        if clip_story {
+            self.host.painter().restore();
+            self.invalidate_context_state_tracking();
         }
         if chain.is_some() {
             self.host.painter().restore();
@@ -35065,7 +35130,7 @@ where
             content_right,
             &mut cursor_y,
             bottom,
-            false,
+            TextBoxLineAdmission::Baseline,
             &mut NumberingCounter::new(),
             0.0,
             &mut remaining_gaps,
@@ -35703,7 +35768,7 @@ where
         content_right: f64,
         cursor_y: &mut f64,
         box_bottom: f64,
-        allow_line_overflow: bool,
+        line_admission: TextBoxLineAdmission,
         numbering_counter: &mut NumberingCounter,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
@@ -35729,7 +35794,7 @@ where
                         content_right,
                         cursor_y,
                         box_bottom,
-                        allow_line_overflow,
+                        line_admission,
                         true,
                         line_gap,
                         remaining_line_gaps,
@@ -35745,7 +35810,7 @@ where
                                 content_right,
                                 cursor_y,
                                 box_bottom,
-                                allow_line_overflow,
+                                line_admission,
                                 numbering_counter,
                                 line_gap,
                                 remaining_line_gaps,
@@ -35894,7 +35959,7 @@ where
         content_right: f64,
         cursor_y: &mut f64,
         box_bottom: f64,
-        allow_line_overflow: bool,
+        line_admission: TextBoxLineAdmission,
         record_layout: bool,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
@@ -35965,13 +36030,8 @@ where
                 let baseline = *cursor_y + line_ascent;
                 // Word can admit a line whose top is within the text area
                 // and whose baseline extends into the inset.
-                let line_limit = if allow_line_overflow {
-                    *cursor_y
-                } else {
-                    baseline
-                };
-                if line_limit > box_bottom {
-                    clipped_nonempty_paragraph = allow_line_overflow;
+                if !line_admission.admits(*cursor_y, line_ascent, box_bottom) {
+                    clipped_nonempty_paragraph = line_admission != TextBoxLineAdmission::Baseline;
                     break;
                 }
 
@@ -36511,7 +36571,7 @@ where
             }
 
             start_offset += chunk.len();
-            let next_line_limit = if allow_line_overflow {
+            let next_line_limit = if line_admission != TextBoxLineAdmission::Baseline {
                 *cursor_y
             } else {
                 *cursor_y + TEXT_BOX_FONT_ASCENT
@@ -37194,7 +37254,7 @@ where
             content_right,
             &mut cursor_y,
             box_bottom,
-            false,
+            TextBoxLineAdmission::Baseline,
             true,
             vertical_layout.line_gap,
             &mut remaining_line_gaps,
@@ -57029,7 +57089,7 @@ mod tests {
                     10.0 + width,
                     &mut y,
                     2000.0,
-                    false,
+                    TextBoxLineAdmission::Baseline,
                     &mut NumberingCounter::new(),
                     0.0,
                     &mut 0,
@@ -57119,7 +57179,7 @@ mod tests {
                         410.0,
                         &mut y,
                         1000.0,
-                        false,
+                        TextBoxLineAdmission::Baseline,
                         &mut NumberingCounter::new(),
                         0.0,
                         &mut 0,
@@ -57164,7 +57224,7 @@ mod tests {
                 250.0,
                 &mut y,
                 300.0,
-                false,
+                TextBoxLineAdmission::Baseline,
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
@@ -57751,7 +57811,7 @@ mod tests {
                 410.0,
                 &mut y,
                 1000.0,
-                false,
+                TextBoxLineAdmission::Baseline,
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
@@ -59409,6 +59469,110 @@ mod tests {
                 (bounds.bottom - bounds.top - content).abs() < 0.01,
                 "{label}: a fixed point, {bounds:?} holds {content}"
             );
+        }
+    }
+
+    /// Each line the painter filled as text: its text, its baseline and
+    /// the top and bottom of the clip it was drawn in.
+    fn clipped_lines(
+        painter: &jade_painter::recording::RecordingPainter,
+    ) -> Vec<(String, f64, (f64, f64))> {
+        use jade_painter::recording::Op;
+        let open = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut stack = Vec::new();
+        let mut clip = open;
+        let mut path = open;
+        let mut lines: Vec<(String, f64, (f64, f64))> = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::Save => stack.push(clip),
+                Op::Restore => clip = stack.pop().unwrap_or(open),
+                Op::BeginPath => path = open,
+                Op::Rect(_, y, _, height) => path = (y, y + height),
+                Op::Clip => clip = (clip.0.max(path.0), clip.1.min(path.1)),
+                Op::FillText(text, _, y) | Op::FillShapedText(text, _, y) => match lines.last_mut()
+                {
+                    Some(line) if line.1 == y && line.2 == clip => line.0.push_str(&text),
+                    _ => lines.push((text, y, clip)),
+                },
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// Windows Word fits an unedited box when it opens it from the stored
+    /// frame, so a stale, short roundRect can open shorter than its text
+    /// rectangle needs. Word lays out every line and clips the drawing to
+    /// the text rectangle, so the last line shows cut off rather than not
+    /// at all. (No Word capture of this case yet.)
+    #[test]
+    fn an_unedited_rounded_rectangle_shows_every_line_when_opened() {
+        let four = ["Alpha", "Bravo", "Charlie", "Delta"];
+        for saved_height in [10.0, 24.0] {
+            let mut text_box = fitted_text_box(saved_height, true, &four);
+            text_box.shape = TextBoxShape::RoundedRectangle;
+            text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Content(
+                crate::text_box_fit::content_fingerprint(&text_box),
+            );
+            let (mut renderer, painter) = recording_renderer();
+            let height = renderer
+                .fitted_text_box_height(&text_box, None)
+                .expect("Windows fits the box when it opens");
+            renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render the opened box");
+            let drawn = clipped_lines(&painter);
+            let texts: Vec<&str> = drawn.iter().map(|(text, ..)| text.as_str()).collect();
+            assert_eq!(texts, four, "saved {saved_height} ({height}px)");
+            let (_, baseline, (_, clip_bottom)) = &drawn[3];
+            assert!(
+                baseline > clip_bottom && *clip_bottom < 50.0 + height,
+                "saved {saved_height}: the last line is clipped at the text rectangle, {drawn:?}"
+            );
+        }
+    }
+
+    /// A fixed-height box whose text overflows: Windows Word clips the story
+    /// to its text rectangle and shows no line that would leave no ink in
+    /// it. Nothing is drawn below the frame.
+    #[test]
+    fn an_overflowing_fixed_box_draws_nothing_below_its_frame() {
+        let four = ["Alpha", "Bravo", "Charlie", "Delta"];
+        for shape in [
+            TextBoxShape::Rectangle,
+            TextBoxShape::RoundedRectangle,
+            TextBoxShape::Ellipse,
+            TextBoxShape::Triangle,
+        ] {
+            for saved_height in [40.0, 53.0, 60.0] {
+                let mut text_box = fitted_text_box(saved_height, false, &four);
+                text_box.shape = shape;
+                let (mut renderer, painter) = recording_renderer();
+                renderer
+                    .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                    .expect("render the box");
+                let drawn = clipped_lines(&painter);
+                assert!(
+                    drawn.len() < four.len(),
+                    "{shape:?} {saved_height}: {drawn:?}"
+                );
+                let Some((_, first_baseline, (clip_top, _))) = drawn.first() else {
+                    continue;
+                };
+                let ascent = first_baseline - clip_top;
+                for (text, baseline, (_, clip_bottom)) in &drawn {
+                    assert!(
+                        *clip_bottom <= 50.0 + saved_height,
+                        "{shape:?} {saved_height}: {text} drawn outside the frame"
+                    );
+                    // Some of the line's ink lies inside the clip.
+                    assert!(
+                        baseline - ascent * 0.75 <= *clip_bottom,
+                        "{shape:?} {saved_height}: {text} at {baseline} shows no ink above {clip_bottom}"
+                    );
+                }
+            }
         }
     }
 
@@ -65995,7 +66159,7 @@ mod tests {
                         600.0,
                         &mut cursor_y,
                         600.0,
-                        false,
+                        TextBoxLineAdmission::Baseline,
                         true,
                         0.0,
                         &mut 0,

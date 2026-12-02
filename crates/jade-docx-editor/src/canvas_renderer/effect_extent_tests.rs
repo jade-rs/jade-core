@@ -246,21 +246,41 @@ fn text_wraps_around_a_floating_pictures_effect_extent() {
 }
 
 /// On an axis a 90° rotation narrows, a small effect extent is added to the
-/// rotated bounds: text clears the 100 px wide rotated box by r, not the
-/// 200 px unrotated one.
+/// rotated bounds: text clears the 164 px wide rotated box by r, not the
+/// 200 px unrotated one. The box leaves an 18 px gap at the column's left,
+/// under the 18pt minimum Windows Word fills beside a square-wrapped float,
+/// so the text starts right of the box.
 #[test]
 fn a_small_extent_on_a_narrowed_axis_adds_to_the_rotated_bounds() {
     let text_x = |effects: [f64; 4]| {
         let renderer = render(&format!(
             r#"<w:p>{}<w:r><w:t>Host</w:t></w:r></w:p>"#,
-            floating(200.0, 100.0, 90.0, effects)
+            floating(200.0, 164.0, 90.0, effects)
         ));
         glyph(&renderer.host.painter().inner().ops(), "H").0
     };
     let r = 2540.0 / EMU_PER_PX;
     let rotated = text_x([0.0; 4]);
-    assert_near(rotated, 246.0, "the rotated bounds");
-    assert_near(text_x([0.0, 0.0, r, 0.0]), 246.0 + r, "the bounds + r");
+    assert_near(rotated, 278.0, "the rotated bounds");
+    assert_near(text_x([0.0, 0.0, r, 0.0]), 278.0 + r, "the bounds + r");
+}
+
+/// A 90° rotation that frees a gap of at least 18pt beside the picture
+/// opens a lane there: the 200 by 100 picture's rotated box leaves 50 px
+/// free at the column's left, and the text starts in it on the first line.
+#[test]
+fn a_narrowed_axis_frees_a_lane_beside_the_rotated_bounds() {
+    let host = |rotation_deg: f64| {
+        let renderer = render(&format!(
+            r#"<w:p>{}<w:r><w:t>Host</w:t></w:r></w:p>"#,
+            floating(200.0, 100.0, rotation_deg, [0.0; 4])
+        ));
+        glyph(&renderer.host.painter().inner().ops(), "H")
+    };
+    let (unrotated, rotated) = (host(0.0), host(90.0));
+    assert_near(unrotated.0, 296.0, "the unrotated box leaves no left lane");
+    assert_near(rotated.0, 96.0, "the rotated box's left lane");
+    assert_near(rotated.1, unrotated.1, "on the first line");
 }
 
 /// A 200 by 100 picture at 30° whose effect extent already holds its

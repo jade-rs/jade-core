@@ -461,6 +461,11 @@ impl DocumentParser {
                         row.grid_before = Self::read_int_attribute(e.attributes());
                         self.skip_element(reader, b"w:gridBefore")?;
                     }
+                    b"w:jc" => {
+                        row.alignment = Self::read_val_attribute(e.attributes())
+                            .and_then(|value| TableRowAlignment::from_ooxml(&value));
+                        self.skip_element(reader, b"w:jc")?;
+                    }
                     b"w:gridAfter" => {
                         row.grid_after = Self::read_int_attribute(e.attributes());
                         self.skip_element(reader, b"w:gridAfter")?;
@@ -530,6 +535,10 @@ impl DocumentParser {
                     }
                     b"w:gridBefore" => {
                         row.grid_before = Self::read_int_attribute(e.attributes());
+                    }
+                    b"w:jc" => {
+                        row.alignment = Self::read_val_attribute(e.attributes())
+                            .and_then(|value| TableRowAlignment::from_ooxml(&value));
                     }
                     b"w:gridAfter" => {
                         row.grid_after = Self::read_int_attribute(e.attributes());

@@ -2005,6 +2005,7 @@ dependencies = [
  "base64",
  "cfb",
  "emf-core",
+ "flate2",
  "futures",
  "image",
  "jade-docx-headless-api",
