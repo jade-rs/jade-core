@@ -43858,6 +43858,90 @@
     {
       "fixture": "word-windows-edge-tab-leader-decimal-metrics-42-compat15",
       "docx_sha256": "b1741a572a9f4df60e8927a049275ccf16b9839642bd9654df72d1a5f005fd93"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-short-compat12",
+      "docx_sha256": "8220a98372481c06c3c4f4da0e66a3ba574fa31098cfb3da6552c103b89b726c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-tall-compat12",
+      "docx_sha256": "a3ac3249a56f1a1993901078ed605c521da7fc6cf00b3e27e09fd97484a88261"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-fitted-compat12",
+      "docx_sha256": "e1deed0c8b12f4b6bc175f2d93dd2249bdfd5765ddaeb6d3a371a3ff000b26aa"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-control-compat12",
+      "docx_sha256": "c29820b6ad7cf6d2a77d42447c1ba1a5507eeb5cbfc0387c8b46641aba5f9d7a"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-exact-compat12",
+      "docx_sha256": "0404719c2e8930b9bcab84984b8ae1709b2d0f51d8b16fe7bb1b4b30862c4214"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-soft-wrap-compat12",
+      "docx_sha256": "f2401ca8ad1a8884eac70ee2d707983e543a51422214cdab483cc3f5d0fabab4"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-vml-compat12",
+      "docx_sha256": "34911a2f91e26a633278c07cd1f324fe54418a53ebf1e5fc1feffe8292cbfbb5"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-short-compat14",
+      "docx_sha256": "da3b609867eb03c6eee7a8cd77ba6b41290c81270f744b78d35fed15f3ba7b95"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-tall-compat14",
+      "docx_sha256": "81acf73d078174ef9d21cae8a3ca82139afef4a1b5084be308e51178ed627421"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-fitted-compat14",
+      "docx_sha256": "26c48044d5ef2f23306e677315d170d4540f2675865e3721784f8ce7ed1fccca"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-control-compat14",
+      "docx_sha256": "76b42c83c30648543e0b4dfeb9a3dd96160caabbebeebd9f506b7bc46d7e76aa"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-exact-compat14",
+      "docx_sha256": "a6954de34abdd608117fba70ee7fda857917a22802cc092436550c5721baaee8"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-soft-wrap-compat14",
+      "docx_sha256": "f8188cbe4c027e629b4db013b20c39b8723f395823a6e3de54ff66d4dd8310bc"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-vml-compat14",
+      "docx_sha256": "0f83e488ad10628ac225c108d2f0102fc9806d65728ef5949985221edd88e211"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-short-compat15",
+      "docx_sha256": "74145d4fb57f15d1ed29a441e00462c71e7dc1cb6e978f4057e941663ad49da5"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-tall-compat15",
+      "docx_sha256": "6b63a9bb6628cae0982c4b6db5a3916bbe1aac45805475a664a02f1caf7f4e3c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-fitted-compat15",
+      "docx_sha256": "5722a58d0f1ec435026edafc0edd14808942122fa039531b4027cae45973de88"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-control-compat15",
+      "docx_sha256": "496306c4b6c0bd723ba5b31169c5ee2fe9e097d6a979e5630754d5254e90b6bb"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-exact-compat15",
+      "docx_sha256": "bd76b8434cae0fa550bb9ab7f86d6e90e0a08e6fe5cba1fa0c453de1d1501c6b"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-soft-wrap-compat15",
+      "docx_sha256": "ba276b92d346277628964e1afae2f7a9c810078e4ad49112515da5af750ef335"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-autofit-vml-compat15",
+      "docx_sha256": "6a8f668c8dfd5d3e6ff31101ad73c7adfcc3539b7d12bf8cea8b076a73237d2e"
     }
   ]
 }

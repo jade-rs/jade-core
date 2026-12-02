@@ -628,6 +628,8 @@ jobs:
         run: |
           python scripts/word-oracle/check_windows_unequal_column_flow.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-unequal-column-flow
           python scripts/word-oracle/check_windows_equal_column_tabs.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-equal-column-tabs
+      - name: Assert versioned Windows text box autofit
+        run: python scripts/word-oracle/check_windows_textbox_autofit.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-textbox-autofit
       - name: Upload versioned Windows ZWNJ table results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

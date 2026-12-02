@@ -1,5 +1,6 @@
 """Compare DOCX page-break layout and vector PDF with Windows Word."""
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -483,7 +484,8 @@ def pdf_page_sizes(path):
 
 def check_capture(capture_path, capture_hash, remaining, output_dir,
                   native_executable, system_fonts, native_options, *,
-                  page_size_tolerance=0.0, require_pdf_reading_order=False):
+                  page_size_tolerance=0.0, require_pdf_reading_order=False,
+                  compare_vector_shapes=None, project_text_clipping=False):
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
     failures = []
     fixtures = pages = glyphs = 0
@@ -521,6 +523,8 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
         'equal-column-positional-tabs', 'equal-column-authored-center-decimal-tabs',
         'leading-aligned-tabs', 'tab-anchor-mixed-controls',
         'aligned-tab-leaders', 'tab-leader-variants', 'tab-leader-gap-boundaries',
+        'tab-leader-alignment-grid', 'tab-leader-decimal-grid', 'tab-leader-decimal-metrics',
+        'textbox-autofit',
     )
     with ZipFile(capture_path) as bundle:
         capture = json.loads(bundle.read('word/capture.json').decode('utf-8-sig'))
@@ -550,12 +554,25 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 require([page['page'] for page in metafiles] == list(range(1, word['page_count'] + 1)),
                         f'{name}: incomplete Word print layout capture')
                 screen = {'page_count': word['page_count'], 'glyphs': []}
+                outside_text_clip = [] if project_text_clipping else None
                 for page in metafiles:
                     data = bundle.read(f'word/{page["file"]}')
                     require(sha256(data) == page['sha256'], f'{name}: Word drawing changed')
                     screen['glyphs'].extend(emf_glyphs(
                         data, page['page'], original['width_pt'], original['height_pt'],
+                        outside_text_clip=outside_text_clip,
                     ))
+                if outside_text_clip:
+                    # An EMF draw with an out-of-clip origin can still show
+                    # part of its ink. The Word PDF identifies which ink
+                    # survived, while the EMF supplies the print origins.
+                    visible = defaultdict(list)
+                    for page, char, x, y in word['glyphs']:
+                        visible[page, char].append((x, y))
+                    for page, char, x, y in outside_text_clip:
+                        if any(abs(x - px) <= .375 and abs(y - py) <= .375
+                               for px, py in visible[page, char]):
+                            screen['glyphs'].append([page, char, x, y])
             fixtures += 1
             pages += word['page_count']
             glyphs += len(word['glyphs'])
@@ -615,6 +632,8 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 if not check_screen or require_pdf_reading_order:
                     assert_pending_pdf_text(word, painted, f'{name} vector PDF')
                 compare(word, painted, f'{name} vector PDF')
+                if compare_vector_shapes is not None:
+                    compare_vector_shapes(word_pdf, native_pdf, name)
                 if name in FLOATING_RULE_CASES or check_spaced_borders:
                     assert_original_vector_borders(
                         word_pdf, native_pdf, name,

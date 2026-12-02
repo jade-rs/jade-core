@@ -1,16 +1,27 @@
 //! Word's "Resize shape to fit text" (`a:spAutoFit`,
 //! `mso-fit-shape-to-text:t`): when a box takes its text's height.
 //!
-//! Word saves the fitted extent and shows it as saved until the box's text
-//! changes. The editor's fonts are not Word's, so refitting an untouched box
-//! would move it and the text wrapped around it. A box therefore keeps its
-//! saved height until its content differs from what it was opened with
-//! ([`TextFitBaseline`]), or it is new: [`refits_to_text`].
+//! The opened content is the edit baseline for saving. On Windows, horizontal
+//! rectangular text stories are also fitted when the document opens.
 
 use std::hash::{Hash, Hasher};
 
 use crate::docx_xml::{XmlElement, XmlNode};
-use jade_docx_reader::{BodyElement, Document, RunTextBox, TextFitBaseline};
+use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+use jade_docx_reader::{BodyElement, Document, RunTextBox, TextBoxShape, TextFitBaseline};
+
+pub(crate) fn windows_word_rectangular_text_story(text_box: &RunTextBox) -> bool {
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && text_box.shape == TextBoxShape::Rectangle
+        && !text_box.extras().vertical_text
+        && !text_box.blocks.is_empty()
+        && text_box.blocks.iter().all(|block| block.as_paragraph().is_some())
+}
+
+pub(crate) fn lays_out_at_fitted_height(text_box: &RunTextBox) -> bool {
+    (text_box.extras().fits_shape_to_text && windows_word_rectangular_text_story(text_box))
+        || refits_to_text(text_box)
+}
 
 /// A hash of what the box's text is laid out from: its blocks' text and
 /// formatting. XML ids are not serialized; comment anchors are dropped.
@@ -49,8 +60,7 @@ pub(crate) fn refits_to_text(text_box: &RunTextBox) -> bool {
         }
 }
 
-/// Records the content every box that fits its text was opened with, so each
-/// keeps the extent Word saved until its content changes.
+/// Records the opened content for autofit boxes that track edits.
 pub(crate) fn record_fit_baselines(document: &mut Document) {
     fn visit(elements: &mut [BodyElement]) {
         for element in elements {
