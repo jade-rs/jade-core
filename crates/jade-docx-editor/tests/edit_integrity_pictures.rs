@@ -1,33 +1,33 @@
-#[path = "support/package_integrity.rs"]
+#[path = "../../jade-docx-headless-editor/tests/support/package_integrity.rs"]
 mod package_integrity;
 // Picture and shape edits — in the body and in header/footer stories — driven
 // through edit → save → reopen, with the saved package checked independently
 // of the reader and the edited model's layout compared to the reopened one's.
 use base64::Engine;
 use futures::executor::block_on;
-use jade_docx_document_core::commands::delete_object::DeleteObjectCommand;
-use jade_docx_document_core::commands::format_image::{
+use jade_docx_editor::commands::delete_object::DeleteObjectCommand;
+use jade_docx_editor::commands::format_image::{
     FormatImageCommand, ImageFormatSpec, ImageLayoutPreset,
 };
-use jade_docx_document_core::commands::insert_image::InsertImageCommand;
-use jade_docx_document_core::commands::replace_image::ReplaceImageCommand;
-use jade_docx_document_core::commands::snapshot_edit::SnapshotEditCommand;
-use jade_docx_document_core::commands::{Command, CommandContext, CommandExecutor};
-use jade_docx_document_core::document::{
+use jade_docx_editor::commands::insert_image::InsertImageCommand;
+use jade_docx_editor::commands::replace_image::ReplaceImageCommand;
+use jade_docx_editor::commands::snapshot_edit::SnapshotEditCommand;
+use jade_docx_editor::commands::{Command, CommandContext, CommandExecutor};
+use jade_docx_editor::document::{
     Document, ImageCrop, ImagePosition, RunImage, RunImageKind, WrapMode,
 };
-use jade_docx_document_core::headless_api::apply_headless_commands_with_executor_to_document;
-use jade_docx_document_core::selection::{SelectionRange, TextPosition};
-use jade_docx_document_core::word_document::{
-    FloatingObjectKind, FloatingObjectTarget, WordDocument,
-};
-use jade_docx_document_core::Options;
+use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
+use jade_docx_editor::word_document::{FloatingObjectKind, FloatingObjectTarget, WordDocument};
+use jade_docx_editor::Options;
 use jade_docx_headless_api::HeadlessShapeKind;
-use jade_docx_headless_editor::{HeadlessCommand, HeadlessEditRequest};
+use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+use jade_selection::{SelectionRange, TextPosition};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
@@ -113,7 +113,7 @@ fn seed_with(story_pictures: bool) -> Vec<u8> {
         }
     };
     let document = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NAMESPACES}><w:body><w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r>{}<w:r><w:t xml:space="preserve"> beta 日本</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph with words to wrap around the floating picture</w:t></w:r></w:p><w:p>{}<w:r><w:t>Third</w:t></w:r></w:p><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NAMESPACES}><w:body><w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r>{}<w:r><w:t xml:space="preserve"> beta 日本</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph with words to wrap around the floating picture</w:t></w:r></w:p><w:p>{}<w:r><w:t>Third</w:t></w:r></w:p><w:p/><w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="90" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>bold</w:t></w:r><w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="10"/><w:hpsRaise w:val="18"/><w:hpsBaseText w:val="21"/><w:lid w:val="ja-JP"/></w:rubyPr><w:rt><w:r><w:t>かん</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>tail</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#,
         inline_picture(1, "rIdImg1", 48, 32),
         floating_picture(2, "rIdImg2", 60, 40),
     );
@@ -165,6 +165,15 @@ fn seed_with(story_pictures: bool) -> Vec<u8> {
     }
     zip.finish().unwrap().into_inner()
 }
+
+/// Word for Mac's file with pictures in its header and footer stories, whose
+/// `wp:docPr` ids each part numbers from 1: the same ids in both.
+const WORD_MAC_STORY_PICTURES: &[u8] = include_bytes!(
+    "../../../tests/word-oracle/mac-elsa-synthetic/story-inline-picture-metrics-mac/source.docx"
+);
+const WORD_MAC_HEADER_FOOTER_EDGES: &[u8] = include_bytes!(
+    "../../../tests/word-oracle/mac-elsa-synthetic/header-footer-edge-cases-mac/source.docx"
+);
 
 fn load(bytes: &[u8]) -> WordDocument {
     block_on(WordDocument::load(bytes, &Options::default())).expect("open DOCX")
@@ -234,10 +243,17 @@ fn emu(node: roxmltree::Node, name: &str) -> i64 {
 
 /// What the saved package says about its drawings, beyond the shared OPC
 /// graph checks: picture links resolve to image parts with image content
-/// types, `wp:docPr` ids are unique across every story, inline and floating
-/// frames are complete, and a picture's frame and transform agree in size.
+/// types, inline and floating frames are complete, a picture's frame and
+/// transform agree in size, and a picture run carries no formatting that
+/// belongs to text alone.
+///
+/// `wp:docPr` ids: Word numbers drawings per part — Word for Mac repeats ids
+/// between a header and a footer — so they must be unique within each part
+/// (an `mc:AlternateContent` Fallback shares its Choice's), and a drawing
+/// the editor adds must not repeat an id anywhere: no id may be used by more
+/// parts' drawings than `seed` (ids → drawings across parts) had.
 /// Returns how many picture parts no relationship points at.
-fn assert_picture_package(bytes: &[u8]) -> usize {
+fn assert_picture_package(bytes: &[u8], seed: &HashMap<u32, usize>) -> usize {
     package_integrity::assert_valid_package(bytes);
     let files = package_files(bytes);
     let types_xml = std::str::from_utf8(&files["[Content_Types].xml"]).unwrap();
@@ -261,7 +277,6 @@ fn assert_picture_package(bytes: &[u8]) -> usize {
             .map(str::to_string)
     };
 
-    let mut doc_pr_ids: HashMap<u32, String> = HashMap::new();
     let mut referenced_media = HashSet::new();
     for (name, data) in files.iter().filter(|(name, _)| is_story_part(name)) {
         let xml = std::str::from_utf8(data).unwrap();
@@ -310,13 +325,17 @@ fn assert_picture_package(bytes: &[u8]) -> usize {
             );
             referenced_media.insert(target.clone());
         }
-        for doc_pr in parsed
-            .descendants()
-            .filter(|n| n.has_tag_name((WP, "docPr")))
-        {
-            let id: u32 = doc_pr.attribute("id").unwrap().parse().unwrap();
-            if let Some(previous) = doc_pr_ids.insert(id, name.clone()) {
-                panic!("wp:docPr id {id} in {name} is already used in {previous}");
+        let mut in_part = HashSet::new();
+        for id in part_doc_pr_ids(&parsed) {
+            assert!(in_part.insert(id), "wp:docPr id {id} repeats in {name}");
+        }
+        for run in parsed.descendants().filter(|n| n.has_tag_name((W, "r"))) {
+            if run.children().any(|n| n.has_tag_name((W, "drawing"))) {
+                assert!(
+                    !run.children().any(|n| n.has_tag_name((W, "ruby")))
+                        && !run.descendants().any(|n| n.has_tag_name((W, "rPrChange"))),
+                    "{name}: a drawing run carries a phonetic guide or a tracked formatting change"
+                );
             }
         }
         for frame in parsed
@@ -359,10 +378,43 @@ fn assert_picture_package(bytes: &[u8]) -> usize {
             }
         }
     }
+    for (id, count) in doc_pr_counts(bytes) {
+        let allowed = seed.get(&id).copied().unwrap_or(0).max(1);
+        assert!(
+            count <= allowed,
+            "wp:docPr id {id} is used by {count} drawings across parts, {allowed} before editing"
+        );
+    }
     files
         .keys()
         .filter(|name| name.starts_with("word/media/") && !referenced_media.contains(*name))
         .count()
+}
+
+/// A part's `wp:docPr` ids, but for an `mc:AlternateContent` Fallback's,
+/// which repeat its Choice's.
+fn part_doc_pr_ids(parsed: &roxmltree::Document) -> Vec<u32> {
+    parsed
+        .descendants()
+        .filter(|n| n.has_tag_name((WP, "docPr")))
+        .filter(|n| !n.ancestors().any(|a| a.has_tag_name((MC, "Fallback"))))
+        .map(|n| n.attribute("id").unwrap().parse().unwrap())
+        .collect()
+}
+
+/// How many drawings across the stories use each `wp:docPr` id.
+fn doc_pr_counts(bytes: &[u8]) -> HashMap<u32, usize> {
+    let mut counts = HashMap::new();
+    for (_, data) in package_files(bytes)
+        .iter()
+        .filter(|(name, _)| is_story_part(name))
+    {
+        let parsed = roxmltree::Document::parse(std::str::from_utf8(data).unwrap()).unwrap();
+        for id in part_doc_pr_ids(&parsed) {
+            *counts.entry(id).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 /// Every `wp:effectExtent` on a rotated picture, for the record.
@@ -534,10 +586,10 @@ fn body_paragraphs(document: &WordDocument) -> Vec<usize> {
 // ---------------------------------------------------------------------------
 
 mod layout {
-    use jade_docx_document_core::document::Document;
     use jade_docx_editor::canvas_renderer::CanvasRenderer;
+    use jade_docx_editor::document::Document;
     use jade_docx_editor::render_host::{CanvasRenderHost, ImageCropMapping};
-    use jade_painter::recording::RecordingPainter;
+    use jade_painter::recording::{Op, RecordingPainter};
     use jade_painter::{Painter, TextMetrics};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -706,11 +758,28 @@ mod layout {
         options.show_formatting_marks = false;
         options.set_pageless(false);
         renderer.render(document, &options).expect("render");
-        let mut drawn: Vec<String> = painter
-            .ops()
-            .iter()
-            .map(|op| round_numbers(&format!("{op:?}")))
-            .collect();
+        // What reaches the page: measurements and settings that repeat the
+        // one in force are left out, so painting the same text in one call
+        // or two compares equal.
+        let mut drawn = Vec::new();
+        let mut settings: Vec<String> = Vec::new();
+        for op in painter.ops().iter() {
+            let text = round_numbers(&format!("{op:?}"));
+            match op {
+                Op::MeasureText(_) => continue,
+                Op::Save | Op::Restore => settings.clear(),
+                Op::SetFont(_) | Op::SetTextBaseline(_) | Op::SetFillStyle(_) => {
+                    let kind = &text[..text.find('(').unwrap_or(text.len())];
+                    if settings.contains(&text) {
+                        continue;
+                    }
+                    settings.retain(|setting| !setting.starts_with(kind));
+                    settings.push(text.clone());
+                }
+                _ => {}
+            }
+            drawn.push(text);
+        }
         drawn.extend(images.borrow().iter().cloned());
         drawn
     }
@@ -754,7 +823,9 @@ enum Format {
 enum PictureEdit {
     Insert {
         paragraph: usize,
-        at_end: bool,
+        /// A rendered UTF-8 offset, wrapped to the paragraph; `usize::MAX`
+        /// is its end.
+        offset: usize,
         payload: u8,
         width: u16,
         height: u16,
@@ -868,22 +939,23 @@ fn apply_picture_edit(
     match edit {
         PictureEdit::Insert {
             paragraph,
-            at_end,
+            offset,
             payload: kind,
             width,
             height,
         } => {
             let paragraphs = body_paragraphs(document);
             let paragraph = paragraphs[paragraph % paragraphs.len()];
-            let offset = if *at_end {
-                document.rendered_paragraph_len(paragraph)
+            let length = document.rendered_paragraph_len(paragraph);
+            let offset = if *offset == usize::MAX {
+                length
             } else {
-                0
+                offset % (length + 1)
             };
             let range = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
             let (bytes, mime) = payload(*kind);
             *selection = Some(range);
-            execute(
+            match execute(
                 document,
                 executor,
                 selection,
@@ -896,8 +968,11 @@ fn apply_picture_edit(
                     Some("picture".into()),
                     None,
                 )),
-            )?;
-            Ok(Expect::Nothing)
+            ) {
+                // A wrapped offset may fall inside a character.
+                Err(error) if error.contains("inside a character") => Ok(Expect::Nothing),
+                result => result.map(|()| Expect::Nothing),
+            }
         }
         PictureEdit::Replace {
             pick,
@@ -1088,11 +1163,15 @@ fn apply_story_edit(
 
 /// Saves, checks the package, reopens, and compares the reopened model and
 /// layout — body and both stories — with the edited one.
-fn save_and_reopen(document: &WordDocument, context: &str) -> (Vec<u8>, WordDocument) {
+fn save_and_reopen(
+    document: &WordDocument,
+    seed: &HashMap<u32, usize>,
+    context: &str,
+) -> (Vec<u8>, WordDocument) {
     let bytes = document
         .export_docx()
         .unwrap_or_else(|error| panic!("{context}: export: {error:?}"));
-    assert_picture_package(&bytes);
+    assert_picture_package(&bytes, seed);
     let reopened = load(&bytes);
     assert_eq!(
         picture_states(document),
@@ -1132,10 +1211,16 @@ fn picture_edit() -> impl Strategy<Value = PictureEdit> {
         1 => (0u8..3, 0u8..3).prop_map(|(h, v)| Format::Align(h, v)),
     ];
     prop_oneof![
-        2 => (any::<usize>(), any::<bool>(), any::<u8>(), 1u16..300, 1u16..300).prop_map(
-            |(paragraph, at_end, payload, width, height)| PictureEdit::Insert {
+        2 => (
+            any::<usize>(),
+            prop_oneof![Just(0usize), Just(usize::MAX), any::<usize>()],
+            any::<u8>(),
+            1u16..300,
+            1u16..300
+        )
+            .prop_map(|(paragraph, offset, payload, width, height)| PictureEdit::Insert {
                 paragraph,
-                at_end,
+                offset,
                 payload,
                 width,
                 height,
@@ -1149,6 +1234,15 @@ fn picture_edit() -> impl Strategy<Value = PictureEdit> {
             .prop_map(|(pick, payload, size)| PictureEdit::Replace { pick, payload, size }),
         6 => (any::<usize>(), format).prop_map(|(pick, format)| PictureEdit::Format(pick, format)),
         1 => any::<usize>().prop_map(PictureEdit::Delete),
+    ]
+}
+
+fn story_edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        4 => picture_edit().prop_map(|edit| Edit::Story("header", edit)),
+        4 => picture_edit().prop_map(|edit| Edit::Story("footer", edit)),
+        1 => Just(Edit::Undo),
+        1 => Just(Edit::Redo),
     ]
 }
 
@@ -1269,12 +1363,13 @@ fn run_edits_on(seed: &[u8], edits: &[Edit]) {
     let mut document = load(seed);
     let mut executor = CommandExecutor::new();
     let mut selection = None;
-    save_and_reopen(&document, "seed");
+    let seed = doc_pr_counts(seed);
+    save_and_reopen(&document, &seed, "seed");
     for (index, edit) in edits.iter().enumerate() {
         let context = format!("step {index} {edit:?}");
         let (expect, story_states) = step(&mut document, &mut executor, &mut selection, edit)
             .unwrap_or_else(|error| panic!("{context}: rejected: {error}"));
-        let (_, reopened) = save_and_reopen(&document, &context);
+        let (_, reopened) = save_and_reopen(&document, &seed, &context);
         match story_states {
             Some((role, edited)) => {
                 let reopened_states = picture_states(&story(&reopened, role));
@@ -1289,14 +1384,22 @@ fn run_edits_on(seed: &[u8], edits: &[Edit]) {
     }
 }
 
+fn proptest_cases(divisor: u32) -> u32 {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(128u32);
+    (cases / divisor).max(1)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|value| value.parse().ok()).unwrap_or(64),
+        cases: proptest_cases(1),
         failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"))),
         .. ProptestConfig::default()
     })]
     #[test]
-    fn picture_and_shape_edits_survive_every_save(
+    fn property_picture_and_shape_edits_survive_every_save(
         story_pictures in any::<bool>(),
         edits in prop::collection::vec(edit(), 1..12),
     ) {
@@ -1304,9 +1407,30 @@ proptest! {
     }
 }
 
+/// Word for Mac's document is far larger to lay out on every step: an
+/// eighth of the cases, shorter, of the story edits its repeated ids are here
+/// for. (The `proptest!` macro would let `PROPTEST_CASES` override the count.)
+#[test]
+fn property_word_mac_story_picture_edits_survive_every_save() {
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: proptest_cases(8),
+        source_file: Some(file!()),
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+        )),
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(&prop::collection::vec(story_edit(), 1..5), |edits| {
+            run_edits_on(WORD_MAC_STORY_PICTURES, &edits);
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
 #[test]
 fn seed_package_is_valid() {
-    assert_eq!(assert_picture_package(&seed()), 0);
+    assert_eq!(assert_picture_package(&seed(), &doc_pr_counts(&seed())), 0);
     let document = load(&seed());
     assert_eq!(pictures(&document).len(), 2);
     assert_eq!(pictures(&story(&document, "header")).len(), 1);
@@ -1354,7 +1478,7 @@ fn header_story_picture_gets_a_document_unique_doc_pr_id() {
         "header",
         PictureEdit::Insert {
             paragraph: 0,
-            at_end: false,
+            offset: 0,
             payload: 0,
             width: 1,
             height: 1,
@@ -1363,12 +1487,13 @@ fn header_story_picture_gets_a_document_unique_doc_pr_id() {
 }
 
 /// Regression: a body picture took the next id after the body's own, the id
-/// the header's picture already had.
+/// the header's picture already had. Word tolerates ids repeated across
+/// parts in files it wrote, but a drawing the editor adds repeats none.
 #[test]
 fn body_picture_skips_header_and_footer_doc_pr_ids() {
     run_edits(&[Edit::Body(PictureEdit::Insert {
         paragraph: 1,
-        at_end: true,
+        offset: usize::MAX,
         payload: 1,
         width: 10,
         height: 10,
@@ -1406,7 +1531,7 @@ fn second_story_picture_gets_its_own_relationship_id() {
             "footer",
             PictureEdit::Insert {
                 paragraph: 0,
-                at_end: false,
+                offset: 0,
                 payload: 0,
                 width,
                 height: 9,
@@ -1448,7 +1573,11 @@ fn shape_beside_a_picture_takes_an_unused_doc_pr_id() {
         },
     )
     .unwrap();
-    save_and_reopen(&document, "shape beside the floating picture");
+    save_and_reopen(
+        &document,
+        &doc_pr_counts(&seed()),
+        "shape beside the floating picture",
+    );
 }
 
 /// Regression: an inserted picture's run had no formatting while every run
@@ -1457,10 +1586,10 @@ fn shape_beside_a_picture_takes_an_unused_doc_pr_id() {
 /// the document was reopened.
 #[test]
 fn inserted_picture_line_lays_out_as_reopened() {
-    let insert = |paragraph, at_end| {
+    let insert = |paragraph, at_end: bool| {
         Edit::Body(PictureEdit::Insert {
             paragraph,
-            at_end,
+            offset: if at_end { usize::MAX } else { 0 },
             payload: 0,
             width: 1,
             height: 1,
@@ -1475,4 +1604,102 @@ fn inserted_picture_line_lays_out_as_reopened() {
             insert(0, true),
         ],
     );
+}
+
+/// Regression: writing back a header or footer story nobody changed
+/// renumbered the drawings Word for Mac had numbered per part (header and
+/// footer both 1…5) and reported the story changed. Ids the part already
+/// has stay as they are.
+#[test]
+fn untouched_story_round_trip_keeps_word_mac_drawing_ids() {
+    for source in [WORD_MAC_STORY_PICTURES, WORD_MAC_HEADER_FOOTER_EDGES] {
+        let before = package_files(source);
+        let mut document = load(source);
+        document.ensure_roundtrip_xml().unwrap();
+        for role in ["header", "footer"] {
+            let story = document.story_docx(0, role, "default", 1).unwrap();
+            assert_eq!(
+                document.replace_story_from_docx(0, role, "default", &story),
+                Ok(false),
+                "an untouched {role} is unchanged"
+            );
+        }
+        let after = package_files(&document.export_docx().unwrap());
+        for part in ["word/header1.xml", "word/footer1.xml"] {
+            let ids = |files: &BTreeMap<String, Vec<u8>>| {
+                part_doc_pr_ids(
+                    &roxmltree::Document::parse(std::str::from_utf8(&files[part]).unwrap())
+                        .unwrap(),
+                )
+            };
+            assert_eq!(ids(&after), ids(&before), "{part}");
+        }
+    }
+}
+
+/// A picture added to a Word for Mac header takes an id no part has, while
+/// the ids the header and footer share stay.
+#[test]
+fn story_picture_in_word_mac_document_takes_an_unused_id() {
+    let insert = |role| {
+        Edit::Story(
+            role,
+            PictureEdit::Insert {
+                paragraph: 0,
+                offset: usize::MAX,
+                payload: 1,
+                width: 12,
+                height: 12,
+            },
+        )
+    };
+    run_edits_on(
+        WORD_MAC_STORY_PICTURES,
+        &[insert("header"), insert("footer")],
+    );
+}
+
+/// Regression: a picture inserted after a run with a tracked formatting
+/// change, or after a ruby run, copied that run's `w:rPrChange` (a change
+/// nobody made) or its `w:ruby` (a second phonetic guide).
+#[test]
+fn inserted_picture_takes_no_ruby_or_tracked_change() {
+    let mut document = load(&seed());
+    let (mut executor, mut selection) = (CommandExecutor::new(), None);
+    let paragraph = body_paragraphs(&document)[4];
+    let text: String = document
+        .paragraph(paragraph)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(text.starts_with("bold漢字tail"), "{text:?}");
+    // After the tracked run's text, then after the ruby base.
+    for offset in ["bold".len(), "bold漢字".len() + '\u{fffc}'.len_utf8()] {
+        let before = pictures(&document).len();
+        step(
+            &mut document,
+            &mut executor,
+            &mut selection,
+            &Edit::Body(PictureEdit::Insert {
+                paragraph: 4,
+                offset,
+                payload: 0,
+                width: 5,
+                height: 5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            pictures(&document).len(),
+            before + 1,
+            "inserted at {offset}"
+        );
+        save_and_reopen(
+            &document,
+            &doc_pr_counts(&seed()),
+            "picture beside formatting",
+        );
+    }
 }

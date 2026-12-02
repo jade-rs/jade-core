@@ -2800,7 +2800,6 @@ impl WordDocument {
                 let (parsed_doc, raw_document) =
                     parser.parse_document_xml_with_raw_tree(&doc_part.content)?;
                 document.raw_document = raw_document.ok();
-                document.reserve_story_drawing_object_ids();
                 parsed_doc
             } else {
                 parser.parse_document_xml_for_initial_render(&doc_part.content)?
@@ -3316,7 +3315,6 @@ impl WordDocument {
         }
 
         self.raw_document = Some(raw_xml);
-        self.reserve_story_drawing_object_ids();
         // Attaching XML node ids does not change body text or paragraph
         // ordering. Preserve status-bar counts so the first keystroke after a
         // lazy initial load can still update one paragraph instead of
@@ -16119,7 +16117,8 @@ impl WordDocument {
                 .runs
                 .last()
                 .or(tail.first())
-                .and_then(|run| run.properties.clone());
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
@@ -16293,7 +16292,8 @@ impl WordDocument {
                 .runs
                 .last()
                 .or(tail.first())
-                .and_then(|run| run.properties.clone());
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
@@ -38611,6 +38611,15 @@ impl WordDocument {
     }
 
     fn sync_paragraph_xml(&mut self, paragraph_index: usize, preserve_drawings: bool) {
+        if self.paragraph(paragraph_index).is_some_and(|paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .any(|run| run.image.is_some() || run.text_box.is_some())
+        }) {
+            // Its drawings are detached while it is rebuilt.
+            self.prime_drawing_object_ids();
+        }
         self.mark_paragraph_text_metrics_dirty(paragraph_index);
         let edited_paragraph_id = self
             .paragraph(paragraph_index)

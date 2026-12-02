@@ -200,35 +200,22 @@ fn doc_pr_elements_mut<'a>(element: &'a mut XmlElement, found: &mut Vec<&'a mut 
     }
 }
 
-fn collect_doc_pr_ids(element: &XmlElement, ids: &mut HashSet<u32>) {
-    if element.name == "wp:docPr" {
-        if let Some(id) = element
-            .attributes
-            .iter()
-            .find(|attribute| attribute.name == "id")
-            .and_then(|attribute| attribute.value.parse().ok())
-        {
-            ids.insert(id);
-        }
-    }
-    for child in &element.children {
-        if let XmlNode::Element(child) = child {
-            collect_doc_pr_ids(child, ids);
-        }
-    }
-}
-
-/// Parts other than the main one whose drawings share its `wp:docPr` id
-/// space.
-fn is_drawing_story_part(path: &str) -> bool {
-    let Some(name) = path.strip_prefix("word/") else {
-        return false;
+/// The `id`s of the `wp:docPr` (and, with `with_shape_ids`, `pic:cNvPr`)
+/// elements in a part's text, read without building its tree.
+fn drawing_ids_in_text(xml: &str, with_shape_ids: bool) -> impl Iterator<Item = u32> + '_ {
+    let tags: &[&str] = if with_shape_ids {
+        &["<wp:docPr ", "<pic:cNvPr "]
+    } else {
+        &["<wp:docPr "]
     };
-    !name.contains('/')
-        && name.ends_with(".xml")
-        && (name.starts_with("header")
-            || name.starts_with("footer")
-            || matches!(name, "footnotes.xml" | "endnotes.xml" | "comments.xml"))
+    tags.iter().flat_map(move |tag| {
+        xml.match_indices(tag).filter_map(move |(start, _)| {
+            let element = &xml[start..];
+            let element = &element[..element.find('>').unwrap_or(element.len())];
+            let value = &element[element.find(" id=\"")? + 5..];
+            value[..value.find('"')?].parse().ok()
+        })
+    })
 }
 
 fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
@@ -264,78 +251,101 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
 }
 
 impl WordDocument {
-    /// The `wp:docPr` ids the header, footer, note and comment parts hold,
-    /// but for `except`'s.
-    fn story_drawing_object_ids(&self, except: Option<&str>) -> HashSet<u32> {
-        let mut paths: HashSet<&str> = self.parts.keys().map(String::as_str).collect();
-        if let Some(package) = self.package.as_ref() {
-            paths.extend(package.files.keys().map(String::as_str));
-        }
-        let mut ids = HashSet::new();
-        for path in paths {
-            if !is_drawing_story_part(path)
-                || Some(path) == except
-                || self.removed_parts.contains(path)
-            {
-                continue;
-            }
-            let Some(content) = self.read_xml_part_content(path) else {
-                continue;
-            };
-            if !content.contains("docPr") {
-                continue;
-            }
-            if let Ok(xml) = DocxXmlDocument::parse(&content) {
-                collect_doc_pr_ids(xml.root(), &mut ids);
-            }
-        }
-        ids
-    }
-
-    /// Starts the main part's drawing ids above every id the tree, the
-    /// headers, the footers and the notes already use, so a picture or shape
-    /// added to the body never takes one of theirs. Done when the tree is
-    /// attached, while it is whole: a first allocation during a paragraph's
-    /// rebuild would not see the drawings detached from it.
-    pub(crate) fn reserve_story_drawing_object_ids(&mut self) {
-        let used = self
-            .story_drawing_object_ids(None)
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-        if let Some(raw) = self.raw_document.as_mut() {
-            raw.reserve_drawing_object_ids_through(used);
-        }
-    }
-
-    /// Gives the story's drawings ids no other part of the package — nor
-    /// another drawing of the story — has. A story edited as a document of
-    /// its own numbers its new drawings from its own ids alone, which the
-    /// body's or another header's drawings may already hold.
-    fn renumber_story_drawing_ids(&mut self, root: &mut XmlElement, destination: Option<&str>) {
-        let mut taken = self.story_drawing_object_ids(destination);
-        let Some(raw) = self.raw_document.as_mut() else {
-            return;
+    /// The header, footer, note and comment parts the main part relates.
+    fn story_part_paths(&self) -> Vec<String> {
+        const STORY_TYPES: [&str; 5] = ["/header", "/footer", "/footnotes", "/endnotes", "/comments"];
+        let Some(part) = self.document_part.as_ref() else {
+            return Vec::new();
         };
-        collect_doc_pr_ids(raw.root(), &mut taken);
-        let mut own = HashSet::new();
-        collect_doc_pr_ids(root, &mut own);
-        if let Some(&used) = taken.iter().chain(&own).max() {
-            raw.reserve_drawing_object_ids_through(used);
+        part.relationships
+            .iter()
+            .filter(|relationship| {
+                relationship.target_mode.as_deref() != Some("External")
+                    && STORY_TYPES
+                        .iter()
+                        .any(|kind| relationship.r#type.ends_with(kind))
+            })
+            .map(|relationship| Self::resolve_target_path(&part.path, &relationship.target))
+            .filter(|path| !self.removed_parts.contains(path))
+            .collect()
+    }
+
+    /// The highest drawing id (`wp:docPr`, `pic:cNvPr`) the story parts hold.
+    fn story_drawing_id_ceiling(&self) -> u32 {
+        self.story_part_paths()
+            .iter()
+            .filter_map(|path| match self.parts.get(path) {
+                Some(part) => drawing_ids_in_text(&part.content, true).max(),
+                None => self
+                    .package
+                    .as_ref()
+                    .and_then(|package| package.files.get(path))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|xml| drawing_ids_in_text(xml, true).max()),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Starts the main part's drawing ids above every id its tree and the
+    /// stories hold, once, before the first id is handed out. Edits that may
+    /// hand one out call this before they detach any drawing from the tree:
+    /// a first count taken during a paragraph's rebuild would miss the
+    /// drawings taken out of it. Word numbers drawings per part, so the
+    /// stories' ids need not be skipped; skipping them keeps every drawing
+    /// the editor adds unique in the whole document.
+    pub(crate) fn prime_drawing_object_ids(&mut self) {
+        if self
+            .raw_document
+            .as_ref()
+            .is_none_or(DocxXmlDocument::drawing_object_ids_primed)
+        {
+            return;
         }
+        let ceiling = self.story_drawing_id_ceiling();
+        if let Some(raw) = self.raw_document.as_mut() {
+            raw.reserve_drawing_object_ids_through(ceiling);
+        }
+    }
+
+    /// Gives the drawings the story editor added to a story ids no part of
+    /// the package holds. The story was numbered as a document of its own,
+    /// so its new drawings may repeat the body's or another story's ids.
+    /// Drawings the part already had keep theirs — Word numbers drawings per
+    /// part and repeats ids across parts — and an `mc:AlternateContent`'s
+    /// Choice and Fallback, which share an id, keep sharing one.
+    fn number_new_story_drawings(&mut self, root: &mut XmlElement, destination: Option<&str>) {
+        let existing: HashSet<u32> = destination
+            .and_then(|path| self.read_xml_part_content(path))
+            .map(|xml| drawing_ids_in_text(&xml, false).collect())
+            .unwrap_or_default();
         let mut doc_prs = Vec::new();
         doc_pr_elements_mut(root, &mut doc_prs);
-        for doc_pr in doc_prs {
-            let id = doc_pr
+        let id_of = |doc_pr: &XmlElement| {
+            doc_pr
                 .attributes
                 .iter()
                 .find(|attribute| attribute.name == "id")
-                .and_then(|attribute| attribute.value.parse::<u32>().ok());
-            if id.is_some_and(|id| taken.insert(id)) {
-                continue;
-            }
-            let fresh = raw.allocate_drawing_object_id();
-            taken.insert(fresh);
+                .and_then(|attribute| attribute.value.parse::<u32>().ok())
+        };
+        doc_prs.retain(|doc_pr| id_of(doc_pr).is_none_or(|id| !existing.contains(&id)));
+        if doc_prs.is_empty() {
+            return;
+        }
+        self.prime_drawing_object_ids();
+        let ceiling = self.story_drawing_id_ceiling();
+        let Some(raw) = self.raw_document.as_mut() else {
+            return;
+        };
+        raw.reserve_drawing_object_ids_through(ceiling);
+        let mut renumbered = HashMap::new();
+        for doc_pr in doc_prs {
+            let fresh = match id_of(doc_pr) {
+                Some(id) => *renumbered
+                    .entry(id)
+                    .or_insert_with(|| raw.allocate_drawing_object_id()),
+                None => raw.allocate_drawing_object_id(),
+            };
             match doc_pr
                 .attributes
                 .iter_mut()
@@ -939,7 +949,7 @@ impl WordDocument {
             &story_relationships,
         )?;
         let destination = self.story_part_path(section, role, variant);
-        self.renumber_story_drawing_ids(
+        self.number_new_story_drawings(
             story.element_mut(root_id).unwrap(),
             destination.as_deref(),
         );

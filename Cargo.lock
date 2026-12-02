@@ -2075,6 +2075,7 @@ dependencies = [
  "proptest",
  "quick-xml 0.41.0",
  "resvg",
+ "roxmltree",
  "rustc-hash",
  "serde",
  "serde-wasm-bindgen",
@@ -2118,19 +2119,13 @@ dependencies = [
 name = "jade-docx-headless-editor"
 version = "0.1.0"
 dependencies = [
- "base64",
  "criterion 0.5.1",
  "futures",
  "jade-docx-document-core",
- "jade-docx-editor",
  "jade-docx-headless-api",
- "jade-painter",
- "js-sys",
  "proptest",
  "roxmltree",
  "thiserror 2.0.18",
- "wasm-bindgen",
- "web-sys",
  "zip 9.0.5",
 ]
 
