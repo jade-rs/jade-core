@@ -8856,9 +8856,10 @@ impl WordDocument {
                 if jade_docx_reader::word_platform::word_layout_platform()
                     == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
                 {
-                    let replay = crate::windows_wmf::replay_vector(bytes)?;
+                    let (replay, view_box) = crate::windows_wmf::replay_vector(bytes)?;
                     let svg = to_svg(&replay)?;
-                    return crate::windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
+                    return crate::windows_wmf::with_replay_frame(&svg, view_box)
+                        .map(String::into_bytes);
                 }
                 None
             })

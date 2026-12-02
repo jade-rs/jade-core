@@ -84,7 +84,7 @@ pub(crate) mod text_box_fit;
 mod metafile_round_rect;
 
 // `word_document` replays raw WMF pictures through GDI on Windows.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[path = "../../jade-docx-editor/src/windows_wmf.rs"]
 mod windows_wmf;
 
