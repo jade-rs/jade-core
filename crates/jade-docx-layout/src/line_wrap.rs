@@ -43,7 +43,7 @@ use crate::font_resolver::{ResolvedFontSlot, ResolvedRunStyle};
 use crate::line_metrics::{resolve_widow_orphan_decision, WidowOrphanDecision};
 use crate::units::points_to_px;
 use jade_docx_reader::document::{
-    BorderEdge, DropCap, DropCapKind, EastAsianLineBreakingSettings, FontHint, Indent,
+    BorderEdge, BreakClear, DropCap, DropCapKind, EastAsianLineBreakingSettings, FontHint, Indent,
     RevisionMark, RunHyperlink, RunProperties, TabStop, WrapTextSide, PAGE_BREAK_STR,
 };
 use rustc_hash::FxHashMap;
@@ -295,6 +295,9 @@ pub struct ParagraphStyle {
     /// order among the paragraph's tabs, that align to a margin or indent
     /// position rather than to the next tab stop.
     pub positional_tabs: Option<Box<[PositionalTabStop]>>,
+    /// Text-wrapping breaks that clear floating objects (`w:br/@w:clear`),
+    /// by layout-text offset of their `\n`, in order.
+    pub break_clears: Vec<(usize, BreakClear)>,
 }
 
 /// Destination frame after an explicit column or page break.
@@ -443,6 +446,7 @@ impl Default for ParagraphStyle {
             hyphenation: None,
             advances: Vec::new(),
             positional_tabs: None,
+            break_clears: Vec::new(),
         }
     }
 }
@@ -804,6 +808,13 @@ impl ParagraphStyle {
             *offset = local;
             true
         });
+        style.break_clears.retain_mut(|(offset, _)| {
+            let Some(local) = offset.checked_sub(consumed_bytes) else {
+                return false;
+            };
+            *offset = local;
+            true
+        });
         if let Some(stops) = style.positional_tabs.take() {
             let skipped = consumed.bytes().filter(|&byte| byte == b'\t').count();
             style.positional_tabs = Some(
@@ -819,6 +830,17 @@ impl ParagraphStyle {
             );
         }
         style
+    }
+
+    /// The `w:clear` of the text-wrapping break at text-relative `offset`.
+    #[inline]
+    pub fn break_clear_at(&self, offset: usize) -> BreakClear {
+        if self.break_clears.is_empty() {
+            return BreakClear::None;
+        }
+        self.break_clears
+            .binary_search_by_key(&offset, |&(at, _)| at)
+            .map_or(BreakClear::None, |index| self.break_clears[index].1)
     }
 
     fn manual_break_column_at(&self, offset: usize) -> ManualBreakColumn {
@@ -4788,7 +4810,9 @@ pub struct TextSegment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineBreakKind {
     Soft,
-    Hard,
+    /// A text-wrapping break (`w:br`, `w:cr`), with where the next line
+    /// resumes around floating objects (`w:clear`).
+    Hard(BreakClear),
     Page,
     /// 段区切り: the next line starts the next column.
     Column,
@@ -5115,7 +5139,7 @@ impl WrappedLine {
         include_objects: bool,
     ) -> Option<(f64, f64, f64)> {
         if self.clusters.is_empty()
-            && self.break_kind == LineBreakKind::Hard
+            && matches!(self.break_kind, LineBreakKind::Hard(_))
             && crate::line_metrics::word_layout_platform()
                 == crate::line_metrics::WordLayoutPlatform::Mac
         {
@@ -5372,7 +5396,7 @@ impl WrappedLine {
     /// [`ParagraphStyle::expand_lines_ending_in_breaks`]).
     pub fn justify_word_spaces_to_width_with(&mut self, available_width: f64, expand_breaks: bool) {
         let justified_break = self.break_kind == LineBreakKind::Soft
-            || expand_breaks && self.break_kind == LineBreakKind::Hard;
+            || expand_breaks && matches!(self.break_kind, LineBreakKind::Hard(_));
         if !justified_break || !self.tab_stops.is_empty() {
             return;
         }
@@ -6592,7 +6616,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
     ) {
         lines.push(WrappedLine {
             segments: Vec::new(),
-            break_kind: LineBreakKind::Hard,
+            break_kind: LineBreakKind::Hard(BreakClear::None),
             break_range: Some((start, end)),
             break_properties: properties.clone(),
             leaders: Vec::new(),
@@ -6879,7 +6903,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
     for (index, line) in lines.iter().enumerate() {
         // Painting advances by measured cluster widths, including tcFitText.
         // An explicit break terminates the column without wrapping its marker.
-        let hard_break = line.break_kind == LineBreakKind::Hard;
+        let hard_break = matches!(line.break_kind, LineBreakKind::Hard(_));
         let advance = if line.clusters.is_empty() {
             line_height.max(1.0)
         } else {
@@ -7333,7 +7357,7 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                 .sum::<f64>()
                 .max(1.0)
         };
-        let hard = line.break_kind == LineBreakKind::Hard;
+        let hard = matches!(line.break_kind, LineBreakKind::Hard(_));
         let capacity = available_height.map(|height| (height - offset - end_indent).max(1.0));
         if !hard
             && index > column_start
@@ -7368,7 +7392,10 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                 // final column and explicit hard breaks retain natural advances.
                 if column_index + 1 == ranges.len()
                     || range.len() < 2
-                    || layout.lines[range.end - 1].break_kind == LineBreakKind::Hard
+                    || matches!(
+                        layout.lines[range.end - 1].break_kind,
+                        LineBreakKind::Hard(_)
+                    )
                 {
                     continue;
                 }
@@ -9722,7 +9749,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
 
                 lines.push(WrappedLine {
                     segments: std::mem::take(&mut current_line),
-                    break_kind: LineBreakKind::Hard,
+                    break_kind: LineBreakKind::Hard(
+                        paragraph_style.break_clear_at(grapheme_start_abs - base_offset),
+                    ),
                     break_range: Some((grapheme_start_abs, grapheme_end_abs)),
                     break_properties: run_properties.clone(),
                     leaders: std::mem::take(&mut current_line_leaders),
@@ -11769,7 +11798,7 @@ fn windows_manual_shrink_parts(line: &WrappedLine, style: &ParagraphStyle) -> Op
         || style.oracle_advance_px_by_text_offset.is_some()
         || !style.advances.is_empty()
         || !style.float_line_segments.is_empty()
-        || line.break_kind != LineBreakKind::Hard
+        || !matches!(line.break_kind, LineBreakKind::Hard(_))
         || !line.tab_stops.is_empty()
         || !line.leaders.is_empty()
         || line.hyphen.is_some()
@@ -11829,7 +11858,7 @@ fn join_windows_contractible_manual_lines<C: LineWrapContext, const SHAPE_ARABIC
     let mut index = 1;
     while index < lines.len() {
         if lines[index - 1].break_kind != LineBreakKind::Soft
-            || lines[index].break_kind != LineBreakKind::Hard
+            || !matches!(lines[index].break_kind, LineBreakKind::Hard(_))
             || lines[index - 1]
                 .clusters
                 .last()
@@ -15496,7 +15525,7 @@ mod tests {
             20.0
         );
         for kind in [
-            LineBreakKind::Hard,
+            LineBreakKind::Hard(BreakClear::None),
             LineBreakKind::Page,
             LineBreakKind::ParagraphEnd,
         ] {
@@ -19154,6 +19183,48 @@ mod tests {
     }
 
     #[test]
+    fn text_wrapping_breaks_carry_their_clear_side_through_continuations() {
+        let context = TestContext::new(10.0);
+        let text = "A\nB\nC\nD";
+        let runs = [RunStyle {
+            start: 0,
+            end: text.len(),
+            ..make_run("")
+        }];
+        let style = ParagraphStyle {
+            break_clears: vec![(1, BreakClear::All), (5, BreakClear::Right)],
+            ..ParagraphStyle::default()
+        };
+        // Run offsets keep the paragraph origin; break offsets are relative
+        // to the wrapped text, as `continuation_after_break` rebases them.
+        let kinds = |text: &str, style: &ParagraphStyle, base: usize| {
+            wrap_text_into_lines(&context, text, &runs, 0.0, style, base, 400.0)
+                .unwrap()
+                .iter()
+                .map(|line| line.break_kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(text, &style, 0),
+            [
+                LineBreakKind::Hard(BreakClear::All),
+                LineBreakKind::Hard(BreakClear::None),
+                LineBreakKind::Hard(BreakClear::Right),
+                LineBreakKind::ParagraphEnd,
+            ]
+        );
+        let rest = style.continuation_after_break("A\nB\n");
+        assert_eq!(rest.break_clears, [(1, BreakClear::Right)]);
+        assert_eq!(
+            kinds(&text[4..], &rest, 4),
+            [
+                LineBreakKind::Hard(BreakClear::Right),
+                LineBreakKind::ParagraphEnd,
+            ]
+        );
+    }
+
+    #[test]
     fn cell_page_and_column_controls_leave_visible_text_at_its_original_offsets() {
         let context = TestContext::new(10.0);
         let text = "\u{000c}AB\u{000e}C\nD\u{000c}";
@@ -19168,7 +19239,7 @@ mod tests {
         };
         let lines = wrap_text_into_lines(&context, text, &runs, 0.0, &style, 0, 400.0).unwrap();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].break_kind, LineBreakKind::Hard);
+        assert!(matches!(lines[0].break_kind, LineBreakKind::Hard(_)));
         assert_eq!(lines[0].break_range, Some((5, 6)));
         assert_eq!(lines[1].break_kind, LineBreakKind::ParagraphEnd);
         let spans = lines
@@ -19468,7 +19539,10 @@ mod tests {
         assert_eq!(result.column_start_offsets, vec![15.0, 5.0, 5.0]);
         assert_eq!(result.layout.lines[0].clusters[0].start, 9);
         assert_eq!(result.layout.lines[4].clusters[0].end, 9 + text.len());
-        assert_eq!(result.layout.lines[2].break_kind, LineBreakKind::Hard);
+        assert!(matches!(
+            result.layout.lines[2].break_kind,
+            LineBreakKind::Hard(_)
+        ));
         assert_eq!(result.layout.lines[2].break_range, Some((18, 19)));
         let normal =
             wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 9, 35.0).unwrap();
@@ -19668,7 +19742,10 @@ mod tests {
         .unwrap();
         assert_eq!(result.layout.column_ranges, vec![0..2, 2..4, 4..6]);
         assert_eq!(result.column_start_offsets, vec![15.0, 5.0, 5.0]);
-        assert_eq!(result.layout.lines[3].break_kind, LineBreakKind::Hard);
+        assert!(matches!(
+            result.layout.lines[3].break_kind,
+            LineBreakKind::Hard(_)
+        ));
         assert_eq!(result.layout.lines[3].break_range, Some((18, 19)));
         assert_eq!(result.layout.lines[2].clusters[0].width, 10.0);
         assert_eq!(result.layout.lines[4].clusters[0].width, 10.0);
@@ -23111,7 +23188,7 @@ mod tests {
             .unwrap();
             assert_eq!(lines.len(), 2, "width {width}");
             assert_eq!(line_text(&lines[0]), "Ag日本語 ABC ABC", "width {width}");
-            assert_eq!(lines[0].break_kind, LineBreakKind::Hard);
+            assert!(matches!(lines[0].break_kind, LineBreakKind::Hard(_)));
             let newline = text.find('\n').unwrap();
             assert_eq!(lines[0].break_range, Some((newline, newline + 1)));
             assert_eq!(line_text(&lines[1]), "X");
@@ -23132,7 +23209,7 @@ mod tests {
             3,
             "the 186pt original wraps before the final word"
         );
-        assert_eq!(narrower[1].break_kind, LineBreakKind::Hard);
+        assert!(matches!(narrower[1].break_kind, LineBreakKind::Hard(_)));
         assert_eq!(line_text(&narrower[2]), "X");
     }
 

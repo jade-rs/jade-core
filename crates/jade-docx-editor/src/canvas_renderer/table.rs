@@ -15296,7 +15296,8 @@ fn split_cell_paragraph(
     // Mac permits manual-break splits despite paragraph pagination controls.
     // Legacy Windows Word permits single lines across a manual break but
     // retains keepLines when the paragraph fits on a fresh page.
-    let at_manual_break = fits > 0 && paragraph.lines[fits - 1].break_kind == LineBreakKind::Hard;
+    let at_manual_break =
+        fits > 0 && matches!(paragraph.lines[fits - 1].break_kind, LineBreakKind::Hard(_));
     let mac_manual_break = at_manual_break && word_layout_platform() == WordLayoutPlatform::Mac;
     if !mac_manual_break
         && paragraph.keep_lines
@@ -26182,11 +26183,14 @@ mod tests {
         assert_eq!(paragraph.lines[0].text, "Line1");
         assert_eq!(paragraph.lines[1].text, "Line2");
         assert_eq!(paragraph.lines[1].start, 6);
-        assert_eq!(paragraph.lines[0].break_kind, LineBreakKind::Hard);
+        assert!(matches!(
+            paragraph.lines[0].break_kind,
+            LineBreakKind::Hard(_)
+        ));
         assert_eq!(paragraph.lines[1].break_kind, LineBreakKind::ParagraphEnd);
         assert_eq!(
             table_formatting_mark_symbol(true, paragraph.lines[0].break_kind),
-            formatting_mark_symbol(LineBreakKind::Hard)
+            formatting_mark_symbol(LineBreakKind::Hard(jade_docx_reader::BreakClear::None))
         );
         assert_eq!(
             table_formatting_mark_symbol(true, paragraph.lines[1].break_kind),

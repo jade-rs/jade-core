@@ -527,6 +527,9 @@ where
 mod advance_field_tests;
 mod art_borders;
 mod border_styles;
+mod break_clear;
+#[cfg(test)]
+mod break_clear_tests;
 #[cfg(test)]
 mod compat_tests;
 #[cfg(test)]
@@ -12818,6 +12821,7 @@ where
                 )
             })
             .hash(&mut hasher);
+        paragraph_style.break_clears.hash(&mut hasher);
         for column in &paragraph_style.manual_break_columns {
             column.from_offset.hash(&mut hasher);
             column.x_shift.to_bits().hash(&mut hasher);
@@ -24409,6 +24413,34 @@ where
             }
         }
         let run_layout_end = layout_text.len();
+        // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
+        // by its order among the run's breaks, which case and field display
+        // transforms keep.
+        for (run_index, run) in paragraph.runs.iter().enumerate() {
+            if run
+                .text_controls
+                .as_ref()
+                .is_none_or(|controls| controls.break_clears.is_empty())
+            {
+                continue;
+            }
+            let start = run_layout_starts[run_index];
+            let end = run_layout_starts
+                .get(run_index + 1)
+                .copied()
+                .unwrap_or(run_layout_end);
+            let clears = run
+                .text
+                .match_indices('\n')
+                .map(|(offset, _)| run.break_clear_at(offset));
+            paragraph_style.break_clears.extend(
+                layout_text[start..end]
+                    .match_indices('\n')
+                    .map(|(offset, _)| start + offset)
+                    .zip(clears)
+                    .filter(|(_, clear)| *clear != jade_docx_reader::BreakClear::None),
+            );
+        }
         if let Some(from) = format_change_from.take() {
             format_change_ranges.push((from, current_pos));
         }
@@ -24730,6 +24762,27 @@ where
         } else {
             (None, None)
         };
+        if !paragraph_style.break_clears.is_empty() {
+            let numbering_ascent = pending_numbering
+                .as_ref()
+                .and_then(|numbering| self.numbering_first_line_ascent(numbering));
+            let content_right = column_right - paragraph_style.right_indent;
+            self.clear_floats_after_breaks(
+                &mut paragraph_style,
+                &mut current_float_exclusions,
+                &layout_text,
+                &run_styles,
+                x,
+                content_right,
+                column_right,
+                line_height,
+                contour_font_box,
+                float_line_bottom_leading,
+                paragraph_mark_font_box,
+                object_line_extra_px,
+                numbering_ascent,
+            )?;
+        }
         // Word for Mac also wraps this paragraph around overlapping shapes
         // in the next paragraph (see `float_lookahead`), judged
         // from the lines it takes without them.
@@ -29494,7 +29547,7 @@ where
             let justify = is_justified_alignment(&paragraph_style.alignment)
                 && (matches!(break_kind, LineBreakKind::Soft)
                     || paragraph_style.expand_lines_ending_in_breaks
-                        && matches!(break_kind, LineBreakKind::Hard));
+                        && matches!(break_kind, LineBreakKind::Hard(_)));
 
             let has_inline_objects = wrapped_line
                 .clusters
@@ -29902,7 +29955,7 @@ where
                 let extra_total = if justify_line {
                     // Word excludes ASCII spaces before a justified manual
                     // break from the content width but retains their carets.
-                    let justification_width = if break_kind == LineBreakKind::Hard
+                    let justification_width = if matches!(break_kind, LineBreakKind::Hard(_))
                         && paragraph_style.word_platform
                             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     {
@@ -48644,7 +48697,7 @@ impl<'slice, 'segment> WhitespaceSegmentLookup<'slice, 'segment> {
 
 fn formatting_mark_symbol(kind: LineBreakKind) -> Option<&'static str> {
     match kind {
-        LineBreakKind::Hard => Some("\u{2193}"),
+        LineBreakKind::Hard(_) => Some("\u{2193}"),
         LineBreakKind::Page | LineBreakKind::Column => Some("\u{21D3}"),
         LineBreakKind::ParagraphEnd => Some("\u{21B5}"),
         LineBreakKind::Soft => None,
@@ -52411,7 +52464,7 @@ mod tests {
     #[test]
     fn formatting_mark_symbols_match_word_like_edit_marks() {
         assert_eq!(
-            formatting_mark_symbol(LineBreakKind::Hard),
+            formatting_mark_symbol(LineBreakKind::Hard(jade_docx_reader::BreakClear::None)),
             Some("\u{2193}")
         );
         assert_eq!(
@@ -61482,6 +61535,7 @@ mod tests {
             };
             p.runs[0].text_controls = Some(Box::new(crate::document::RunTextControls {
                 literal_soft_hyphens: vec![2],
+                ..Default::default()
             }));
             let a = ordinary.body.as_ref().unwrap().elements[0]
                 .as_paragraph()

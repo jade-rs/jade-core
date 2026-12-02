@@ -4,9 +4,47 @@ use std::ops::Range;
 
 /// Distinguish literal U+00AD in `w:t` from `w:softHyphen` without replacing
 /// user text. Windows Word preserves both forms but paints them differently.
+/// Text-wrapping breaks (`\n`) that clear floating objects keep their side
+/// here too, so editing the run text cannot detach a break from its `w:clear`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTextControls {
     pub literal_soft_hyphens: Vec<usize>,
+    /// Byte offsets of `\n` breaks with a `w:clear` other than `none`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub break_clears: Vec<(usize, BreakClear)>,
+}
+
+/// Where the line after a text-wrapping break resumes around floating
+/// objects (`w:br/@w:clear`, ECMA-376 Part 1 §17.3.3.1, §17.18.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BreakClear {
+    /// An ordinary line break: the next line may sit beside any object.
+    #[default]
+    None,
+    /// The next line starts below the objects on the left.
+    Left,
+    /// The next line starts below the objects on the right.
+    Right,
+    /// The next line starts on the next line that spans the full width.
+    All,
+}
+
+impl BreakClear {
+    /// `ST_BrClear`; unknown values are an ordinary break.
+    pub fn from_xml(value: &[u8]) -> Self {
+        match value {
+            b"left" => Self::Left,
+            b"right" => Self::Right,
+            b"all" => Self::All,
+            _ => Self::None,
+        }
+    }
+}
+
+impl RunTextControls {
+    fn is_empty(&self) -> bool {
+        self.literal_soft_hyphens.is_empty() && self.break_clears.is_empty()
+    }
 }
 
 impl Run {
@@ -23,6 +61,31 @@ impl Run {
         self.text.push_str(text);
     }
 
+    /// Record that the `\n` at `offset` clears floating objects.
+    pub(crate) fn push_break_clear(&mut self, offset: usize, clear: BreakClear) {
+        if clear != BreakClear::None {
+            self.text_controls
+                .get_or_insert_with(Default::default)
+                .break_clears
+                .push((offset, clear));
+        }
+    }
+
+    /// The `w:clear` of the text-wrapping break at `offset`.
+    pub fn break_clear_at(&self, offset: usize) -> BreakClear {
+        self.text_controls
+            .as_ref()
+            .and_then(|controls| {
+                controls
+                    .break_clears
+                    .iter()
+                    .find(|(at, _)| *at == offset)
+                    .map(|&(_, clear)| clear)
+            })
+            .filter(|_| self.text.get(offset..offset.saturating_add(1)) == Some("\n"))
+            .unwrap_or_default()
+    }
+
     pub fn is_literal_soft_hyphen(&self, offset: usize) -> bool {
         self.text_controls.as_ref().is_some_and(|controls| {
             controls.literal_soft_hyphens.contains(&offset)
@@ -34,7 +97,30 @@ impl Run {
     /// lengths (for example dotless `ı` becomes `I`). Keep literal identity by
     /// control ordinal, rather than borrowing now-stale source byte offsets.
     pub fn replace_text_preserving_control_order(&mut self, replacement: String) {
-        if self.text_controls.is_some() {
+        if let Some(controls) = self.text_controls.as_ref() {
+            let breaks: Vec<_> = self
+                .text
+                .match_indices('\n')
+                .map(|(offset, _)| self.break_clear_at(offset))
+                .collect();
+            let break_offsets: Vec<_> = replacement
+                .match_indices('\n')
+                .map(|(offset, _)| offset)
+                .collect();
+            let break_clears: Vec<_> = if controls.break_clears.is_empty() {
+                Vec::new()
+            } else {
+                assert_eq!(
+                    breaks.len(),
+                    break_offsets.len(),
+                    "A control-preserving text transform changed its breaks"
+                );
+                break_offsets
+                    .into_iter()
+                    .zip(breaks)
+                    .filter(|(_, clear)| *clear != BreakClear::None)
+                    .collect()
+            };
             let kinds: Vec<_> = self
                 .text
                 .match_indices('\u{ad}')
@@ -54,11 +140,11 @@ impl Run {
                 .zip(offsets)
                 .filter_map(|(literal, offset)| literal.then_some(offset))
                 .collect();
-            self.text_controls = (!literals.is_empty()).then(|| {
-                Box::new(RunTextControls {
-                    literal_soft_hyphens: literals,
-                })
-            });
+            let controls = RunTextControls {
+                literal_soft_hyphens: literals,
+                break_clears,
+            };
+            self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
         self.text = replacement;
     }
@@ -70,7 +156,7 @@ impl Run {
         assert!(range.start <= range.end && range.end <= self.text.len());
         assert!(self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end));
         if let Some(controls) = self.text_controls.as_mut() {
-            controls.literal_soft_hyphens.retain_mut(|offset| {
+            let rebase = |offset: &mut usize| {
                 if *offset < range.start {
                     true
                 } else if *offset >= range.end {
@@ -79,8 +165,12 @@ impl Run {
                 } else {
                     false
                 }
-            });
-            if controls.literal_soft_hyphens.is_empty() {
+            };
+            controls.literal_soft_hyphens.retain_mut(rebase);
+            controls
+                .break_clears
+                .retain_mut(|(offset, _)| rebase(offset));
+            if controls.is_empty() {
                 self.text_controls = None;
             }
         }
@@ -94,18 +184,23 @@ impl Run {
         let mut run = self.clone();
         run.text = text;
         run.text_controls = self.text_controls.as_ref().and_then(|controls| {
-            let offsets: Vec<_> = controls
-                .literal_soft_hyphens
-                .iter()
-                .copied()
-                .filter(|offset| range.contains(offset))
-                .map(|offset| offset - range.start)
-                .collect();
-            (!offsets.is_empty()).then(|| {
-                Box::new(RunTextControls {
-                    literal_soft_hyphens: offsets,
-                })
-            })
+            let controls = RunTextControls {
+                literal_soft_hyphens: controls
+                    .literal_soft_hyphens
+                    .iter()
+                    .copied()
+                    .filter(|offset| range.contains(offset))
+                    .map(|offset| offset - range.start)
+                    .collect(),
+                break_clears: controls
+                    .break_clears
+                    .iter()
+                    .copied()
+                    .filter(|(offset, _)| range.contains(offset))
+                    .map(|(offset, clear)| (offset - range.start, clear))
+                    .collect(),
+            };
+            (!controls.is_empty()).then(|| Box::new(controls))
         });
         run
     }
