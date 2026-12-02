@@ -11947,6 +11947,7 @@ impl WordDocument {
             comment_markers: Vec::new(),
         };
         self.fill_load_defaults(&mut paragraph);
+        let mut merge_fixes = Vec::new();
         let break_body_index = {
             let document = self
                 .document_mut()
@@ -11963,6 +11964,27 @@ impl WordDocument {
                         let mut tail = table.as_ref().clone();
                         tail.rows = tail_rows;
                         tail.node_id = new_table_node_id;
+                        // A vertical merge cut by the split ends in the first
+                        // half and restarts at the top of the second.
+                        for half in [table.as_mut(), &mut tail] {
+                            let before: Vec<Vec<Option<String>>> = half
+                                .rows
+                                .iter()
+                                .map(|row| {
+                                    row.cells.iter().map(|c| c.vertical_merge.clone()).collect()
+                                })
+                                .collect();
+                            Self::normalize_vertical_merges(half);
+                            for (row, old) in half.rows.iter().zip(before) {
+                                for (cell, old) in row.cells.iter().zip(old) {
+                                    if cell.vertical_merge != old {
+                                        if let Some(id) = cell.node_id {
+                                            merge_fixes.push((id, cell.vertical_merge.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         tail
                     }
                     _ => return Err("section break table is unavailable".into()),
@@ -11978,6 +12000,12 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
             break_body_index
         };
+        if let Some(raw) = self.raw_document.as_mut() {
+            for (cell_id, merge) in merge_fixes {
+                Self::set_raw_cell_vertical_merge(raw, cell_id, merge.as_deref());
+            }
+            raw.rebuild_index();
+        }
         self.rebuild_paragraph_surfaces();
         if split {
             for table_id in [table_node_id, new_table_node_id].into_iter().flatten() {
@@ -11985,6 +12013,41 @@ impl WordDocument {
             }
         }
         Ok((break_paragraph_index, break_body_index))
+    }
+
+    /// Rewrites an existing cell's `w:vMerge` in place (it keeps its schema
+    /// position in `w:tcPr`), or removes it for `None`.
+    fn set_raw_cell_vertical_merge(
+        raw: &mut DocxXmlDocument,
+        cell_id: XmlNodeId,
+        merge: Option<&str>,
+    ) {
+        let Some(cell) = raw.element_mut(cell_id) else {
+            return;
+        };
+        let Some(properties) = cell.children.iter_mut().find_map(|child| match child {
+            XmlNode::Element(element) if element.name == "w:tcPr" => Some(element),
+            _ => None,
+        }) else {
+            return;
+        };
+        let is_merge = |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name == "w:vMerge");
+        match merge {
+            None => properties.children.retain(|node| !is_merge(node)),
+            Some(value) => {
+                if let Some(XmlNode::Element(element)) =
+                    properties.children.iter_mut().find(|node| is_merge(node))
+                {
+                    element
+                        .attributes
+                        .retain(|attribute| attribute.name != "w:val");
+                    element.attributes.push(XmlAttribute {
+                        name: "w:val".to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
     }
 
     /// The body-paragraph form of [`Self::insert_section_break_at`].
@@ -28178,9 +28241,18 @@ impl WordDocument {
                     .find(|boundary| boundary.start <= grid_column && grid_column < boundary.end)
                     .and_then(|boundary| template.cells.get(boundary.cell_index))
             };
+            // The template's gridBefore/gridAfter are copied below, so the
+            // new cells cover only the grid columns between them.
+            let (grid_before, grid_after) = template.as_ref().map_or((0, 0), |template| {
+                (
+                    template.grid_before.unwrap_or(0) as usize,
+                    template.grid_after.unwrap_or(0) as usize,
+                )
+            });
+            let cell_columns = column_count.saturating_sub(grid_after);
             let mut cells = Vec::new();
-            let mut col = 0usize;
-            while col < column_count {
+            let mut col = grid_before.min(cell_columns);
+            while col < cell_columns {
                 if let Some(source) = template_cell_at(col) {
                     templates.push(Self::cell_template(insert_at, cells.len(), source));
                 }
@@ -28212,6 +28284,9 @@ impl WordDocument {
                 row.style = template.style.clone();
                 row.class_name = template.class_name.clone();
                 row.cant_split = template.cant_split;
+                // Word copies the row's 見出し行の繰り返し with the rest of its
+                // trPr, so a row added inside the header block stays in it.
+                row.is_header = template.is_header;
                 row.cell_spacing = template.cell_spacing;
                 row.cell_margins = template.cell_margins.clone();
                 row.borders = template.borders.clone();
@@ -28399,17 +28474,26 @@ impl WordDocument {
                     }
                     chain.push((current_row, boundary.cell_index));
                 }
-                for pair in chain.windows(2) {
-                    let (upper_row, upper_cell) = pair[0];
-                    let (lower_row, lower_cell) = pair[1];
-                    table.rows[upper_row].cells[upper_cell] =
-                        table.rows[lower_row].cells[lower_cell].clone();
-                }
                 let (last_row, last_cell) = *chain.last().expect("target row is in the chain");
                 if table.rows[last_row].cells.len() == 1 {
                     return Err(
                         "shift-up deletion cannot leave the last row without a cell".to_string()
                     );
+                }
+                // The last row loses the column's cell and the cells after it
+                // move one grid column left, as with shift-left: a vertical
+                // merge among them would lose its partner above.
+                if Self::row_has_vertical_merge_from(&table.rows[last_row], last_cell) {
+                    return Err(
+                        "shift-up deletion requires unmerged cells after the column in the last row"
+                            .to_string(),
+                    );
+                }
+                for pair in chain.windows(2) {
+                    let (upper_row, upper_cell) = pair[0];
+                    let (lower_row, lower_cell) = pair[1];
+                    table.rows[upper_row].cells[upper_cell] =
+                        table.rows[lower_row].cells[lower_cell].clone();
                 }
                 table.rows[last_row].cells.remove(last_cell);
                 table.rows[last_row].grid_after = Some(
@@ -29208,7 +29292,7 @@ impl WordDocument {
     /// Removes orphan vertical-merge markers after row insertion/deletion.
     /// A restart is meaningful only with an immediately following continuation,
     /// and a continuation is meaningful only below the same active range.
-    fn normalize_vertical_merges(table: &mut Table) {
+    pub(crate) fn normalize_vertical_merges(table: &mut Table) {
         for row_index in 0..table.rows.len() {
             let boundaries = Self::row_cell_boundaries(&table.rows[row_index]);
             for boundary in boundaries {
@@ -29249,8 +29333,24 @@ impl WordDocument {
                     _ => true,
                 };
                 if !valid {
+                    // A continuation cut off from its restart starts the merge
+                    // of the cells continuing below it; alone it is a plain cell.
+                    let continued_below = marker == Some("continue")
+                        && table.rows.get(row_index + 1).is_some_and(|next_row| {
+                            Self::find_row_boundary(next_row, boundary.start).is_some_and(
+                                |next_boundary| {
+                                    next_boundary.start == boundary.start
+                                        && next_boundary.end == boundary.end
+                                        && next_row.cells.get(next_boundary.cell_index).is_some_and(
+                                            |cell| {
+                                                cell.vertical_merge.as_deref() == Some("continue")
+                                            },
+                                        )
+                                },
+                            )
+                        });
                     if let Some(cell) = table.rows[row_index].cells.get_mut(boundary.cell_index) {
-                        cell.vertical_merge = None;
+                        cell.vertical_merge = continued_below.then(|| "restart".to_string());
                     }
                 }
             }
@@ -29840,6 +29940,21 @@ impl WordDocument {
                 }],
                 Vec::new(),
             )));
+        }
+        // A row built from the model (a split cell's new rows) keeps the
+        // flags it copied from its source row; a surviving row's own trPr
+        // replaces these on restoration.
+        for (name, enabled) in [
+            ("w:cantSplit", row.cant_split),
+            ("w:tblHeader", row.is_header),
+        ] {
+            if enabled {
+                children.push(XmlNode::Element(raw.create_element(
+                    name,
+                    Vec::new(),
+                    Vec::new(),
+                )));
+            }
         }
         raw.create_element("w:trPr", Vec::new(), children)
     }

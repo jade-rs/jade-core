@@ -7026,11 +7026,15 @@ fn clone_table_row(
     if clear_text {
         clear_table_row_text(&mut row);
     }
-    word_doc
-        .table_mut_by_order(table_order_index)
-        .ok_or_else(|| format!("table {table_order_index} was not found"))?
-        .rows
-        .insert(insert_at, row);
+    {
+        let table = word_doc
+            .table_mut_by_order(table_order_index)
+            .ok_or_else(|| format!("table {table_order_index} was not found"))?;
+        table.rows.insert(insert_at, row);
+        // The copy's merge markers must join its new neighbours: a copied
+        // continuation with no restart above it would orphan the merge.
+        WordDocument::normalize_vertical_merges(table);
+    }
 
     word_doc.rewrite_table_xml_from_model(table_order_index)?;
     word_doc.rebuild_paragraph_surfaces();
