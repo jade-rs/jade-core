@@ -52617,7 +52617,15 @@ mod tests {
         let decoded = BASE64.decode(encoded).expect("decode svg");
         let svg = String::from_utf8(decoded).expect("svg utf8");
         assert!(svg.contains("<svg"));
-        assert!(svg.contains("viewBox=\"0 0 100 40\""));
+        // Windows Word maps the header frame (.01 mm) to device pixels and
+        // includes both endpoint pixels: 2646 x 1058 at 100 px / 26 mm and
+        // 40 px / 11 mm.
+        let width = 2646.0 * (100.0 / (26.0 * 100.0)) + 1.0;
+        let height = 1058.0 * (40.0 / (11.0 * 100.0)) + 1.0;
+        assert!(
+            svg.contains(&format!("viewBox=\"0 0 {width} {height}\"")),
+            "{svg}"
+        );
     }
 
     fn minimal_emf_bytes() -> Vec<u8> {
