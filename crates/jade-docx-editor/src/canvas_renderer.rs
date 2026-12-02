@@ -5491,7 +5491,8 @@ where
     note_settings_epoch: u32,
     /// Resolved endnote position: the document default, then each section.
     section_endnote_positions: Vec<jade_docx_reader::document::EndnotePosition>,
-    /// Where each section's endnotes print ([`Document::endnote_flush_section`]).
+    /// Where each section's endnotes print
+    /// ([`Document::endnote_flush_sections`]), resolved once per pass.
     section_endnote_flush: Vec<Option<usize>>,
     /// Resolved `w:footnotePr/w:pos` beneath text: the default, then each
     /// section.
@@ -19019,8 +19020,10 @@ where
                         .iter()
                         .filter(|id| {
                             self.endnote_section_map.get(*id).is_some_and(|&section| {
-                                document
-                                    .endnote_flush_section(section)
+                                self.section_endnote_flush
+                                    .get(section)
+                                    .copied()
+                                    .flatten()
                                     .is_some_and(|flush| flush < seek.section_index)
                             })
                         })
@@ -19501,17 +19504,19 @@ where
                         break 'sections;
                     }
                 }
-                // A section that suppresses its endnotes (`w:noEndnote`)
-                // hands them on: they print here, in reference order and so
-                // ahead of this section's own, at the next section that
-                // prints endnotes.
-                if document.endnote_flush_section(index) == Some(index) && options.render_endnotes {
+                // A section that suppresses its endnotes (`w:noEndnote`,
+                // Word's "Suppress endnotes") hands them on: they print here,
+                // in reference order and so ahead of this section's own, at
+                // the next section that prints endnotes.
+                if self.section_endnote_flush.get(index) == Some(&Some(index))
+                    && options.render_endnotes
+                {
                     let selected: HashSet<_> = self
                         .endnote_order
                         .iter()
                         .filter(|id| {
                             self.endnote_section_map.get(*id).is_some_and(|&section| {
-                                document.endnote_flush_section(section) == Some(index)
+                                self.section_endnote_flush.get(section) == Some(&Some(index))
                             })
                         })
                         .cloned()
@@ -21144,9 +21149,9 @@ where
                 .map(|index| document.resolved_endnote_position(Some(index))),
         );
         // A `w:noEndnote` toggle moves notes without changing a position.
-        let endnote_flush_before = std::mem::take(&mut self.section_endnote_flush);
-        self.section_endnote_flush.extend(
-            (0..document.sections.len().max(1)).map(|index| document.endnote_flush_section(index)),
+        let endnote_flush_before = std::mem::replace(
+            &mut self.section_endnote_flush,
+            document.endnote_flush_sections(),
         );
         // Whether each section's footnotes sit beneath the text or at the page
         // bottom (`w:footnotePr/w:pos`): the default, then each section.

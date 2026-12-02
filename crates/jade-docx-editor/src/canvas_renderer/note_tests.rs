@@ -1574,9 +1574,11 @@ fn render_endnote_document(
     (renderer, painter)
 }
 
-/// `w:noEndnote` (ECMA-376 §17.6.11): with endnotes at section end, a
-/// suppressed section prints none of its own. They carry to the end of the
-/// next section that prints endnotes, ahead of that section's own notes.
+/// `w:noEndnote`, Word's "Suppress endnotes" (`PageSetup.SuppressEndnotes`):
+/// with endnotes at section end, a suppressed section prints none of its
+/// own. They print at the end of the next section that prints endnotes,
+/// ahead of that section's own notes. This is Word's behaviour; the ECMA-376
+/// text for the element says something different.
 #[test]
 fn suppressed_section_endnotes_print_after_the_next_section() {
     use jade_docx_reader::document::EndnotePosition;

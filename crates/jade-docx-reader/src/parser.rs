@@ -2452,8 +2452,9 @@ impl DocumentParser {
                         }
                     }
                     b"w:noEndnote" => {
-                        // `<w:noEndnote/>` (§17.6.11) suppresses this section's
-                        // section-end endnotes; they carry to the next section.
+                        // `<w:noEndnote/>`: Word's "Suppress endnotes" (its
+                        // behaviour, not the ECMA-376 text; see
+                        // `Document::endnote_flush_sections`).
                         if parsing_section_props {
                             if let Some(section) = current_section_props.as_mut() {
                                 section.no_endnote = Self::parse_on_off_attr(e.attributes());

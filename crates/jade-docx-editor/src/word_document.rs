@@ -72218,7 +72218,7 @@ mod tests {
         );
     }
 
-    /// `w:noEndnote` (§17.6.11) survives a save, and a section property
+    /// `w:noEndnote` (Word's "Suppress endnotes") survives a save, and a section property
     /// written later lands around it in schema order (`w:vAlign`,
     /// `w:noEndnote`, `w:titlePg`).
     #[test]
