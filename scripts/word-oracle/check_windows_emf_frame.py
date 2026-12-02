@@ -1,4 +1,4 @@
-"""Compare the dimensions, positions and actual paint of Windows Word EMF pictures."""
+"""Compare printed EMF and placeable WMF geometry with Windows Word."""
 
 import argparse
 import hashlib
@@ -13,8 +13,10 @@ import pymupdf
 from check_platform_coordinates import ROOT, compare, pdf_origins, require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION
 from generate_windows_emf_frame_cases import INLINE_CASES, MODES, PREFIX, cases
+from generate_windows_wmf_frame_cases import PREFIX as WMF_PREFIX, cases as wmf_cases
 
 ARCHIVE_SHA256 = 'afedd73d39522b705caee59c703ca9b44af7e10ec35bad171a170423f9645a9c'
+WMF_ARCHIVE_SHA256 = 'a7ebde080c4c83fdc6de2f7daa954ebf2d10810e227effe3edb8d5570612d094'
 COLORS = ((208, 80, 32), (32, 80, 208))
 TOLERANCE_PT = .375
 RASTER_SCALE = 4
@@ -70,11 +72,13 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtures=None):
+def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtures=None, *,
+          case_names=None):
     archive = archive or CAPTURE_ROOT / 'emf-picture-frame' / f'word-{WORD_VERSION}.zip'
     fixtures = fixtures or ROOT / 'public/fixtures'
     require(sha256(archive.read_bytes()) == archive_digest, f'{archive}: capture changed')
-    expected = {f'{PREFIX}{name}-compat{mode}' for mode in MODES for name, *_ in cases()}
+    expected = (set(case_names) if case_names is not None else
+                {f'{PREFIX}{name}-compat{mode}' for mode in MODES for name, *_ in cases()})
     failures = []
     with ZipFile(archive) as captures:
         manifest = json.loads(captures.read('word/capture.json').decode('utf-8-sig'))
@@ -109,7 +113,8 @@ def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtu
                 failures.append(str(error))
     require(not expected, f'Missing cases: {sorted(expected)}')
     require(not failures, '\n'.join(failures))
-    print(f'{len(manifest["documents"])} picture frames from Windows Word {WORD_VERSION}')
+    print(f'{archive.parent.name}: {len(manifest["documents"])} picture frames '
+          f'from Windows Word {WORD_VERSION}')
 
 
 if __name__ == '__main__':
@@ -117,4 +122,12 @@ if __name__ == '__main__':
     parser.add_argument('--output-directory', type=Path, required=True)
     parser.add_argument('--native-executable', type=Path, required=True)
     args = parser.parse_args()
-    check(args.output_directory.resolve(), args.native_executable.resolve())
+    output = args.output_directory.resolve()
+    executable = args.native_executable.resolve()
+    check(output, executable)
+    check(
+        output, executable,
+        archive=CAPTURE_ROOT / 'wmf-placeable-frame' / f'word-{WORD_VERSION}.zip',
+        archive_digest=WMF_ARCHIVE_SHA256,
+        case_names={f'{WMF_PREFIX}{name}-compat{mode}' for mode in MODES for name, *_ in wmf_cases()},
+    )

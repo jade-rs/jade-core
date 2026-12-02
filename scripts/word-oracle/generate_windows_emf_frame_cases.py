@@ -116,7 +116,8 @@ def cases():
         yield name, (120, 72), 'emf', source
 
 
-def generate(fixtures, seed=ROOT / 'public/fixtures/image-inline.docx'):
+def generate(fixtures, seed=ROOT / 'public/fixtures/image-inline.docx', *,
+             picture_cases=cases, prefix=PREFIX):
     with ZipFile(seed) as archive:
         original = {name: archive.read(name) for name in archive.namelist()}
     request = original['word/document.xml'].decode()
@@ -135,7 +136,7 @@ def generate(fixtures, seed=ROOT / 'public/fixtures/image-inline.docx'):
                                   original['word/settings.xml'].decode())
         if count != 1:
             raise ValueError('Expected a compatibility mode in image-inline.docx')
-        for name, (width, height), extension, media in cases():
+        for name, (width, height), extension, media in picture_cases():
             parts = dict(original)
             parts['word/settings.xml'] = settings.encode()
             parts.pop('word/media/image1.png')
@@ -168,7 +169,7 @@ def generate(fixtures, seed=ROOT / 'public/fixtures/image-inline.docx'):
                         parts['word/settings.xml'],
                     )
             parts['word/document.xml'] = document.encode()
-            target = f'{PREFIX}{name}-compat{mode}.docx'
+            target = f'{prefix}{name}-compat{mode}.docx'
             write(fixtures / target, parts)
             yield target
 
