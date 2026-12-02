@@ -26,9 +26,10 @@ use crate::document::{
     RunFieldKind, RunFitText, RunFonts, RunHyperlink, RunImage, RunImageKind, RunImageLayout,
     RunProperties, RunShapeGroup, RunTextBox, SectionColumns, SectionProperties, SectionRange,
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
-    TableColumn, TableLayoutMode, TableRow, TableRowHeightRule, TextBoxBorder, TextBoxBorderStyle,
-    TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment, ThemeColorTransform,
-    TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint, PAGE_BREAK_CHAR,
+    TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
+    TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
+    PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -26351,13 +26352,25 @@ impl WordDocument {
                 ));
             }
         };
-        let (table_id, floating) = {
+        let row_alignment = TableRowAlignment::from_ooxml(alignment);
+        let (table_id, floating, justified_rows) = {
             let table = self
                 .table_mut_by_order(table_order_index)
                 .ok_or_else(|| format!("table {table_order_index} was not found"))?;
             table
                 .style
                 .insert("text-align".to_string(), alignment.to_string());
+            // Word writes the table's `w:jc` into each row's `w:trPr` too;
+            // a row that carried one follows the table to its new place.
+            let justified_rows = table
+                .rows
+                .iter_mut()
+                .filter(|row| row.alignment.is_some())
+                .map(|row| {
+                    row.alignment = row_alignment;
+                    row.node_id
+                })
+                .collect::<Vec<_>>();
             let floating = table
                 .style
                 .get("table-position")
@@ -26367,8 +26380,23 @@ impl WordDocument {
                     .style
                     .insert("table-position-x-align".to_string(), alignment.to_string());
             }
-            (table.node_id, floating)
+            (table.node_id, floating, justified_rows)
         };
+        if let Some(raw) = self.raw_document.as_mut() {
+            for row_id in justified_rows.into_iter().flatten() {
+                let tr_pr_id = Self::ensure_properties_element(raw, row_id, "w:trPr")?;
+                Self::replace_property_child(
+                    raw,
+                    tr_pr_id,
+                    "w:jc",
+                    vec![XmlAttribute {
+                        name: "w:val".to_string(),
+                        value: alignment.to_string(),
+                    }],
+                )?;
+                raw.rebuild_index_for_subtree(row_id);
+            }
+        }
         self.set_table_property_element(
             table_id,
             "w:jc",
@@ -45880,8 +45908,8 @@ mod tests {
     use crate::document::{
         Body, BodyElement, Document, ImageSimplePosition, MathElement, MathElementKind,
         MathParagraph, Paragraph, Run, RunFonts, RunHyperlink, RunImage, RunImageKind,
-        RunImageLayout, RunProperties, TableColumn, TableRowAlignment, TextBoxBorder, WrapPolygon,
-        WrapPolygonPoint, WrapTextSide, PAGE_BREAK_STR,
+        RunImageLayout, RunProperties, TableColumn, TextBoxBorder, WrapPolygon, WrapPolygonPoint,
+        WrapTextSide, PAGE_BREAK_STR,
     };
     use crate::parser::DocumentParser;
     use crate::Options;

@@ -424,7 +424,7 @@ pub enum TableRowHeightRule {
 }
 
 /// Horizontal placement of one row within the table's alignment frame
-/// (`w:trPr/w:jc`, ECMA-376 Part 1 §17.4.28). `start`/`end` read as
+/// (`w:trPr/w:jc`, ECMA-376 Part 1 §17.4.27). `start`/`end` read as
 /// `left`/`right`, as they do for `w:tblPr/w:jc`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -465,8 +465,9 @@ pub struct TableRow {
     pub cant_split: bool,
     pub grid_before: Option<u32>,
     pub grid_after: Option<u32>,
-    /// The row's own justification (`w:trPr/w:jc`). When absent the row
-    /// follows the table's `w:tblPr/w:jc`.
+    /// The row's own justification (`w:trPr/w:jc`). Word places the row by
+    /// it only under `alignTablesRowByRow`; otherwise, and when absent, the
+    /// row follows the table's `w:tblPr/w:jc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alignment: Option<TableRowAlignment>,
     /// Preferred total width of the grid columns omitted before this row's
