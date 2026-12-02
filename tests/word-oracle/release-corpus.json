@@ -45606,6 +45606,90 @@
     {
       "fixture": "word-windows-edge-emf-frame-inline-balance-off-compat15",
       "docx_sha256": "b580ca01710e5c53999975f588a451010d7c66b496dbf16eb0095bd14f476524"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-first-section-end-compat12",
+      "docx_sha256": "aa77726d064394ac13f6c1f494591601f1e5639d9fa65bfe6c0e868bb8794660"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-last-section-end-compat12",
+      "docx_sha256": "66b42e3f251e9cf6112eea850f4cded3c750cb2c9b9f70c10762266a51b3e115"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-first-document-end-compat12",
+      "docx_sha256": "4842b4ea6a4d70c1f796049e61b7eb0686dc4bf6d14b329749b1f27f8020d804"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-suppressed-document-end-compat12",
+      "docx_sha256": "371e4f0de05aa33cd3ce7fac452d625cc834430147fae999526cf564e773cb46"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-carry-to-local-document-end-compat12",
+      "docx_sha256": "421f11714b9c58975703bdb8044d3fccb50ed9b44a2005dc52c9694cff533a17"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-all-section-ends-compat12",
+      "docx_sha256": "e366be00931a7ad8ce47adc1efee2a39971cc466bf37ceb10e8f9be45f8c47e5"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-default-with-local-section-ends-compat12",
+      "docx_sha256": "6ab1be52e07002e1de750ef69808ad6bfe7145bff7b4216e924dc91134bfe861"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-first-section-end-compat14",
+      "docx_sha256": "0002c21eb444e50948b3f40a5ee67553379b6407c5420c268f32af25a43607c5"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-last-section-end-compat14",
+      "docx_sha256": "302f278e41fbae5cb0705b02cd35fc66511fd2e7e13238ab87d87a1412a7c475"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-first-document-end-compat14",
+      "docx_sha256": "29269dfe2c91072985fa9bdeebdd4e3e6fcae5c197ea598db0ca68a4b5c3145b"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-suppressed-document-end-compat14",
+      "docx_sha256": "f302416d8f23b0e47f50004e5221571b5628cf3d2a20ad04d6fa01e41cf3d2fa"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-carry-to-local-document-end-compat14",
+      "docx_sha256": "17818b86c7fedea967967ece55b10fd22082a00e4039a713fd7e3af75b72bbb6"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-all-section-ends-compat14",
+      "docx_sha256": "65a00969405fb4e1426177e66a19654efdfc1e0b8b3fdfe26972ee921da6e76c"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-default-with-local-section-ends-compat14",
+      "docx_sha256": "830db5cb2e35fce17fe95d719e5bce93bfc4eb1c9cdcf8259f0a9e50aa4d3d4b"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-first-section-end-compat15",
+      "docx_sha256": "0623752bb24fb742d09f295c55f397d8a889422e6e26bb8458ffb73514359f35"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-last-section-end-compat15",
+      "docx_sha256": "e6f11a697144c3801c8c51edb54a82e908902d22817a61116aa910687b04996e"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-first-document-end-compat15",
+      "docx_sha256": "b477728de529233ce46701516251a66c4c861bdb7399eff97efe9831d821ded3"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-with-suppressed-document-end-compat15",
+      "docx_sha256": "2c701b6498a959c72876beda0c6a7c940a4fd4c8de941246e2feb12a827e5e7d"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-section-carry-to-local-document-end-compat15",
+      "docx_sha256": "59a93ab467bd805907182ecd8cf26da53160bf1537d0fccc4cd1b16e0e606eab"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-document-with-all-section-ends-compat15",
+      "docx_sha256": "758bc8fa0eafdca1493e76379dae7c87d64db1756d5673fb9a23cfe55f05e7c1"
+    },
+    {
+      "fixture": "word-windows-edge-endnote-position-default-with-local-section-ends-compat15",
+      "docx_sha256": "a9486c3c83339f7554abddff28f0ce2a9be872c74397f4d93dcf1fb86bfafb3e"
     }
   ]
 }

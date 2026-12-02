@@ -11643,7 +11643,7 @@ impl WordDocument {
         Ok(true)
     }
 
-    /// Effective placement for a named section, or the final/default section.
+    /// Effective endnote placement for the selected Word target.
     pub fn endnote_position(
         &self,
         section: Option<usize>,
@@ -11654,7 +11654,7 @@ impl WordDocument {
                 return Err(format!("section {index} is out of range"));
             }
         }
-        Ok(document.resolved_endnote_position(section))
+        Ok(document.word_endnote_position(section))
     }
 
     /// Changes only the placement child, preserving numbering and extensions.
@@ -11665,6 +11665,13 @@ impl WordDocument {
     ) -> Result<bool, String> {
         if self.endnote_position(section)? == position {
             return Ok(false);
+        }
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+        if word_layout_platform() == WordLayoutPlatform::Windows {
+            // Even Range.Endnotes.Location sets the document-wide location
+            // in Windows Word. Preserve section numbering and suppression.
+            self.set_document_endnote_position(position)?;
+            return Ok(true);
         }
         self.ensure_roundtrip_xml()
             .map_err(|error| error.to_string())?;
@@ -11708,6 +11715,87 @@ impl WordDocument {
             properties.endnote_position = Some(position)
         });
         Ok(true)
+    }
+
+    fn set_document_endnote_position(
+        &mut self,
+        position: crate::document::EndnotePosition,
+    ) -> Result<(), String> {
+        use crate::document::EndnotePosition;
+        let value = match position {
+            EndnotePosition::SectionEnd => "sectEnd",
+            EndnotePosition::DocumentEnd => "docEnd",
+        };
+        let path = self.tracking_settings_path();
+        let xml = self.read_xml_part_content(&path).unwrap_or_else(|| {
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#
+                .into()
+        });
+        let mut settings = DocxXmlDocument::parse(&xml).map_err(|error| error.to_string())?;
+        let root_id = settings.root().id;
+        let existing = settings
+            .root()
+            .children
+            .iter()
+            .find_map(|child| match child {
+                XmlNode::Element(element) if Self::xml_local_name(&element.name) == "endnotePr" => {
+                    Some((element.id, element.name.clone()))
+                }
+                _ => None,
+            });
+        let parent_name = existing
+            .as_ref()
+            .map_or(settings.root().name.as_str(), |(_, name)| name.as_str());
+        let prefix = parent_name
+            .split_once(':')
+            .map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
+        let pos_name = format!("{prefix}pos");
+        let val_name = format!("{prefix}val");
+        let fresh = settings.create_element(
+            pos_name.clone(),
+            vec![XmlAttribute {
+                name: val_name.clone(),
+                value: value.into(),
+            }],
+            Vec::new(),
+        );
+        if let Some((properties, _)) = existing {
+            let note = settings
+                .element_mut(properties)
+                .ok_or("endnote properties are missing")?;
+            if let Some(XmlNode::Element(element)) = note.children.iter_mut().find(
+                |child| matches!(child, XmlNode::Element(element) if element.name == pos_name),
+            ) {
+                Self::set_element_attr(element, &val_name, Some(value.into()));
+            } else {
+                note.children.insert(0, XmlNode::Element(fresh));
+            }
+        } else {
+            let note = settings.create_element(
+                format!("{prefix}endnotePr"),
+                Vec::new(),
+                vec![XmlNode::Element(fresh)],
+            );
+            let root = settings
+                .element_mut(root_id)
+                .ok_or("settings root is missing")?;
+            let index = root
+                .children
+                .iter()
+                .position(|child| {
+                    matches!(child, XmlNode::Element(element)
+                    if Self::xml_local_name(&element.name) == "compat")
+                })
+                .unwrap_or(root.children.len());
+            root.children.insert(index, XmlNode::Element(note));
+        }
+        settings.rebuild_index();
+        let content = settings.to_string().map_err(|error| error.to_string())?;
+        self.write_tracking_settings_xml(&path, content)?;
+        self.document_mut()
+            .ok_or("document is unavailable")?
+            .endnote_position = Some(position);
+        Ok(())
     }
 
     /// Effective numbering for a named section, or the final/default section.
@@ -72276,8 +72364,13 @@ mod tests {
     }
 
     #[test]
-    fn authored_endnote_position_is_isolated_preserves_xml_and_reopens() {
+    fn mac_authored_endnote_position_is_isolated_preserves_xml_and_reopens() {
         use crate::document::EndnotePosition;
+        use jade_docx_reader::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous_platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:test"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr x:keep="outer"><w:pos w:val="docEnd" x:keep="position"/><w:numFmt w:val="upperRoman"/><x:extra/></w:endnotePr></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr><w:endnotePr><w:pos w:val="docEnd"/></w:endnotePr></w:sectPr></w:body></w:document>"#;
         let bytes = build_document_docx(xml);
         let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
@@ -72330,6 +72423,43 @@ mod tests {
             reopened.endnote_position(None).unwrap(),
             EndnotePosition::SectionEnd
         );
+        set_word_layout_platform(previous_platform);
+    }
+
+    #[test]
+    fn windows_endnote_position_changes_settings_for_every_section() {
+        use crate::document::EndnotePosition::{DocumentEnd, SectionEnd};
+        use jade_docx_reader::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous_platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:sectPr><w:endnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="upperRoman"/></w:endnotePr><w:noEndnote/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let bytes = build_document_docx(xml);
+        let mut document =
+            executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let before = exported_document_xml(&document);
+        assert!(document.settings_xml_content().is_none());
+        assert_eq!(document.endnote_position(Some(0)).unwrap(), DocumentEnd);
+        assert!(document.set_endnote_position(SectionEnd, Some(0)).unwrap());
+        assert!(!document.set_endnote_position(SectionEnd, Some(1)).unwrap());
+        let saved = document.export_docx().unwrap();
+        let mut reopened =
+            executor::block_on(WordDocument::load(&saved, &Options::default())).unwrap();
+        for candidate in [&document, &reopened] {
+            assert_eq!(candidate.endnote_position(None).unwrap(), SectionEnd);
+            assert_eq!(candidate.endnote_position(Some(0)).unwrap(), SectionEnd);
+            assert_eq!(candidate.endnote_position(Some(1)).unwrap(), SectionEnd);
+            assert_eq!(exported_document_xml(candidate), before);
+            assert!(candidate
+                .settings_xml_content()
+                .unwrap()
+                .contains(r#"<w:pos w:val="sectEnd"/>"#));
+        }
+        assert!(reopened.set_endnote_position(DocumentEnd, Some(1)).unwrap());
+        assert_eq!(reopened.endnote_position(Some(0)).unwrap(), DocumentEnd);
+        assert_eq!(exported_document_xml(&reopened), before);
+        set_word_layout_platform(previous_platform);
     }
 
     /// `w:noEndnote` (Word's "Suppress endnotes") survives a save, and a section property

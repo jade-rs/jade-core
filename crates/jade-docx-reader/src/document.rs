@@ -445,6 +445,19 @@ impl Document {
             .unwrap_or(EndnotePosition::DocumentEnd)
     }
 
+    /// Effective placement when laying out in the selected Word target.
+    /// Windows reads the placement switch from settings.xml for all sections.
+    pub fn word_endnote_position(&self, section_index: Option<usize>) -> EndnotePosition {
+        use crate::word_platform::{word_layout_platform, WordLayoutPlatform};
+
+        match word_layout_platform() {
+            WordLayoutPlatform::Windows => self
+                .endnote_position
+                .unwrap_or(EndnotePosition::DocumentEnd),
+            WordLayoutPlatform::Mac => self.resolved_endnote_position(section_index),
+        }
+    }
+
     /// For each section, the section at whose end the endnotes it references
     /// print, or `None` for the document end.
     ///
@@ -465,7 +478,7 @@ impl Document {
         let mut carried = None;
         for index in (0..count).rev() {
             let section_end =
-                self.resolved_endnote_position(Some(index)) == EndnotePosition::SectionEnd;
+                self.word_endnote_position(Some(index)) == EndnotePosition::SectionEnd;
             flush[index] = if !section_end {
                 None
             } else if self.section_suppresses_endnotes(index) {
@@ -4346,7 +4359,11 @@ mod tests {
     #[test]
     fn endnote_flush_sections_follow_word_suppress_endnotes() {
         use super::{Document, EndnotePosition, SectionProperties, SectionRange};
+        use crate::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
         use EndnotePosition::{DocumentEnd, SectionEnd};
+        let previous = word_layout_platform();
         // (position, suppressed) per section.
         let layout = [
             (SectionEnd, true),   // 0 -> 2 (1 suppresses too)
@@ -4357,7 +4374,7 @@ mod tests {
             (SectionEnd, false),  // 5 prints
             (SectionEnd, true),   // 6 -> document end (nothing later)
         ];
-        let document = Document {
+        let mut document = Document {
             sections: layout
                 .iter()
                 .enumerate()
@@ -4373,9 +4390,17 @@ mod tests {
                 .collect(),
             ..Document::default()
         };
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(
             document.endnote_flush_sections(),
             [Some(2), Some(2), Some(2), None, None, Some(5), None]
+        );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(document.endnote_flush_sections(), [None; 7]);
+        document.endnote_position = Some(SectionEnd);
+        assert_eq!(
+            document.endnote_flush_sections(),
+            [Some(2), Some(2), Some(2), Some(4), Some(4), Some(5), None]
         );
         // Without sections the default section stands for the one section.
         let single = Document {
@@ -4387,6 +4412,7 @@ mod tests {
             ..Document::default()
         };
         assert_eq!(single.endnote_flush_sections(), [None]);
+        set_word_layout_platform(previous);
     }
 
     #[test]
