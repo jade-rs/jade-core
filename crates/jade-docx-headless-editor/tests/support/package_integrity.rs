@@ -6,19 +6,19 @@ const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships"
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-/// Range markers whose `w:id` must be unique among markers of the same name
-/// in a part; Word's validator reports a repeat as Sem_UniqueAttributeValue.
-const RANGE_MARKERS: &[&str] = &[
-    "bookmarkStart",
-    "bookmarkEnd",
-    "commentRangeStart",
-    "commentRangeEnd",
-    "permStart",
-    "permEnd",
-    "moveFromRangeStart",
-    "moveFromRangeEnd",
-    "moveToRangeStart",
-    "moveToRangeEnd",
+/// Ranges whose `<kind>Start` and `<kind>End` markers share a `w:id`, unique
+/// among the markers of that name in a part; Word's validator reports a repeat
+/// as Sem_UniqueAttributeValue. A start without its end is a lost marker.
+const RANGE_KINDS: &[&str] = &[
+    "bookmark",
+    "commentRange",
+    "perm",
+    "moveFromRange",
+    "moveToRange",
+    "customXmlInsRange",
+    "customXmlDelRange",
+    "customXmlMoveFromRange",
+    "customXmlMoveToRange",
 ];
 
 fn resolve_target(source: &str, target: &str) -> String {
@@ -162,15 +162,29 @@ pub fn assert_valid_package(bytes: &[u8]) {
     assert!(relationships.contains_key(""), "package root relationships");
     for (name, part) in &xml {
         let mut marker_ids = HashSet::new();
-        for node in part.descendants().filter(|node| {
-            node.tag_name().namespace() == Some(W)
-                && RANGE_MARKERS.contains(&node.tag_name().name())
-        }) {
+        for node in part
+            .descendants()
+            .filter(|node| node.tag_name().namespace() == Some(W))
+        {
+            let marker = node.tag_name().name();
+            let Some((kind, is_end)) = marker
+                .strip_suffix("Start")
+                .map(|kind| (kind, false))
+                .or_else(|| marker.strip_suffix("End").map(|kind| (kind, true)))
+                .filter(|(kind, _)| RANGE_KINDS.contains(kind))
+            else {
+                continue;
+            };
             let id = node.attribute((W, "id")).unwrap_or_default();
             assert!(
-                marker_ids.insert((node.tag_name().name(), id)),
-                "duplicate {} w:id {id} in {name}",
-                node.tag_name().name()
+                marker_ids.insert((kind, is_end, id)),
+                "duplicate {marker} w:id {id} in {name}"
+            );
+        }
+        for &(kind, is_end, id) in &marker_ids {
+            assert!(
+                is_end || marker_ids.contains(&(kind, true, id)),
+                "{kind}Start w:id {id} has no {kind}End in {name}"
             );
         }
         for attribute in part.descendants().flat_map(|node| node.attributes()) {

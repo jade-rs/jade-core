@@ -37637,17 +37637,46 @@ impl WordDocument {
                         }
                         tail.push(child.clone());
                     }
-                } else if let Some(container) =
-                    element.filter(|element| element.name != "w:r" && !element.children.is_empty())
-                {
-                    let (head_children, tail_children) =
+                } else if let Some(container) = element.filter(|element| {
+                    // The sync rebuilds a split simple field from the model,
+                    // dropping whatever is in it: kept whole on both sides,
+                    // the head's copy keeps its markers, as it always has.
+                    !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
+                        && !element.children.is_empty()
+                }) {
+                    let began_before_split = *position < offset;
+                    let (head_children, mut tail_children) =
                         split(&container.children, offset, position, tail_starts);
-                    let mut head_container = container.clone();
-                    head_container.children = head_children;
-                    let mut tail_container = container.clone();
-                    tail_container.children = tail_children;
-                    head.push(XmlNode::Element(head_container));
-                    tail.push(XmlNode::Element(tail_container));
+                    // The markers trailing the text of a container the split
+                    // fell inside move out after it, at the same place in the
+                    // text: the tail's sync drops a container whose runs it
+                    // rebuilt, and the markers left in it went with it.
+                    let mut hoisted = Vec::new();
+                    if began_before_split {
+                        let keep = tail_children
+                            .iter()
+                            .rposition(|node| text_len(node) > 0)
+                            .map_or(0, |index| index + 1);
+                        for node in tail_children.split_off(keep) {
+                            if matches!(&node, XmlNode::Element(element) if range_marker(element).is_some())
+                            {
+                                hoisted.push(node);
+                            } else {
+                                tail_children.push(node);
+                            }
+                        }
+                    }
+                    let shell = |children| {
+                        XmlNode::Element(XmlElement {
+                            id: container.id,
+                            name: container.name.clone(),
+                            attributes: container.attributes.clone(),
+                            children,
+                        })
+                    };
+                    head.push(shell(head_children));
+                    tail.push(shell(tail_children));
+                    tail.extend(hoisted);
                     continue;
                 } else {
                     head.push(child.clone());
