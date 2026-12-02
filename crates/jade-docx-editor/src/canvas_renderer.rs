@@ -5595,9 +5595,16 @@ where
     /// The fonts of the formatting marks the paragraph being painted drew,
     /// kept on its layout cache entry like [`BandPaintMarks`].
     band_control_mark_fonts: RefCell<Vec<ControlMarkFont>>,
-    /// Whether the paragraph being painted has exact line spacing, whose
-    /// formatting marks [`Self::note_control_mark_font`] notes.
+    /// Whether the formatting marks the paragraph being painted draws can
+    /// reach past its lines' ink, so that [`Self::note_control_mark_font`]
+    /// notes them: those of an exact line, and an empty paragraph's mark.
     band_note_control_marks: Cell<bool>,
+    /// Whether the paragraph being painted is a band redraw's edited one,
+    /// whose formatting marks [`Self::band_guard_control_mark`] checks.
+    band_guard_control_marks: Cell<bool>,
+    /// Whether a formatting mark of the band's edited paragraph painted
+    /// past the band, which escalates the render to a full repaint.
+    band_control_mark_escaped: Cell<bool>,
     /// Cache for trailing ink overhang keyed by a hash of (font descriptor, text).
     ///
     /// `measure_trailing_overhang` is invoked once per grapheme during wrapping
@@ -11523,6 +11530,8 @@ where
             font_vertical_metrics_cache: RefCell::new(FxHashMap::default()),
             band_control_mark_fonts: RefCell::new(Vec::new()),
             band_note_control_marks: Cell::new(false),
+            band_guard_control_marks: Cell::new(false),
+            band_control_mark_escaped: Cell::new(false),
             trailing_overhang_cache: RefCell::new(FxHashMap::default()),
             font_line_box_height_cache: RefCell::new(FxHashMap::default()),
             paragraph_wrap_cache: Rc::new(RefCell::new(ParagraphWrapCache::default())),
@@ -15707,6 +15716,25 @@ where
                     return None;
                 }
             };
+        // So do its formatting marks, at its lines' baselines, where its last
+        // paint noted they can reach past its lines' ink. Marks off the page
+        // or of unknown extent keep the dirty-page render.
+        let mark_bounds = match self.band_control_mark_ink(edited) {
+            None => Some((local_top, local_bottom)),
+            Some(mark) => paragraphs
+                .get(edited)
+                .into_iter()
+                .flat_map(|paragraph| &paragraph.lines)
+                .map(|line| band_line_mark_ink(line, layout.start_page_offset_y, mark))
+                .try_fold((local_top, local_bottom), |(top, bottom), (t, b)| {
+                    (t >= 0.0 && b <= self.page_height).then(|| (top.min(t), bottom.max(b)))
+                }),
+        };
+        let Some((local_top, local_bottom)) = mark_bounds else {
+            self.band_redraw_fallback_ink_overflow
+                .set(self.band_redraw_fallback_ink_overflow.get() + 1);
+            return None;
+        };
 
         // An empty paragraph has a placeholder line, not measured text ink.
         // Its height can stay unchanged when the first glyph is inserted while
@@ -16137,13 +16165,11 @@ where
     }
 
     /// Where paragraph `index`'s formatting marks reached about their
-    /// lines' baselines when it was last painted, if it painted any: the
-    /// font box of each mark's fonts (as [`Self::numbering_marker_ink_offsets`]
-    /// measures a numbering marker's), scaled by `CONTROL_MARK_FONT_SCALE`
-    /// and lifted by half the size it lost, as [`Self::draw_control_mark`]
-    /// draws it. A mark is drawn outside its line's clip, so on an
-    /// exact-height line it reaches past the line's ink. A font whose box is
-    /// unknown reaches everything.
+    /// lines' baselines when it was last painted, if it noted any: the
+    /// [`Self::control_mark_ink_offsets`] of each mark's fonts. A mark is
+    /// drawn outside its line's clip, so on an exact-height line, or on an
+    /// empty paragraph's line shorter than its font, it reaches past the
+    /// line's ink.
     fn band_control_mark_ink(&self, index: usize) -> Option<(f64, f64)> {
         let fonts = self
             .paragraph_layout_cache
@@ -16151,38 +16177,102 @@ where
             .get_entry(index)?
             .control_mark_fonts
             .clone()?;
-        let scale = CONTROL_MARK_FONT_SCALE;
         fonts
             .iter()
             .map(|font| {
-                let font_px = points_to_px(font.font_size_pt);
-                let lift = points_to_px(
-                    font.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32,
-                );
-                font.descriptors
-                    .iter()
-                    .map(|descriptor| {
-                        self.font_vertical_metrics_cached(
-                            descriptor,
-                            (font_px * 0.8).max(1.0),
-                            (font_px * 0.25).max(0.0),
-                        )
-                        .ok()
-                        .map(|(ascent, descent)| {
-                            (
-                                (font.baseline_shift_px - ascent) * scale - lift,
-                                (font.baseline_shift_px + descent) * scale - lift,
-                            )
-                        })
-                        .filter(|(top, bottom)| top.is_finite() && bottom.is_finite())
-                        .unwrap_or((f64::NEG_INFINITY, f64::INFINITY))
-                    })
-                    .fold(
-                        (f64::INFINITY, f64::NEG_INFINITY),
-                        |(top, bottom), (t, b)| (top.min(t), bottom.max(b)),
-                    )
+                self.control_mark_ink_offsets(
+                    font.descriptors
+                        .each_ref()
+                        .map(|descriptor| descriptor.as_ref()),
+                    font.font_size_pt,
+                    font.baseline_shift_px,
+                    true,
+                )
             })
             .reduce(|(top, bottom), (t, b)| (top.min(t), bottom.max(b)))
+    }
+
+    /// Where a formatting mark in `descriptors` at `font_size_pt`, shifted
+    /// by `baseline_shift_px`, reaches about its baseline: the font box of
+    /// each descriptor scaled by `CONTROL_MARK_FONT_SCALE` and lifted by half
+    /// the size it lost, as [`Self::draw_control_mark`] draws it. A font
+    /// whose box is unknown reaches everything; without `measure`, so does
+    /// one not measured yet, so that a paint leaves the painter alone.
+    fn control_mark_ink_offsets(
+        &self,
+        descriptors: [&str; 4],
+        font_size_pt: f32,
+        baseline_shift_px: f64,
+        measure: bool,
+    ) -> (f64, f64) {
+        let scale = CONTROL_MARK_FONT_SCALE;
+        let font_px = points_to_px(font_size_pt);
+        let lift = points_to_px(font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32);
+        descriptors
+            .into_iter()
+            .map(|descriptor| {
+                if measure {
+                    self.font_vertical_metrics_cached(
+                        descriptor,
+                        (font_px * 0.8).max(1.0),
+                        (font_px * 0.25).max(0.0),
+                    )
+                    .ok()
+                } else {
+                    self.font_vertical_metrics_cache
+                        .borrow()
+                        .get(descriptor)
+                        .copied()
+                }
+                .map(|(ascent, descent)| {
+                    (
+                        (baseline_shift_px - ascent) * scale - lift,
+                        (baseline_shift_px + descent) * scale - lift,
+                    )
+                })
+                .filter(|(top, bottom)| top.is_finite() && bottom.is_finite())
+                .unwrap_or((f64::NEG_INFINITY, f64::INFINITY))
+            })
+            .fold(
+                (f64::INFINITY, f64::NEG_INFINITY),
+                |(top, bottom), (t, b)| (top.min(t), bottom.max(b)),
+            )
+    }
+
+    /// Band-mode guard for a formatting mark of the edited paragraph, drawn
+    /// at `baseline_y` in `style`, the marks' counterpart of the line ink
+    /// guard: the band cleared the marks' previous ink, so their new ink
+    /// must lie inside the band. Otherwise, or when a font of the mark was
+    /// never measured, the render escalates to a full repaint when the
+    /// paragraph ends.
+    fn band_guard_control_mark(&self, baseline_y: f64, style: &AppliedRunStyle) {
+        let Some(plan) = self.band_redraw_plan else {
+            return;
+        };
+        if self.band_control_mark_escaped.get() || self.current_page_number != plan.page {
+            return;
+        }
+        let descriptors = [
+            ResolvedFontSlot::LatinAscii,
+            ResolvedFontSlot::LatinHansi,
+            ResolvedFontSlot::EastAsia,
+            ResolvedFontSlot::Complex,
+        ]
+        .map(|slot| style.resolved.descriptor_for_slot(slot).as_ref());
+        let (top, bottom) = self.control_mark_ink_offsets(
+            descriptors,
+            style.font_size_pt,
+            style.baseline_shift_px,
+            false,
+        );
+        if band_ink_escapes_band(
+            plan.local_top,
+            plan.local_bottom,
+            baseline_y + top,
+            baseline_y + bottom,
+        ) {
+            self.band_control_mark_escaped.set(true);
+        }
     }
 
     /// Page-local vertical ink extent `(top, bottom)` of the numbering marker
@@ -21927,6 +22017,12 @@ where
         self.band_paint_marks.set(BandPaintMarks::default());
         self.band_control_mark_fonts.borrow_mut().clear();
         self.band_note_control_marks.set(false);
+        self.band_guard_control_marks.set(
+            self.band_redraw_plan.is_some()
+                && !self.rendering_header_footer_story
+                && self.band_redraw_edited_paragraph == Some(paragraph_index),
+        );
+        self.band_control_mark_escaped.set(false);
         let cache_spacing_after_input =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
         let cache_line_number_state = self.has_any_line_numbering().then_some(LineNumberState {
@@ -23313,8 +23409,9 @@ where
             spacing_ref.and_then(|spacing| spacing.line_rule.as_deref()),
             Some("exact" | "exactly")
         );
-        // Only an exact line clips its ink to its box, so only there can its
-        // formatting marks, drawn past that clip, reach past its ink.
+        // An exact line clips its ink to its box, so its formatting marks,
+        // drawn past that clip, can reach past its ink. (So can an empty
+        // paragraph's mark, which its paint notes.)
         self.band_note_control_marks
             .set(paragraph_style.exact_line_spacing);
         let snap_to_grid = self.resolve_paragraph_snap_to_grid(paragraph);
@@ -25399,6 +25496,10 @@ where
                 let context = self.host.painter();
                 let symbol = formatting_mark_symbol(LineBreakKind::ParagraphEnd)
                     .expect("paragraph-end formatting mark");
+                // The mark is in the default font, but the line's box is
+                // the paragraph's line height, which a small paragraph mark
+                // or tight spacing makes shorter than that font: note it.
+                self.band_note_control_marks.set(true);
                 let mark_width =
                     self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
@@ -25643,7 +25744,13 @@ where
                 self.band_redraw_fallback_unstable
                     .set(self.band_redraw_fallback_unstable.get() + 1);
             }
+            if self.band_control_mark_escaped.take() && !self.band_redraw_escalate {
+                self.band_redraw_escalate = true;
+                self.band_redraw_fallback_ink_overflow
+                    .set(self.band_redraw_fallback_ink_overflow.get() + 1);
+            }
         }
+        self.band_guard_control_marks.set(false);
 
         // If this paragraph is the fast-replay trigger (edited paragraph), decide whether we can
         // enable fast replay for subsequent paragraphs based on height equality (no layout shift).
@@ -28871,6 +28978,11 @@ where
             let line_has_visible_text = prepared_segments.iter().any(|prepared| {
                 sizes_line(prepared) && !segment_text_is_whitespace(&prepared.segment.text)
             });
+            // A line with no visible text has a box its marks' font did not
+            // size, which they can reach past: note them.
+            if !line_has_visible_text {
+                self.band_note_control_marks.set(true);
+            }
             for prepared in &prepared_segments {
                 if !sizes_line(prepared)
                     || (line_has_visible_text && segment_text_is_whitespace(&prepared.segment.text))
@@ -41864,8 +41976,9 @@ where
     /// for [`Self::band_control_mark_ink`] to measure. Nothing is measured
     /// here: the paint must not touch the painter for it.
     fn note_control_mark_font(&self, style: &AppliedRunStyle) {
-        // A line that does not clip its ink measures the mark's font in its
-        // ink box: the mark, smaller and at the same baseline, stays inside.
+        // A text line that does not clip its ink measures the mark's font in
+        // its ink box: the mark, smaller and at the same baseline, stays
+        // inside.
         if !self.band_note_control_marks.get() {
             return;
         }
@@ -41923,6 +42036,11 @@ where
                 style.letter_spacing_px * CONTROL_MARK_FONT_SCALE,
                 style,
             );
+        }
+        // Only a noted mark can reach past its line's ink, which the band
+        // covers.
+        if self.band_guard_control_marks.get() && self.band_note_control_marks.get() {
+            self.band_guard_control_mark(baseline_y, style);
         }
 
         context.save();
