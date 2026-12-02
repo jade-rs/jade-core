@@ -1,5 +1,6 @@
 """Build floating square-wrap break clearance comparisons."""
 
+from itertools import chain
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -10,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFIX = 'word-windows-edge-floating-clear-'
 SIDES = ('left', 'right')
 CLEARS = ('all', 'left', 'right', 'none')
+SIDE_CLEARS = ('left', 'right')
+SWEEP_OFFSETS_PT = (0, 1, 6, 18, 30, 72, 120, 176.4, 240, 300, 322.8, 334.8, 346.8, 351.8, 352.8)
 
 
 def positions():
@@ -17,10 +20,19 @@ def positions():
         yield side, f'<wp:align>{side}</wp:align>', CLEARS
     # Centre of the seed's margin frame and offsets of half a point either way.
     for index, offset in enumerate((2233930, 2240280, 2246630)):
-        yield f'offset{index}', f'<wp:posOffset>{offset}</wp:posOffset>', ('left', 'right')
+        yield f'offset{index}', f'<wp:posOffset>{offset}</wp:posOffset>', SIDE_CLEARS
 
 
-def generate(fixtures):
+def sweep_positions():
+    for offset in SWEEP_OFFSETS_PT:
+        yield (
+            f'offset{round(offset * 10):04d}',
+            f'<wp:posOffset>{round(offset * 12700)}</wp:posOffset>',
+            SIDE_CLEARS,
+        )
+
+
+def generate(fixtures, placements=None):
     with ZipFile(fixtures / 'floating-square-wrap-clear-break.docx') as z:
         base = {name: z.read(name) for name in z.namelist() if not name.endswith('/')}
     document = base['word/document.xml'].decode()
@@ -30,7 +42,8 @@ def generate(fixtures):
     if any(text.count(needle) != 1 for text, needle in (
          (document, stop), (document, 'w:clear="all"'), (original, setting))):
         raise ValueError('The clearance sample structure changed')
-    for position, alignment, clears in positions():
+    selected_positions = positions() if placements is None else placements
+    for position, alignment, clears in selected_positions:
         anchor = f'<wp:positionH relativeFrom="margin">{alignment}</wp:positionH>'
         for clear in clears:
             for mode in MODES:
@@ -44,5 +57,5 @@ def generate(fixtures):
 
 
 if __name__ == '__main__':
-    for name in generate(ROOT / 'public/fixtures'):
+    for name in generate(ROOT / 'public/fixtures', chain(positions(), sweep_positions())):
         print(name)

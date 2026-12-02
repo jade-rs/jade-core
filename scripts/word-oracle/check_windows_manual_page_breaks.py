@@ -491,7 +491,7 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
     failures = []
     fixtures = pages = glyphs = 0
     check_spaced_borders = capture_path.parent.name == 'spaced-table-border-content'
-    check_screen = capture_path.parent.name in (
+    check_screen = independent_print_layout or capture_path.parent.name in (
         'inline-page-breaks', 'nested-table-page-breaks', 'nested-table-overflow', 'nested-table-row-heights',
         'nested-table-alignment', 'nested-table-depth', 'nested-table-preferred-widths',
         'nested-table-resize', 'table-cell-border-content', 'nested-table-percent-resize',

@@ -12835,6 +12835,7 @@ where
             })
             .hash(&mut hasher);
         paragraph_style.break_clears.hash(&mut hasher);
+        paragraph_style.break_clear_band_ends.hash(&mut hasher);
         for column in &paragraph_style.manual_break_columns {
             column.from_offset.hash(&mut hasher);
             column.x_shift.to_bits().hash(&mut hasher);
