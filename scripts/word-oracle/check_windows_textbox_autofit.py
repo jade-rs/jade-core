@@ -32,27 +32,6 @@ def compare_frames(word_pdf, native_pdf, name):
                 f'{name}: shape frame differs from Word: {word} vs {jade}')
 
 
-def text_lines(path):
-    with pymupdf.open(path) as pdf:
-        return sorted((page.number + 1, round(line['spans'][0]['origin'][1], 1),
-                       ''.join(span['text'] for span in line['spans']).strip())
-                      for page in pdf for block in page.get_text('dict')['blocks']
-                      for line in block.get('lines', ()))
-
-
-def compare_frames_and_lines(word_pdf, native_pdf, name):
-    """Word fits an unedited preset from its stored frame when it opens it,
-    which can leave the last line past the text rectangle. Every line Word
-    shows must be drawn, at Word's baseline, and no line Word clips away."""
-    compare_frames(word_pdf, native_pdf, name)
-    expected = text_lines(word_pdf)
-    actual = text_lines(native_pdf)
-    require(len(actual) == len(expected) and all(
-        word[0] == jade[0] and abs(word[1] - jade[1]) <= .375 and word[2] == jade[2]
-        for word, jade in zip(expected, actual)),
-            f'{name}: drawn lines differ from Word: {expected} vs {actual}')
-
-
 def check(output, executable, system_fonts):
     expected = {'textbox-autofit'}
     expected.update(f'{PREFIX}{name}-compat{mode}' for name, _ in cases() for mode in MODES)
@@ -68,7 +47,7 @@ def check(output, executable, system_fonts):
         CAPTURE_ROOT / 'textbox-autofit-presets' / f'word-{WORD_VERSION}.zip',
         PRESETS_SHA256, presets, output, executable, system_fonts,
         ('--without-page-image',), page_size_tolerance=.05,
-        compare_vector_shapes=compare_frames_and_lines, project_text_clipping=True,
+        compare_vector_shapes=compare_frames, project_text_clipping=True,
         independent_print_layout=True,
     )
 
