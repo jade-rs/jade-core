@@ -41,7 +41,8 @@ def _integer_reference_canvas(scale, canvas, frame, device, millimeters, page_po
     return True
 
 
-def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *, glyph_index_resolver=None):
+def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *,
+               glyph_index_resolver=None, outside_text_clip=None):
     if len(data) < 88 or len(data) > 64 * 1024 * 1024:
         raise ValueError('Invalid EMF size')
     if struct.unpack_from('<II', data)[0] != 1 or struct.unpack_from('<I', data, 40)[0] != 0x464d4520:
@@ -191,6 +192,9 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *, glyph_in
             else:
                 text = record[text_at:text_at + count * 2].decode('utf-16-le')
             advances = struct.unpack_from('<' + 'i' * (count * stride), record, dx_at)
+            clip = None
+            if outside_text_clip is not None and flags & 4:
+                clip = struct.unpack_from('<iiii', record, 56)
             # Word paints the recorded whole-page canvas onto its own paper.
             # EMF printer millimetres can be rounded; PageSetup points retain
             # twip precision. This conversion uses no native glyph positions.
@@ -198,7 +202,10 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *, glyph_in
             unit_index = 0
             for char in text:
                 if not char.isspace() and unicodedata.category(char) != 'Cc':
-                    glyphs.append([page, char, (x + translation[0]) * pt_x,
+                    target = glyphs
+                    if clip is not None and not (clip[0] <= x < clip[2] and clip[1] <= y < clip[3]):
+                        target = outside_text_clip
+                    target.append([page, char, (x + translation[0]) * pt_x,
                                    (y + translation[1]) * pt_y])
                 # EMR_EXTTEXTOUTW indexes its advances by UTF-16 code unit,
                 # while Python iterates Unicode scalars. A supplementary

@@ -34133,7 +34133,7 @@ where
     pub(super) fn fitted_text_box_height(&mut self, text_box: &RunTextBox) -> Option<f64> {
         // A linked box's text flows on through the chain, and a warped
         // WordArt's text is drawn to its shape, so neither fits its text.
-        if !crate::text_box_fit::refits_to_text(text_box)
+        if !crate::text_box_fit::lays_out_at_fitted_height(text_box)
             || text_box.shape.is_line()
             || text_box.extras().link.is_some()
             || text_box
@@ -34461,7 +34461,8 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                mac_layout && chain.is_none(),
+                (mac_layout || crate::text_box_fit::windows_word_rectangular_text_story(text_box))
+                    && chain.is_none(),
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
                 &mut remaining_line_gaps,
@@ -35699,8 +35700,8 @@ where
                 }
                 last_pitch = line_pitch;
                 let baseline = *cursor_y + line_ascent;
-                // Word for Mac admits the line when its top is within the
-                // text area, even if its baseline extends into the inset.
+                // Word can admit a line whose top is within the text area
+                // and whose baseline extends into the inset.
                 let line_limit = if allow_line_overflow {
                     *cursor_y
                 } else {
@@ -43543,7 +43544,12 @@ where
         let Some(run_id) = run_id.filter(|_| text_box.extras().fits_shape_to_text) else {
             return;
         };
-        match self.fitted_text_box_height(text_box) {
+        let height = if crate::text_box_fit::refits_to_text(text_box) {
+            self.fitted_text_box_height(text_box)
+        } else {
+            None
+        };
+        match height {
             Some(height) => {
                 self.fitted_text_box_heights.insert(run_id, height);
             }
@@ -59026,9 +59032,8 @@ mod tests {
         }
     }
 
-    /// A box that does not fit its text, one Word saved fitted whose text is
-    /// as it was opened, and a box set vertically (which fits its width, not
-    /// its height) all keep the height they saved.
+    /// The platform decides whether to recompute an untouched rectangle.
+    /// Fixed-size and vertical boxes keep their saved heights.
     #[test]
     fn a_text_box_keeps_its_saved_height_unless_it_refits() {
         let unedited = |saved_height: f64| {
@@ -59056,8 +59061,15 @@ mod tests {
                     .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
                     .expect("render the box");
                 let (_, _, _, height) = stroked_frame(&painter);
-                assert_eq!(height, saved_height.max(14.0), "{label}");
-                assert_eq!(renderer.fitted_text_box_height(&text_box), None, "{label}");
+                if label == "unedited"
+                    && crate::text_box_fit::windows_word_rectangular_text_story(&text_box)
+                {
+                    assert!(height > 14.0 && height < 300.0, "{label}: {height}");
+                    assert_eq!(renderer.fitted_text_box_height(&text_box), Some(height));
+                } else {
+                    assert_eq!(height, saved_height.max(14.0), "{label}");
+                    assert_eq!(renderer.fitted_text_box_height(&text_box), None, "{label}");
+                }
             }
         }
     }
@@ -59240,7 +59252,13 @@ mod tests {
         };
         let opened = boxes(&opened);
         for region in &opened {
-            assert!((region.height - 24.0).abs() < 0.01, "saved: {region:?}");
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                assert!(region.height > 24.0 + 14.0, "fitted on open: {region:?}");
+            } else {
+                assert!((region.height - 24.0).abs() < 0.01, "saved: {region:?}");
+            }
             let surface = (0..word_doc.paragraph_count())
                 .find(|&index| {
                     word_doc
@@ -59358,9 +59376,8 @@ mod tests {
         );
     }
 
-    /// A fitted box keeps its saved extent until its text changes: typing
-    /// into `textbox-autofit`'s box saved a line too short fits it to its
-    /// lines, and undoing the typing gives the saved extent back.
+    /// Typing into an autofit box lays out the edited text. Undo restores the
+    /// height the document had when it opened on the current platform.
     #[test]
     fn typing_into_a_fitted_box_fits_it_to_its_text() {
         use crate::commands::insert_text::InsertTextCommand;
@@ -59374,7 +59391,13 @@ mod tests {
                 .clone()
         };
         let opened = short(&text_box_regions(&word_doc));
-        assert!((opened.height - 24.0).abs() < 0.01, "saved: {opened:?}");
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            assert!(opened.height > 24.0 + 14.0, "fitted on open: {opened:?}");
+        } else {
+            assert!((opened.height - 24.0).abs() < 0.01, "saved: {opened:?}");
+        }
         let surface = (0..word_doc.paragraph_count())
             .find(|&index| {
                 word_doc
@@ -59401,7 +59424,7 @@ mod tests {
             .undo(&mut CommandContext::new(&mut word_doc, &mut selection))
             .expect("undo the typing");
         let undone = short(&text_box_regions(&word_doc));
-        assert!((undone.height - 24.0).abs() < 0.01, "undone: {undone:?}");
+        assert!((undone.height - opened.height).abs() < 0.01, "undone: {undone:?}");
     }
 
     fn fill_styles_applied(painter: &jade_painter::recording::RecordingPainter) -> Vec<String> {

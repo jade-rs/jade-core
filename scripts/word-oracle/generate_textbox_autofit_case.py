@@ -24,7 +24,7 @@ STORY = ''.join(f'<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
                 for text in ('Resize shape to fit text', 'Second line'))
 
 
-def drawing(shape_id, name, top_emu, height_emu, autofit, wrap):
+def drawing(shape_id, name, top_emu, height_emu, autofit, wrap, *, story=STORY):
     return (
         '<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" '
         f'simplePos="0" relativeHeight="{shape_id}" behindDoc="0" locked="0" '
@@ -40,21 +40,21 @@ def drawing(shape_id, name, top_emu, height_emu, autofit, wrap):
         f'<a:ext cx="{WIDTH_EMU}" cy="{height_emu}"/></a:xfrm>'
         '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FFFFFF"/>'
         '</a:solidFill><a:ln w="6350"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>'
-        f'</wps:spPr><wps:txbx><w:txbxContent>{STORY}</w:txbxContent></wps:txbx>'
+        f'</wps:spPr><wps:txbx><w:txbxContent>{story}</w:txbxContent></wps:txbx>'
         '<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" '
         f'rIns="91440" bIns="45720" anchor="t">{autofit}</wps:bodyPr></wps:wsp>'
         '</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
     )
 
 
-def vml(top_pt, height_pt):
+def vml(top_pt, height_pt, *, story=STORY):
     return (
         '<w:r><w:pict><v:shape id="Text Box 4" o:spid="_x0000_s1028" type="#_x0000_t202" '
         f'style="position:absolute;margin-left:0;margin-top:{top_pt}pt;width:180pt;'
         f'height:{height_pt}pt;z-index:4;mso-position-horizontal-relative:margin;'
         'mso-position-vertical-relative:page" fillcolor="white" strokeweight=".5pt">'
         '<v:textbox style="mso-fit-shape-to-text:t" inset="7.2pt,3.6pt,7.2pt,3.6pt">'
-        f'<w:txbxContent>{STORY}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>'
+        f'<w:txbxContent>{story}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>'
     )
 
 
