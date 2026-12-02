@@ -59,6 +59,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
+/// Upper bound on an inflated `.emz`/`.wmz` picture, so a decompression
+/// bomb in a package cannot exhaust memory.
+const MAX_INFLATED_METAFILE_BYTES: u64 = 64 * 1024 * 1024;
+
 // Included rather than declared as files: this file is also compiled by
 // jade-docx-document-core through `#[path]`, where a child module's file
 // would be looked for somewhere else.
@@ -8596,7 +8600,10 @@ impl WordDocument {
                                     if Self::is_convertible_metafile_extension(&target_path) {
                                         if let Some(data_uri) = metafile_cache
                                             .entry(target_path.clone())
-                                            .or_insert_with(|| convert_metafile(bytes))
+                                            .or_insert_with(|| {
+                                                Self::decode_metafile(bytes)
+                                                    .and_then(|bytes| convert_metafile(&bytes))
+                                            })
                                             .as_ref()
                                         {
                                             image.data_uri = Some(data_uri.clone());
@@ -8780,8 +8787,44 @@ impl WordDocument {
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.to_ascii_lowercase())
                 .as_deref(),
-            Some("wmf") | Some("emf")
+            Some("wmf") | Some("emf") | Some("wmz") | Some("emz")
         )
+    }
+
+    /// A metafile's records: `.emz`/`.wmz` media is a gzip-wrapped EMF/WMF,
+    /// inflated here (up to [`MAX_INFLATED_METAFILE_BYTES`]). `None` for a
+    /// corrupt or oversized stream, which then shows as a placeholder.
+    fn decode_metafile(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+        Self::decode_metafile_with_limit(bytes, MAX_INFLATED_METAFILE_BYTES)
+    }
+
+    fn decode_metafile_with_limit(bytes: &[u8], limit: u64) -> Option<Cow<'_, [u8]>> {
+        use std::io::Read as _;
+        if !bytes.starts_with(&[0x1f, 0x8b]) {
+            return Some(Cow::Borrowed(bytes));
+        }
+        let mut inflated = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut inflated)
+            .ok()?;
+        (inflated.len() as u64 <= limit).then_some(Cow::Owned(inflated))
+    }
+
+    /// The data URI a picture's media draws with: metafiles (compressed or
+    /// not) converted to SVG, other raster/vector media as-is.
+    pub(crate) fn picture_media_data_uri(path: &str, bytes: &[u8]) -> Option<String> {
+        if Self::is_convertible_metafile_extension(path) {
+            return Self::decode_metafile(bytes)
+                .and_then(|bytes| Self::try_convert_metafile_to_svg_data_uri(&bytes));
+        }
+        Self::is_supported_image_extension(path).then(|| {
+            format!(
+                "data:{};base64,{}",
+                Self::guess_image_mime_type(path),
+                BASE64.encode(bytes)
+            )
+        })
     }
 
     fn try_convert_metafile_to_svg_data_uri(bytes: &[u8]) -> Option<String> {
@@ -51777,6 +51820,228 @@ mod tests {
 
         assert!(image.data_uri.is_none());
         assert_eq!(image.placeholder_label.as_deref(), Some("Equation OLE"));
+    }
+
+    /// `math.docx` with its second equation preview stored as
+    /// `word/media/image2.{extension}` (holding `media`), shown in the body
+    /// (`rId10`), in the header and in an added footer.
+    fn math_package_with_preview_media(extension: &str, media: &[u8]) -> Vec<u8> {
+        let source = std::fs::read(fixture_path("math.docx")).expect("read math fixture");
+        let mut archive = ZipArchive::new(Cursor::new(source)).unwrap();
+        let mut parts = BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut part = archive.by_index(index).unwrap();
+            let mut bytes = Vec::new();
+            part.read_to_end(&mut bytes).unwrap();
+            parts.insert(part.name().unwrap().to_string(), bytes);
+        }
+        let text = |parts: &BTreeMap<String, Vec<u8>>, name: &str| {
+            String::from_utf8(parts[name].clone()).unwrap()
+        };
+        let media_path = format!("media/image2.{extension}");
+        parts.remove("word/media/image2.wmf");
+        parts.insert(format!("word/{media_path}"), media.to_vec());
+
+        let rels = text(&parts, "word/_rels/document.xml.rels")
+            .replace("media/image2.wmf", &media_path)
+            .replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>"#,
+            );
+        parts.insert("word/_rels/document.xml.rels".into(), rels.into_bytes());
+        let document = text(&parts, "word/document.xml").replace(
+            r#"<w:headerReference w:type="default" r:id="rId13"/>"#,
+            r#"<w:headerReference w:type="default" r:id="rId13"/><w:footerReference w:type="default" r:id="rId90"/>"#,
+        );
+        parts.insert("word/document.xml".into(), document.into_bytes());
+
+        let picture = r##"<w:p><w:r><w:pict><v:shape id="_x0000_i2000" type="#_x0000_t75" style="width:100pt;height:20pt"><v:imagedata r:id="rIdPic" o:title=""/></v:shape></w:pict></w:r></w:p>"##;
+        let story_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdPic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{media_path}"/></Relationships>"#
+        );
+        let header = text(&parts, "word/header1.xml");
+        let footer = header
+            .replacen("<w:hdr ", "<w:ftr ", 1)
+            .replace("</w:hdr>", &format!("{picture}</w:ftr>"));
+        let header = header.replace("</w:hdr>", &format!("{picture}</w:hdr>"));
+        parts.insert("word/header1.xml".into(), header.into_bytes());
+        parts.insert("word/footer1.xml".into(), footer.into_bytes());
+        parts.insert(
+            "word/_rels/header1.xml.rels".into(),
+            story_rels.clone().into_bytes(),
+        );
+        parts.insert(
+            "word/_rels/footer1.xml.rels".into(),
+            story_rels.into_bytes(),
+        );
+
+        let mut types = text(&parts, "[Content_Types].xml").replace(
+            "</Types>",
+            r#"<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>"#,
+        );
+        if !types.contains(&format!(r#"Extension="{extension}""#)) {
+            types = types.replace(
+                "<Default Extension=\"rels\"",
+                &format!(
+                    r#"<Default Extension="{extension}" ContentType="image/x-{extension}"/><Default Extension="rels""#
+                ),
+            );
+        }
+        parts.insert("[Content_Types].xml".into(), types.into_bytes());
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in parts {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// The preview picture as loaded in the body, header and footer.
+    fn preview_images(document: &WordDocument) -> Vec<RunImage> {
+        fn collect(elements: &[BodyElement], relationship_id: &str, out: &mut Vec<RunImage>) {
+            for element in elements {
+                match element {
+                    BodyElement::Paragraph(paragraph) => out.extend(
+                        paragraph
+                            .runs
+                            .iter()
+                            .filter_map(|run| run.image.as_ref())
+                            .filter(|image| {
+                                image.relationship_id.as_deref() == Some(relationship_id)
+                            })
+                            .cloned(),
+                    ),
+                    BodyElement::Table(table) => {
+                        for row in &table.rows {
+                            for cell in &row.cells {
+                                collect(&cell.blocks, relationship_id, out);
+                            }
+                        }
+                    }
+                    BodyElement::Math(_) => {}
+                }
+            }
+        }
+        let mut images = Vec::new();
+        let body = &document.document.as_ref().unwrap().body.as_ref().unwrap();
+        collect(&body.elements, "rId10", &mut images);
+        assert!(!images.is_empty(), "the body shows the preview");
+        for story in ["word/header1.xml", "word/footer1.xml"] {
+            let parsed = document.parts[story]
+                .parsed_document
+                .as_ref()
+                .expect("story is parsed on load");
+            let shown = images.len();
+            collect(
+                &parsed.body.as_ref().unwrap().elements,
+                "rIdPic",
+                &mut images,
+            );
+            assert_eq!(images.len(), shown + 1, "{story} shows the preview");
+        }
+        images
+    }
+
+    fn load_package(bytes: &[u8]) -> WordDocument {
+        executor::block_on(WordDocument::load(bytes, &Options::default())).expect("load package")
+    }
+
+    #[test]
+    fn compressed_metafile_pictures_draw_like_their_uncompressed_source() {
+        let wmf = {
+            let source = std::fs::read(fixture_path("math.docx")).unwrap();
+            let mut archive = ZipArchive::new(Cursor::new(source)).unwrap();
+            let mut bytes = Vec::new();
+            archive
+                .by_name("word/media/image2.wmf")
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            bytes
+        };
+        let emf = std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                "../../tests/word-oracle/windows/word-16.0.19127.20936/20261120T231446604Z-84e9e3aa/word-windows-paper-grid-w11909-h16838-m15.page-001.emf",
+            ),
+        )
+        .expect("read EMF");
+        for (plain, compressed, bytes) in [("wmf", "wmz", wmf), ("emf", "emz", emf)] {
+            let expected = preview_images(&load_package(&math_package_with_preview_media(
+                plain, &bytes,
+            )));
+            let expected_uri = expected[0]
+                .data_uri
+                .clone()
+                .expect("plain metafile converts");
+            assert!(expected_uri.starts_with("data:image/svg+xml;base64,"));
+            assert!(expected
+                .iter()
+                .all(|image| image.data_uri.as_ref() == Some(&expected_uri)));
+
+            let packed = gzip(&bytes);
+            let document = load_package(&math_package_with_preview_media(compressed, &packed));
+            for image in preview_images(&document) {
+                assert_eq!(
+                    image.data_uri.as_deref(),
+                    Some(expected_uri.as_str()),
+                    ".{compressed} draws the SVG of its inflated .{plain}"
+                );
+            }
+
+            let saved = document.export_docx().expect("export");
+            let mut archive = ZipArchive::new(Cursor::new(saved)).unwrap();
+            let mut kept = Vec::new();
+            archive
+                .by_name(&format!("word/media/image2.{compressed}"))
+                .expect("compressed media is kept")
+                .read_to_end(&mut kept)
+                .unwrap();
+            assert_eq!(kept, packed, "save keeps the original .{compressed} bytes");
+        }
+    }
+
+    #[test]
+    fn corrupt_compressed_metafile_shows_a_placeholder() {
+        let mut corrupt = gzip(b"not really a metafile, and then truncated");
+        corrupt.truncate(corrupt.len() / 2);
+        for media in [corrupt, vec![0x1f, 0x8b, 0x08, 0x00, 0xff]] {
+            let document = load_package(&math_package_with_preview_media("emz", &media));
+            let images = preview_images(&document);
+            assert!(images.iter().all(|image| image.data_uri.is_none()));
+            assert!(
+                images[0].placeholder_label.is_some(),
+                "the body preview falls back to a placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_metafile_inflation_is_capped() {
+        let packed = gzip(&vec![0u8; 4096]);
+        assert_eq!(
+            WordDocument::decode_metafile_with_limit(&packed, 4096).map(|bytes| bytes.len()),
+            Some(4096)
+        );
+        assert!(WordDocument::decode_metafile_with_limit(&packed, 4095).is_none());
+
+        let bomb = gzip(&vec![0u8; MAX_INFLATED_METAFILE_BYTES as usize + 1]);
+        assert!(bomb.len() < 1024 * 1024, "the bomb itself is small");
+        assert!(WordDocument::decode_metafile(&bomb).is_none());
+
+        let raw = b"\x01\x00\x00\x00 an uncompressed EMF header";
+        assert!(matches!(
+            WordDocument::decode_metafile(raw),
+            Some(Cow::Borrowed(bytes)) if bytes == raw
+        ));
     }
 
     #[test]
