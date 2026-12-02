@@ -11307,9 +11307,9 @@ fn compute_inline_body_table_x_inner(
                 2.0 * spacing + frame
             } else {
                 // Explicit zero keeps separate cell edges.
-                1.5 * frame + 2.0 * leading_cell_border_half_px(table, true)
+                1.5 * frame
             };
-            return x - indent + leading_text_inset + inset;
+            return x - indent + inset;
         }
         if row_justified && !positive_spacing {
             return x - spacing_frame_width(row, table, TableBorderSide::Left) * 0.5;
