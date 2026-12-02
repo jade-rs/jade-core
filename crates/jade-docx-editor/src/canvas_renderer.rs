@@ -19255,8 +19255,7 @@ where
                     == WordLayoutPlatform::Windows
                     && options.render_endnotes
                     && !document.endnotes.is_empty()
-                    && document.resolved_endnote_position(Some(index))
-                        == EndnotePosition::SectionEnd;
+                    && document.word_endnote_position(Some(index)) == EndnotePosition::SectionEnd;
                 if index > start_section_index {
                     // ECMA-376 §17.6.22: `w:type` in a section's own `sectPr`
                     // says how *that* section starts relative to the previous
@@ -21143,10 +21142,9 @@ where
         // Where each section's endnotes go (document end, or section end).
         let endnote_positions_before = std::mem::take(&mut self.section_endnote_positions);
         self.section_endnote_positions
-            .push(document.resolved_endnote_position(None));
+            .push(document.word_endnote_position(None));
         self.section_endnote_positions.extend(
-            (0..document.sections.len())
-                .map(|index| document.resolved_endnote_position(Some(index))),
+            (0..document.sections.len()).map(|index| document.word_endnote_position(Some(index))),
         );
         // A `w:noEndnote` toggle moves notes without changing a position.
         let endnote_flush_before = std::mem::replace(
