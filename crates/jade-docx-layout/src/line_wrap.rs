@@ -260,6 +260,8 @@ pub struct ParagraphStyle {
     /// generated mark or at byte zero on subsequent paragraphs.
     /// This byte offset preserves the note text and editing coordinates.
     pub automatic_note_separator_offset: Option<usize>,
+    /// Windows' balanced cell for an explicitly matched proportional run.
+    pub windows_note_separator_uses_font_average: bool,
     /// Logical UTF-8 offsets of authored ASCII spaces after inline note marks.
     pub inline_note_separator_offsets: Vec<usize>,
     pub east_asian_advance_scale: f64,
@@ -436,6 +438,7 @@ impl Default for ParagraphStyle {
             doc_grid_char_space_px: None,
             oracle_advance_px_by_text_offset: None,
             automatic_note_separator_offset: None,
+            windows_note_separator_uses_font_average: false,
             inline_note_separator_offsets: Vec::new(),
             east_asian_advance_scale: 1.0,
             word_east_asian_font_line_box: false,
@@ -1768,13 +1771,24 @@ fn automatic_note_separator_width_px(
     {
         return None;
     }
-    crate::line_metrics::word_note_separator_advance_px(
+    let half_em = crate::line_metrics::word_note_separator_advance_px(
         paragraph.word_platform,
         font_descriptor,
         paragraph
             .east_asian_rules
             .balance_single_byte_double_byte_width,
-    )
+    )?;
+    if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph.automatic_note_separator_offset == Some(offset)
+        && paragraph.windows_note_separator_uses_font_average
+    {
+        if let Some(metrics) =
+            crate::line_metrics::word_windows_latin_auto_space_metrics(font_descriptor, false)
+        {
+            return Some(2.0 * metrics.trailing_gap_px(false));
+        }
+    }
+    Some(half_em)
 }
 
 /// The text an inline object stands for in a paragraph.
