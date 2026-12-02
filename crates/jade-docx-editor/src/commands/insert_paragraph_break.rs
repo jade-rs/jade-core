@@ -1335,16 +1335,26 @@ mod tests {
     /// tail's sync drops a container whose runs moved out of it.
     #[test]
     fn a_break_keeps_every_range_marker_exactly_once() {
-        let inner = r#"<w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>one</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/><w:commentRangeEnd w:id="2"/>"#;
-        let containers = [
-            format!(r#"<w:hyperlink w:anchor="top">{inner}</w:hyperlink>"#),
-            format!(r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#),
-            format!(r#"<w:smartTag w:uri="urn:x" w:element="place">{inner}</w:smartTag>"#),
-            format!(r#"<w:customXml w:element="place">{inner}</w:customXml>"#),
-            format!(r#"<w:fldSimple w:instr=" QUOTE x ">{inner}</w:fldSimple>"#),
-            // A start that ends its container, at the split after "one".
-            r#"<w:hyperlink w:anchor="top"><w:r><w:t>one</w:t></w:r><w:bookmarkStart w:id="4" w:name="inner"/></w:hyperlink><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/>"#.to_string(),
+        // Markers trailing the container's text, and markers between its
+        // runs, as Word writes a comment: range end, then reference.
+        let inners = [
+            r#"<w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>one</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/><w:commentRangeEnd w:id="2"/>"#,
+            r#"<w:r><w:t>one</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>two</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r><w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>six</w:t></w:r><w:bookmarkEnd w:id="4"/><w:r><w:t>ten</w:t></w:r>"#,
         ];
+        let mut containers: Vec<String> = inners
+            .iter()
+            .flat_map(|inner| {
+                [
+                    format!(r#"<w:hyperlink w:anchor="top">{inner}</w:hyperlink>"#),
+                    format!(r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#),
+                    format!(r#"<w:smartTag w:uri="urn:x" w:element="place">{inner}</w:smartTag>"#),
+                    format!(r#"<w:customXml w:element="place">{inner}</w:customXml>"#),
+                    format!(r#"<w:fldSimple w:instr=" HYPERLINK \l &quot;top&quot; ">{inner}</w:fldSimple>"#),
+                ]
+            })
+            .collect();
+        // A start that ends its container, at the split after "one".
+        containers.push(r#"<w:hyperlink w:anchor="top"><w:r><w:t>one</w:t></w:r><w:bookmarkStart w:id="4" w:name="inner"/></w:hyperlink><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/>"#.to_string());
         for container in containers {
             let data = build_docx_with_body(&format!(
                 r#"<w:p><w:r><w:t>ab</w:t></w:r><w:permStart w:id="7" w:edGrp="everyone"/>{container}<w:permEnd w:id="7"/><w:r><w:t>yz</w:t></w:r></w:p>"#
@@ -1366,16 +1376,23 @@ mod tests {
                     .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
                     .expect("break");
                 let xml = document_xml(&doc);
-                // Known gap: Enter at or before a simple field rebuilds it from
-                // the model without the markers inside it.
-                if container.starts_with("<w:fldSimple") && offset <= "ab".len() {
-                    continue;
-                }
                 assert_eq!(
                     range_markers(&xml),
                     markers,
                     "{container} at {offset}: {xml}"
                 );
+                // A simple field the split reaches is rebuilt from the model
+                // with its reference inside; its range now spans the field.
+                if let Some(reference) = xml
+                    .find("<w:commentReference")
+                    .filter(|_| !container.starts_with("<w:fldSimple"))
+                {
+                    assert!(
+                        xml.find("<w:commentRangeEnd")
+                            .is_some_and(|end| end < reference),
+                        "{container} at {offset}: the range ends before its reference in {xml}"
+                    );
+                }
                 let reloaded = executor::block_on(WordDocument::load(
                     &doc.export_docx().expect("export"),
                     &Options::default(),

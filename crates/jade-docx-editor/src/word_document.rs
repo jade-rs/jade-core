@@ -37575,6 +37575,93 @@ impl WordDocument {
                 .map(|attr| attr.value.as_str())
         }
 
+        fn is_range_marker(node: &XmlNode) -> bool {
+            matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
+        }
+
+        fn contains_range_marker(element: &XmlElement) -> bool {
+            element.children.iter().any(|node| {
+                is_range_marker(node)
+                    || matches!(node, XmlNode::Element(child) if contains_range_marker(child))
+            })
+        }
+
+        /// `container` holding `children` instead of its own. A copy that is
+        /// not the `first` drops the content control id it would repeat.
+        fn shell(container: &XmlElement, children: Vec<XmlNode>, first: bool) -> XmlNode {
+            let mut children = children;
+            if !first {
+                for node in &mut children {
+                    if let XmlNode::Element(properties) = node {
+                        if properties.name == "w:sdtPr" {
+                            properties.children.retain(
+                                |node| !matches!(node, XmlNode::Element(id) if id.name == "w:id"),
+                            );
+                        }
+                    }
+                }
+            }
+            XmlNode::Element(XmlElement {
+                id: container.id,
+                name: container.name.clone(),
+                attributes: container.attributes.clone(),
+                children,
+            })
+        }
+
+        /// Pushes `children`, the tail half of `container`, as copies of the
+        /// container cut at each range marker, the markers between them. A
+        /// copy keeps the container's properties (`w:sdtPr`, `w:smartTagPr`,
+        /// ...); a content control is cut inside its `w:sdtContent`.
+        fn segment_at_range_markers(
+            container: &XmlElement,
+            children: Vec<XmlNode>,
+            out: &mut Vec<XmlNode>,
+        ) {
+            let is_properties = |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name.ends_with("Pr"));
+            let (properties, rest): (Vec<XmlNode>, Vec<XmlNode>) =
+                children.into_iter().partition(is_properties);
+            let mut first = true;
+            let mut flush = |segment: Vec<XmlNode>, out: &mut Vec<XmlNode>| {
+                let mut children = properties.clone();
+                children.extend(segment);
+                out.push(shell(container, children, first));
+                first = false;
+            };
+            let mut content = None;
+            let mut pieces = Vec::new();
+            for node in rest {
+                match node {
+                    XmlNode::Element(mut element)
+                        if container.name == "w:sdt" && element.name == "w:sdtContent" =>
+                    {
+                        pieces = std::mem::take(&mut element.children);
+                        content = Some(element);
+                    }
+                    node if container.name != "w:sdt" => pieces.push(node),
+                    _ => {}
+                }
+            }
+            let wrap = |segment: Vec<XmlNode>| match &content {
+                Some(content) => vec![shell(content, segment, true)],
+                None => segment,
+            };
+            let mut segment = Vec::new();
+            for node in pieces {
+                if is_range_marker(&node) {
+                    if !segment.is_empty() {
+                        flush(wrap(std::mem::take(&mut segment)), out);
+                    }
+                    out.push(node);
+                } else {
+                    segment.push(node);
+                }
+            }
+            if !segment.is_empty() {
+                flush(wrap(segment), out);
+            }
+        }
+
         /// Splits `children` at `offset`, counting from `position`. A
         /// container of runs (a hyperlink, a content control, a tracked
         /// insertion) splits too, so each range marker inside it lands on
@@ -37637,46 +37724,50 @@ impl WordDocument {
                         }
                         tail.push(child.clone());
                     }
+                } else if let Some(field) = element.filter(|element| {
+                    element.name == "w:fldSimple"
+                        && *position + text_len(child) > offset
+                        && contains_range_marker(element)
+                }) {
+                    // The sync rebuilds a simple field the split reaches from
+                    // the model, dropping the markers in it: they go just
+                    // outside the field instead, starts before it and ends
+                    // after it, on the side of the split each falls on.
+                    let (head_children, tail_children) =
+                        split(&field.children, offset, position, tail_starts);
+                    let mut field = field.clone();
+                    field.children.retain(|node| !is_range_marker(node));
+                    for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
+                    {
+                        let (ends, starts): (Vec<_>, Vec<_>) = children
+                            .into_iter()
+                            .filter(is_range_marker)
+                            .partition(|node| {
+                                matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
+                            });
+                        side.extend(starts);
+                        side.push(XmlNode::Element(field.clone()));
+                        side.extend(ends);
+                    }
+                    continue;
                 } else if let Some(container) = element.filter(|element| {
-                    // The sync rebuilds a split simple field from the model,
-                    // dropping whatever is in it: kept whole on both sides,
-                    // the head's copy keeps its markers, as it always has.
                     !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
                         && !element.children.is_empty()
                 }) {
                     let began_before_split = *position < offset;
-                    let (head_children, mut tail_children) =
+                    let (head_children, tail_children) =
                         split(&container.children, offset, position, tail_starts);
-                    // The markers trailing the text of a container the split
-                    // fell inside move out after it, at the same place in the
-                    // text: the tail's sync drops a container whose runs it
-                    // rebuilt, and the markers left in it went with it.
-                    let mut hoisted = Vec::new();
-                    if began_before_split {
-                        let keep = tail_children
-                            .iter()
-                            .rposition(|node| text_len(node) > 0)
-                            .map_or(0, |index| index + 1);
-                        for node in tail_children.split_off(keep) {
-                            if matches!(&node, XmlNode::Element(element) if range_marker(element).is_some())
-                            {
-                                hoisted.push(node);
-                            } else {
-                                tail_children.push(node);
-                            }
-                        }
+                    head.push(shell(container, head_children, true));
+                    if began_before_split && container.name != "w:sdtContent" {
+                        // The tail's sync rebuilds a container the split fell
+                        // inside, and drops the range markers in it. Each
+                        // marker goes between two copies of the container
+                        // instead, at its place in the text; a content
+                        // control's markers do so at the control's level.
+                        segment_at_range_markers(container, tail_children, &mut tail);
+                    } else {
+                        tail.push(shell(container, tail_children, true));
                     }
-                    let shell = |children| {
-                        XmlNode::Element(XmlElement {
-                            id: container.id,
-                            name: container.name.clone(),
-                            attributes: container.attributes.clone(),
-                            children,
-                        })
-                    };
-                    head.push(shell(head_children));
-                    tail.push(shell(tail_children));
-                    tail.extend(hoisted);
                     continue;
                 } else {
                     head.push(child.clone());
