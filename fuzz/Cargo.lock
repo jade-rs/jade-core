@@ -477,6 +477,7 @@ dependencies = [
  "base64",
  "cfb",
  "emf-core",
+ "flate2",
  "image",
  "jade-docx-headless-api",
  "jade-docx-reader",

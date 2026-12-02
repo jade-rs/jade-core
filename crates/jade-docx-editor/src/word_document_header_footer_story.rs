@@ -213,6 +213,8 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         "emf" => "image/x-emf",
         "wmf" => "image/x-wmf",
+        "emz" => "image/x-emz",
+        "wmz" => "image/x-wmz",
         _ => return None,
     })
 }
@@ -501,14 +503,10 @@ impl WordDocument {
                 let path = Self::resolve_target_path(part_path, &relationship.target);
                 let bytes = self.binary_parts.get(&path)?;
                 let extension = path.rsplit('.').next().unwrap_or_default();
-                let mime = image_content_type(extension)?;
-                use base64::Engine as _;
+                image_content_type(extension)?;
                 Some((
                     relationship.id.clone(),
-                    format!(
-                        "data:{mime};base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    ),
+                    Self::picture_media_data_uri(&path, bytes)?,
                 ))
             })
             .collect();
