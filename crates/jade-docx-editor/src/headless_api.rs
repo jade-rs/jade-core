@@ -12389,7 +12389,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_table_cell_shift_up_pulls_the_column_and_shortens_the_last_row() {
+    fn delete_table_cell_shift_up_pulls_the_column_and_blanks_its_last_cell() {
         let mut word_doc = sample_table_document();
         let request = HeadlessEditRequest {
             commands: vec![
@@ -12419,8 +12419,12 @@ mod tests {
         let table = word_doc.table_by_order(0).expect("table exists");
         assert_eq!(table.columns.len(), 2, "cell deletion keeps the table grid");
         assert_eq!(table.rows[0].cells.len(), 2);
-        assert_eq!(table.rows[1].cells.len(), 1);
-        assert_eq!(table.rows[1].grid_after, Some(1));
+        assert_eq!(
+            table.rows[1].cells.len(),
+            2,
+            "Word keeps the grid rectangular"
+        );
+        assert_eq!(table.rows[1].grid_after, None);
         let texts = table
             .rows
             .iter()
@@ -12436,7 +12440,7 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        assert_eq!(texts, ["C", "B1", "D"]);
+        assert_eq!(texts, ["C", "B1", "", "D"]);
     }
 
     fn table_cell_texts(word_doc: &WordDocument) -> Vec<Vec<String>> {

@@ -649,7 +649,9 @@ impl WordDocument {
     }
 
     /// 表の解除: the table becomes paragraphs, one per row, its cells joined
-    /// by `separator` — or one per cell paragraph for `paragraph`.
+    /// by `separator` — or one per cell paragraph for `paragraph`. A vertical
+    /// merge's continuation cells are cells of their rows in Word's text, so
+    /// they give their (empty) fields too and the columns stay aligned.
     pub fn convert_table_to_text(
         &mut self,
         table_order_index: usize,
@@ -667,7 +669,7 @@ impl WordDocument {
                 }
             })?;
         // The paragraphs each row gives, cell by cell.
-        // Per row, per cell kept, the cell's paragraphs' XML ids.
+        // Per row, per cell, the cell's paragraphs' XML ids.
         type RowParagraphs = Vec<Vec<Option<XmlNodeId>>>;
         let (table_id, rows): (Option<XmlNodeId>, Vec<RowParagraphs>) = {
             let table = self
@@ -677,9 +679,6 @@ impl WordDocument {
             for row in &table.rows {
                 let mut cells = Vec::new();
                 for cell in &row.cells {
-                    if cell.vertical_merge.as_deref() == Some("continue") {
-                        continue;
-                    }
                     let mut paragraphs = Vec::new();
                     for block in &cell.blocks {
                         match block {
@@ -749,9 +748,6 @@ impl WordDocument {
             for row in table.rows {
                 let mut row_counts = Vec::new();
                 for cell in row.cells {
-                    if cell.vertical_merge.as_deref() == Some("continue") {
-                        continue;
-                    }
                     let mut count = 0;
                     for block in cell.blocks {
                         if let BodyElement::Paragraph(_) = block {
@@ -2696,6 +2692,49 @@ mod tests {
             texts(&document),
             vec!["title", "a", "b", "c", "d", "", "f", "after"]
         );
+    }
+
+    /// Word's text holds a vertical merge's continuation cells as empty
+    /// cells of their rows, so each gives a field: `b0\t\tb2`, and a row
+    /// of one continuation cell an empty paragraph.
+    #[test]
+    fn merge_continuations_become_empty_fields() {
+        let merged = |kind: &str| {
+            format!("<w:tc><w:tcPr><w:tcW w:w=\"2000\" w:type=\"dxa\"/><w:vMerge w:val=\"{kind}\"/></w:tcPr><w:p/></w:tc>")
+        };
+        let grid = "<w:gridCol w:w=\"2000\"/>".repeat(3);
+        let body = format!(
+            "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>\
+             <w:tr>{}{}{}</w:tr><w:tr>{}{}{}</w:tr>\
+             <w:tr><w:trPr><w:gridBefore w:val=\"1\"/><w:gridAfter w:val=\"1\"/></w:trPr>{}</w:tr>\
+             </w:tbl><w:p><w:r><w:t>after</w:t></w:r></w:p>",
+            cell("a0"),
+            merged("restart"),
+            cell("a2"),
+            cell("b0"),
+            merged("continue"),
+            cell("b2"),
+            merged("continue"),
+        );
+        for (separator, expected) in [
+            ("tab", vec!["a0\t\ta2", "b0\t\tb2", "", "after"]),
+            (
+                "paragraph",
+                vec!["a0", "", "a2", "b0", "", "b2", "", "after"],
+            ),
+        ] {
+            let mut document = load(&package(&body, None));
+            apply(
+                &mut document,
+                HeadlessCommand::ConvertTableToText {
+                    table_order_index: 0,
+                    separator: separator.to_string(),
+                },
+            );
+            assert_eq!(texts(&document), expected, "{separator}");
+            let reloaded = load(&document.export_docx().unwrap());
+            assert_eq!(texts(&reloaded), expected, "{separator} reloaded");
+        }
     }
 
     #[test]

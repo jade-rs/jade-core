@@ -28241,15 +28241,24 @@ impl WordDocument {
                     .find(|boundary| boundary.start <= grid_column && grid_column < boundary.end)
                     .and_then(|boundary| template.cells.get(boundary.cell_index))
             };
-            // The template's gridBefore/gridAfter are copied below, so the
-            // new cells cover only the grid columns between them.
-            let (grid_before, grid_after) = template.as_ref().map_or((0, 0), |template| {
+            // The new cells cover the grid columns between the template's
+            // gridBefore and gridAfter — and every merge the row continues,
+            // which a template away from the insertion point may skip.
+            let (template_before, template_after) = template.as_ref().map_or((0, 0), |template| {
                 (
                     template.grid_before.unwrap_or(0) as usize,
                     template.grid_after.unwrap_or(0) as usize,
                 )
             });
-            let cell_columns = column_count.saturating_sub(grid_after);
+            let grid_before = continuation_ranges
+                .first()
+                .map_or(template_before, |&(start, _)| template_before.min(start));
+            let cell_columns = continuation_ranges
+                .last()
+                .map_or(column_count.saturating_sub(template_after), |&(_, end)| {
+                    column_count.saturating_sub(template_after).max(end)
+                });
+            let grid_after = column_count.saturating_sub(cell_columns);
             let mut cells = Vec::new();
             let mut col = grid_before.min(cell_columns);
             while col < cell_columns {
@@ -28284,8 +28293,6 @@ impl WordDocument {
                 row.style = template.style.clone();
                 row.class_name = template.class_name.clone();
                 row.cant_split = template.cant_split;
-                // Word copies the row's 見出し行の繰り返し with the rest of its
-                // trPr, so a row added inside the header block stays in it.
                 row.is_header = template.is_header;
                 row.cell_spacing = template.cell_spacing;
                 row.cell_margins = template.cell_margins.clone();
@@ -28297,6 +28304,28 @@ impl WordDocument {
                 row.grid_after = template.grid_after;
                 row.width_before = template.width_before.clone();
                 row.width_after = template.width_after.clone();
+            }
+            if grid_before != template_before {
+                row.grid_before = (grid_before > 0).then_some(grid_before as u32);
+                row.width_before = (grid_before > 0)
+                    .then(|| Self::summed_column_width(&table.columns, 0, grid_before))
+                    .flatten();
+            }
+            if grid_after != template_after {
+                row.grid_after = (grid_after > 0).then_some(grid_after as u32);
+                row.width_after = (grid_after > 0)
+                    .then(|| Self::summed_column_width(&table.columns, cell_columns, column_count))
+                    .flatten();
+            }
+            // Word copies the row's 見出し行の繰り返し with the rest of its
+            // trPr, and repeats only a leading block of header rows: a row
+            // added inside the block is a header, one added below it is not,
+            // and one added right after it takes the template's flag.
+            let headers = table.rows.iter().take_while(|row| row.is_header).count();
+            if insert_at < headers {
+                row.is_header = true;
+            } else if insert_at > headers {
+                row.is_header = false;
             }
             if let Some(styles) = styles.as_ref() {
                 let table_style = Self::table_style_paragraph_defaults(table, styles);
@@ -28430,7 +28459,12 @@ impl WordDocument {
         Ok(())
     }
 
-    /// Removes one unmerged cell while leaving the table grid intact.
+    /// Word's セルの削除 of one unmerged cell. Shifting left removes it and
+    /// the rest of its row moves one grid column left, leaving a
+    /// `w:gridAfter` slot. Shifting up keeps the grid rectangular, as Word
+    /// does: the cells below it in its column move up one row, merges among
+    /// them included, and the column's last cell is left blank with its own
+    /// formatting.
     pub fn delete_table_cell(
         &mut self,
         table_order_index: usize,
@@ -28438,6 +28472,7 @@ impl WordDocument {
         column: usize,
         shift_up: bool,
     ) -> Result<(), String> {
+        let mut templates = Vec::new();
         {
             let table = self
                 .table_mut_by_order(table_order_index)
@@ -28451,58 +28486,39 @@ impl WordDocument {
             if target.end - target.start != 1 || target_cell.vertical_merge.is_some() {
                 return Err("split merged cells before deleting an individual cell".to_string());
             }
-            if table.rows[row_index].cells.len() == 1 {
-                return Err("delete the row or table instead of its only physical cell".to_string());
-            }
 
             if shift_up {
                 let mut chain = Vec::new();
                 for current_row in row_index..table.rows.len() {
                     let boundary = Self::find_row_boundary(&table.rows[current_row], target.start)
+                        .filter(|boundary| {
+                            boundary.start == target.start && boundary.end == target.end
+                        })
                         .ok_or_else(|| {
-                            format!("column {} has no cell in row {current_row}", target.start)
+                            "shift-up deletion requires a one-column cell in every row below"
+                                .to_string()
                         })?;
-                    let cell = &table.rows[current_row].cells[boundary.cell_index];
-                    if boundary.start != target.start
-                        || boundary.end != target.end
-                        || cell.vertical_merge.is_some()
-                    {
-                        return Err(
-                            "shift-up deletion requires unmerged cells in the target column"
-                                .to_string(),
-                        );
-                    }
                     chain.push((current_row, boundary.cell_index));
                 }
                 let (last_row, last_cell) = *chain.last().expect("target row is in the chain");
-                if table.rows[last_row].cells.len() == 1 {
-                    return Err(
-                        "shift-up deletion cannot leave the last row without a cell".to_string()
-                    );
-                }
-                // The last row loses the column's cell and the cells after it
-                // move one grid column left, as with shift-left: a vertical
-                // merge among them would lose its partner above.
-                if Self::row_has_vertical_merge_from(&table.rows[last_row], last_cell) {
-                    return Err(
-                        "shift-up deletion requires unmerged cells after the column in the last row"
-                            .to_string(),
-                    );
-                }
+                let last = table.rows[last_row].cells[last_cell].clone();
                 for pair in chain.windows(2) {
                     let (upper_row, upper_cell) = pair[0];
                     let (lower_row, lower_cell) = pair[1];
                     table.rows[upper_row].cells[upper_cell] =
                         table.rows[lower_row].cells[lower_cell].clone();
                 }
-                table.rows[last_row].cells.remove(last_cell);
-                table.rows[last_row].grid_after = Some(
-                    table.rows[last_row]
-                        .grid_after
-                        .unwrap_or(0)
-                        .saturating_add(1),
-                );
+                // A merge in the column moved up with its cells; the blank
+                // takes no part in it.
+                table.rows[last_row].cells[last_cell] = Self::empty_cell_formatted_like(&last);
+                templates.push(Self::cell_template(last_row, last_cell, &last));
+                Self::normalize_vertical_merges(table);
             } else {
+                if table.rows[row_index].cells.len() == 1 {
+                    return Err(
+                        "delete the row or table instead of its only physical cell".to_string()
+                    );
+                }
                 // The cells after the target move one grid column left; a
                 // vertical merge among them would lose its partners above or
                 // below, which stay where they are.
@@ -28518,11 +28534,13 @@ impl WordDocument {
                         .unwrap_or(0)
                         .saturating_add(1),
                 );
+                Self::refresh_omitted_row_widths(table);
             }
-            Self::refresh_omitted_row_widths(table);
         }
 
+        let templates = self.cell_templates_xml(templates);
         self.rewrite_table_xml_from_model(table_order_index)?;
+        self.give_new_cells_template_xml(table_order_index, templates);
         self.rebuild_paragraph_surfaces();
         self.refresh_table_paragraph_properties(table_order_index);
         Ok(())
@@ -29941,20 +29959,42 @@ impl WordDocument {
                 Vec::new(),
             )));
         }
-        // A row built from the model (a split cell's new rows) keeps the
-        // flags it copied from its source row; a surviving row's own trPr
-        // replaces these on restoration.
-        for (name, enabled) in [
-            ("w:cantSplit", row.cant_split),
-            ("w:tblHeader", row.is_header),
-        ] {
-            if enabled {
-                children.push(XmlNode::Element(raw.create_element(
-                    name,
-                    Vec::new(),
-                    Vec::new(),
-                )));
+        // A row built from the model (an inserted or cloned row, a split
+        // cell's new rows) keeps the flags and height it copied from its
+        // source row; a surviving row's own trPr replaces these on
+        // restoration.
+        let flag = |raw: &mut DocxXmlDocument, name: &str| {
+            XmlNode::Element(raw.create_element(name, Vec::new(), Vec::new()))
+        };
+        if row.cant_split {
+            children.push(flag(raw, "w:cantSplit"));
+        }
+        if let Some(height) = row.height.filter(|height| height.is_finite()) {
+            let mut attributes = vec![XmlAttribute {
+                name: "w:val".to_string(),
+                value: (((height.max(0.0) as f64) * 20.0).round() as i64).to_string(),
+            }];
+            // Without `w:hRule` Word reads the height as a minimum, which is
+            // what a model row with no rule means.
+            if let Some(rule) = row.height_rule {
+                attributes.push(XmlAttribute {
+                    name: "w:hRule".to_string(),
+                    value: match rule {
+                        TableRowHeightRule::Auto => "auto",
+                        TableRowHeightRule::AtLeast => "atLeast",
+                        TableRowHeightRule::Exact => "exact",
+                    }
+                    .to_string(),
+                });
             }
+            children.push(XmlNode::Element(raw.create_element(
+                "w:trHeight",
+                attributes,
+                Vec::new(),
+            )));
+        }
+        if row.is_header {
+            children.push(flag(raw, "w:tblHeader"));
         }
         raw.create_element("w:trPr", Vec::new(), children)
     }
