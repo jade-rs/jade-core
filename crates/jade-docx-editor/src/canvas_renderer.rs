@@ -586,6 +586,8 @@ mod structure;
 mod table;
 pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
+mod table_edit_reopen_layout_tests;
+#[cfg(test)]
 mod table_footer_tests;
 #[cfg(test)]
 mod table_row_alignment_tests;
