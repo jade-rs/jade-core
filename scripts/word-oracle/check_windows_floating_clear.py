@@ -1,0 +1,45 @@
+"""Compare Windows Word text-wrapping breaks and their floating shape frames."""
+
+import argparse
+from pathlib import Path
+
+from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
+from check_windows_textbox_autofit import compare_frames
+from generate_windows_floating_clear_cases import CLEARS, MODES, PREFIX, SIDES, positions
+
+ARCHIVE_SHA256 = '750aedc5aff83c9dcbac061e8959d4b691bdb11aecc5f329accd820452975f01'
+CENTERED_SHA256 = '04dd346a8f2c5acdd1b198ee191fe216460cd6296523de4a91f6bc18f895fb4f'
+
+
+def check(output, executable, system_fonts):
+    expected = {'floating-square-wrap-clear-break'}
+    expected.update(
+        f'{PREFIX}{side}-{clear}-compat{mode}'
+        for side in SIDES for clear in CLEARS for mode in MODES
+    )
+    centered = {
+        f'{PREFIX}{position}-{clear}-compat{mode}'
+        for position, _, clears in positions() if position not in SIDES
+        for clear in clears for mode in MODES
+    }
+    for group, digest, cases in (
+        ('floating-clear-breaks', ARCHIVE_SHA256, expected),
+        ('floating-clear-centered', CENTERED_SHA256, centered),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, cases, output, executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            compare_vector_shapes=compare_frames, project_text_clipping=True,
+            independent_print_layout=True,
+        )
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-directory', type=Path, required=True)
+    parser.add_argument('--native-executable', type=Path)
+    parser.add_argument('--system-fonts', action='store_true')
+    args = parser.parse_args()
+    check(args.output_directory.resolve(),
+          args.native_executable.resolve() if args.native_executable else None, args.system_fonts)

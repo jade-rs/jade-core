@@ -34212,6 +34212,9 @@ where
         };
         let mac = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        let fit_from_saved_frame = text_box.shape.hand_traced() != TextBoxShape::Rectangle
+            && crate::text_box_fit::fits_when_opened(text_box)
+            && !crate::text_box_fit::refits_to_text(text_box);
         // The text rectangle's width can depend on the height (a rounded
         // corner is inset by the shorter side): settle the two together. A
         // rectangle settles after one measurement.
@@ -34244,6 +34247,31 @@ where
                     content
                 }
             };
+            if fit_from_saved_frame {
+                // On open Word measures the text and the preset's vertical
+                // inset from the stored shape, then paints at the new size.
+                let inner = text_box_content_bounds(
+                    text_box.shape,
+                    width,
+                    height,
+                    TextBoxInsets {
+                        left_px: 0.0,
+                        top_px: 0.0,
+                        right_px: 0.0,
+                        bottom_px: 0.0,
+                    },
+                    0.0,
+                );
+                let text_and_margins = text_box_height_for_content(
+                    TextBoxShape::Rectangle,
+                    width,
+                    content,
+                    text_box.insets,
+                    stroke,
+                );
+                let fitted = text_and_margins + height - (inner.bottom - inner.top);
+                return Some((fitted * 7.5).round() / 7.5);
+            }
             let next = text_box_height_for_content(
                 text_box.shape,
                 width,
@@ -34514,7 +34542,8 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                (mac_layout || crate::text_box_fit::windows_word_rectangular_text_story(text_box))
+                (mac_layout
+                    || crate::text_box_fit::windows_word_text_story_admits_partial_line(text_box))
                     && chain.is_none(),
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
@@ -59115,7 +59144,7 @@ mod tests {
                     .expect("render the box");
                 let (_, _, _, height) = stroked_frame(&painter);
                 if label == "unedited"
-                    && crate::text_box_fit::windows_word_rectangular_text_story(&text_box)
+                    && crate::text_box_fit::fits_when_opened(&text_box)
                 {
                     assert!(height > 14.0 && height < 300.0, "{label}: {height}");
                     assert_eq!(renderer.fitted_text_box_height(&text_box), Some(height));

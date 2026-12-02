@@ -8,6 +8,7 @@
 //! a band that objects fully cover.
 
 use super::*;
+use jade_docx_layout::line_wrap::FloatLineSegment;
 use jade_docx_reader::BreakClear;
 
 impl<P: Painter> CanvasRenderer<P>
@@ -73,6 +74,18 @@ where
                         numbering_ascent,
                     )
                     + paragraph_style.skipped_float_height_before(index + 1, line_height);
+                let windows_frame = paragraph_style
+                    .float_line_segments
+                    .get(index)
+                    .filter(|_| {
+                        paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    })
+                    .map(|segment| {
+                        let legacy = paragraph_style.east_asian_rules.compatibility_mode
+                            .is_some_and(|mode| mode < 15);
+                        (legacy, segment)
+                    });
                 clearance(
                     clear,
                     &floats,
@@ -80,6 +93,7 @@ where
                     line_height,
                     content_left,
                     content_right,
+                    windows_frame,
                 )
             }) else {
                 break;
@@ -111,9 +125,11 @@ fn clearance(
     line_height: f64,
     content_left: f64,
     content_right: f64,
+    windows_frame: Option<(bool, &FloatLineSegment)>,
 ) -> Option<FloatExclusion> {
     // Touching edges leave the line free, as the planner treats them.
     const EDGE_PX: f64 = 1.0e-6;
+    const LEGACY_LEFT_GAP_PX: f64 = 24.0;
     let content_middle = (content_left + content_right) / 2.0;
     let bottom = floats
         .iter()
@@ -125,6 +141,22 @@ fn clearance(
         })
         .filter(|bounds| {
             let full_width = bounds.left == f64::NEG_INFINITY || bounds.right == f64::INFINITY;
+            if let Some((legacy, frame)) = windows_frame.filter(|_| {
+                !full_width && bounds.wrap_text == WrapTextSide::BothSides && bounds.polygon.is_none()
+            }) {
+                // Word clears the object on the side of the text fragment
+                // ending at the break. Compatibility modes below 15 only
+                // clear a left object if the left gap is under 18 pt.
+                if frame.start_x >= bounds.right - EDGE_PX {
+                    return clear == BreakClear::All
+                        || (clear == BreakClear::Left
+                            && (!legacy
+                                || bounds.left - content_left < LEGACY_LEFT_GAP_PX - EDGE_PX));
+                }
+                if frame.start_x + frame.width <= bounds.left + EDGE_PX {
+                    return matches!(clear, BreakClear::All | BreakClear::Right);
+                }
+            }
             let left_side = full_width || (bounds.left + bounds.right) / 2.0 < content_middle;
             match clear {
                 BreakClear::None => false,
@@ -166,7 +198,7 @@ mod tests {
         let left = float(96.0, 300.0);
         let right = float(500.0, 720.0);
         let at = |clear, floats: &[FloatExclusion]| {
-            clearance(clear, floats, 120.0, 20.0, 96.0, 720.0).map(|bounds| bounds.bottom)
+            clearance(clear, floats, 120.0, 20.0, 96.0, 720.0, None).map(|bounds| bounds.bottom)
         };
         assert_eq!(
             at(BreakClear::All, std::slice::from_ref(&left)),
@@ -192,7 +224,7 @@ mod tests {
     fn a_line_below_the_object_needs_no_clearance() {
         let left = float(96.0, 300.0);
         assert_eq!(
-            clearance(BreakClear::All, &[left], 196.0, 20.0, 96.0, 720.0),
+            clearance(BreakClear::All, &[left], 196.0, 20.0, 96.0, 720.0, None),
             None
         );
     }
