@@ -1831,8 +1831,8 @@ fn balanced_space_width_px(
     {
         return None;
     }
-    // Windows captures establish the half-em width beside CJK text. Keep
-    // the existing object/repeated-space policy until those are measured too.
+    // This helper handles CJK spacing in Windows Word. The inline object
+    // policy uses the proportional cell in requested_space_width_px.
     if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && !prev_grapheme.into_iter().chain(next_grapheme).any(|text| {
             classify_script(text) == ScriptCategory::EastAsia && text != INLINE_OBJECT_TEXT

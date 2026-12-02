@@ -8886,9 +8886,7 @@ impl WordDocument {
     }
 
     fn embedded_emf_from_wmf(mut records: &[u8]) -> Option<Vec<u8>> {
-        use wmf_core::parser::{
-            MetafileEscapes, MetafileHeader, RecordSize, RecordType, META_ESCAPE,
-        };
+        use wmf_core::parser::{MetafileEscapes, MetafileHeader, RecordSize, RecordType};
 
         MetafileHeader::parse(&mut records).ok()?;
         let container_size = records.len();
@@ -8897,14 +8895,14 @@ impl WordDocument {
         let mut chunks = 0;
         while !records.is_empty() {
             let mut payload = records;
-            let mut size = RecordSize::parse(&mut payload).ok()?;
+            let size = RecordSize::parse(&mut payload).ok()?;
             let (record, rest) = records.split_at_checked(size.byte_count())?;
             records = rest;
             let function = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
             if function == RecordType::META_EOF as u16 {
                 return None;
             }
-            let mut body = &record[6..];
+            let body = &record[6..];
             if function != RecordType::META_ESCAPE as u16
                 || !body.starts_with(
                     &(MetafileEscapes::META_ESCAPE_ENHANCED_METAFILE as u16).to_le_bytes(),
@@ -8916,33 +8914,39 @@ impl WordDocument {
                 }
                 continue;
             }
-            size.consume(2);
-            let META_ESCAPE::META_ESCAPE_ENHANCED_METAFILE {
-                comment_record_count,
-                remaining_bytes,
-                enhanced_metafile_data_size,
-                enhanced_metafile_data,
-                ..
-            } = META_ESCAPE::parse(&mut body, size, function).ok()?
-            else {
-                return None;
+            // Windows stores the size of this comment's chunk in ByteCount.
+            // The total EMF size is repeated in every comment.
+            let (header, data) = body.split_at_checked(38)?;
+            let read_u32 = |offset| {
+                let field: [u8; 4] = header.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(field))
             };
-
-            let total = usize::try_from(enhanced_metafile_data_size).ok()?;
-            let remaining = usize::try_from(remaining_bytes).ok()?;
-            let count = usize::try_from(comment_record_count).ok()?;
+            if read_u32(4)? != 0x43464d57 || read_u32(8)? != 1 || read_u32(18)? != 0 {
+                return None;
+            }
+            let byte_count = usize::from(u16::from_le_bytes(header[2..4].try_into().ok()?));
+            let count = usize::try_from(read_u32(22)?).ok()?;
+            let current = usize::try_from(read_u32(26)?).ok()?;
+            let remaining = usize::try_from(read_u32(30)?).ok()?;
+            let total = usize::try_from(read_u32(34)?).ok()?;
+            if current == 0
+                || current > 8192
+                || byte_count != 34 + current
+                || data.len() != current + current % 2
+            {
+                return None;
+            }
             let spec = (count, total);
             let received = total.checked_sub(remaining)?;
             if expected.is_some_and(|value| value != spec)
                 || total > container_size
-                || enhanced_metafile_data.is_empty()
-                || emf.len().checked_add(enhanced_metafile_data.len())? != received
+                || emf.len().checked_add(current)? != received
             {
                 return None;
             }
             expected = Some(spec);
             chunks += 1;
-            emf.extend(enhanced_metafile_data);
+            emf.extend_from_slice(&data[..current]);
             if chunks == count && remaining == 0 {
                 return emf.starts_with(&1_u32.to_le_bytes()).then_some(emf);
             }
