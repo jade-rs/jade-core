@@ -26,9 +26,10 @@ use crate::document::{
     RunFieldKind, RunFitText, RunFonts, RunHyperlink, RunImage, RunImageKind, RunImageLayout,
     RunProperties, RunShapeGroup, RunTextBox, SectionColumns, SectionProperties, SectionRange,
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
-    TableColumn, TableLayoutMode, TableRow, TableRowHeightRule, TextBoxBorder, TextBoxBorderStyle,
-    TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment, ThemeColorTransform,
-    TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint, PAGE_BREAK_CHAR,
+    TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
+    TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
+    PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -26351,13 +26352,25 @@ impl WordDocument {
                 ));
             }
         };
-        let (table_id, floating) = {
+        let row_alignment = TableRowAlignment::from_ooxml(alignment);
+        let (table_id, floating, justified_rows) = {
             let table = self
                 .table_mut_by_order(table_order_index)
                 .ok_or_else(|| format!("table {table_order_index} was not found"))?;
             table
                 .style
                 .insert("text-align".to_string(), alignment.to_string());
+            // Word writes the table's `w:jc` into each row's `w:trPr` too;
+            // a row that carried one follows the table to its new place.
+            let justified_rows = table
+                .rows
+                .iter_mut()
+                .filter(|row| row.alignment.is_some())
+                .map(|row| {
+                    row.alignment = row_alignment;
+                    row.node_id
+                })
+                .collect::<Vec<_>>();
             let floating = table
                 .style
                 .get("table-position")
@@ -26367,8 +26380,23 @@ impl WordDocument {
                     .style
                     .insert("table-position-x-align".to_string(), alignment.to_string());
             }
-            (table.node_id, floating)
+            (table.node_id, floating, justified_rows)
         };
+        if let Some(raw) = self.raw_document.as_mut() {
+            for row_id in justified_rows.into_iter().flatten() {
+                let tr_pr_id = Self::ensure_properties_element(raw, row_id, "w:trPr")?;
+                Self::replace_property_child(
+                    raw,
+                    tr_pr_id,
+                    "w:jc",
+                    vec![XmlAttribute {
+                        name: "w:val".to_string(),
+                        value: alignment.to_string(),
+                    }],
+                )?;
+                raw.rebuild_index_for_subtree(row_id);
+            }
+        }
         self.set_table_property_element(
             table_id,
             "w:jc",
@@ -28147,6 +28175,7 @@ impl WordDocument {
                 row.height = template.height;
                 row.height_rule = template.height_rule;
                 row.grid_before = template.grid_before;
+                row.alignment = template.alignment;
                 row.grid_after = template.grid_after;
                 row.width_before = template.width_before.clone();
                 row.width_after = template.width_after.clone();
@@ -28456,6 +28485,7 @@ impl WordDocument {
                 appended.height = last.height;
                 appended.height_rule = last.height_rule;
                 appended.grid_before = last.grid_before;
+                appended.alignment = last.alignment;
                 appended.grid_after = last.grid_after;
                 appended.width_before = last.width_before.clone();
                 appended.width_after = last.width_after.clone();
@@ -29536,6 +29566,7 @@ impl WordDocument {
                     cant_split: false,
                     grid_before: None,
                     grid_after: None,
+                    alignment: None,
                     width_before: None,
                     width_after: None,
                     cell_spacing: None,
@@ -29756,6 +29787,16 @@ impl WordDocument {
             {
                 children.push(width);
             }
+        }
+        if let Some(alignment) = row.alignment {
+            children.push(XmlNode::Element(raw.create_element(
+                "w:jc",
+                vec![XmlAttribute {
+                    name: "w:val".to_string(),
+                    value: alignment.as_ooxml().to_string(),
+                }],
+                Vec::new(),
+            )));
         }
         raw.create_element("w:trPr", Vec::new(), children)
     }
@@ -46570,6 +46611,33 @@ mod tests {
             .iter()
             .map(|run| run.text.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_rows_own_justification_survives_a_save_and_carries_to_an_inserted_row() {
+        let mut doc = load_body_document(
+            r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:trPr><w:jc w:val="center"/></w:trPr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        );
+        doc.insert_table_row(0, 1, Some(0)).expect("insert row");
+        let exported = doc.export_docx().expect("export");
+        let reloaded =
+            futures::executor::block_on(WordDocument::load(&exported, &Options::default()))
+                .expect("reload");
+        let alignments = reloaded
+            .table_by_order(0)
+            .expect("table")
+            .rows
+            .iter()
+            .map(|row| row.alignment)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            alignments,
+            vec![
+                Some(TableRowAlignment::Center),
+                Some(TableRowAlignment::Center),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -69043,6 +69111,7 @@ mod tests {
                 cant_split: false,
                 grid_before: None,
                 grid_after: None,
+                alignment: None,
                 width_before: None,
                 width_after: None,
                 cell_spacing: None,

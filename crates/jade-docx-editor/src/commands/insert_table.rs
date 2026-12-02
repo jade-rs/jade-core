@@ -376,6 +376,7 @@ mod tests {
                 cant_split: false,
                 grid_before: None,
                 grid_after: None,
+                alignment: None,
                 width_before: None,
                 width_after: None,
                 cell_spacing: None,
