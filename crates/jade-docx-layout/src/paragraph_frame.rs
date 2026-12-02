@@ -238,6 +238,7 @@ pub fn paragraph_frame_wrap_exclusion(
         left,
         right,
         wrap_text: WrapTextSide::BothSides,
+        square_drawing: false,
         polygon: None,
     })
 }
