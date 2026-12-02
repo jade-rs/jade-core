@@ -8,9 +8,11 @@ import pymupdf
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from generate_windows_table_row_cases import variants
+from generate_windows_table_spaced_indent_cases import variants as spaced_variants
 
 ARCHIVE_SHA256 = 'acc3850f2d343e3b3bf42869269d7540be5a436075c8378b7043c9d6ec90867d'
 
+SPACED_ARCHIVE_SHA256 = '2c98691ac09921e0f2d2406723fb0f2941b5944b0de080661440f2526b0d9963'
 
 def row_grid_x(path):
     """The three vertical border centres of each row, in page order."""
@@ -42,6 +44,12 @@ def check(output, executable, system_fonts):
         ARCHIVE_SHA256, {record[0] for record in variants()}, output, executable, system_fonts,
         ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
         compare_vector_shapes=compare_row_edges,
+    )
+    check_capture(
+        CAPTURE_ROOT / 'table-spaced-indentation' / f'word-{WORD_VERSION}.zip',
+        SPACED_ARCHIVE_SHA256, {record[0] for record in spaced_variants()},
+        output, executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
     )
 
 
