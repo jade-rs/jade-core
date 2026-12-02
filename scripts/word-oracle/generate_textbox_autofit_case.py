@@ -1,6 +1,7 @@
 """Generate `textbox-autofit.docx`: Word's "Resize shape to fit text".
 
-Three DrawingML text boxes and one VML text box hold the same two lines:
+After a title paragraph, three DrawingML text boxes and one VML text box
+hold the same two lines:
 - `a:spAutoFit` saved a line too short (wrapTopAndBottom, so the text after
   it moves with the fitted height);
 - `a:spAutoFit` saved far too tall;
@@ -72,7 +73,11 @@ def main():
     if text.count('<w:document ') != 1 or text.count('<w:body><w:p></w:p>') != 1:
         raise ValueError('blank.docx structure changed')
     top = 914400
+    # Text comes first, as in a document someone typed: the release audit
+    # types at the start of the first paragraph and expects that character
+    # before all of the document's text.
     body = (
+        '<w:p><w:r><w:t>Resize shape to fit text</w:t></w:r></w:p>'
         '<w:p>'
         + drawing(1, 'Fit short', top, SHORT_EMU, '<a:spAutoFit/>', '<wp:wrapTopAndBottom/>')
         + '<w:r><w:t>Short box host</w:t></w:r></w:p>'
