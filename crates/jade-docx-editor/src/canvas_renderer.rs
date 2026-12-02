@@ -4558,10 +4558,17 @@ fn windows_word_text_story(text_box: &RunTextBox) -> bool {
             .all(|block| block.as_paragraph().is_some())
 }
 
+/// Windows Word lays out every line of the story and clips the drawing at
+/// the text rectangle, so a line that starts inside it shows even when its
+/// baseline is past it. A box fitted when opened is sized from its stored
+/// frame and can be shorter than its text rectangle needs: a rounded
+/// rectangle then shows its last line cut off. In a triangle's narrow lower
+/// rectangle the captured second line starts at the clip edge and none of
+/// its ink shows, so a triangle keeps lines whose baselines fit.
 fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
     matches!(
         text_box.shape.hand_traced(),
-        TextBoxShape::Rectangle | TextBoxShape::Ellipse
+        TextBoxShape::Rectangle | TextBoxShape::RoundedRectangle | TextBoxShape::Ellipse
     ) && windows_word_text_story(text_box)
 }
 
@@ -59400,6 +59407,37 @@ mod tests {
                 (bounds.bottom - bounds.top - content).abs() < 0.01,
                 "{label}: a fixed point, {bounds:?} holds {content}"
             );
+        }
+    }
+
+    /// Windows Word fits an unedited box when it opens it from the stored
+    /// frame, so a stale, short roundRect opens shorter than its text
+    /// rectangle needs (the Word captures in `textbox-autofit-presets`).
+    /// Word still lays out every line and clips the last one at the text
+    /// rectangle: all four lines of a roundRect show.
+    #[test]
+    fn an_unedited_rounded_rectangle_shows_every_line_when_opened() {
+        let four = ["Alpha", "Bravo", "Charlie", "Delta"];
+        for saved_height in [10.0, 24.0, 40.0] {
+            let mut text_box = fitted_text_box(saved_height, true, &four);
+            text_box.shape = TextBoxShape::RoundedRectangle;
+            text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Content(
+                crate::text_box_fit::content_fingerprint(&text_box),
+            );
+            let (mut renderer, painter) = recording_renderer();
+            let height = renderer
+                .fitted_text_box_height(&text_box, None)
+                .expect("Windows fits the box when it opens");
+            renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render the opened box");
+            let drawn = drawn_text(&painter);
+            for text in four {
+                assert!(
+                    drawn.contains(text),
+                    "saved {saved_height} ({height}px) drew {drawn:?}"
+                );
+            }
         }
     }
 
