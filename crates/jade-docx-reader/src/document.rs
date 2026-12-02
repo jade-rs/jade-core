@@ -4957,6 +4957,25 @@ pub struct WrapPolygon {
     pub points: Vec<WrapPolygonPoint>,
 }
 
+impl WrapPolygon {
+    /// The object's own frame in the 21600-by-21600 wrap space: the contour
+    /// written for tight or through wrapping that has no edited one.
+    pub const FRAME_POINTS: &'static [WrapPolygonPoint] = &[
+        WrapPolygonPoint { x: 0, y: 0 },
+        WrapPolygonPoint { x: 0, y: 21600 },
+        WrapPolygonPoint { x: 21600, y: 21600 },
+        WrapPolygonPoint { x: 21600, y: 0 },
+        WrapPolygonPoint { x: 0, y: 0 },
+    ];
+
+    pub fn frame() -> Self {
+        Self {
+            edited: false,
+            points: Self::FRAME_POINTS.to_vec(),
+        }
+    }
+}
+
 /// How body text flows around a floating drawing object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

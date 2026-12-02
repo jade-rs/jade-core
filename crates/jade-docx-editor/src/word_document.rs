@@ -28,8 +28,7 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
-    PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -2801,6 +2800,7 @@ impl WordDocument {
                 let (parsed_doc, raw_document) =
                     parser.parse_document_xml_with_raw_tree(&doc_part.content)?;
                 document.raw_document = raw_document.ok();
+                document.reserve_story_drawing_object_ids();
                 parsed_doc
             } else {
                 parser.parse_document_xml_for_initial_render(&doc_part.content)?
@@ -3316,6 +3316,7 @@ impl WordDocument {
         }
 
         self.raw_document = Some(raw_xml);
+        self.reserve_story_drawing_object_ids();
         // Attaching XML node ids does not change body text or paragraph
         // ordering. Preserve status-bar counts so the first keystroke after a
         // lazy initial load can still update one paragraph instead of
@@ -16111,10 +16112,18 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.clone());
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -16277,10 +16286,18 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.clone());
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -39869,17 +39886,10 @@ impl WordDocument {
         }
 
         fn wrap_polygon(doc: &mut DocxXmlDocument, polygon: Option<&WrapPolygon>) -> XmlElement {
-            const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                WrapPolygonPoint { x: 0, y: 0 },
-                WrapPolygonPoint { x: 0, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 0 },
-                WrapPolygonPoint { x: 0, y: 0 },
-            ];
             let (edited, points) = polygon
                 .filter(|polygon| polygon.points.len() >= 3)
                 .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                .unwrap_or((false, DEFAULT_POINTS));
+                .unwrap_or((false, WrapPolygon::FRAME_POINTS));
             let mut children = Vec::new();
             let first = points[0];
             children.push(XmlNode::Element(doc.create_element(
@@ -40976,7 +40986,14 @@ impl WordDocument {
                                 _ => false,
                             }
                     }
-                    (Some(element), None) => element.name == "a:noFill",
+                    // A visible outline without a colour of its own keeps
+                    // the one the line has: the black a new shape is written
+                    // with, or what the file gave it. Only no outline at all
+                    // takes the line's fill away.
+                    (Some(element), None) => {
+                        text_box.border.style != TextBoxBorderStyle::None
+                            || element.name == "a:noFill"
+                    }
                     (None, None) => text_box.border.style != TextBoxBorderStyle::None,
                     (None, Some(_)) => false,
                 };
@@ -41078,19 +41095,12 @@ impl WordDocument {
                 } else {
                     "wp:wrapThrough"
                 };
-                const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                    WrapPolygonPoint { x: 0, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 0 },
-                ];
                 let (edited, points) = layout
                     .wrap_polygon
                     .as_ref()
                     .filter(|polygon| polygon.points.len() >= 3)
                     .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                    .unwrap_or((false, DEFAULT_POINTS));
+                    .unwrap_or((false, WrapPolygon::FRAME_POINTS));
                 let mut children = Vec::new();
                 let first = points[0];
                 children.push(XmlNode::Element(doc.create_element(

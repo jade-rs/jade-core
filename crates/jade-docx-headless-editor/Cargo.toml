@@ -15,6 +15,14 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 proptest = "1.6"
 roxmltree = "0.20"
 criterion = { version = "0.5", features = ["html_reports"] }
+# Picture edit properties lay the edited and the reopened document out on
+# the recording painter and compare the two.
+jade-docx-editor = { path = "../jade-docx-editor" }
+jade-painter = { path = "../jade-painter" }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["CanvasRenderingContext2d"] }
+base64 = "0.22"
 
 [[bench]]
 name = "realworld_bench"

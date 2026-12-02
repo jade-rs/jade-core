@@ -263,6 +263,15 @@ impl DocxXmlDocument {
         next
     }
 
+    /// Makes every later [`Self::allocate_drawing_object_id`] hand out ids
+    /// above `used`. Word requires `wp:docPr@id` to be unique across the
+    /// whole document — headers, footers and notes included — so the main
+    /// part's allocator has to skip the ids the other parts hold.
+    pub fn reserve_drawing_object_ids_through(&mut self, used: u32) {
+        let next = self.allocate_drawing_object_id();
+        self.next_drawing_object_id = Some(next.max(used.saturating_add(1)));
+    }
+
     /// XML 宣言 (`<?xml ...?>`) を含んだ文字列として書き出す。
     pub fn to_string(&self) -> Result<String, DocxXmlError> {
         let mut buffer = String::with_capacity(self.source_len + self.source_len / 8);

@@ -1,5 +1,5 @@
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::{ImageCrop, ImagePosition, Run, RunImageKind, WrapMode};
+use crate::document::{ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon};
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -170,7 +170,9 @@ impl Command for FormatImageCommand {
             image.crop = Some(crop);
         }
         if let Some(rotation) = self.spec.rotation_deg {
-            image.layout.rotation_deg = Some(rotation);
+            // Word keeps an angle in [0°, 360°): -30° is 330°, as the file
+            // stores it, so the edited picture draws as the reopened one.
+            image.layout.rotation_deg = Some(rotation.rem_euclid(360.0));
         }
         image.refit_effect_extent(previous);
         if let Some(flip_horizontal) = self.spec.flip_horizontal {
@@ -207,6 +209,18 @@ impl Command for FormatImageCommand {
                         ImageLayoutPreset::Inline => unreachable!(),
                     };
                     image.layout.behind_doc = preset == ImageLayoutPreset::BehindText;
+                    // Tight and through wrapping follow a contour; one is
+                    // written for the picture's frame when it has none, so
+                    // the picture wraps text as it will once reopened.
+                    if matches!(image.layout.wrap, WrapMode::Tight | WrapMode::Through)
+                        && image
+                            .layout
+                            .wrap_polygon
+                            .as_ref()
+                            .is_none_or(|polygon| polygon.points.len() < 3)
+                    {
+                        image.layout.wrap_polygon = Some(WrapPolygon::frame());
+                    }
                     image
                         .layout
                         .position_h
