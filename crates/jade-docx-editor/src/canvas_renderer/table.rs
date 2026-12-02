@@ -11752,6 +11752,7 @@ fn floating_table_text_exclusion(table: &Table, frame: FloatingTableFrame) -> Fl
         left: frame.left - distance("table-distance-left"),
         right: frame.right + distance("table-distance-right"),
         wrap_text: WrapTextSide::BothSides,
+        square_drawing: false,
         polygon: None,
     }
 }

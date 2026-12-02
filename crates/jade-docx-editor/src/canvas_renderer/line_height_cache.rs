@@ -246,6 +246,7 @@ mod tests {
                 skipped_lines_before: 0,
                 exact_clearance_height: 0.0,
                 shares_band_with_previous: false,
+                windows_square_drawing: false,
             },
             FloatLineSegment {
                 start_x: 0.0,
@@ -253,6 +254,7 @@ mod tests {
                 skipped_lines_before: 0,
                 exact_clearance_height: 0.0,
                 shares_band_with_previous: true,
+                windows_square_drawing: false,
             },
         ];
         let shared = cache.heights(&lines, &style, 16.0, None, Some(60.0));

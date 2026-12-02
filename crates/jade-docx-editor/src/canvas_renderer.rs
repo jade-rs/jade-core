@@ -12922,6 +12922,7 @@ where
             segment.skipped_lines_before.hash(&mut hasher);
             segment.exact_clearance_height.to_bits().hash(&mut hasher);
             segment.shares_band_with_previous.hash(&mut hasher);
+            segment.windows_square_drawing.hash(&mut hasher);
         }
         ((paragraph_style.default_tab_width * 100.0) as i64).hash(&mut hasher);
         ((paragraph_style.tab_origin_offset * 100.0) as i64).hash(&mut hasher);
@@ -24998,7 +24999,9 @@ where
         let lookahead = self.float_lookahead.take().filter(|_| spacing_eligible);
         let float_word_compatibility = paragraph_style.east_asian_rules.compatibility_mode;
         if spacing_eligible
-            && (!future_table_exclusions.is_empty() || !self.active_float_exclusions.is_empty())
+            && (!future_table_exclusions.is_empty()
+                || !self.active_float_exclusions.is_empty()
+                || !paragraph_float_exclusions.is_empty())
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && !self.pageless_mode
@@ -25007,9 +25010,9 @@ where
             && self.paragraph_frame_column.is_none()
             && matches!(float_word_compatibility, Some(12 | 14..))
         {
-            // Modern Word preserves whole words beside floating tables.
-            // Legacy Word shares that behavior when both sides leave room,
-            // advancing to the next usable line band below the table.
+            // Modern Word keeps a word below a square float when the word
+            // would otherwise split beside it. Legacy Word does this when
+            // both sides have space, advancing in single-line increments.
             let legacy = float_word_compatibility.is_some_and(|mode| mode < 15);
             let content_right = column_right - paragraph_style.right_indent;
             let mut blockers = floating_table_wrap::whole_word_blockers(
@@ -25022,10 +25025,34 @@ where
             if legacy {
                 blockers.retain(|bounds| bounds.left > x && bounds.right < content_right);
             }
+            let square_shapes: Vec<_> = paragraph_float_exclusions
+                .iter()
+                .chain(self.active_float_exclusions.iter().filter_map(|entry| {
+                    (!entry.is_table && entry.page_number == self.current_page_number)
+                        .then_some(&entry.bounds)
+                }))
+                .filter(|bounds| {
+                    bounds.square_drawing
+                        && bounds.wrap_text == WrapTextSide::BothSides
+                        && bounds.left < content_right
+                        && bounds.right > x
+                        && (!legacy || (bounds.left > x && bounds.right < content_right))
+                })
+                .cloned()
+                .collect();
+            let legacy_shape_pitch = if legacy && !square_shapes.is_empty() {
+                Some(
+                    self.paragraph_word_font_lines_pt(paragraph)?
+                        .1
+                        .map_or(line_height, points_to_px),
+                )
+            } else {
+                None
+            };
             let numbering_ascent = pending_numbering
                 .as_ref()
                 .and_then(|numbering| self.numbering_first_line_ascent(numbering));
-            for _ in 0..blockers.len() {
+            for _ in 0..(blockers.len() + square_shapes.len()) {
                 let lines = self.wrap_text_into_lines_cached(
                     &layout_text,
                     &run_styles,
@@ -25034,7 +25061,7 @@ where
                     paragraph_offset,
                     column_right,
                 )?;
-                let Some(mut line) = floating_table_wrap::first_word_between_float_edges(
+                let Some(split_line) = floating_table_wrap::first_word_between_float_edges(
                     &layout_text,
                     &lines,
                     &paragraph_style,
@@ -25042,25 +25069,61 @@ where
                 ) else {
                     break;
                 };
-                while paragraph_style.line_shares_float_band(line) {
-                    line -= 1;
+                let mut band = split_line;
+                while paragraph_style.line_shares_float_band(band) {
+                    band -= 1;
                 }
-                let top = self.current_y
-                    + WrappedLine::physical_height_px(
-                        &lines[..line],
-                        &paragraph_style,
-                        line_height,
-                        paragraph_mark_font_box,
-                        object_line_extra_px,
-                        numbering_ascent,
-                    )
-                    + paragraph_style.skipped_float_height_before(line, line_height);
+                let band_top = |index, preceding| {
+                    self.current_y
+                        + WrappedLine::physical_height_px(
+                            &lines[..preceding],
+                            &paragraph_style,
+                            line_height,
+                            paragraph_mark_font_box,
+                            object_line_extra_px,
+                            numbering_ascent,
+                        )
+                        + paragraph_style.skipped_float_height_before(index, line_height)
+                };
                 let Some(clearance) = floating_table_wrap::word_clearance(
                     &blockers,
-                    top,
+                    band_top(band, band),
                     line_height,
-                    legacy.then_some(self.current_y),
-                ) else {
+                    legacy.then_some((self.current_y, line_height)),
+                )
+                .or_else(|| {
+                    if square_shapes.is_empty()
+                        || !paragraph_style
+                            .float_line_segments
+                            .get(split_line)
+                            .is_some_and(|segment| segment.windows_square_drawing)
+                    {
+                        return None;
+                    }
+                    let mut next_band = split_line + 1;
+                    while paragraph_style.line_shares_float_band(next_band) {
+                        next_band += 1;
+                    }
+                    if legacy && next_band == band + 1 {
+                        return None;
+                    }
+                    // Text earlier on this band keeps its place. The long
+                    // word then starts at the first clear band below it.
+                    let has_text_before_word = lines[band..split_line]
+                        .iter()
+                        .any(|line| line.clusters.iter().any(|cluster| !cluster.is_whitespace));
+                    let top = if has_text_before_word {
+                        band_top(next_band, split_line)
+                    } else {
+                        band_top(band, band)
+                    };
+                    floating_table_wrap::word_clearance(
+                        &square_shapes,
+                        top,
+                        line_height,
+                        legacy_shape_pitch.map(|pitch| (top, pitch)),
+                    )
+                }) else {
                     break;
                 };
                 current_float_exclusions.push(clearance);
@@ -44579,6 +44642,7 @@ where
                 left: f64::NEG_INFINITY,
                 right: f64::INFINITY,
                 wrap_text: WrapTextSide::BothSides,
+                square_drawing: false,
                 polygon: None,
             });
         }
@@ -44652,6 +44716,7 @@ where
             left: object_left - layout.dist_left.unwrap_or(0.0),
             right: object_right + layout.dist_right.unwrap_or(0.0),
             wrap_text: layout.wrap_text,
+            square_drawing: layout.wrap == WrapMode::Square,
             polygon,
         })
     }
@@ -85215,6 +85280,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                square_drawing: false,
                 polygon: None,
             },
         });
@@ -85227,6 +85293,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                square_drawing: false,
                 polygon: None,
             },
         });
@@ -85239,6 +85306,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                square_drawing: false,
                 polygon: None,
             },
         });
@@ -85273,6 +85341,7 @@ mod tests {
             left: 400.0,
             right: 500.0,
             wrap_text: WrapTextSide::BothSides,
+            square_drawing: false,
             polygon: None,
         };
         renderer.active_float_exclusions.push(PageFloatExclusion {
@@ -85381,6 +85450,7 @@ mod tests {
                     left: 400.0,
                     right: 500.0,
                     wrap_text: WrapTextSide::BothSides,
+                    square_drawing: false,
                     polygon: None,
                 },
             });

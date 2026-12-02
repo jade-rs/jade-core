@@ -181,21 +181,22 @@ pub(super) fn word_clearance(
     bounds: &[FloatExclusion],
     line_top: f64,
     line_height: f64,
-    round_to_line: Option<f64>,
+    round_to_line: Option<(f64, f64)>,
 ) -> Option<FloatExclusion> {
     let blocker = bounds
         .iter()
         .filter(|bounds| bounds.top < line_top + line_height && bounds.bottom > line_top)
         .min_by(|left, right| left.bottom.total_cmp(&right.bottom))?;
     Some(FloatExclusion {
-        // Keep earlier lines that could use the side of this table.
+        // Keep earlier lines that could use the side of this object.
         top: line_top.max(blocker.top) + 1.0e-6,
-        bottom: round_to_line.map_or(blocker.bottom, |origin| {
-            let bands = ((blocker.bottom - origin - 1.0e-6) / line_height).ceil();
-            origin + bands * line_height
+        bottom: round_to_line.map_or(blocker.bottom, |(origin, pitch)| {
+            let bands = ((blocker.bottom - origin - 1.0e-6) / pitch).ceil();
+            origin + bands * pitch
         }),
         left: f64::NEG_INFINITY,
         right: f64::INFINITY,
+        square_drawing: false,
         ..blocker.clone()
     })
 }
