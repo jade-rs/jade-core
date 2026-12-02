@@ -638,6 +638,23 @@ impl DocxXmlDocument {
         index: usize,
         node: XmlNode,
     ) -> Result<Option<XmlNodeId>, DocxXmlError> {
+        let inserted_id = match &node {
+            XmlNode::Element(element) => Some(element.id),
+            _ => None,
+        };
+        self.insert_nodes_preserving_ids(parent_id, index, vec![node])?;
+        Ok(inserted_id)
+    }
+
+    /// [`Self::insert_node_preserving_ids`] for `nodes` side by side from
+    /// `index`, with the later siblings reindexed once rather than once per
+    /// node.
+    pub fn insert_nodes_preserving_ids(
+        &mut self,
+        parent_id: XmlNodeId,
+        index: usize,
+        nodes: Vec<XmlNode>,
+    ) -> Result<(), DocxXmlError> {
         fn validate_ids(node: &XmlNode, index: &NodeIndex) -> Result<(), DocxXmlError> {
             if let XmlNode::Element(element) = node {
                 if element.id.raw() == 0 || index.contains_key(&element.id) {
@@ -656,11 +673,9 @@ impl DocxXmlDocument {
         let parent_path = self
             .path(parent_id)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
-        validate_ids(&node, &self.index)?;
-        let inserted_id = match &node {
-            XmlNode::Element(element) => Some(element.id),
-            _ => None,
-        };
+        for node in &nodes {
+            validate_ids(node, &self.index)?;
+        }
         let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
         if index > parent.children.len() {
@@ -669,14 +684,17 @@ impl DocxXmlDocument {
                 parent.name
             )));
         }
-        parent.children.insert(index, node);
+        let count = nodes.len();
+        parent.children.splice(index..index, nodes);
         self.mark_changed(parent_id);
         self.reindex_children_from(parent_path.as_slice(), index);
-        self.record(|| JournalEntry::Inserted {
-            parent: parent_id,
-            index,
-        });
-        Ok(inserted_id)
+        for offset in 0..count {
+            self.record(|| JournalEntry::Inserted {
+                parent: parent_id,
+                index: index + offset,
+            });
+        }
+        Ok(())
     }
 
     /// 指定したノードパスの要素 / ノードを削除し、削除したノードを返す。
@@ -2713,6 +2731,7 @@ pub(crate) mod tests {
         InsertPreserving {
             parent: usize,
             index: usize,
+            count: usize,
         },
         Remove {
             element: usize,
@@ -2735,8 +2754,13 @@ pub(crate) mod tests {
                     depth,
                 }
             }),
-            (any::<usize>(), any::<usize>())
-                .prop_map(|(parent, index)| IndexOp::InsertPreserving { parent, index }),
+            (any::<usize>(), any::<usize>(), 1usize..4).prop_map(|(parent, index, count)| {
+                IndexOp::InsertPreserving {
+                    parent,
+                    index,
+                    count,
+                }
+            }),
             any::<usize>().prop_map(|element| IndexOp::Remove { element }),
             (any::<usize>(), any::<u8>())
                 .prop_map(|(parent, mask)| IndexOp::RemoveChildren { parent, mask }),
@@ -2801,18 +2825,33 @@ pub(crate) mod tests {
                     .insert_node(parent, index % (len + 1), node)
                     .expect("insert");
             }
-            IndexOp::InsertPreserving { parent, index } => {
+            IndexOp::InsertPreserving {
+                parent,
+                index,
+                count,
+            } => {
                 let parent = pick(parent);
                 let len = document.element(parent).expect("parent").children.len();
-                let child = document.create_element("w:t", Vec::new(), Vec::new());
-                let node = document.create_element_preserving_child_ids(
-                    "w:r",
-                    Vec::new(),
-                    vec![XmlNode::Element(child)],
-                );
-                document
-                    .insert_node_preserving_ids(parent, index % (len + 1), XmlNode::Element(node))
-                    .expect("insert preserving ids");
+                let mut nodes = Vec::new();
+                for _ in 0..count {
+                    let child = document.create_element("w:t", Vec::new(), Vec::new());
+                    let node = document.create_element_preserving_child_ids(
+                        "w:r",
+                        Vec::new(),
+                        vec![XmlNode::Element(child)],
+                    );
+                    nodes.push(XmlNode::Element(node));
+                }
+                if count == 1 {
+                    let node = nodes.pop().expect("node");
+                    document
+                        .insert_node_preserving_ids(parent, index % (len + 1), node)
+                        .expect("insert preserving ids");
+                } else {
+                    document
+                        .insert_nodes_preserving_ids(parent, index % (len + 1), nodes)
+                        .expect("insert several preserving ids");
+                }
             }
             IndexOp::Remove { element } => {
                 let element = pick(element);
