@@ -7,6 +7,7 @@ use wmf_core::parser::{MetafileHeader, RecordSize, RecordType};
 type Handle = *mut c_void;
 
 const PLACEABLE_HEADER_BYTES: usize = 22;
+const DEFAULT_UNITS_PER_INCH: u16 = 1440;
 const MIN_PHYSICAL_PIXELS: i32 = 21;
 const REPLAY_PIXELS: i32 = 12_000;
 const MAX_REPLAY_BYTES: u32 = 64 * 1024 * 1024;
@@ -111,13 +112,8 @@ fn has_matching_vector_window(mut records: &[u8], width: i16, height: i16) -> Op
             | META_SELECTOBJECT
             | META_DELETEOBJECT
             | META_RECTANGLE
-            | META_ROUNDRECT
             | META_ELLIPSE
-            | META_MOVETO
-            | META_LINETO
-            | META_POLYGON
-            | META_POLYLINE
-            | META_SETPOLYFILLMODE => {}
+            | META_POLYGON => {}
             META_EOF if records.is_empty() && anisotropic && window => return Some(()),
             _ => return None,
         }
@@ -141,16 +137,15 @@ pub(super) fn replay_placeable(bytes: &[u8]) -> Option<Vec<u8>> {
     let wmf = bytes.get(PLACEABLE_HEADER_BYTES..)?;
     let density = screen_pixels_per_hundredth_mm()?;
     let logical = [f64::from(width), f64::from(height)];
-    let nominal = logical.map(|n| (2540.0 * n / f64::from(placeable.inch)).round() as i32);
-    let use_physical_frame =
-        (0..2).all(|i| (f64::from(nominal[i]) * density[i]).round() as i32 >= MIN_PHYSICAL_PIXELS);
-    // Word uses the logical window as the reference once either physical axis
-    // becomes too small for the display device.
-    let [width, height] = if use_physical_frame {
-        nominal
-    } else {
-        std::array::from_fn(|i| (logical[i] / density[i]).round() as i32)
-    };
+    // If either physical axis is too small for the display device, Word
+    // retries with the default WMF units and then uses the logical window.
+    let [width, height] = [placeable.inch, DEFAULT_UNITS_PER_INCH]
+        .into_iter()
+        .map(|units| logical.map(|n| (2540.0 * n / f64::from(units)).round() as i32))
+        .find(|frame| {
+            (0..2).all(|i| (f64::from(frame[i]) * density[i]).round() as i32 >= MIN_PHYSICAL_PIXELS)
+        })
+        .unwrap_or_else(|| std::array::from_fn(|i| (logical[i] / density[i]).round() as i32));
     let picture = MetafilePicture {
         mode: MM_ANISOTROPIC,
         width,
