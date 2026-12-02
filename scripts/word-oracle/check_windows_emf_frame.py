@@ -1,4 +1,4 @@
-"""Compare the dimensions, positions and actual paint of Windows Word EMF pictures."""
+"""Compare printed EMF and WMF geometry with Windows Word."""
 
 import argparse
 import hashlib
@@ -13,11 +13,16 @@ import pymupdf
 from check_platform_coordinates import ROOT, compare, pdf_origins, require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION
 from generate_windows_emf_frame_cases import INLINE_CASES, MODES, PREFIX, cases
+from generate_windows_metafile_shape_cases import PREFIX as SHAPE_PREFIX, cases as shape_cases
+from generate_windows_wmf_frame_cases import PREFIX as WMF_PREFIX, cases as wmf_cases
 
 ARCHIVE_SHA256 = 'afedd73d39522b705caee59c703ca9b44af7e10ec35bad171a170423f9645a9c'
+WMF_ARCHIVE_SHA256 = 'a7ebde080c4c83fdc6de2f7daa954ebf2d10810e227effe3edb8d5570612d094'
+SHAPE_ARCHIVE_SHA256 = '988b8b1bf811cb427244f99fbf0ecbfe55eb9b62cfd27ea12211286275c32d21'
 COLORS = ((208, 80, 32), (32, 80, 208))
 TOLERANCE_PT = .375
 RASTER_SCALE = 4
+MAX_ROUNDED_PAINT_DIFFERENCE = .02
 
 
 def vector_boxes(page, color):
@@ -25,14 +30,19 @@ def vector_boxes(page, color):
             if item['fill'] and all(abs(255 * a - b) <= 2 for a, b in zip(item['fill'], color))]
 
 
-def raster_boxes(page, color, bounds):
+def raster_mask(page, color, bounds):
     pixmap = page.get_pixmap(matrix=pymupdf.Matrix(RASTER_SCALE, RASTER_SCALE), clip=bounds)
     rgb = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, 3)
     mask = (np.abs(rgb.astype(np.int16) - np.array(color, dtype=np.int16)) <= 4).all(axis=2)
+    return mask, pixmap.x, pixmap.y
+
+
+def raster_boxes(page, color, bounds):
+    mask, offset_x, offset_y = raster_mask(page, color, bounds)
     y, x = np.nonzero(mask)
     if not len(x):
         return []
-    edges = (x.min() + pixmap.x, y.min() + pixmap.y, x.max() + 1 + pixmap.x, y.max() + 1 + pixmap.y)
+    edges = (x.min() + offset_x, y.min() + offset_y, x.max() + 1 + offset_x, y.max() + 1 + offset_y)
     return [tuple(value / RASTER_SCALE for value in edges)]
 
 
@@ -49,8 +59,13 @@ def compare_paint(word_pdf, native_pdf, name):
         expected, actual = word[0], native[0]
         require(all(abs(a - b) <= .05 for a, b in zip(expected.rect, actual.rect)),
                 f'{name}: page size changed')
-        count = 0 if name.startswith(f'{PREFIX}empty-') else 1
-        for color in COLORS:
+        counts = (1, 1)
+        if name.startswith((f'{PREFIX}empty-', f'{SHAPE_PREFIX}emf-round-rectangle-zero-',
+                            f'{SHAPE_PREFIX}emf-round-rectangle-too-wide-')):
+            counts = (0, 0)
+        elif name.startswith(f'{SHAPE_PREFIX}emf-round-rectangle-stretched-'):
+            counts = (1, 0)
+        for color, count in zip(COLORS, counts):
             word_boxes = vector_boxes(expected, color)
             native_boxes = vector_boxes(actual, color)
             compare_boxes(word_boxes, native_boxes, f'{name} {color} vector', count)
@@ -62,6 +77,13 @@ def compare_paint(word_pdf, native_pdf, name):
                 bounds = pymupdf.Rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1)
             compare_boxes(raster_boxes(expected, color, bounds), raster_boxes(actual, color, bounds),
                           f'{name} {color} paint', count)
+            if count and name.startswith(SHAPE_PREFIX) and 'round-rectangle' in name:
+                word_mask, _, _ = raster_mask(expected, color, bounds)
+                native_mask, _, _ = raster_mask(actual, color, bounds)
+                different = np.count_nonzero(word_mask ^ native_mask)
+                total = np.count_nonzero(word_mask | native_mask)
+                require(different <= MAX_ROUNDED_PAINT_DIFFERENCE * total,
+                        f'{name} {color}: {different} of {total} printed pixels differ')
     if any(name.startswith(f'{PREFIX}{case}-compat') for case in INLINE_CASES):
         compare(pdf_origins(word_pdf), pdf_origins(native_pdf), f'{name} text around EMF')
 
@@ -70,11 +92,13 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtures=None):
+def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtures=None, *,
+          case_names=None):
     archive = archive or CAPTURE_ROOT / 'emf-picture-frame' / f'word-{WORD_VERSION}.zip'
     fixtures = fixtures or ROOT / 'public/fixtures'
     require(sha256(archive.read_bytes()) == archive_digest, f'{archive}: capture changed')
-    expected = {f'{PREFIX}{name}-compat{mode}' for mode in MODES for name, *_ in cases()}
+    expected = (set(case_names) if case_names is not None else
+                {f'{PREFIX}{name}-compat{mode}' for mode in MODES for name, *_ in cases()})
     failures = []
     with ZipFile(archive) as captures:
         manifest = json.loads(captures.read('word/capture.json').decode('utf-8-sig'))
@@ -109,7 +133,8 @@ def check(output, executable, archive=None, archive_digest=ARCHIVE_SHA256, fixtu
                 failures.append(str(error))
     require(not expected, f'Missing cases: {sorted(expected)}')
     require(not failures, '\n'.join(failures))
-    print(f'{len(manifest["documents"])} picture frames from Windows Word {WORD_VERSION}')
+    print(f'{archive.parent.name}: {len(manifest["documents"])} picture frames '
+          f'from Windows Word {WORD_VERSION}')
 
 
 if __name__ == '__main__':
@@ -117,4 +142,16 @@ if __name__ == '__main__':
     parser.add_argument('--output-directory', type=Path, required=True)
     parser.add_argument('--native-executable', type=Path, required=True)
     args = parser.parse_args()
-    check(args.output_directory.resolve(), args.native_executable.resolve())
+    output = args.output_directory.resolve()
+    executable = args.native_executable.resolve()
+    check(output, executable)
+    for group, digest, prefix, generate in (
+        ('wmf-placeable-frame', WMF_ARCHIVE_SHA256, WMF_PREFIX, wmf_cases),
+        ('metafile-shapes', SHAPE_ARCHIVE_SHA256, SHAPE_PREFIX, shape_cases),
+    ):
+        check(
+            output, executable,
+            archive=CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            archive_digest=digest,
+            case_names={f'{prefix}{name}-compat{mode}' for mode in MODES for name, *_ in generate()},
+        )
