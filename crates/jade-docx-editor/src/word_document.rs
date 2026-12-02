@@ -8831,21 +8831,33 @@ impl WordDocument {
         if bytes.len() < 4 {
             return None;
         }
-        let convert = |data: &[u8]| {
+        let to_svg = |data: &[u8]| {
             let wmf_player = wmf_core::converter::SVGPlayer::new();
             let emf_player = emf_core::converter::SVGPlayer::new();
             let svg = emf_core::converter::EMFConverter::new(data, emf_player, wmf_player)
                 .run()
                 .ok()?;
-            if svg.is_empty() {
-                return None;
-            }
+            (!svg.is_empty()).then_some(svg)
+        };
+        let convert = |data: &[u8]| {
+            let svg = to_svg(data)?;
             Some(Self::emf_svg_with_picture_frame(&svg, data).map_or(svg, String::into_bytes))
         };
         // Word writes the original EMF into a WMF comment when importing an
         // EMZ image. Drawing the accompanying WMF preview loses its geometry.
         let svg = Self::embedded_emf_from_wmf(bytes)
             .and_then(|enhanced| convert(&enhanced))
+            .or_else(|| {
+                #[cfg(windows)]
+                if jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+                {
+                    let replay = crate::windows_wmf::replay_placeable(bytes)?;
+                    let svg = to_svg(&replay)?;
+                    return crate::windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
+                }
+                None
+            })
             .or_else(|| convert(bytes))?;
         Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
     }
