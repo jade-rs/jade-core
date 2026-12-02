@@ -745,6 +745,55 @@ fn structural_edits_and_history_produce_valid_packages() {
     }
 }
 
+/// Found by the `edit_docx` fuzz target: a comment on the "." of a
+/// hyperlink, then Enter before it. The split copied the hyperlink into both
+/// paragraphs with its comment range markers, so the saved document had two
+/// `w:commentRangeStart` and two `w:commentRangeEnd` with one `w:id`.
+#[test]
+fn breaking_a_commented_hyperlink_keeps_comment_range_ids_unique() {
+    let fixture = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../public/fixtures/hyperlink.docx"
+    ))
+    .unwrap();
+    let doc = block_on(WordDocument::load(&fixture, &Options::default())).unwrap();
+    let (paragraph, dot) = (0..doc.paragraph_count())
+        .find_map(|index| {
+            let text: String = doc
+                .paragraph(index)?
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            Some((index, text.find("example.com")? + "example".len()))
+        })
+        .expect("hyperlink paragraph");
+    let bytes = apply_headless_commands(
+        &fixture,
+        &HeadlessEditRequest {
+            commands: vec![
+                HeadlessCommand::AddComment {
+                    start_paragraph: paragraph,
+                    start_offset: Some(dot),
+                    end_paragraph: paragraph,
+                    end_offset: Some(dot + 1),
+                    text: "dot".into(),
+                    author: None,
+                    initials: None,
+                    date: None,
+                },
+                HeadlessCommand::InsertParagraphBreak {
+                    paragraph,
+                    offset: dot,
+                    count: 1,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    package_integrity::assert_valid_package(&bytes);
+}
+
 #[test]
 fn anonymous_comments_and_replies_have_required_author_attributes() {
     let mut bytes = apply_headless_commands(

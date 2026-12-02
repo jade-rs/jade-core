@@ -1219,6 +1219,57 @@ mod tests {
         }
     }
 
+    /// Enter anywhere in a paragraph leaves each range marker on one side
+    /// of the break, including markers nested in a hyperlink. The split used
+    /// to copy a hyperlink whole into both halves, so a comment range inside
+    /// it was written twice with the same `w:id`, which Word rejects (found
+    /// by the `edit_docx` fuzz target).
+    #[test]
+    fn a_break_never_duplicates_range_marker_ids() {
+        let data = build_docx_with_body(
+            r#"<w:p><w:r><w:t xml:space="preserve">visit </w:t></w:r><w:permStart w:id="7" w:edGrp="everyone"/><w:hyperlink w:anchor="top"><w:bookmarkStart w:id="4" w:name="in_link"/><w:r><w:t>example</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>.</w:t></w:r><w:bookmarkEnd w:id="4"/><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r><w:r><w:t>com</w:t></w:r></w:hyperlink><w:permEnd w:id="7"/><w:r><w:t xml:space="preserve"> now</w:t></w:r></w:p>"#,
+        );
+        let text = "visit example.com now";
+        for offset in (0..=text.len()).filter(|&offset| text.is_char_boundary(offset)) {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+            let range = SelectionRange::collapsed(
+                doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
+            );
+            let mut selection = Some(range);
+            let mut executor = CommandExecutor::new();
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            executor
+                .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+                .expect("break");
+            let xml = document_xml(&doc);
+            for marker in [
+                "w:commentRangeStart",
+                "w:commentRangeEnd",
+                "w:bookmarkStart",
+                "w:bookmarkEnd",
+                "w:permStart",
+                "w:permEnd",
+            ] {
+                assert_eq!(
+                    xml.matches(&format!("<{marker} ")).count(),
+                    1,
+                    "{offset}: one {marker} in {xml}"
+                );
+            }
+            let reloaded = executor::block_on(WordDocument::load(
+                &doc.export_docx().expect("export"),
+                &Options::default(),
+            ))
+            .expect("reload");
+            let reloaded_text: String = (0..reloaded.paragraph_count())
+                .filter_map(|index| reloaded.paragraph(index))
+                .map(paragraph_text)
+                .collect();
+            assert_eq!(reloaded_text, text, "{offset}");
+        }
+    }
+
     #[test]
     /// Splitting inside a simple paragraph should move trailing text into a new block.
     fn splits_paragraph_at_caret() {

@@ -37543,6 +37543,30 @@ impl WordDocument {
             }
         }
 
+        /// The range a marker opens or closes, by kind, and whether it
+        /// closes it. Every kind carries a `w:id` unique among its markers.
+        fn range_marker(element: &XmlElement) -> Option<(&str, bool)> {
+            let local = element.name.strip_prefix("w:")?;
+            let (kind, is_end) = if let Some(kind) = local.strip_suffix("Start") {
+                (kind, false)
+            } else {
+                (local.strip_suffix("End")?, true)
+            };
+            matches!(
+                kind,
+                "bookmark"
+                    | "commentRange"
+                    | "perm"
+                    | "moveFromRange"
+                    | "moveToRange"
+                    | "customXmlInsRange"
+                    | "customXmlDelRange"
+                    | "customXmlMoveFromRange"
+                    | "customXmlMoveToRange"
+            )
+            .then_some((kind, is_end))
+        }
+
         fn anchor_id(element: &XmlElement) -> Option<&str> {
             element
                 .attributes
@@ -37551,72 +37575,90 @@ impl WordDocument {
                 .map(|attr| attr.value.as_str())
         }
 
-        let mut head = Vec::new();
-        let mut tail = Vec::new();
-        let mut position = 0usize;
-        // Ranges whose start went to the tail, by kind and id.
-        let mut tail_starts: Vec<(bool, Option<&str>)> = Vec::new();
-        for child in children {
-            let anchor = match child {
-                XmlNode::Element(element) => match element.name.as_str() {
-                    "w:bookmarkStart" => Some((false, false, element)),
-                    "w:bookmarkEnd" => Some((false, true, element)),
-                    "w:commentRangeStart" => Some((true, false, element)),
-                    "w:commentRangeEnd" => Some((true, true, element)),
+        /// Splits `children` at `offset`, counting from `position`. A
+        /// container of runs (a hyperlink, a content control, a tracked
+        /// insertion) splits too, so each range marker inside it lands on
+        /// one side: copied whole into both halves, a comment range in a
+        /// hyperlink was written twice with one `w:id`, which Word rejects.
+        fn split<'a>(
+            children: &'a [XmlNode],
+            offset: usize,
+            position: &mut usize,
+            // Ranges whose start went to the tail, by kind and id.
+            tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+        ) -> (Vec<XmlNode>, Vec<XmlNode>) {
+            let mut head = Vec::new();
+            let mut tail = Vec::new();
+            for child in children {
+                let element = match child {
+                    XmlNode::Element(element) => Some(element),
                     _ => None,
-                },
-                _ => None,
-            };
-            // A result-less simple field (a TC or XE entry, an AUTONUM)
-            // marks a place in the text: it goes to the side that place falls
-            // on. Put in both, a split paragraph listed its TOC entry twice.
-            // At the split, a field the model has a run for goes with the
-            // text after it, as that run does in the model's split: kept
-            // before it, the field stayed in the first paragraph's XML while
-            // the model moved it, and the file had it twice. A TC entry has
-            // no run, and stays with the heading it ends.
-            let zero_width_field = match child {
-                XmlNode::Element(element) if Self::is_zero_width_field_container(element) => {
-                    let modeled = element
-                        .attributes
-                        .iter()
-                        .find(|attribute| attribute.name == "w:instr")
-                        .is_some_and(|instr| {
-                            DocumentParser::parse_field_instruction(&instr.value).is_some()
-                        });
-                    Some(modeled)
-                }
-                _ => None,
-            };
-            if let Some(modeled) = zero_width_field {
-                if position < offset || (position == offset && !modeled) {
-                    head.push(child.clone());
-                } else {
-                    tail.push(child.clone());
-                }
-            } else if let Some((is_comment, is_end_anchor, element)) = anchor {
-                let key = (is_comment, anchor_id(element));
-                // An end at the split stays with the text before it, unless
-                // its start went to the tail: a collapsed range (Word's
-                // `_GoBack`, an empty comment) at the split moves whole
-                // instead of ending a paragraph before it starts.
-                let to_head = position < offset
-                    || (position == offset && is_end_anchor && !tail_starts.contains(&key));
-                if to_head {
-                    head.push(child.clone());
-                } else {
-                    if !is_end_anchor {
-                        tail_starts.push(key);
+                };
+                // A result-less simple field (a TC or XE entry, an AUTONUM)
+                // marks a place in the text: it goes to the side that place
+                // falls on. Put in both, a split paragraph listed its TOC
+                // entry twice. At the split, a field the model has a run for
+                // goes with the text after it, as that run does in the
+                // model's split: kept before it, the field stayed in the
+                // first paragraph's XML while the model moved it, and the
+                // file had it twice. A TC entry has no run, and stays with
+                // the heading it ends.
+                let zero_width_field = element
+                    .filter(|element| WordDocument::is_zero_width_field_container(element))
+                    .map(|element| {
+                        element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "w:instr")
+                            .is_some_and(|instr| {
+                                DocumentParser::parse_field_instruction(&instr.value).is_some()
+                            })
+                    });
+                let anchor = element.and_then(|element| Some((range_marker(element)?, element)));
+                if let Some(modeled) = zero_width_field {
+                    if *position < offset || (*position == offset && !modeled) {
+                        head.push(child.clone());
+                    } else {
+                        tail.push(child.clone());
                     }
+                } else if let Some(((kind, is_end_anchor), element)) = anchor {
+                    let key = (kind, anchor_id(element));
+                    // An end at the split stays with the text before it,
+                    // unless its start went to the tail: a collapsed range
+                    // (Word's `_GoBack`, an empty comment) at the split moves
+                    // whole instead of ending a paragraph before it starts.
+                    let to_head = *position < offset
+                        || (*position == offset && is_end_anchor && !tail_starts.contains(&key));
+                    if to_head {
+                        head.push(child.clone());
+                    } else {
+                        if !is_end_anchor {
+                            tail_starts.push(key);
+                        }
+                        tail.push(child.clone());
+                    }
+                } else if let Some(container) =
+                    element.filter(|element| element.name != "w:r" && !element.children.is_empty())
+                {
+                    let (head_children, tail_children) =
+                        split(&container.children, offset, position, tail_starts);
+                    let mut head_container = container.clone();
+                    head_container.children = head_children;
+                    let mut tail_container = container.clone();
+                    tail_container.children = tail_children;
+                    head.push(XmlNode::Element(head_container));
+                    tail.push(XmlNode::Element(tail_container));
+                    continue;
+                } else {
+                    head.push(child.clone());
                     tail.push(child.clone());
                 }
-            } else {
-                head.push(child.clone());
-                tail.push(child.clone());
+                *position = position.saturating_add(text_len(child));
             }
-            position = position.saturating_add(text_len(child));
+            (head, tail)
         }
-        (head, tail)
+
+        split(children, offset, &mut 0, &mut Vec::new())
     }
 
     #[cfg_attr(

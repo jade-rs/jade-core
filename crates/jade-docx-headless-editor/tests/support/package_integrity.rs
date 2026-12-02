@@ -5,6 +5,21 @@ use std::io::{Cursor, Read};
 const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/// Range markers whose `w:id` must be unique among markers of the same name
+/// in a part; Word's validator reports a repeat as Sem_UniqueAttributeValue.
+const RANGE_MARKERS: &[&str] = &[
+    "bookmarkStart",
+    "bookmarkEnd",
+    "commentRangeStart",
+    "commentRangeEnd",
+    "permStart",
+    "permEnd",
+    "moveFromRangeStart",
+    "moveFromRangeEnd",
+    "moveToRangeStart",
+    "moveToRangeEnd",
+];
 
 fn resolve_target(source: &str, target: &str) -> String {
     if target.starts_with('#') {
@@ -146,6 +161,18 @@ pub fn assert_valid_package(bytes: &[u8]) {
     }
     assert!(relationships.contains_key(""), "package root relationships");
     for (name, part) in &xml {
+        let mut marker_ids = HashSet::new();
+        for node in part.descendants().filter(|node| {
+            node.tag_name().namespace() == Some(W)
+                && RANGE_MARKERS.contains(&node.tag_name().name())
+        }) {
+            let id = node.attribute((W, "id")).unwrap_or_default();
+            assert!(
+                marker_ids.insert((node.tag_name().name(), id)),
+                "duplicate {} w:id {id} in {name}",
+                node.tag_name().name()
+            );
+        }
         for attribute in part.descendants().flat_map(|node| node.attributes()) {
             if attribute.namespace() == Some(R)
                 && matches!(attribute.name(), "id" | "embed" | "link")
