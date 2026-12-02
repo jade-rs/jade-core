@@ -495,6 +495,23 @@ fn endnotes_carried_past_a_suppressed_section_survive_a_seek() {
                 "{context}: endnote {id} is drawn after the seek"
             );
         }
+        // Every page the seek repainted matches a from-start walk of the
+        // edited document: the paint and the note numbers registered.
+        let mut compared = 0;
+        for page in last_page..=last_page + 2 {
+            let ours = window(&renderer, &pages, page);
+            let expected = reference(&document, page, None);
+            if ours.page.is_empty() && expected.page.is_empty() {
+                continue;
+            }
+            compared += 1;
+            assert!(
+                ours.page == expected.page,
+                "{context}: page {page} differs from a from-start render"
+            );
+            assert_eq!(ours, expected, "{context}: page {page} note numbers");
+        }
+        assert!(compared > 0, "{context}: the seek repainted a page");
     }
 }
 
