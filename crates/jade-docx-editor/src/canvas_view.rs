@@ -2678,7 +2678,10 @@ impl OffscreenDocumentView {
                 wrap_side: wrap_side.to_string(),
                 width_px: text_box.width_px.unwrap_or(0.0),
                 // A box that refits its text reports the height it is drawn at.
-                height_px: if crate::text_box_fit::lays_out_at_fitted_height(text_box) {
+                height_px: if crate::canvas_renderer::lays_out_text_box_at_fitted_height(
+                    text_box,
+                    || crate::text_box_fit::refits_to_text(text_box),
+                ) {
                     region.height
                 } else {
                     text_box.height_px.unwrap_or(0.0)

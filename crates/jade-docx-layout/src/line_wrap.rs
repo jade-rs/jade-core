@@ -298,6 +298,9 @@ pub struct ParagraphStyle {
     /// Text-wrapping breaks that clear floating objects (`w:br/@w:clear`),
     /// by layout-text offset of their `\n`, in order.
     pub break_clears: Vec<(usize, BreakClear)>,
+    /// Clearing breaks whose layout must leave the remaining segments in
+    /// the current float band empty, by layout-text offset.
+    pub break_clear_band_ends: Vec<usize>,
 }
 
 /// Destination frame after an explicit column or page break.
@@ -447,6 +450,7 @@ impl Default for ParagraphStyle {
             advances: Vec::new(),
             positional_tabs: None,
             break_clears: Vec::new(),
+            break_clear_band_ends: Vec::new(),
         }
     }
 }
@@ -809,6 +813,13 @@ impl ParagraphStyle {
             true
         });
         style.break_clears.retain_mut(|(offset, _)| {
+            let Some(local) = offset.checked_sub(consumed_bytes) else {
+                return false;
+            };
+            *offset = local;
+            true
+        });
+        style.break_clear_band_ends.retain_mut(|offset| {
             let Some(local) = offset.checked_sub(consumed_bytes) else {
                 return false;
             };
@@ -5865,10 +5876,11 @@ pub struct FloatLineSegment {
     pub shares_band_with_previous: bool,
 }
 
-/// Minimum width of each free side before `wrapText="bothSides"` fills both
-/// sides of one line band; narrower slivers keep the single widest side.
-/// Word applies a minimum too, but its value is not measured yet (#248).
+/// Fallback minimum width of the free segments in a both-sides wrapping band.
 pub const BOTH_SIDES_MIN_SEGMENT_PX: f64 = 72.0;
+
+/// Windows Word admits an 18pt gap beside a square-wrapped float.
+pub const WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX: f64 = 24.0;
 
 impl FloatExclusion {
     /// Whether this exclusion's vertical band overlaps the half-open line band
@@ -6205,9 +6217,8 @@ fn line_available_segment_with_contour_bottom(
 /// `bothSides`: the band's text runs up to the object and continues past it.
 /// That applies when every exclusion on the band is a `bothSides`
 /// region, using its rectangular bounds or sampled tight/through contour,
-/// and at least two free gaps are as wide as
-/// [`BOTH_SIDES_MIN_SEGMENT_PX`]. Otherwise the band has the single interval
-/// of [`line_available_segment`].
+/// and at least two free gaps meet the wrapping minimum. Otherwise the band
+/// has the single interval of [`line_available_segment`].
 pub fn line_available_segments(
     line_top: f64,
     line_bottom: f64,
@@ -6247,6 +6258,13 @@ fn line_available_segments_with_contour_bottom(
         return single();
     }
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
+    let mut minimum_width = if crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
+    } else {
+        BOTH_SIDES_MIN_SEGMENT_PX
+    };
     for exclusion in exclusions.iter().filter(|exclusion| {
         exclusion.overlaps_line(
             line_top,
@@ -6261,6 +6279,7 @@ fn line_available_segments_with_contour_bottom(
             return single();
         }
         if exclusion.polygon.is_some() {
+            minimum_width = BOTH_SIDES_MIN_SEGMENT_PX;
             for (left, right) in exclusion.occupied_intervals_for_line(line_top, contour_bottom) {
                 let clipped = (left.max(content_left), right.min(content_right));
                 if clipped.1 > clipped.0 {
@@ -6285,12 +6304,12 @@ fn line_available_segments_with_contour_bottom(
     let mut gaps: smallvec::SmallVec<[(f64, f64); 2]> = smallvec::SmallVec::new();
     let mut cursor = content_left;
     for (left, right) in occupied {
-        if left - cursor >= BOTH_SIDES_MIN_SEGMENT_PX {
+        if left - cursor >= minimum_width - 1e-6 {
             gaps.push((cursor, left - cursor));
         }
         cursor = cursor.max(right);
     }
-    if content_right - cursor >= BOTH_SIDES_MIN_SEGMENT_PX {
+    if content_right - cursor >= minimum_width - 1e-6 {
         gaps.push((cursor, content_right - cursor));
     }
     if gaps.len() >= 2 {
@@ -9606,6 +9625,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let windows_latin_opening_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.kinsoku_enabled();
+    let windows_float_words = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && !paragraph_style.bidi
+        && !paragraph_style.float_line_segments.is_empty();
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
@@ -9759,6 +9782,24 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     clusters: std::mem::take(&mut current_line_clusters),
                     hyphen: None,
                 });
+                if paragraph_style
+                    .break_clear_band_ends
+                    .binary_search(&(grapheme_start_abs - base_offset))
+                    .is_ok()
+                {
+                    while paragraph_style.line_shares_float_band(lines.len()) {
+                        lines.push(WrappedLine {
+                            segments: Vec::new(),
+                            break_kind: LineBreakKind::Soft,
+                            break_range: Some((grapheme_end_abs, grapheme_end_abs)),
+                            break_properties: None,
+                            leaders: Vec::new(),
+                            tab_stops: Vec::new(),
+                            clusters: Vec::new(),
+                            hyphen: None,
+                        });
+                    }
+                }
                 current_width = 0.0;
                 current_available = paragraph_style
                     .available_width_for_line(frame_available, lines.len())
@@ -10455,6 +10496,50 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let zero_width_oracle_glyph =
                     computed.measured_width_is_oracle && candidate_width <= f64::EPSILON;
 
+                // Word leaves a narrow float segment empty if the next one can
+                // take the whole word. Measure before committing any glyphs so
+                // the following fragment can wrap from the original boundary.
+                let current_index = lines.len();
+                let shares_float_band = windows_float_words
+                    && (paragraph_style.line_shares_float_band(current_index)
+                        || paragraph_style.line_shares_float_band(current_index + 1));
+                let float_word_end = if shares_float_band
+                    && current_line_tab_stops.is_empty()
+                    && (current_width <= f64::EPSILON
+                        || current_line_clusters
+                            .last()
+                            .is_some_and(|cluster| cluster.text == " "))
+                {
+                    fitting_ascii_float_word_end(text, grapheme_start_abs - base_offset)
+                } else {
+                    None
+                };
+                let float_word_width = match float_word_end {
+                    Some(end) => {
+                        measure_tab_segment(
+                            ctx,
+                            &text[..end],
+                            run_styles,
+                            run_index,
+                            grapheme_start_abs,
+                            base_offset,
+                            paragraph_style,
+                            &mut snap_to_chars_cell_width_cache,
+                            None,
+                        )?
+                        .0
+                    }
+                    None => 0.0,
+                };
+                let empty_float_segment = current_width <= f64::EPSILON
+                    && float_word_width > effective_available + WRAP_FIT_TOLERANCE_PX
+                    && float_word_width
+                        <= (paragraph_style
+                            .available_width_for_line(frame_available, current_index + 1)
+                            - WRAP_SAFETY_PX)
+                            .max(1.0)
+                            + WRAP_FIT_TOLERANCE_PX;
+
                 // Word breaks at the preceding space before emergency-wrapping
                 // an Arabic word, even when that word exceeds a full line.
                 let remaining_word_width = if shaped_arabic.is_some()
@@ -10471,6 +10556,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .map(|&(_, advance)| advance)
                         .sum::<f64>()
                         * text_scale_x
+                } else if float_word_width > 0.0 {
+                    (float_word_width - candidate_width).max(0.0)
                 } else if has_aligned_windows_tabs
                     && current_width > 0.0
                     && current_line_clusters
@@ -10687,6 +10774,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // its own line between overwide glyphs.
                 if candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && (current_width > 0.0
+                        || empty_float_segment
                         || (current_line_clusters.last().is_some_and(|cluster| {
                             cluster.text.as_str() == "\u{200b}"
                                 || is_word_mac_join_control(&cluster.text)
@@ -10728,7 +10816,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
                         break_kind: LineBreakKind::Soft,
-                        break_range: None,
+                        break_range: empty_float_segment
+                            .then_some((grapheme_start_abs, grapheme_start_abs)),
                         break_properties: None,
                         leaders: std::mem::take(&mut current_line_leaders),
                         tab_stops: std::mem::take(&mut current_line_tab_stops),
@@ -12344,6 +12433,20 @@ fn fitting_ascii_word_end(text: &str, start: usize) -> Option<usize> {
         .count();
     (word_len > 1 && matches!(bytes.get(word_len), None | Some(b' ' | b'\t')))
         .then_some(start + word_len)
+}
+
+fn fitting_ascii_float_word_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if start > 0 && !bytes[start - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let tail = &bytes[start..];
+    let letters = tail
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    (letters > 1 && tail.get(letters).is_none_or(u8::is_ascii_whitespace))
+        .then_some(start + letters)
 }
 
 /// Measures the width of the text that follows a tab character until the next break.
@@ -19141,6 +19244,79 @@ mod tests {
         let info = collect_line_infos(&lines);
         assert_eq!(info[0].text, "ab");
         assert_eq!(info[1].text, "cdefghij");
+    }
+
+    #[test]
+    fn windows_float_wrap_moves_whole_words_past_narrow_segments() {
+        let ctx = TestContext::new(10.0);
+        let segment = |start_x, width, shares_band_with_previous| FloatLineSegment {
+            start_x,
+            width,
+            skipped_lines_before: 0,
+            exact_clearance_height: 0.0,
+            shares_band_with_previous,
+        };
+        for (text, plan, expected) in [
+            (
+                "Title A A",
+                vec![segment(0.0, 24.0, false), segment(120.0, 100.0, true)],
+                &["", "Title A A"][..],
+            ),
+            (
+                "A A This is",
+                vec![segment(0.0, 45.0, false), segment(196.0, 24.0, true)],
+                &["A A", "", "This is"][..],
+            ),
+        ] {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                float_line_segments: plan,
+                ..ParagraphStyle::default()
+            };
+            let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 220.0)
+                .expect("wrap both sides of float");
+            let info = collect_line_infos(&lines);
+            assert_eq!(
+                info.iter()
+                    .map(|line| line.text.trim_end())
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn windows_clearing_break_leaves_the_rest_of_the_float_band_empty() {
+        let ctx = TestContext::new(10.0);
+        let text = "Top\nBottom";
+        let style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            float_line_segments: vec![
+                FloatLineSegment {
+                    start_x: 0.0,
+                    width: 100.0,
+                    skipped_lines_before: 0,
+                    exact_clearance_height: 0.0,
+                    shares_band_with_previous: false,
+                },
+                FloatLineSegment {
+                    start_x: 120.0,
+                    width: 80.0,
+                    skipped_lines_before: 0,
+                    exact_clearance_height: 0.0,
+                    shares_band_with_previous: true,
+                },
+            ],
+            break_clears: vec![(3, BreakClear::Right)],
+            break_clear_band_ends: vec![3],
+            ..ParagraphStyle::default()
+        };
+        let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 200.0)
+            .expect("wrap after a clearing break");
+        assert_eq!(lines[0].break_kind, LineBreakKind::Hard(BreakClear::Right));
+        assert_eq!(style.float_band_starts(lines.len()), [0, 2]);
+        assert!(lines[1].clusters.is_empty());
+        assert_eq!(collect_line_infos(&lines)[2].text, "Bottom");
     }
 
     #[test]

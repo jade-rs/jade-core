@@ -4544,6 +4544,44 @@ impl ParagraphRenderCache {
     }
 }
 
+fn windows_word_text_story(text_box: &RunTextBox) -> bool {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && !text_box.extras().vertical_text
+        && !text_box.blocks.is_empty()
+        && text_box
+            .blocks
+            .iter()
+            .all(|block| block.as_paragraph().is_some())
+}
+
+fn windows_word_text_story_admits_partial_line(text_box: &RunTextBox) -> bool {
+    matches!(
+        text_box.shape.hand_traced(),
+        TextBoxShape::Rectangle | TextBoxShape::Ellipse
+    ) && windows_word_text_story(text_box)
+}
+
+fn windows_word_text_box_fits_when_opened(text_box: &RunTextBox) -> bool {
+    text_box.extras().fits_shape_to_text
+        && matches!(
+            text_box.shape.hand_traced(),
+            TextBoxShape::Rectangle
+                | TextBoxShape::RoundedRectangle
+                | TextBoxShape::Triangle
+                | TextBoxShape::Ellipse
+        )
+        && windows_word_text_story(text_box)
+}
+
+pub(crate) fn lays_out_text_box_at_fitted_height(
+    text_box: &RunTextBox,
+    refits_to_text: impl FnOnce() -> bool,
+) -> bool {
+    windows_word_text_box_fits_when_opened(text_box) || refits_to_text()
+}
+
 /// Word for Mac swaps the inline extents of pictures at a quarter-turn.
 fn mac_inline_picture_swaps_extents(image: &RunImage) -> bool {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
@@ -12868,6 +12906,7 @@ where
             })
             .hash(&mut hasher);
         paragraph_style.break_clears.hash(&mut hasher);
+        paragraph_style.break_clear_band_ends.hash(&mut hasher);
         for column in &paragraph_style.manual_break_columns {
             column.from_offset.hash(&mut hasher);
             column.x_shift.to_bits().hash(&mut hasher);
@@ -34249,9 +34288,9 @@ where
         // WordArt's text is drawn to its shape, so neither fits its text.
         // Windows Word fits some boxes when it opens them; any fitted box
         // whose text changed refits.
-        if !(crate::text_box_fit::fits_when_opened(text_box)
-            || self.text_box_refits_to_text(text_box, run_id))
-            || text_box.shape.is_line()
+        if !lays_out_text_box_at_fitted_height(text_box, || {
+            self.text_box_refits_to_text(text_box, run_id)
+        }) || text_box.shape.is_line()
             || text_box.extras().link.is_some()
             || text_box
                 .extras()
@@ -34277,8 +34316,8 @@ where
         let mac = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let fit_from_saved_frame = text_box.shape.hand_traced() != TextBoxShape::Rectangle
-            && crate::text_box_fit::fits_when_opened(text_box)
-            && !crate::text_box_fit::refits_to_text(text_box);
+            && windows_word_text_box_fits_when_opened(text_box)
+            && !self.text_box_refits_to_text(text_box, run_id);
         // The text rectangle's width can depend on the height (a rounded
         // corner is inset by the shorter side): settle the two together. A
         // rectangle settles after one measurement.
@@ -34606,8 +34645,7 @@ where
                 content_right,
                 &mut cursor_y,
                 box_bottom,
-                (mac_layout
-                    || crate::text_box_fit::windows_word_text_story_admits_partial_line(text_box))
+                (mac_layout || windows_word_text_story_admits_partial_line(text_box))
                     && chain.is_none(),
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
@@ -59213,7 +59251,7 @@ mod tests {
                     .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
                     .expect("render the box");
                 let (_, _, _, height) = stroked_frame(&painter);
-                if label == "unedited" && crate::text_box_fit::fits_when_opened(&text_box) {
+                if label == "unedited" && windows_word_text_box_fits_when_opened(&text_box) {
                     assert!(height > 14.0 && height < 300.0, "{label}: {height}");
                     assert_eq!(
                         renderer.fitted_text_box_height(&text_box, None),
