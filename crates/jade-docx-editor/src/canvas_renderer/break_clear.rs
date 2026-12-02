@@ -8,7 +8,7 @@
 //! a band that objects fully cover.
 
 use super::*;
-use jade_docx_layout::line_wrap::FloatLineSegment;
+use jade_docx_layout::line_wrap::{FloatLineSegment, WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX};
 use jade_docx_reader::BreakClear;
 
 impl<P: Painter> CanvasRenderer<P>
@@ -57,12 +57,20 @@ where
                 0,
                 column_right,
             )?;
-            let Some(clearance) = lines.iter().enumerate().find_map(|(index, line)| {
+            let Some((clearance, band_end)) = lines.iter().enumerate().find_map(|(index, line)| {
                 let LineBreakKind::Hard(clear) = line.break_kind else {
                     return None;
                 };
                 if clear == BreakClear::None || index + 1 >= lines.len() {
                     return None;
+                }
+                let windows = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                let mut next_band = index + 1;
+                if windows {
+                    while paragraph_style.line_shares_float_band(next_band) {
+                        next_band += 1;
+                    }
                 }
                 let top = self.current_y
                     + WrappedLine::physical_height_px(
@@ -73,20 +81,17 @@ where
                         object_line_extra_px,
                         numbering_ascent,
                     )
-                    + paragraph_style.skipped_float_height_before(index + 1, line_height);
+                    + paragraph_style.skipped_float_height_before(next_band, line_height);
                 let windows_frame = paragraph_style
                     .float_line_segments
                     .get(index)
-                    .filter(|_| {
-                        paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                    })
+                    .filter(|_| windows)
                     .map(|segment| {
                         let legacy = paragraph_style.east_asian_rules.compatibility_mode
                             .is_some_and(|mode| mode < 15);
                         (legacy, segment)
                     });
-                clearance(
+                let exclusion = clearance(
                     clear,
                     &floats,
                     top,
@@ -94,10 +99,18 @@ where
                     content_left,
                     content_right,
                     windows_frame,
-                )
+                )?;
+                let band_end = line.break_range.filter(|_| next_band > index + 1);
+                Some((exclusion, band_end.map(|(offset, _)| offset)))
             }) else {
                 break;
             };
+            if let Some(offset) = band_end {
+                let ends = &mut paragraph_style.break_clear_band_ends;
+                if let Err(index) = ends.binary_search(&offset) {
+                    ends.insert(index, offset);
+                }
+            }
             exclusions.push(clearance);
             paragraph_style.float_line_segments = self.plan_paragraph_float_segments(
                 self.current_y,
@@ -129,7 +142,6 @@ fn clearance(
 ) -> Option<FloatExclusion> {
     // Touching edges leave the line free, as the planner treats them.
     const EDGE_PX: f64 = 1.0e-6;
-    const LEGACY_LEFT_GAP_PX: f64 = 24.0;
     let content_middle = (content_left + content_right) / 2.0;
     let bottom = floats
         .iter()
@@ -151,7 +163,8 @@ fn clearance(
                     return clear == BreakClear::All
                         || (clear == BreakClear::Left
                             && (!legacy
-                                || bounds.left - content_left < LEGACY_LEFT_GAP_PX - EDGE_PX));
+                                || bounds.left - content_left
+                                    < WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX - EDGE_PX));
                 }
                 if frame.start_x + frame.width <= bounds.left + EDGE_PX {
                     return matches!(clear, BreakClear::All | BreakClear::Right);
