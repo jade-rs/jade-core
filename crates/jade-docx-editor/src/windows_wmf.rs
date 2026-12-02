@@ -1,4 +1,4 @@
-//! Device mapping for simple placeable Windows metafiles.
+//! Device mapping for simple Windows metafiles.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -8,6 +8,7 @@ type Handle = *mut c_void;
 
 const PLACEABLE_HEADER_BYTES: usize = 22;
 const DEFAULT_UNITS_PER_INCH: u16 = 1440;
+const STANDARD_UNITS_PER_INCH: u16 = 128;
 const MIN_PHYSICAL_PIXELS: i32 = 21;
 const REPLAY_PIXELS: i32 = 12_000;
 const MAX_REPLAY_BYTES: u32 = 64 * 1024 * 1024;
@@ -89,13 +90,12 @@ fn screen_pixels_per_hundredth_mm() -> Option<[f64; 2]> {
     }))
 }
 
-/// The placeable bounds coincide with an explicit anisotropic window. Other
-/// mappings and embedded or non-vector records use the portable converter.
-fn has_matching_vector_window(mut records: &[u8], width: i16, height: i16) -> Option<()> {
+/// Reads an explicit, positive window from an anisotropic vector metafile.
+fn vector_window(mut records: &[u8]) -> Option<[i16; 2]> {
     use RecordType::*;
 
     let mut anisotropic = false;
-    let mut window = false;
+    let mut window = None;
     while !records.is_empty() {
         let mut payload = records;
         let size = RecordSize::parse(&mut payload).ok()?;
@@ -106,46 +106,77 @@ fn has_matching_vector_window(mut records: &[u8], width: i16, height: i16) -> Op
         match RecordType::from_repr(kind)? {
             META_SETMAPMODE if argument(6)? == MM_ANISOTROPIC as i16 => anisotropic = true,
             META_SETWINDOWORG if argument(6)? == 0 && argument(8)? == 0 => {}
-            META_SETWINDOWEXT if argument(6)? == height && argument(8)? == width => window = true,
+            META_SETWINDOWEXT => {
+                let size = [argument(8)?, argument(6)?];
+                if size.into_iter().any(|extent| extent <= 0)
+                    || window.is_some_and(|previous| previous != size)
+                {
+                    return None;
+                }
+                window = Some(size);
+            }
             META_CREATEPENINDIRECT
             | META_CREATEBRUSHINDIRECT
             | META_SELECTOBJECT
             | META_DELETEOBJECT
             | META_RECTANGLE
+            | META_ROUNDRECT
             | META_ELLIPSE
             | META_POLYGON => {}
-            META_EOF if records.is_empty() && anisotropic && window => return Some(()),
+            META_EOF if records.is_empty() && anisotropic => return window,
             _ => return None,
         }
     }
     None
 }
 
-pub(super) fn replay_placeable(bytes: &[u8]) -> Option<Vec<u8>> {
-    let source = &mut &*bytes;
-    let (MetafileHeader::StartsWithPlaceable(placeable, _), _) =
-        MetafileHeader::parse(source).ok()?
-    else {
-        return None;
-    };
-    let bounds = placeable.bounding_box;
-    let (width, height) = (bounds.right, bounds.bottom);
-    if bounds.left != 0 || bounds.top != 0 || width <= 0 || height <= 0 || placeable.inch == 0 {
-        return None;
-    }
-    has_matching_vector_window(source, width, height)?;
-    let wmf = bytes.get(PLACEABLE_HEADER_BYTES..)?;
+pub(super) fn replay_vector(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut records = bytes;
+    let (header, _) = MetafileHeader::parse(&mut records).ok()?;
+    let window = vector_window(records)?;
     let density = screen_pixels_per_hundredth_mm()?;
-    let logical = [f64::from(width), f64::from(height)];
-    // If either physical axis is too small for the display device, Word
-    // retries with the default WMF units and then uses the logical window.
-    let [width, height] = [placeable.inch, DEFAULT_UNITS_PER_INCH]
-        .into_iter()
-        .map(|units| logical.map(|n| (2540.0 * n / f64::from(units)).round() as i32))
-        .find(|frame| {
-            (0..2).all(|i| (f64::from(frame[i]) * density[i]).round() as i32 >= MIN_PHYSICAL_PIXELS)
-        })
-        .unwrap_or_else(|| std::array::from_fn(|i| (logical[i] / density[i]).round() as i32));
+    let logical = window.map(f64::from);
+    let physical =
+        |units| logical.map(|extent| (2540.0 * extent / f64::from(units)).round() as i32);
+    let logical_frame = || std::array::from_fn(|i| (logical[i] / density[i]).round() as i32);
+    let (wmf, frame) = match header {
+        MetafileHeader::StartsWithPlaceable(placeable, _) => {
+            let bounds = placeable.bounding_box;
+            if bounds.left != 0
+                || bounds.top != 0
+                || window != [bounds.right, bounds.bottom]
+                || placeable.inch == 0
+            {
+                return None;
+            }
+            // If either physical axis is too small for the display device,
+            // Word retries with the default units and then the logical window.
+            let frame = [placeable.inch, DEFAULT_UNITS_PER_INCH]
+                .into_iter()
+                .map(physical)
+                .find(|frame| {
+                    (0..2).all(|i| {
+                        (f64::from(frame[i]) * density[i]).round() as i32 >= MIN_PHYSICAL_PIXELS
+                    })
+                })
+                .unwrap_or_else(logical_frame);
+            (bytes.get(PLACEABLE_HEADER_BYTES..)?, frame)
+        }
+        MetafileHeader::StartsWithHeader(_) => {
+            // With no placeable header, Word uses the original window for
+            // small images and a 128-unit inch for the physical frame.
+            let frame = if window
+                .into_iter()
+                .all(|extent| i32::from(extent) >= MIN_PHYSICAL_PIXELS)
+            {
+                physical(STANDARD_UNITS_PER_INCH)
+            } else {
+                logical_frame()
+            };
+            (bytes, frame)
+        }
+    };
+    let [width, height] = frame;
     let picture = MetafilePicture {
         mode: MM_ANISOTROPIC,
         width,

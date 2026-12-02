@@ -24,6 +24,8 @@ def metafile(width, height, units, shape):
         if shape == 'polygon':
             return wmf_record(0x324, 4, left, top, right, top + (bottom - top) // 4,
                               right - (right - left) // 3, bottom, left, bottom - (bottom - top) // 4)
+        if shape == 'round-rectangle':
+            return wmf_record(0x61c, (bottom - top) // 3, (right - left) // 4, bottom, right, top, left)
         return wmf_record(0x418 if shape == 'ellipse' else 0x41b, bottom, right, top, left)
 
     records = (

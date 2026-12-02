@@ -8832,11 +8832,13 @@ impl WordDocument {
             return None;
         }
         let to_svg = |data: &[u8]| {
+            let records = crate::metafile_round_rect::expand_emf_round_rects(data);
             let wmf_player = wmf_core::converter::SVGPlayer::new();
             let emf_player = emf_core::converter::SVGPlayer::new();
-            let svg = emf_core::converter::EMFConverter::new(data, emf_player, wmf_player)
-                .run()
-                .ok()?;
+            let svg =
+                emf_core::converter::EMFConverter::new(records.as_ref(), emf_player, wmf_player)
+                    .run()
+                    .ok()?;
             (!svg.is_empty()).then_some(svg)
         };
         let convert = |data: &[u8]| {
@@ -8852,7 +8854,7 @@ impl WordDocument {
                 if jade_docx_reader::word_platform::word_layout_platform()
                     == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
                 {
-                    let replay = crate::windows_wmf::replay_placeable(bytes)?;
+                    let replay = crate::windows_wmf::replay_vector(bytes)?;
                     let svg = to_svg(&replay)?;
                     return crate::windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
                 }
