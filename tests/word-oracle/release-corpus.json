@@ -45126,6 +45126,90 @@
     {
       "fixture": "word-windows-edge-row-margins-mode-absent",
       "docx_sha256": "8b0e22e7bf8c418dc036b53bdfa9223e60885505b411e8f9cd16fb1d09ba08a7"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-autofit-stale-compat12",
+      "docx_sha256": "9a9f3f6a3724f0ec8cad6d07c4b48cbc2e63047e1c64a91bfb4cd468d76b78d0"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-18-compat12",
+      "docx_sha256": "2a4ff6e60463ba470e80361deefe221edb7af656339979270042f563cd780bfb"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-30-compat12",
+      "docx_sha256": "c53f70397a2401dd9c45d08b615c4977ab6c8850580802de2a6f7a921fc1ba1c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-18-compat12",
+      "docx_sha256": "8e6e8d2e2bd5ea926e7be84ea8ff2790abdf04158ea983f14b288929b6c35012"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-30-compat12",
+      "docx_sha256": "fca54ced35cf5ab855053a382fd78d758b56553416aec63831317b2e7d2becb3"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-triangle-fixed-48-compat12",
+      "docx_sha256": "9caff379be6cf3b22954177373212c52c582602398c5686f0a6510b9200b46d8"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-ellipse-fixed-38-compat12",
+      "docx_sha256": "a7833079cdf6810e33c25ebbb9e56bb894e27f3547b946670e37f35be95aca0c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-autofit-stale-compat14",
+      "docx_sha256": "312b46b27e4d208e4f76349e22a1b298cdb9a1227a185555ac81fa913d6054f3"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-18-compat14",
+      "docx_sha256": "417918cdfe5cca427c28df444d178d7f33b01034f7721332ead0c38028802c92"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-30-compat14",
+      "docx_sha256": "c860734536d69d93ddc3c931587ae3f75ba7b87eb48af6c9e86333d3d1bc744b"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-18-compat14",
+      "docx_sha256": "7ac97e314109a869637b37c4ac3b714c255e20788b5a8ce170b0dae35dfabe13"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-30-compat14",
+      "docx_sha256": "a20915bff1a71e5ca6ef1635ff6043b5b7448c9a149b58fb4a2a6c0b379f71a2"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-triangle-fixed-48-compat14",
+      "docx_sha256": "2040ee661f73da259387d45152d79d4632d8357e57b72b2b7c9aec800c8e0a1f"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-ellipse-fixed-38-compat14",
+      "docx_sha256": "99eac279e818a4fdb2b1e5de5866e9251d0e60ed25ffeaf30c47c1cbe7adee77"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-autofit-stale-compat15",
+      "docx_sha256": "16a5f22755c25cb1250ed1d296af4a60431098a6530a83526e9ac606735c2bc7"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-18-compat15",
+      "docx_sha256": "d9b89e198d85eea10d893e8b381fbefc44e5c356bafce58c3839438a40eb932c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-roundrect-fixed-30-compat15",
+      "docx_sha256": "28391dddfecf0d40d93001b6a88ebc4e7b65ffc3b7f9b98fc67b42148b69c906"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-18-compat15",
+      "docx_sha256": "c674781eb66d83366c20e72fb8fb32377acd813c16d6bf843ce1882a71ed0ce0"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-rectangle-fixed-30-compat15",
+      "docx_sha256": "796f2d84bc2e45dada4e87de0f1dbcdf448f20e0e4f20b5e667d13f1ac06336e"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-triangle-fixed-48-compat15",
+      "docx_sha256": "91dd40e66840f347569835c20f38fa166c4355ad37a3f19e84dd7a2ded58e3c2"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-clipping-ellipse-fixed-38-compat15",
+      "docx_sha256": "b6dc45d70a24ea9efc30f922024208c999583aacf7168c1d2543039c942592f2"
     }
   ]
 }
