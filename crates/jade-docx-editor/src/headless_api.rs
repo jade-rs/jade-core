@@ -4228,21 +4228,39 @@ fn apply_headless_command(
                     move |doc| doc.resolve_comment(&comment_id, resolved),
                 )?;
             }
-            HeadlessCommand::SetHeaderParagraphText { paragraph, text } => {
-                word_doc
-                    .replace_header_paragraph_text(*paragraph, text)
-                    .map_err(|message| HeadlessApiApplyError::Command {
-                        index,
-                        source: CommandError::Custom(message),
-                    })?;
-            }
-            HeadlessCommand::SetFooterParagraphText { paragraph, text } => {
-                word_doc
-                    .replace_footer_paragraph_text(*paragraph, text)
-                    .map_err(|message| HeadlessApiApplyError::Command {
-                        index,
-                        source: CommandError::Custom(message),
-                    })?;
+            HeadlessCommand::SetHeaderParagraphText { paragraph, text }
+            | HeadlessCommand::SetFooterParagraphText { paragraph, text } => {
+                // A history step like any other edit: left outside it, undoing
+                // the edit before it restored a snapshot from before this one
+                // and silently took the header text back too. Redo replays it
+                // in the section the header/footer session edited.
+                let header = matches!(command, HeadlessCommand::SetHeaderParagraphText { .. });
+                let (paragraph, text) = (*paragraph, text.clone());
+                let section = word_doc.hf_edit_section;
+                let mut ctx = CommandContext::new(word_doc, &mut selection);
+                command_executor
+                    .execute(
+                        Box::new(SnapshotEditCommand::new(
+                            if header {
+                                "set_header_paragraph_text"
+                            } else {
+                                "set_footer_paragraph_text"
+                            },
+                            move |document| {
+                                let previous =
+                                    std::mem::replace(&mut document.hf_edit_section, section);
+                                let result = if header {
+                                    document.replace_header_paragraph_text(paragraph, &text)
+                                } else {
+                                    document.replace_footer_paragraph_text(paragraph, &text)
+                                };
+                                document.hf_edit_section = previous;
+                                result
+                            },
+                        )),
+                        &mut ctx,
+                    )
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::InsertTable {
                 after_paragraph,

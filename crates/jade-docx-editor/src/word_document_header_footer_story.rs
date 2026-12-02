@@ -387,7 +387,7 @@ impl WordDocument {
 
     fn unlink_story(
         &mut self,
-        _section: usize,
+        section: usize,
         role: HeaderFooterRole,
         variant: HeaderFooterVariant,
     ) -> Result<(), String> {
@@ -400,6 +400,7 @@ impl WordDocument {
             // section that had no header to inherit.
             return self.ensure_hf_part_for_edit(role, variant);
         };
+        let followers = self.sections_linked_after(section, role, variant, &source_path);
         let content = self
             .read_xml_part_content(&source_path)
             .ok_or_else(|| format!("missing {source_path}"))?;
@@ -411,7 +412,62 @@ impl WordDocument {
         let destination = self.next_header_footer_part_path(role);
         let relationships = rebase_story_relationships(&source_path, &destination, relationships);
         self.create_story_part(role, variant, content, relationships)?;
+        // The sections linked to this one stay linked to it: they show the
+        // copy, not the story of the sections before it. Left on the old
+        // part, a later section shared a story with an earlier one it was not
+        // linked to, and unlinking and editing it changed that one's too.
+        if !followers.is_empty() {
+            let reference = self
+                .document
+                .as_deref()
+                .and_then(|document| hf_reference_for_section(document, section, role, variant))
+                .ok_or_else(|| "the unlinked story has no reference".to_string())?;
+            let edit_section = self.hf_edit_section;
+            let result = followers.into_iter().try_for_each(|follower| {
+                self.hf_edit_section = Some(follower);
+                self.ensure_raw_section_has_hf_reference(role, variant, &reference)?;
+                self.set_document_hf_reference(role, variant, reference.clone());
+                Ok::<(), String>(())
+            });
+            self.hf_edit_section = edit_section;
+            result?;
+        }
         Ok(())
+    }
+
+    /// The sections after `section` with a reference of their own to the
+    /// part at `path`, the story `section` shows: a section break copies the
+    /// split section's references, and Word counts those sections as linked
+    /// (前と同じ) to `section`. Sections without a reference of their own
+    /// between them inherit and are linked too; the first section with a
+    /// story of its own ends the run.
+    fn sections_linked_after(
+        &self,
+        section: usize,
+        role: HeaderFooterRole,
+        variant: HeaderFooterVariant,
+        path: &str,
+    ) -> Vec<usize> {
+        let Some(document) = self.document.as_deref() else {
+            return Vec::new();
+        };
+        let mut followers = Vec::new();
+        for (index, range) in document.sections.iter().enumerate().skip(section + 1) {
+            match range
+                .properties
+                .as_ref()
+                .and_then(|properties| section_hf_reference(properties, role, variant))
+            {
+                None => {}
+                Some(reference)
+                    if self.hf_part_path_for_reference(&reference).as_deref() == Some(path) =>
+                {
+                    followers.push(index)
+                }
+                Some(_) => break,
+            }
+        }
+        followers
     }
 
     /// Adds a header or footer part holding `content`, reached from the

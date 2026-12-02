@@ -12643,13 +12643,25 @@ impl WordDocument {
     /// `enabled = true` inserts a bare `<name/>` (OOXML on/off elements default
     /// to true) if absent; `enabled = false` removes the element. The edited
     /// settings part is stashed into [`Self::parts`] so [`Self::export_docx`]
-    /// emits it. Returns the previous settings XML for undo, or an error string
-    /// if the settings part is missing or cannot be parsed/serialized.
+    /// emits it. A package without a settings part (Word always writes one,
+    /// generated documents may not) gets an empty one, reached from the main
+    /// document as Word reaches it, when a flag is turned on. Returns the
+    /// previous settings XML for undo, or an error string if the settings part
+    /// cannot be parsed/serialized.
     pub fn set_settings_flag(&mut self, name: &str, enabled: bool) -> Result<String, String> {
         const SETTINGS_PATH: &str = "word/settings.xml";
-        let previous = self
-            .settings_xml_content()
-            .ok_or_else(|| "settings.xml is not present in this package".to_string())?;
+        let previous = match self.settings_xml_content() {
+            Some(previous) => previous,
+            None => {
+                let empty = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#.to_string();
+                if !enabled {
+                    return Ok(empty);
+                }
+                let path = self.tracking_settings_path();
+                self.write_tracking_settings_xml(&path, empty.clone())?;
+                empty
+            }
+        };
 
         let mut doc = DocxXmlDocument::parse(&previous)
             .map_err(|err| format!("failed to parse settings.xml: {err:?}"))?;
@@ -21288,6 +21300,32 @@ impl WordDocument {
                 },
             ) => left_host == right_host && left_run == right_run && same_parent(left, right),
             _ => false,
+        }
+    }
+
+    /// The paragraph that `index` joins with when its mark (`forward`) or the
+    /// previous paragraph's mark is deleted: the neighbouring surface, past
+    /// the stories other paragraphs host between the two — the footnotes
+    /// listed after the paragraph that references them, the text boxes after
+    /// their host. Those are not part of this story; a body paragraph holding
+    /// a footnote reference still joins the body paragraph after it.
+    pub fn story_neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        let hosted = |surface: &ParagraphSurface| match surface {
+            ParagraphSurface::Note { .. } | ParagraphSurface::TextBox { .. } => true,
+            ParagraphSurface::Math { text_box, note, .. } => text_box.is_some() || note.is_some(),
+            ParagraphSurface::Body { .. } => false,
+        };
+        let mut neighbor = index;
+        loop {
+            neighbor = if forward {
+                neighbor + 1
+            } else {
+                neighbor.checked_sub(1)?
+            };
+            let surface = self.paragraph_surfaces.get(neighbor)?;
+            if !hosted(surface) || self.paragraphs_share_a_container(index, neighbor) {
+                return Some(neighbor);
+            }
         }
     }
 

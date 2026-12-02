@@ -118,16 +118,16 @@ impl DeleteTextCommand {
         }
     }
 
+    /// Joins `paragraph_index` onto `prev_index`, the previous paragraph of
+    /// its story ([`WordDocument::story_neighbor`]).
     fn merge_with_previous(
         &mut self,
         ctx: &mut CommandContext<'_>,
         paragraph_index: usize,
+        prev_index: usize,
     ) -> CommandResult<TextPosition> {
-        if paragraph_index == 0 {
-            return Ok(TextPosition::new(paragraph_index, 0));
-        }
         if ctx.document.revision_session().is_some() {
-            let previous = paragraph_index - 1;
+            let previous = prev_index;
             let previous_len = ctx
                 .document
                 .paragraph(previous)
@@ -141,21 +141,14 @@ impl DeleteTextCommand {
         // Word keeps the formatting of the paragraph that has text: Backspace
         // into an empty paragraph removes that paragraph, so a heading or
         // 「第N条」 below it keeps its style and numbering.
-        if paragraph_is_removable_empty(ctx, paragraph_index - 1) {
-            let previous = paragraph_index - 1;
-            self.remove_empty_paragraph(ctx, previous)?;
-            return Ok(TextPosition::new(previous, 0));
+        if paragraph_is_removable_empty(ctx, prev_index) {
+            self.remove_empty_paragraph(ctx, prev_index)?;
+            return Ok(TextPosition::new(prev_index, 0));
         }
 
-        self.previous_paragraphs = Some(capture_paragraph_range(
-            ctx,
-            paragraph_index - 1,
-            paragraph_index,
-        )?);
-        self.capture_structural_xml(ctx, paragraph_index - 1)?;
+        self.capture_join(ctx, prev_index, paragraph_index)?;
         self.previous_runs = None;
 
-        let prev_index = paragraph_index - 1;
         let prev_len = ctx
             .document
             .paragraph(prev_index)
@@ -202,16 +195,19 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
-        relist_moved_stories(ctx, prev_index);
+        relist_moved_stories(ctx, prev_index, paragraph_index - prev_index > 1);
 
         self.paragraph_index = prev_index;
         Ok(TextPosition::new(prev_index, prev_len))
     }
 
+    /// Joins `next_index`, the next paragraph of the story
+    /// ([`WordDocument::story_neighbor`]), onto `paragraph_index`.
     fn merge_with_next(
         &mut self,
         ctx: &mut CommandContext<'_>,
         paragraph_index: usize,
+        next_index: usize,
     ) -> CommandResult<TextPosition> {
         if ctx.document.revision_session().is_some() {
             let current_len = ctx
@@ -223,15 +219,13 @@ impl DeleteTextCommand {
             self.paragraph_index = paragraph_index;
             return Ok(TextPosition::new(paragraph_index, current_len));
         }
-        let next_index = paragraph_index + 1;
         // Delete in an empty paragraph removes it, as Backspace from the
         // other side does: the next paragraph keeps its own formatting.
         if paragraph_is_removable_empty(ctx, paragraph_index) {
             self.remove_empty_paragraph(ctx, paragraph_index)?;
             return Ok(TextPosition::new(paragraph_index, 0));
         }
-        self.previous_paragraphs = Some(capture_paragraph_range(ctx, paragraph_index, next_index)?);
-        self.capture_structural_xml(ctx, paragraph_index)?;
+        self.capture_join(ctx, paragraph_index, next_index)?;
         self.previous_runs = None;
 
         let caret_offset = ctx
@@ -277,7 +271,7 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(paragraph_index);
         }
-        relist_moved_stories(ctx, paragraph_index);
+        relist_moved_stories(ctx, paragraph_index, next_index - paragraph_index > 1);
 
         self.paragraph_index = paragraph_index;
         Ok(TextPosition::new(paragraph_index, caret_offset))
@@ -604,14 +598,23 @@ impl DeleteTextCommand {
                 // edge of a table cell Word does nothing, and doing it here
                 // would leave the cell without a paragraph — a document Word
                 // cannot open.
-                if self.direction == DeleteDirection::Backward
-                    && start_offset == 0
-                    && start.paragraph > 0
-                    && ctx
-                        .document
-                        .paragraphs_share_a_container(start.paragraph, start.paragraph - 1)
+                // The neighbour is the next paragraph of the same story: a
+                // footnote listed after a paragraph that references it is
+                // not in the way.
+                let joins = |forward: bool| {
+                    ctx.document
+                        .story_neighbor(start.paragraph, forward)
+                        .filter(|&neighbor| {
+                            ctx.document
+                                .paragraphs_share_a_container(start.paragraph, neighbor)
+                        })
+                };
+                let previous = joins(false);
+                let next = joins(true);
+                if let (DeleteDirection::Backward, 0, Some(previous)) =
+                    (self.direction, start_offset, previous)
                 {
-                    let new_focus = self.merge_with_previous(ctx, start.paragraph)?;
+                    let new_focus = self.merge_with_previous(ctx, start.paragraph, previous)?;
                     self.previous_selection = previous_selection;
                     *ctx.selection = Some(SelectionRange::collapsed(
                         ctx.document.model_to_rendered_text_position(new_focus),
@@ -619,14 +622,10 @@ impl DeleteTextCommand {
                     return Ok(());
                 }
 
-                if self.direction == DeleteDirection::Forward
-                    && start_offset >= paragraph_len
-                    && start.paragraph + 1 < paragraph_count
-                    && ctx
-                        .document
-                        .paragraphs_share_a_container(start.paragraph, start.paragraph + 1)
+                if let (DeleteDirection::Forward, true, Some(next)) =
+                    (self.direction, start_offset >= paragraph_len, next)
                 {
-                    let new_focus = self.merge_with_next(ctx, start.paragraph)?;
+                    let new_focus = self.merge_with_next(ctx, start.paragraph, next)?;
                     self.previous_selection = previous_selection;
                     *ctx.selection = Some(SelectionRange::collapsed(
                         ctx.document.model_to_rendered_text_position(new_focus),
@@ -1124,7 +1123,7 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
         }
-        relist_moved_stories(ctx, start.paragraph);
+        relist_moved_stories(ctx, start.paragraph, false);
 
         let new_focus = TextPosition::new(start.paragraph, start_offset);
         self.previous_selection = previous_selection;
@@ -1132,6 +1131,30 @@ impl DeleteTextCommand {
             ctx.document.model_to_rendered_text_position(new_focus),
         ));
         Ok(())
+    }
+
+    /// Records how to undo joining `last` onto `first`. Paragraphs of other
+    /// stories listed between the two (a footnote of `first`) are not part of
+    /// the join, so the model backup of `first..=last` cannot restore them in
+    /// place; the whole package is kept instead.
+    fn capture_join(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        first: usize,
+        last: usize,
+    ) -> CommandResult<()> {
+        if last - first > 1 {
+            self.previous_snapshot = Some(
+                ctx.document
+                    .snapshot_including_package()
+                    .ok_or(CommandError::DocumentUnavailable)?,
+            );
+            self.previous_paragraphs = None;
+            self.raw_xml_undo.discard(ctx);
+            return Ok(());
+        }
+        self.previous_paragraphs = Some(capture_paragraph_range(ctx, first, last)?);
+        self.capture_structural_xml(ctx, first)
     }
 
     fn capture_structural_xml(
@@ -1335,7 +1358,17 @@ pub(super) fn capture_paragraph_range(
 /// boxes get their surfaces back: removing the paragraph they came from took
 /// its text boxes' paragraphs out of the paragraph order, and joining does
 /// not add a box, so nothing else rebuilds them.
-fn relist_moved_stories(ctx: &mut CommandContext<'_>, paragraph_index: usize) {
+/// `across_stories`: the join skipped paragraphs of other stories, whose
+/// place in the paragraph list follows the paragraph that hosts them.
+fn relist_moved_stories(
+    ctx: &mut CommandContext<'_>,
+    paragraph_index: usize,
+    across_stories: bool,
+) {
+    if across_stories {
+        ctx.document.rebuild_paragraph_surfaces();
+        return;
+    }
     let Some(paragraph) = ctx.document.paragraph(paragraph_index) else {
         return;
     };
