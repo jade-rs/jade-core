@@ -62,6 +62,29 @@ def text_sequence(xml: bytes, tag: str) -> list[str]:
     ]
 
 
+def story_text_sequences(xml: bytes) -> tuple[list[str], list[str]]:
+    """`w:t` text outside text boxes, and inside them, each in document order.
+
+    The edit types at the start of the first paragraph's text. A box anchored
+    before that text keeps its own story where it was, so the typed character
+    leads the body's text, not the box's.
+    """
+    body: list[str] = []
+    boxes: list[str] = []
+
+    def visit(element: ET.Element, in_box: bool) -> None:
+        if element.tag == WORD + "t":
+            text = element.text or ""
+            if element.get(XML + "space") != "preserve":
+                text = text.strip(" \t\r\n")
+            (boxes if in_box else body).append(text)
+        for child in element:
+            visit(child, in_box or element.tag == WORD + "txbxContent")
+
+    visit(ET.fromstring(xml), False)
+    return body, boxes
+
+
 def marker_sequence(xml: bytes, tag: str) -> list[tuple[tuple[str, str], ...]]:
     return [
         tuple(sorted(element.attrib.items()))
@@ -307,7 +330,9 @@ def audit(source: Path, exported: Path) -> list[str]:
             for tag in ("delText", "instrText"):
                 if text_sequence(before, tag) != text_sequence(after, tag):
                     failures.append(f"changed {tag}")
-            if "".join(text_sequence(after, "t")) != "Z" + "".join(text_sequence(before, "t")):
+            before_body, before_boxes = story_text_sequences(before)
+            after_body, after_boxes = story_text_sequences(after)
+            if "".join(after_body) != "Z" + "".join(before_body) or after_boxes != before_boxes:
                 failures.append("ordinary text differs from the one-character edit")
             for tag in ("cr", "br", "tab", "ptab", "softHyphen", "noBreakHyphen"):
                 if marker_sequence(before, tag) != marker_sequence(after, tag):
