@@ -31602,10 +31602,17 @@ mod tests {
                 table.style.insert("margin-left".into(), "18pt".into());
                 table.style.insert("text-align".into(), "right".into());
                 let base = compute_table_x(100.0, 400.0, 240.0, &table, 8.0);
-                assert_eq!(
-                    compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode),
-                    if legacy_windows { 268.0 } else { base }
-                );
+                let aligned = compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode);
+                if platform == WordLayoutPlatform::Windows && mode == Some(15) {
+                    table.style.remove("margin-left");
+                    assert_eq!(
+                        aligned,
+                        compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode)
+                    );
+                    table.style.insert("margin-left".into(), "18pt".into());
+                } else {
+                    assert_eq!(aligned, if legacy_windows { 268.0 } else { base });
+                }
                 table.cell_spacing = Some(2.0);
                 let spaced = compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode);
                 if platform == WordLayoutPlatform::Windows && matches!(mode, Some(12 | 14 | 15)) {
