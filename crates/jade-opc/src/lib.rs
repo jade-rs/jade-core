@@ -240,6 +240,8 @@ fn default_content_type(extension: &str) -> Option<&'static str> {
         "tif" | "tiff" => "image/tiff",
         "emf" => "image/x-emf",
         "wmf" => "image/x-wmf",
+        "emz" => "image/x-emz",
+        "wmz" => "image/x-wmz",
         "svg" => "image/svg+xml",
         "webp" => "image/webp",
         "wdp" => "image/vnd.ms-photo",

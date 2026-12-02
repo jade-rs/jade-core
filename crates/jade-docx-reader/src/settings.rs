@@ -261,6 +261,12 @@ impl CompatOptions {
         self.option("spaceForUL")
     }
 
+    /// `alignTablesRowByRow` (ECMA-376 Part 1 §17.15.3.2): each table row is
+    /// justified by its own `w:trPr/w:jc` rather than the table as a unit.
+    pub fn align_tables_row_by_row(&self) -> bool {
+        self.option("alignTablesRowByRow")
+    }
+
     /// `doNotUseHTMLParagraphAutoSpacing`: auto paragraph spacing is a fixed
     /// amount rather than collapsing at the start and end of a table cell
     /// the way HTML margins do.

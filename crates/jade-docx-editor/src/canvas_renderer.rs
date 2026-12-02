@@ -588,6 +588,8 @@ pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
 mod table_footer_tests;
 #[cfg(test)]
+mod table_row_alignment_tests;
+#[cfg(test)]
 mod table_row_clone_tests;
 #[cfg(test)]
 mod valign_justified_tests;
@@ -5597,6 +5599,9 @@ where
     /// `doNotUseHTMLParagraphAutoSpacing`, see
     /// [`html_auto_spacing_suppression`]).
     document_html_auto_spacing: bool,
+    /// `alignTablesRowByRow`: a row's own `w:trPr/w:jc` places it, rather
+    /// than the table's justification placing every row as a unit.
+    document_aligns_tables_row_by_row: bool,
     document_override_table_style_font_size: bool,
     /// `w:adjustLineHeightInTable`: table cells keep the section's line grid.
     document_adjust_line_height_in_table: bool,
@@ -11590,6 +11595,7 @@ where
             document_expands_shift_return: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
+            document_aligns_tables_row_by_row: false,
             document_override_table_style_font_size: false,
             document_adjust_line_height_in_table: false,
             word_oracle_active: Cell::new(false),
@@ -18662,6 +18668,7 @@ where
         self.document_expands_shift_return = !document.compat.do_not_expand_shift_return();
         self.document_underlines_trailing_spaces = document.compat.underline_trailing_spaces();
         self.document_html_auto_spacing = !document.compat.do_not_use_html_paragraph_auto_spacing();
+        self.document_aligns_tables_row_by_row = document.compat.align_tables_row_by_row();
         let override_table_style_font_size = document
             .compat
             .setting_on("overrideTableStyleFontSizeAndJustification");

@@ -3,8 +3,8 @@ use crate::commands::resize_table_column::{
     fit_nested_columns_to_content, shrink_nested_text_to_frame, NestedColumnResizeGeometry,
 };
 use crate::document::{
-    resolve_cell_margin_edge_points, TableStyleCellFormat, TableStyleCellPosition, TextDirection,
-    DEFAULT_VERTICAL_CELL_MARGIN_PT,
+    resolve_cell_margin_edge_points, TableRowAlignment, TableStyleCellFormat,
+    TableStyleCellPosition, TextDirection, DEFAULT_VERTICAL_CELL_MARGIN_PT,
 };
 use crate::word_document::DEFAULT_HORIZONTAL_CELL_MARGIN_PT as CELL_HORIZONTAL_PADDING_PT;
 use jade_docx_layout::font_resolver::{resolve_run_style_for_wrap, ResolvedRunStyle};
@@ -1284,6 +1284,9 @@ impl HorizontalBorderBands {
 #[derive(Clone, Copy)]
 struct TableVisualGrid<'a> {
     table_x: f64,
+    /// Per row, how far a row with its own justification moves from
+    /// `table_x` (see [`row_alignment_override`]). Absent rows do not move.
+    row_shifts: &'a [f64],
     column_positions: &'a [f64],
     column_widths: &'a [f64],
     content_width: Option<f64>,
@@ -1724,6 +1727,16 @@ impl NestedTableLayout {
     }
 
     fn x_in_cell(&self, content_left: f64, content_width: f64) -> f64 {
+        self.x_in_cell_aligned(content_left, content_width, table_alignment(&self.table))
+    }
+
+    /// [`Self::x_in_cell`] for the table placed with `alignment`.
+    fn x_in_cell_aligned(
+        &self,
+        content_left: f64,
+        content_width: f64,
+        alignment: Option<&str>,
+    ) -> f64 {
         let windows_placement = self.uses_windows_inline_placement();
         let left = compute_table_x_inner(
             content_left,
@@ -1732,6 +1745,7 @@ impl NestedTableLayout {
             &self.table,
             0.0,
             windows_placement,
+            alignment,
         );
         // Word keeps the inner table's aligned position even when its
         // frame extends beyond the content area of the enclosing cell.
@@ -3612,7 +3626,7 @@ where
         let floating_paint_shift = floating_table_x.map_or(0.0, |_| floating_paint_shift);
         let text_inset = pre_2013_table_text_inset_px(table, compatibility_mode, true)
             - modern_leading_border_half_px(table, layout_config.word_modern_border_insets);
-        let table_segment_edges = |renderer: &Self, alignment_width: Option<f64>, opening_page| {
+        let edges_with_jc = |renderer: &Self, alignment_width: Option<f64>, opening_page, jc| {
             let (left, width) = if use_column_frame {
                 (renderer.current_column_x(), renderer.current_column_width())
             } else {
@@ -3631,13 +3645,15 @@ where
             };
             let x = floating_table_x.map_or_else(
                 || {
-                    compute_inline_body_table_x(
+                    compute_inline_body_table_x_inner(
                         left,
                         alignment_width,
                         frame_width,
                         table,
                         text_inset,
                         compatibility_mode,
+                        true,
+                        jc,
                     )
                 },
                 |nominal| nominal + floating_paint_shift,
@@ -3649,7 +3665,7 @@ where
             } else if word_column_table
                 && percentage_width
                 && floating_table_x.is_none()
-                && table.style.get("text-align").is_some_and(|alignment| {
+                && jc.is_some_and(|alignment: &str| {
                     alignment.eq_ignore_ascii_case("center")
                         || alignment.eq_ignore_ascii_case("centre")
                 })
@@ -3672,6 +3688,14 @@ where
             };
             (x, x, x + frame_width)
         };
+        let table_segment_edges = |renderer: &Self, alignment_width: Option<f64>, opening_page| {
+            edges_with_jc(
+                renderer,
+                alignment_width,
+                opening_page,
+                table_alignment(table),
+            )
+        };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
         let at_table_frame_top = |renderer: &Self| {
             let top = if use_column_frame {
@@ -3683,30 +3707,28 @@ where
         };
         // A zero legacy cell margin can move the text frame by half a rule.
         // Word keeps the painted grid at the original border position.
-        let border_x_offset = if floating_table_x.is_none()
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self
-                .document_east_asian_rules
-                .compatibility_mode
-                .is_some_and(|mode| matches!(mode, 12 | 14))
-        {
-            compute_inline_body_table_x_inner(
-                inline_left,
-                available_width,
-                table_width,
-                table,
-                pre_2013_table_text_inset_px(
+        let border_x_offset_for = |renderer: &Self, alignment| {
+            let compatibility_mode = renderer.document_east_asian_rules.compatibility_mode;
+            if floating_table_x.is_none()
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
+            {
+                compute_inline_body_table_x_inner(
+                    inline_left,
+                    available_width,
+                    table_width,
                     table,
-                    self.document_east_asian_rules.compatibility_mode,
-                    true,
-                ),
-                self.document_east_asian_rules.compatibility_mode,
-                false,
-            ) - table_x
-        } else {
-            0.0
+                    pre_2013_table_text_inset_px(table, compatibility_mode, true),
+                    compatibility_mode,
+                    false,
+                    alignment,
+                ) - edges_with_jc(renderer, None, true, alignment).0
+            } else {
+                0.0
+            }
         };
+        let border_x_offset = border_x_offset_for(self, table_alignment(table));
 
         let margin_bottom = table
             .style
@@ -4155,6 +4177,51 @@ where
                 }
             })
         };
+        // How far a row placed by its own justification moves from the
+        // segment's table edge: the table as a unit placed with that `w:jc`.
+        // A floating table keeps its rows in the one frame its wrap excludes.
+        let row_shift = |renderer: &Self,
+                         row: &TableRow,
+                         table_left: f64,
+                         header_start_page,
+                         header_start_width| {
+            let Some(alignment) =
+                row_alignment_override(row, renderer.document_aligns_tables_row_by_row)
+                    .filter(|_| floating_table_x.is_none())
+            else {
+                return 0.0;
+            };
+            edges_with_jc(
+                renderer,
+                alignment_width(renderer, header_start_page, header_start_width),
+                renderer.current_page_number == header_start_page,
+                Some(alignment),
+            )
+            .0 - table_left
+        };
+        let row_border_x_offset = |renderer: &Self, row: &TableRow| {
+            row_alignment_override(row, renderer.document_aligns_tables_row_by_row)
+                .filter(|_| floating_table_x.is_none())
+                .map_or(border_x_offset, |alignment| {
+                    border_x_offset_for(renderer, Some(alignment))
+                })
+        };
+        let header_row_shifts =
+            |renderer: &Self, table_left: f64, header_start_page, header_start_width| {
+                table.rows[..header_row_count.min(table.rows.len())]
+                    .iter()
+                    .map(|row| {
+                        row_shift(
+                            renderer,
+                            row,
+                            table_left,
+                            header_start_page,
+                            header_start_width,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let mut last_row_shift = 0.0;
         let (mut table_x, mut left_edge, mut right_edge) = table_segment_edges(
             self,
             alignment_width(self, header_start_page, header_start_width),
@@ -4169,6 +4236,7 @@ where
         let draw_headers = |renderer: &mut Self,
                             table_x,
                             paint_width,
+                            row_shifts: &[f64],
                             layout_config: &LayoutConfig|
          -> Result<(), JsValue> {
             if let Some(range) = header_paragraphs.take() {
@@ -4226,6 +4294,7 @@ where
                 table,
                 TableVisualGrid {
                     table_x,
+                    row_shifts,
                     column_positions: positions,
                     column_widths: widths,
                     content_width,
@@ -4562,6 +4631,13 @@ where
                             let mut head_cells = split.head_cells;
                             let slot_scale =
                                 prepared_spacing_slot_scale(row, table, &head_cells, table_width);
+                            let row_shift = row_shift(
+                                self,
+                                row,
+                                left_edge,
+                                header_start_page,
+                                header_start_width,
+                            );
                             self.render_prepared_table_row_segment(
                                 &mut head_cells,
                                 &prepared_rows,
@@ -4570,9 +4646,9 @@ where
                                 row_start,
                                 at_table_frame_top(self),
                                 table_index,
-                                table_x,
-                                left_edge,
-                                right_edge,
+                                table_x + row_shift,
+                                left_edge + row_shift,
+                                right_edge + row_shift,
                                 column_count,
                                 &col_positions,
                                 &column_widths,
@@ -4586,7 +4662,7 @@ where
                                 indices_preassigned,
                                 table.bidi_visual,
                                 table_spacing_background(row, table),
-                                border_x_offset,
+                                row_border_x_offset(self, row),
                                 if row_uses_separate_cell_borders(row, table) {
                                     spacing_frame_width(row, table, TableBorderSide::Top)
                                 } else {
@@ -4601,7 +4677,7 @@ where
                                 row,
                                 SpacedTableFrameSegment {
                                     legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                                    x: left_edge,
+                                    x: left_edge + row_shift,
                                     y: self.current_y,
                                     width: right_edge - left_edge,
                                     // The last row reserves its trailing cell spacing
@@ -4645,10 +4721,17 @@ where
                                 );
                                 self.configure_table_context();
                                 if repeat_header {
+                                    let shifts = header_row_shifts(
+                                        self,
+                                        table_x,
+                                        header_start_page,
+                                        header_start_width,
+                                    );
                                     draw_headers(
                                         self,
                                         table_x,
                                         right_edge - left_edge,
+                                        &shifts,
                                         &layout_config,
                                     )?;
                                 }
@@ -4693,12 +4776,19 @@ where
                 {
                     if let Some((previous_row, page, bottom)) = previous_spaced_frame {
                         if page == self.current_page_number {
+                            let previous_shift = row_shift(
+                                self,
+                                &table.rows[previous_row],
+                                left_edge,
+                                header_start_page,
+                                header_start_width,
+                            );
                             self.draw_spaced_table_frame_segment(
                                 table,
                                 &table.rows[previous_row],
                                 SpacedTableFrameSegment {
                                     legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                                    x: left_edge,
+                                    x: left_edge + previous_shift,
                                     y: bottom,
                                     width: right_edge - left_edge,
                                     height: 0.0,
@@ -4733,7 +4823,15 @@ where
                     self.configure_table_context();
                     segment_starts_page = true;
                     if repeat_header {
-                        draw_headers(self, table_x, right_edge - left_edge, &layout_config)?;
+                        let shifts =
+                            header_row_shifts(self, table_x, header_start_page, header_start_width);
+                        draw_headers(
+                            self,
+                            table_x,
+                            right_edge - left_edge,
+                            &shifts,
+                            &layout_config,
+                        )?;
                         segment_starts_page = at_table_frame_top(self);
                     } else if row_start
                         && first_visible_row != Some(row_index)
@@ -4853,6 +4951,9 @@ where
                     };
                 let slot_scale =
                     prepared_spacing_slot_scale(row, table, &render_cells, table_width);
+                let row_shift =
+                    row_shift(self, row, left_edge, header_start_page, header_start_width);
+                last_row_shift = row_shift;
                 let absolute_bottom = self.render_prepared_table_row_segment(
                     &mut render_cells,
                     &prepared_rows,
@@ -4861,9 +4962,9 @@ where
                     row_start,
                     segment_starts_page,
                     table_index,
-                    table_x,
-                    left_edge,
-                    right_edge,
+                    table_x + row_shift,
+                    left_edge + row_shift,
+                    right_edge + row_shift,
                     column_count,
                     paint_positions,
                     paint_widths,
@@ -4877,7 +4978,7 @@ where
                     indices_preassigned,
                     table.bidi_visual,
                     table_spacing_background(row, table),
-                    border_x_offset,
+                    row_border_x_offset(self, row),
                     if row_uses_separate_cell_borders(row, table) {
                         spacing_frame_width(row, table, TableBorderSide::Top)
                     } else {
@@ -4901,7 +5002,7 @@ where
                     row,
                     SpacedTableFrameSegment {
                         legacy_inline_border_edges: windows_rtl_spaced_percentage_grid,
-                        x: left_edge,
+                        x: left_edge + row_shift,
                         y: self.current_y,
                         width: right_edge - left_edge,
                         height: pending_height
@@ -4947,8 +5048,8 @@ where
                     table_index,
                     row_index,
                     y: bottom,
-                    left: table_x,
-                    right: table_x + table_width,
+                    left: table_x + last_row_shift,
+                    right: table_x + last_row_shift + table_width,
                     kind: TableRowResizeHandleKind::TableBottomEdge,
                 });
             }
@@ -5047,6 +5148,7 @@ where
                     header_row_count,
                     TableVisualGrid {
                         table_x,
+                        row_shifts: &[],
                         column_positions: &col_positions,
                         column_widths: &column_widths,
                         content_width: None,
@@ -6944,11 +7046,15 @@ where
         line_height: f64,
     ) -> Result<(), JsValue> {
         for (row_index, (row, &height)) in header_rows.iter().zip(header_row_heights).enumerate() {
+            let shift = grid.row_shifts.get(row_index).copied().unwrap_or(0.0);
             self.draw_table_row_visual_only(
                 row,
                 height,
                 table,
-                grid,
+                TableVisualGrid {
+                    table_x: grid.table_x + shift,
+                    ..grid
+                },
                 line_height,
                 row_index,
                 FollowingHeaderRows {
@@ -9481,6 +9587,20 @@ where
             layout.rows.iter().map(|row| row.cells.as_slice()).collect();
         let row_spans = compute_vertical_merge_row_spans(&row_refs);
 
+        // A row placed by its own justification sits where the table as a
+        // unit would with that `w:jc` (see `row_alignment_override`).
+        let row_table_x: Vec<Option<f64>> = layout
+            .rows
+            .iter()
+            .map(|row| {
+                let alignment = layout.table.rows.get(row.source_index).and_then(|source| {
+                    row_alignment_override(source, self.document_aligns_tables_row_by_row)
+                })?;
+                (!is_floating_table)
+                    .then(|| layout.x_in_cell_aligned(x_start, available_width, Some(alignment)))
+            })
+            .collect();
+        let mut last_row_table_x = table_x;
         for (row_index, row) in layout.rows.iter_mut().enumerate() {
             let row_height = row.height;
 
@@ -9491,6 +9611,8 @@ where
                 continue;
             }
             last_visible_row_index = Some(row.source_index);
+            let table_x = row_table_x[row_index].unwrap_or(table_x);
+            last_row_table_x = table_x;
 
             let y_top = current_y;
             let absolute_top = self.page_offset_y + y_top;
@@ -9733,8 +9855,8 @@ where
                     table_index,
                     row_index,
                     y: bottom,
-                    left: table_x,
-                    right: table_x + layout.width,
+                    left: last_row_table_x,
+                    right: last_row_table_x + layout.width,
                     kind: TableRowResizeHandleKind::TableBottomEdge,
                 });
             }
@@ -10998,10 +11120,8 @@ fn trailing_cell_border_half_px(table: &Table) -> f64 {
     )) * 0.5
 }
 
-/// Windows Word modes 12 and 14 distinguish omitted indentation from an
-/// explicit zero: only the latter hangs the leading cell margin. Center/right
-/// placement ignores indentation; right placement adds the leading cell inset.
-/// Mac retains its existing text-edge rule.
+/// [`compute_inline_body_table_x_inner`] with the table's own `w:jc`.
+#[cfg(test)]
 fn compute_inline_body_table_x(
     base_left: f64,
     available_width: f64,
@@ -11018,9 +11138,16 @@ fn compute_inline_body_table_x(
         leading_text_inset,
         compatibility_mode,
         true,
+        table_alignment(table),
     )
 }
 
+/// Windows Word modes 12 and 14 distinguish omitted indentation from an
+/// explicit zero: only the latter hangs the leading cell margin. Center/right
+/// placement ignores indentation; right placement adds the leading cell inset.
+/// Mac retains its existing text-edge rule.
+/// `alignment` stands in for the table's `w:jc`.
+#[allow(clippy::too_many_arguments)]
 fn compute_inline_body_table_x_inner(
     base_left: f64,
     available_width: f64,
@@ -11029,20 +11156,23 @@ fn compute_inline_body_table_x_inner(
     leading_text_inset: f64,
     compatibility_mode: Option<u32>,
     reserve_border_bias: bool,
+    alignment: Option<&str>,
 ) -> f64 {
-    let x = compute_table_x(
+    let x = compute_table_x_inner(
         base_left,
         available_width,
         table_width,
         table,
         leading_text_inset,
+        false,
+        alignment,
     );
     let windows = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     if !windows {
         return x;
     }
-    let (effective_indent, automatic_indent) = table_leading_indent(table);
+    let (effective_indent, automatic_indent) = table_leading_indent_for(table, alignment);
     let has_indent = effective_indent.is_some()
         || (windows_first_row_indent(table).is_none() && table.style.contains_key("margin-left"));
     let first_row = table.rows.iter().find(|row| !table_row_is_hidden(row));
@@ -11052,7 +11182,7 @@ fn compute_inline_body_table_x_inner(
     let positive_spacing =
         first_row.is_some_and(|row| resolve_cell_spacing_px(row, table) > f64::EPSILON);
     let ignored_indent = table_has_ignored_indent(table);
-    let alignment = table.style.get("text-align").map(|value| value.trim());
+    let alignment = alignment.map(str::trim);
     let centered = alignment.is_some_and(|value| {
         value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre")
     });
@@ -11127,7 +11257,7 @@ fn compute_inline_body_table_x_inner(
         && compatibility_mode.is_some_and(|mode| mode >= 15)
     {
         let row = first_row.expect("spacing requires a row");
-        return match table.style.get("text-align").map(|value| value.trim()) {
+        return match alignment {
             Some(value)
                 if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
             {
@@ -11164,7 +11294,7 @@ fn compute_inline_body_table_x_inner(
             0.0
         };
     let directed_indent = if table.bidi_visual { -indent } else { indent };
-    match table.style.get("text-align").map(|value| value.trim()) {
+    match alignment {
         Some(value)
             if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
         {
@@ -11217,6 +11347,11 @@ fn table_has_ignored_indent(table: &Table) -> bool {
 // Windows first-row exceptions override direct formatting and style values.
 // Mac retains its existing direct-only indentation policy.
 fn table_leading_indent(table: &Table) -> (Option<f64>, bool) {
+    table_leading_indent_for(table, table_alignment(table))
+}
+
+/// [`table_leading_indent`] for the table placed with `alignment`.
+fn table_leading_indent_for(table: &Table, alignment: Option<&str>) -> (Option<f64>, bool) {
     if let Some(indent) = windows_first_row_indent(table) {
         let pixels = (!table_has_ignored_indent(table))
             .then_some(indent.width_twips)
@@ -11225,7 +11360,7 @@ fn table_leading_indent(table: &Table) -> (Option<f64>, bool) {
                 // Original Word mode 12/14/15 controls ignore the numeric
                 // exception when an ordinary table is centered or right aligned.
                 let ignores_numeric_indent = !table.bidi_visual
-                    && table.style.get("text-align").is_some_and(|value| {
+                    && alignment.is_some_and(|value| {
                         matches!(
                             value.trim().to_ascii_lowercase().as_str(),
                             "center" | "centre" | "right" | "end"
@@ -11267,6 +11402,23 @@ fn table_leading_indent(table: &Table) -> (Option<f64>, bool) {
     (pixels, false)
 }
 
+/// The table's own justification (`w:tblPr/w:jc`, as `text-align`).
+fn table_alignment(table: &Table) -> Option<&str> {
+    table.style.get("text-align").map(String::as_str)
+}
+
+/// The justification that places `row` instead of the table's: its own
+/// `w:trPr/w:jc` (ECMA-376 Part 1 §17.4.27), which Word honours only under
+/// `alignTablesRowByRow` (§17.15.3.2). Otherwise every row follows the
+/// table's `w:tblPr/w:jc` as a unit.
+fn row_alignment_override(row: &TableRow, aligns_rows_individually: bool) -> Option<&'static str> {
+    aligns_rows_individually
+        .then_some(row.alignment)
+        .flatten()
+        .map(TableRowAlignment::as_ooxml)
+}
+
+#[cfg(test)]
 fn compute_table_x(
     base_left: f64,
     available_width: f64,
@@ -11281,6 +11433,7 @@ fn compute_table_x(
         table,
         leading_text_inset,
         false,
+        table_alignment(table),
     )
 }
 
@@ -11291,8 +11444,9 @@ fn compute_table_x_inner(
     table: &Table,
     leading_text_inset: f64,
     windows_nested: bool,
+    alignment: Option<&str>,
 ) -> f64 {
-    let (effective_indent, automatic_indent) = table_leading_indent(table);
+    let (effective_indent, automatic_indent) = table_leading_indent_for(table, alignment);
     let indent = effective_indent.unwrap_or(0.0);
 
     if automatic_indent {
@@ -11301,7 +11455,7 @@ fn compute_table_x_inner(
     }
 
     let remaining_width = available_width - table_width;
-    let (align_offset, leading) = match table.style.get("text-align").map(|value| value.trim()) {
+    let (align_offset, leading) = match alignment.map(str::trim) {
         Some(value)
             if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
         {
@@ -30472,6 +30626,7 @@ mod tests {
                             &table,
                             TableVisualGrid {
                                 table_x: 100.0,
+                                row_shifts: &[],
                                 column_positions: &layout.column_positions,
                                 column_widths: &layout.column_widths,
                                 content_width: None,
@@ -30691,6 +30846,7 @@ mod tests {
                                 &table,
                                 TableVisualGrid {
                                     table_x: 100.0,
+                                    row_shifts: &[],
                                     column_positions: &layout.column_positions,
                                     column_widths: &layout.column_widths,
                                     content_width: None,
@@ -30869,6 +31025,7 @@ mod tests {
                             &table,
                             TableVisualGrid {
                                 table_x: 100.0,
+                                row_shifts: &[],
                                 column_positions: &layout.column_positions,
                                 column_widths: &layout.column_widths,
                                 content_width: None,
@@ -31040,6 +31197,7 @@ mod tests {
                                 &table,
                                 TableVisualGrid {
                                     table_x: 100.0,
+                                    row_shifts: &[],
                                     column_positions: &layout.column_positions,
                                     column_widths: &layout.column_widths,
                                     content_width: None,
@@ -31253,6 +31411,7 @@ mod tests {
                 &spaced_table,
                 TableVisualGrid {
                     table_x: 100.0,
+                    row_shifts: &[],
                     column_positions: &spaced.column_positions,
                     column_widths: &spaced.column_widths,
                     content_width: None,
