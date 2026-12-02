@@ -83,6 +83,10 @@
       "docx_sha256": "66004027672929d429fba9659e2cec4f3e648c0311b0e5aba339f1ac4657dff6"
     },
     {
+      "fixture": "floating-square-wrap-clear-break",
+      "docx_sha256": "718d32e54b4a37e088b09216c7cf564c9812e6c8f7634fe84af515ea1997842d"
+    },
+    {
       "fixture": "floating-through-concave",
       "docx_sha256": "eed31ff26467f552b917fe032a526de1934b033865b6052d4017d46db9cfa993"
     },
