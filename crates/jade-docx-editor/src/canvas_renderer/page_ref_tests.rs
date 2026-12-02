@@ -1445,3 +1445,112 @@ fn an_unstable_edit_without_cells_leaves_no_tail_parked() {
     assert!(renderer.take_edit_downstream().is_none());
     assert!(!renderer.selection_manager().has_parked_selection_suffix());
 }
+
+/// Laid out only through page 1, as a lazily opened document is: a
+/// two-page front section in lower-roman numerals, then a decimal section
+/// restarting at 1 over three pages. "Alpha" is marked on page ii and on
+/// page 3, "Beta" over the bookmark `span` (pages 1–2), and the citation
+/// "Smith v. Jones" on page ii. The INDEX and the TOA close the document.
+fn lazy_index_session() -> LaidOutSession {
+    let page_break = "<w:pageBreakBefore/>";
+    let text = |text: &str| format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#);
+    let alpha = complex_field(r#"XE "Alpha""#, "");
+    let body = [
+        format!("<w:p>{}</w:p>", text("Preface")),
+        format!(
+            "<w:p><w:pPr>{page_break}{}</w:pPr>{}{alpha}{}</w:p>",
+            section_properties("nextPage", ROMAN_RESTART),
+            text("Alpha front"),
+            complex_field(r#"TA \l "Smith v. Jones" \s "Smith" \c 1"#, ""),
+        ),
+        format!(
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="span"/>{}{}</w:p>"#,
+            text("Body"),
+            complex_field(r#"XE "Beta" \r "span""#, ""),
+        ),
+        format!(
+            r#"<w:p><w:pPr>{page_break}</w:pPr>{}<w:bookmarkEnd w:id="0"/></w:p>"#,
+            text("Beta end"),
+        ),
+        format!(
+            "<w:p><w:pPr>{page_break}</w:pPr>{}{alpha}</w:p>",
+            text("Alpha again"),
+        ),
+        format!(
+            "<w:p>{}</w:p>",
+            complex_field(r#"INDEX \e ", " \c "1""#, "index")
+        ),
+        format!(
+            "<w:p>{}</w:p>",
+            complex_field(r#"TOA \h \c "1" \p"#, "authorities")
+        ),
+        section_properties("nextPage", r#"<w:pgNumType w:start="1"/>"#),
+    ]
+    .concat();
+    let data = package(&body, &complex_field("PAGE", "1"));
+    let document =
+        futures::executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&document);
+    let model = document.document.clone().expect("document");
+    renderer.set_layout_page_limit(Some(1));
+    renderer
+        .render(&model, &Options::default())
+        .expect("render page 1");
+    assert!(!renderer.last_layout_complete());
+    LaidOutSession {
+        document,
+        renderer,
+        selection: Some(jade_selection::SelectionRange::collapsed(
+            jade_selection::TextPosition::new(0, 0),
+        )),
+        executor: crate::commands::CommandExecutor::new(),
+        labels: true,
+        can_layout: true,
+    }
+}
+
+/// Updating the index lays the rest of the document out first and writes
+/// each page's displayed label, in physical page order: "ii, 3" (not the
+/// physical "2, 5", nor the labels' own order "3, ii"), and the bookmarked
+/// range as "1–2".
+#[test]
+fn an_index_update_in_a_lazy_layout_writes_the_displayed_labels() {
+    use crate::word::references::index::WordIndex;
+    let mut session = lazy_index_session();
+    assert_eq!(session.update_indexes(), Ok(1));
+    let paragraphs = exported_paragraphs(&session.document);
+    assert_eq!(
+        paragraphs[5..7],
+        ["Alpha, ii, 3", "Beta, 1–2"],
+        "{paragraphs:?}"
+    );
+}
+
+/// The table of authorities the same: the citation on page ii says "ii".
+#[test]
+fn a_toa_update_in_a_lazy_layout_writes_the_displayed_label() {
+    use crate::word::references::index::WordIndex;
+    let mut session = lazy_index_session();
+    assert_eq!(session.update_tables_of_authorities(), Ok(1));
+    let paragraphs = exported_paragraphs(&session.document);
+    assert_eq!(
+        paragraphs[6..8],
+        ["判例", "Smith v. Jones\tii"],
+        "{paragraphs:?}"
+    );
+}
+
+/// A session that cannot lay the rest out leaves both tables as they were
+/// and says so, rather than writing entries without their page numbers.
+#[test]
+fn without_a_complete_layout_the_index_and_toa_are_left_as_they_were() {
+    use crate::word::references::index::WordIndex;
+    let mut session = lazy_index_session();
+    session.can_layout = false;
+    let before = exported_paragraphs(&session.document);
+    assert!(session.update_indexes().is_err());
+    assert!(session.update_tables_of_authorities().is_err());
+    assert_eq!(exported_paragraphs(&session.document), before);
+    assert_eq!(before[5..7], ["index", "authorities"], "{before:?}");
+}
