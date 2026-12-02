@@ -1,5 +1,7 @@
 //! Deleting text that holds note reference marks deletes those notes, as
-//! Word does: a footnote or endnote lives only as long as its mark.
+//! Word does: a footnote or endnote lives only as long as its mark. With
+//! change tracking on, the marks are marked deleted instead and the notes go
+//! when the deletion is accepted.
 
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{WordDocument, WordDocumentSnapshot};
@@ -66,6 +68,15 @@ impl Command for DeleteRangeNotesCommand {
             .snapshot_including_package()
             .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
         let outcome = self.inner.apply(ctx).and_then(|()| {
+            // Tracked, the marks are marked deleted and the notes stay
+            // until the deletion is accepted, as in Word.
+            if ctx.document.revision_session().is_some() {
+                for (id, is_footnote) in &self.notes {
+                    ctx.document
+                        .apply_note_reference_deletion_revision(id, *is_footnote);
+                }
+                return Ok(());
+            }
             for (id, is_footnote) in &self.notes {
                 let deleted = if *is_footnote {
                     ctx.document.delete_footnote(id)

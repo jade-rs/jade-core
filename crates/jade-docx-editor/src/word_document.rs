@@ -14092,6 +14092,19 @@ impl WordDocument {
         if start > end || end >= paragraph_count {
             return EditScope::Document;
         }
+        // A decided note reference mark can take its note's paragraphs out.
+        let decides_note_marks = (start..=end).any(|index| {
+            self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    run.revision.is_some()
+                        && !(run.footnote_reference_ids.is_empty()
+                            && run.endnote_reference_ids.is_empty())
+                })
+            })
+        });
+        if decides_note_marks {
+            return EditScope::Document;
+        }
         let range = (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end));
         match self.revision_join_paragraphs(
             RevisionDecision::from_accept(accept),
@@ -14287,6 +14300,9 @@ impl WordDocument {
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
+        // The notes whose reference marks a decision takes out: an accepted
+        // deletion or a rejected insertion of the mark takes its note too.
+        let mut unreferenced_notes: Vec<(NoteKind, String)> = Vec::new();
 
         for paragraph_index in start..=end {
             // A target may name part of a run: cut the runs there, so the
@@ -14430,6 +14446,16 @@ impl WordDocument {
                         if run_start < run_end {
                             removed_text_ranges.push((run_start, run_end));
                         }
+                        unreferenced_notes.extend(
+                            run.footnote_reference_ids
+                                .iter()
+                                .map(|id| (NoteKind::Footnote, id.clone()))
+                                .chain(
+                                    run.endnote_reference_ids
+                                        .iter()
+                                        .map(|id| (NoteKind::Endnote, id.clone())),
+                                ),
+                        );
                     } else {
                         run.revision = kept;
                         run.revision_node_id = None;
@@ -14575,6 +14601,17 @@ impl WordDocument {
         if !paragraph_mark_ids.is_empty() {
             for index in 0..self.paragraph_count() {
                 self.refresh_paragraph_mark_revision(index);
+            }
+        }
+        for (kind, note_id) in unreferenced_notes {
+            if self.note_is_referenced(kind, &note_id) {
+                continue;
+            }
+            if let Err(error) = self.delete_note(kind, &note_id) {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
             }
         }
         if !touched_paragraphs.is_empty() || !paragraph_mark_ids.is_empty() {
@@ -15223,6 +15260,25 @@ impl WordDocument {
     /// Footnote twin of [`Self::delete_endnote`].
     pub fn delete_footnote(&mut self, footnote_id: &str) -> Result<(), String> {
         self.delete_note(NoteKind::Footnote, footnote_id)
+    }
+
+    /// Whether a body or text box paragraph still holds a reference mark of
+    /// the note.
+    fn note_is_referenced(&self, kind: NoteKind, note_id: &str) -> bool {
+        (0..self.paragraph_count()).any(|index| {
+            matches!(
+                self.paragraph_surfaces.get(index),
+                Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
+            ) && self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    let ids = match kind {
+                        NoteKind::Footnote => &run.footnote_reference_ids,
+                        NoteKind::Endnote => &run.endnote_reference_ids,
+                    };
+                    ids.iter().any(|id| id == note_id)
+                })
+            })
+        })
     }
 
     fn delete_note(&mut self, kind: NoteKind, note_id: &str) -> Result<(), String> {
@@ -34889,6 +34945,92 @@ impl WordDocument {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             paragraph.runs = left;
         }
+        true
+    }
+
+    /// Marks the reference mark of a footnote or endnote deleted while
+    /// change tracking records, as Word does for a tracked deletion over the
+    /// mark: the mark's run goes into a `w:del` and the note stays until the
+    /// deletion is accepted. The deletion joins a deletion of this session
+    /// right next to the mark. `false` when nothing records or the mark is
+    /// not in the body.
+    pub(crate) fn apply_note_reference_deletion_revision(
+        &mut self,
+        note_id: &str,
+        is_footnote: bool,
+    ) -> bool {
+        let Some(session) = self.recording_revision_session() else {
+            return false;
+        };
+        let holds = |run: &Run| {
+            let ids = if is_footnote {
+                &run.footnote_reference_ids
+            } else {
+                &run.endnote_reference_ids
+            };
+            ids.iter().any(|id| id == note_id)
+        };
+        let Some((paragraph_index, run_index)) =
+            (0..self.paragraph_count()).find_map(|paragraph_index| {
+                if !self.is_body_paragraph_surface(paragraph_index) {
+                    return None;
+                }
+                let run_index = self
+                    .paragraph(paragraph_index)?
+                    .runs
+                    .iter()
+                    .position(holds)?;
+                Some((paragraph_index, run_index))
+            })
+        else {
+            return false;
+        };
+        let matches_session = |mark: &RevisionMark| {
+            mark.kind == RevisionKind::Deleted
+                && mark.id.is_some()
+                && mark.author == session.author
+                && mark.date == session.date
+                && mark.date_utc == session.date_utc
+        };
+        let Some(runs) = self.paragraph(paragraph_index).map(|p| &p.runs) else {
+            return false;
+        };
+        if runs[run_index]
+            .revision
+            .as_ref()
+            .is_some_and(|mark| mark.is_deletion())
+        {
+            return false;
+        }
+        let neighbor = run_index
+            .checked_sub(1)
+            .and_then(|before| runs.get(before))
+            .into_iter()
+            .chain(runs.get(run_index + 1))
+            .filter_map(|run| run.revision.as_ref())
+            .find(|mark| matches_session(mark))
+            .cloned();
+        let mut mark = match neighbor {
+            Some(mark) => mark,
+            None => RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author.clone(),
+                date: session.date.clone(),
+                date_utc: session.date_utc.clone(),
+                insertion: None,
+            },
+        };
+        mark.insertion = None;
+        let Some(run) = self
+            .paragraph_mut(paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get_mut(run_index))
+        else {
+            return false;
+        };
+        run.revision = Some(deleted_over(run.revision.take(), &mark));
+        run.revision_node_id = None;
+        self.sync_paragraph_text_preserving_drawings(paragraph_index);
         true
     }
 
