@@ -2001,6 +2001,25 @@ fn requested_space_width_px(
     if grapheme != " " {
         return None;
     }
+    let beside_object = state.follows_inline_object
+        || (state.prev_grapheme.is_some() && next == Some(INLINE_OBJECT_TEXT));
+    if beside_object
+        && paragraph.is_some_and(|paragraph| {
+            paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && paragraph
+                    .east_asian_rules
+                    .balance_single_byte_double_byte_width
+        })
+    {
+        // Word allocates the face's proportional cell for an authored
+        // space adjacent to an inline object.
+        if let Some(metrics) = crate::line_metrics::word_windows_latin_auto_space_metrics(
+            &style.font_descriptor_latin_ascii,
+            false,
+        ) {
+            return Some(2.0 * metrics.trailing_gap_px(false));
+        }
+    }
     if style.has_same_requested_times_east_asia() {
         if let Some(width) = windows_times_east_asia_space_advance(
             paragraph,

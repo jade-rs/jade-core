@@ -8831,16 +8831,126 @@ impl WordDocument {
         if bytes.len() < 4 {
             return None;
         }
+        let convert = |data: &[u8]| {
+            let wmf_player = wmf_core::converter::SVGPlayer::new();
+            let emf_player = emf_core::converter::SVGPlayer::new();
+            let svg = emf_core::converter::EMFConverter::new(data, emf_player, wmf_player)
+                .run()
+                .ok()?;
+            if svg.is_empty() {
+                return None;
+            }
+            Some(Self::emf_svg_with_picture_frame(&svg, data).map_or(svg, String::into_bytes))
+        };
+        // Word writes the original EMF into a WMF comment when importing an
+        // EMZ image. Drawing the accompanying WMF preview loses its geometry.
+        let svg = Self::embedded_emf_from_wmf(bytes)
+            .and_then(|enhanced| convert(&enhanced))
+            .or_else(|| convert(bytes))?;
+        Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    }
 
-        let wmf_player = wmf_core::converter::SVGPlayer::new();
-        let emf_player = emf_core::converter::SVGPlayer::new();
-        let converter = emf_core::converter::EMFConverter::new(bytes, emf_player, wmf_player);
-        let svg = converter.run().ok()?;
-        if svg.is_empty() {
+    fn emf_svg_with_picture_frame(svg: &[u8], data: &[u8]) -> Option<String> {
+        use emf_core::parser::{Header, RecordType};
+
+        // The common 80-byte header starts after EMR_HEADER's type and size.
+        if data.get(..4)? != (RecordType::EMR_HEADER as u32).to_le_bytes() {
             return None;
         }
+        let (header, _) = Header::parse(&mut data.get(8..88)?).ok()?;
+        if header.device.cx == 0
+            || header.device.cy == 0
+            || header.millimeters.cx == 0
+            || header.millimeters.cy == 0
+        {
+            return None;
+        }
+        let frame = header.frame;
+        if frame.right <= frame.left || frame.bottom <= frame.top {
+            return Some(r#"<svg viewBox="0 0 1 1" xmlns="http://www.w3.org/2000/svg"/>"#.into());
+        }
+        let x = f64::from(header.device.cx) / (f64::from(header.millimeters.cx) * 100.0);
+        let y = f64::from(header.device.cy) / (f64::from(header.millimeters.cy) * 100.0);
+        let left = f64::from(frame.left);
+        let top = f64::from(frame.top);
+        let width = (f64::from(frame.right) - left) * x + 1.0;
+        let height = (f64::from(frame.bottom) - top) * y + 1.0;
+        let (left, top) = (left * x, top * y);
+        let (before, viewport) = std::str::from_utf8(svg).ok()?.split_once(" viewBox=\"")?;
+        let (_, after) = viewport.split_once('"')?;
+        // GDI includes both endpoint pixels and maps each axis to the image
+        // extent. Paint outside the declared frame can remain visible.
+        Some(format!(
+            "{before} viewBox=\"{left} {top} {width} {height}\" preserveAspectRatio=\"none\" overflow=\"visible\"{after}"
+        ))
+    }
 
-        Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    fn embedded_emf_from_wmf(mut records: &[u8]) -> Option<Vec<u8>> {
+        use wmf_core::parser::{
+            MetafileEscapes, MetafileHeader, RecordSize, RecordType, META_ESCAPE,
+        };
+
+        MetafileHeader::parse(&mut records).ok()?;
+        let container_size = records.len();
+        let mut emf = Vec::new();
+        let mut expected = None;
+        let mut chunks = 0;
+        while !records.is_empty() {
+            let mut payload = records;
+            let mut size = RecordSize::parse(&mut payload).ok()?;
+            let (record, rest) = records.split_at_checked(size.byte_count())?;
+            records = rest;
+            let function = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
+            if function == RecordType::META_EOF as u16 {
+                return None;
+            }
+            let mut body = &record[6..];
+            if function != RecordType::META_ESCAPE as u16
+                || !body.starts_with(
+                    &(MetafileEscapes::META_ESCAPE_ENHANCED_METAFILE as u16).to_le_bytes(),
+                )
+            {
+                // Windows writes the enhanced metafile as consecutive comments.
+                if expected.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            size.consume(2);
+            let META_ESCAPE::META_ESCAPE_ENHANCED_METAFILE {
+                comment_record_count,
+                remaining_bytes,
+                enhanced_metafile_data_size,
+                enhanced_metafile_data,
+                ..
+            } = META_ESCAPE::parse(&mut body, size, function).ok()?
+            else {
+                return None;
+            };
+
+            let total = usize::try_from(enhanced_metafile_data_size).ok()?;
+            let remaining = usize::try_from(remaining_bytes).ok()?;
+            let count = usize::try_from(comment_record_count).ok()?;
+            let spec = (count, total);
+            let received = total.checked_sub(remaining)?;
+            if expected.is_some_and(|value| value != spec)
+                || total > container_size
+                || enhanced_metafile_data.is_empty()
+                || emf.len().checked_add(enhanced_metafile_data.len())? != received
+            {
+                return None;
+            }
+            expected = Some(spec);
+            chunks += 1;
+            emf.extend(enhanced_metafile_data);
+            if chunks == count && remaining == 0 {
+                return emf.starts_with(&1_u32.to_le_bytes()).then_some(emf);
+            }
+            if chunks >= count || remaining == 0 {
+                return None;
+            }
+        }
+        None
     }
 
     fn get_relationships_path(&self, path: &str) -> String {
