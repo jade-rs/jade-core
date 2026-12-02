@@ -269,8 +269,9 @@ fn moving_a_fitted_text_box_keeps_resize_shape_to_fit_text() {
     .expect("read the autofit fixture");
     let mut session = Session::new(load(&bytes));
     session.run(Box::new(TransformObjectCommand::new(
+        // The first box's host follows the title paragraph.
         FloatingObjectTarget {
-            paragraph_index: 0,
+            paragraph_index: 1,
             run_index: 0,
             kind: FloatingObjectKind::TextBox,
         },

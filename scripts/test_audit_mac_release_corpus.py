@@ -120,6 +120,23 @@ class CorpusAuditTests(unittest.TestCase):
             audit.structural_sequence(audit.without_run_typed_beside_object(typed, "Z")),
         )
 
+    def test_text_typed_after_an_anchored_box_leads_the_body_text(self) -> None:
+        def document(typed: str, box_text: str = "Box") -> bytes:
+            return (
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:drawing><w:txbxContent><w:p><w:r>"
+                f"<w:t>{box_text}</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r>"
+                f"<w:r><w:t>{typed}Host</w:t></w:r></w:p></w:body></w:document>"
+            ).encode()
+
+        before_body, before_boxes = audit.story_text_sequences(document(""))
+        after_body, after_boxes = audit.story_text_sequences(document("Z"))
+        self.assertEqual("".join(after_body), "Z" + "".join(before_body))
+        self.assertEqual(after_boxes, before_boxes)
+        # Text typed into the box's story is not the edit.
+        _, typed_boxes = audit.story_text_sequences(document("", "ZBox"))
+        self.assertNotEqual(typed_boxes, before_boxes)
+
     def test_a_new_run_beside_text_is_still_a_structural_change(self) -> None:
         def document(runs: str) -> bytes:
             return (

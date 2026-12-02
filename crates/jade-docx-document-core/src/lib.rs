@@ -76,6 +76,8 @@ pub mod serializer;
 
 /// DOCX package loader, mutable document aggregate, and exporter.
 #[path = "../../jade-docx-editor/src/text_box_fit.rs"]
+// Shared with the renderer, which uses the layout half.
+#[allow(dead_code)]
 pub(crate) mod text_box_fit;
 
 #[path = "../../jade-docx-editor/src/word_document.rs"]

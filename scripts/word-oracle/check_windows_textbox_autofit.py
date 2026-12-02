@@ -10,7 +10,7 @@ from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_c
 from generate_windows_textbox_autofit_cases import MODES, PREFIX, cases
 from generate_windows_textbox_autofit_preset_cases import PREFIX as PRESET_PREFIX, cases as preset_cases
 
-ARCHIVE_SHA256 = '85a48afb1648e7d37e37a2cc2a4426fe1d8fa017acb5ff1ff8d3a87e05776793'
+ARCHIVE_SHA256 = 'a53a5777ecaa2ddb14e56be8177a86bc0e9408264f1181b634b9391f5dd6a33b'
 PRESETS_SHA256 = 'ffdad2dc407fb06b6eac7a0c42a53a4c72f52aad71a4f6e9f3e19b50ad328e84'
 
 

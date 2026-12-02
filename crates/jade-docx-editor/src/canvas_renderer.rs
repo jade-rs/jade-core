@@ -4575,9 +4575,11 @@ fn windows_word_text_box_fits_when_opened(text_box: &RunTextBox) -> bool {
         && windows_word_text_story(text_box)
 }
 
-pub(crate) fn lays_out_text_box_at_fitted_height(text_box: &RunTextBox) -> bool {
-    windows_word_text_box_fits_when_opened(text_box)
-        || crate::text_box_fit::refits_to_text(text_box)
+pub(crate) fn lays_out_text_box_at_fitted_height(
+    text_box: &RunTextBox,
+    refits_to_text: impl FnOnce() -> bool,
+) -> bool {
+    windows_word_text_box_fits_when_opened(text_box) || refits_to_text()
 }
 
 /// Word for Mac swaps the inline extents of pictures at a quarter-turn.
@@ -5479,6 +5481,11 @@ where
     /// The heights "Resize shape to fit text" boxes were refitted to, by
     /// their run's XML id, for saving (`resolved_text_box_heights_for_docx`).
     fitted_text_box_heights: HashMap<XmlNodeId, f64>,
+    /// Whether the fitted boxes laid out in this pass refit their text, by
+    /// their run's XML id and [`text_box_pass_key`]: the document cannot
+    /// change within a pass, and hashing a box's story is not free. Cleared
+    /// when a pass starts.
+    text_box_refits: RefCell<HashMap<(XmlNodeId, jade_docx_reader::TextFitBaseline, u64), bool>>,
     table_picture_debug_regions: Vec<ObjectDebugInfo>,
     /// Linked text box chains, by id, for the document last rendered.
     linked_stories: RefCell<HashMap<u32, Rc<LinkedStory>>>,
@@ -6004,6 +6011,33 @@ pub struct WordOracleAdvanceInput {
 /// an ascender, a descender, and an East Asian glyph, so one measurement
 /// covers the extremes of a mixed line.
 const VERTICAL_METRICS_SAMPLE: &str = "Hgあ";
+
+/// A cheap key for a box's answer to [`crate::text_box_fit::refits_to_text`] within one layout
+/// pass, beside its run's XML id: its baseline and a hash of its text.
+fn text_box_pass_key(text_box: &RunTextBox) -> (jade_docx_reader::TextFitBaseline, u64) {
+    fn visit(blocks: &[BodyElement], hasher: &mut impl std::hash::Hasher) {
+        for block in blocks {
+            match block {
+                BodyElement::Paragraph(paragraph) => {
+                    0_u8.hash(hasher);
+                    for run in &paragraph.runs {
+                        hasher.write(run.text.as_bytes());
+                    }
+                }
+                BodyElement::Table(table) => {
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        1_u8.hash(hasher);
+                        visit(&cell.blocks, hasher);
+                    }
+                }
+                BodyElement::Math(_) => 2_u8.hash(hasher),
+            }
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    visit(&text_box.blocks, &mut hasher);
+    (text_box.extras().fit_baseline, hasher.finish())
+}
 
 impl<HostPainter> CanvasRenderer<HostPainter>
 where
@@ -11500,6 +11534,7 @@ where
             grouped_shape_text_regions: RefCell::new(Vec::new()),
             object_debug_regions: RefCell::new(Vec::new()),
             fitted_text_box_heights: HashMap::new(),
+            text_box_refits: RefCell::new(HashMap::new()),
             table_picture_debug_regions: Vec::new(),
             linked_stories: RefCell::new(HashMap::new()),
             object_transform_preview: None,
@@ -18512,6 +18547,7 @@ where
         });
         self.image_debug_regions.borrow_mut().clear();
         self.text_box_debug_regions.borrow_mut().clear();
+        self.text_box_refits.borrow_mut().clear();
         self.grouped_shape_text_regions.borrow_mut().clear();
         // Cell float frames are rebuilt with every object region; a render
         // that keeps some regions keeps their frames too.
@@ -24213,7 +24249,7 @@ where
                     .unwrap_or(line_height * 2.0)
                     .max(line_height);
                 let height = self
-                    .fitted_text_box_height(text_box)
+                    .fitted_text_box_height(text_box, run.node_id)
                     .unwrap_or(saved_height)
                     + self.inline_text_box_outline_space_px(text_box);
                 inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
@@ -24679,7 +24715,8 @@ where
             let height = if text_box.layout.wrap == WrapMode::None {
                 saved_height
             } else {
-                self.fitted_text_box_height(text_box)
+                let run_id = paragraph.runs.get(*run_index).and_then(|run| run.node_id);
+                self.fitted_text_box_height(text_box, run_id)
                     .unwrap_or(saved_height)
             };
             if let Some(bounds) = self.floating_object_wrap_exclusion_in_column(
@@ -34192,7 +34229,9 @@ where
         } else {
             text_box.width_px.unwrap_or(200.0).max(1.0)
         };
-        let height = self.fitted_text_box_height(text_box).unwrap_or(height);
+        let height = self
+            .fitted_text_box_height(text_box, None)
+            .unwrap_or(height);
         let transform = self.resolve_floating_object_transform(
             target,
             width,
@@ -34220,11 +34259,38 @@ where
     /// rounded corner or a triangle's upper half), growing or shrinking.
     /// `None` keeps the saved height. Measured through the same pass the box
     /// renders with, at the width it is drawn.
-    pub(super) fn fitted_text_box_height(&mut self, text_box: &RunTextBox) -> Option<f64> {
+    /// [`crate::text_box_fit::refits_to_text`], once per box and pass for a
+    /// box whose run has an XML id. Two boxes with the same text are told
+    /// apart by their runs: one can be reformatted and the other not.
+    fn text_box_refits_to_text(&self, text_box: &RunTextBox, run_id: Option<XmlNodeId>) -> bool {
+        if !text_box.extras().fits_shape_to_text {
+            return false;
+        }
+        let Some(run_id) = run_id else {
+            return crate::text_box_fit::refits_to_text(text_box);
+        };
+        let (baseline, text) = text_box_pass_key(text_box);
+        let key = (run_id, baseline, text);
+        if let Some(&refits) = self.text_box_refits.borrow().get(&key) {
+            return refits;
+        }
+        let refits = crate::text_box_fit::refits_to_text(text_box);
+        self.text_box_refits.borrow_mut().insert(key, refits);
+        refits
+    }
+
+    pub(super) fn fitted_text_box_height(
+        &mut self,
+        text_box: &RunTextBox,
+        run_id: Option<XmlNodeId>,
+    ) -> Option<f64> {
         // A linked box's text flows on through the chain, and a warped
         // WordArt's text is drawn to its shape, so neither fits its text.
-        if !lays_out_text_box_at_fitted_height(text_box)
-            || text_box.shape.is_line()
+        // Windows Word fits some boxes when it opens them; any fitted box
+        // whose text changed refits.
+        if !lays_out_text_box_at_fitted_height(text_box, || {
+            self.text_box_refits_to_text(text_box, run_id)
+        }) || text_box.shape.is_line()
             || text_box.extras().link.is_some()
             || text_box
                 .extras()
@@ -34251,7 +34317,7 @@ where
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let fit_from_saved_frame = text_box.shape.hand_traced() != TextBoxShape::Rectangle
             && windows_word_text_box_fits_when_opened(text_box)
-            && !crate::text_box_fit::refits_to_text(text_box);
+            && !self.text_box_refits_to_text(text_box, run_id);
         // The text rectangle's width can depend on the height (a rounded
         // corner is inset by the shorter side): settle the two together. A
         // rectangle settles after one measurement.
@@ -43658,12 +43724,18 @@ where
 
     /// Notes the height a laid-out box saves: its refitted height, or none
     /// when it keeps the one it has.
-    fn note_fitted_text_box_height(&mut self, run_id: Option<XmlNodeId>, text_box: &RunTextBox) {
+    pub(super) fn note_fitted_text_box_height(
+        &mut self,
+        run_id: Option<XmlNodeId>,
+        text_box: &RunTextBox,
+    ) {
         let Some(run_id) = run_id.filter(|_| text_box.extras().fits_shape_to_text) else {
             return;
         };
-        let height = if crate::text_box_fit::refits_to_text(text_box) {
-            self.fitted_text_box_height(text_box)
+        // Only a box whose text changed saves a new height; one Windows Word
+        // fits when it opens keeps the extent it was saved with.
+        let height = if self.text_box_refits_to_text(text_box, Some(run_id)) {
+            self.fitted_text_box_height(text_box, Some(run_id))
         } else {
             None
         };
@@ -59181,10 +59253,17 @@ mod tests {
                 let (_, _, _, height) = stroked_frame(&painter);
                 if label == "unedited" && windows_word_text_box_fits_when_opened(&text_box) {
                     assert!(height > 14.0 && height < 300.0, "{label}: {height}");
-                    assert_eq!(renderer.fitted_text_box_height(&text_box), Some(height));
+                    assert_eq!(
+                        renderer.fitted_text_box_height(&text_box, None),
+                        Some(height)
+                    );
                 } else {
                     assert_eq!(height, saved_height.max(14.0), "{label}");
-                    assert_eq!(renderer.fitted_text_box_height(&text_box), None, "{label}");
+                    assert_eq!(
+                        renderer.fitted_text_box_height(&text_box, None),
+                        None,
+                        "{label}"
+                    );
                 }
             }
         }
@@ -59223,7 +59302,7 @@ mod tests {
             text_box.insets = insets;
             let (mut renderer, painter) = recording_renderer();
             let height = renderer
-                .fitted_text_box_height(&text_box)
+                .fitted_text_box_height(&text_box, None)
                 .expect("the box refits");
             renderer
                 .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
@@ -59260,7 +59339,7 @@ mod tests {
         text_box.shape = TextBoxShape::Ellipse;
         text_box.blocks.clear();
         let (mut renderer, painter) = recording_renderer();
-        assert_eq!(renderer.fitted_text_box_height(&text_box), None);
+        assert_eq!(renderer.fitted_text_box_height(&text_box, None), None);
         renderer
             .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
             .expect("render the shape");
@@ -59303,7 +59382,9 @@ mod tests {
                 })
                 .expect("the inline box registers a region");
             let (_, _, _, frame_height) = stroked_frame(&painter);
-            let expected = renderer.fitted_text_box_height(&text_box).unwrap_or(300.0);
+            let expected = renderer
+                .fitted_text_box_height(&text_box, None)
+                .unwrap_or(300.0);
             (region.height, frame_height, expected)
         };
         let (region, frame, expected) = render(true);
@@ -59435,6 +59516,372 @@ mod tests {
                 "reopened at its fitted height: {region:?} vs {typed:?}"
             );
         }
+    }
+
+    /// Typing long enough to add a line to any of these boxes.
+    const LONG_TYPING: &str =
+        "Typed text that runs on long enough to wrap onto another line of the box. ";
+
+    /// Whether this thread lays out as Windows Word, which fits a
+    /// rectangular box to its text when it opens it.
+    fn fits_on_open() -> bool {
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    }
+
+    /// The fitted box `textbox-autofit` saved a line short: its region and
+    /// its first paragraph's surface.
+    fn short_fitted_box(word_doc: &WordDocument) -> (ObjectDebugInfo, usize) {
+        let (regions, _) = render_text_boxes(word_doc);
+        let region = regions
+            .iter()
+            .find(|region| (region.width - 240.0).abs() < 0.01 && region.y < 150.0)
+            .unwrap_or_else(|| panic!("the short box: {regions:?}"))
+            .clone();
+        let surface = (0..word_doc.paragraph_count())
+            .find(|&index| {
+                word_doc
+                    .text_box_host_for_surface(index)
+                    .is_some_and(|host| {
+                        host.paragraph_index == region.paragraph_index
+                            && host.run_index == region.run_index
+                    })
+            })
+            .expect("the short box's first paragraph");
+        (region, surface)
+    }
+
+    /// A comment on a fitted box's text splits its runs and adds a
+    /// reference run, but shows nothing new: the box keeps the height Word
+    /// saved, and saves nothing new. Typing after it still refits.
+    #[test]
+    fn a_comment_on_a_fitted_box_keeps_its_opened_height() {
+        use crate::commands::insert_text::InsertTextCommand;
+        use crate::commands::{Command, CommandContext};
+        let mut word_doc = load_fixture("textbox-autofit");
+        word_doc.ensure_roundtrip_xml().unwrap();
+        let (opened, surface) = short_fitted_box(&word_doc);
+        word_doc
+            .add_comment(crate::word_document::AddCommentRequest {
+                start_paragraph: surface,
+                start_offset: 7,
+                end_paragraph: surface,
+                end_offset: 12,
+                text: "A note".to_string(),
+                author: None,
+                initials: None,
+                date: None,
+            })
+            .expect("comment on the box's text");
+        let runs = word_doc.paragraph(surface).unwrap().runs.len();
+        assert!(runs > 1, "the comment split the runs: {runs}");
+        let (commented, _) = short_fitted_box(&word_doc);
+        assert!(
+            (commented.height - opened.height).abs() < 0.01,
+            "{commented:?} vs {opened:?}"
+        );
+        let (_, heights) = render_text_boxes(&word_doc);
+        assert!(heights.is_empty(), "nothing to save: {heights:?}");
+
+        let mut selection = Some(SelectionRange::collapsed(TextPosition::new(surface, 0)));
+        InsertTextCommand::new(selection.unwrap(), LONG_TYPING.to_string(), None)
+            .apply(&mut CommandContext::new(&mut word_doc, &mut selection))
+            .expect("type into the box");
+        let (typed, _) = short_fitted_box(&word_doc);
+        assert!(
+            typed.height > opened.height + 10.0,
+            "typing refits: {typed:?}"
+        );
+        let (_, heights) = render_text_boxes(&word_doc);
+        assert_eq!(heights.len(), 1, "typing saves its height: {heights:?}");
+    }
+
+    /// The content a fitted box is fitted to does not depend on where its
+    /// runs split: a split at a bookmark or a comment, an empty run, a
+    /// comment reference run leave it as it was. Changing the text or the
+    /// formatting of part of it does not.
+    #[test]
+    fn a_fitted_box_content_does_not_depend_on_run_splits() {
+        let word_doc = load_fixture("textbox-autofit");
+        let original = word_doc
+            .document
+            .as_ref()
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()
+            .elements
+            .iter()
+            .filter_map(BodyElement::as_paragraph)
+            .find_map(|paragraph| paragraph.runs.first()?.text_box.clone())
+            .expect("the first fitted box");
+        let fingerprint = crate::text_box_fit::content_fingerprint;
+        let with_runs = |edit: &dyn Fn(&mut Vec<Run>)| {
+            let mut text_box = original.clone();
+            let BodyElement::Paragraph(paragraph) = &mut text_box.blocks[0] else {
+                panic!("paragraph");
+            };
+            edit(&mut paragraph.runs);
+            fingerprint(&text_box)
+        };
+        let split = |runs: &mut Vec<Run>| {
+            let mut tail = runs[0].clone();
+            tail.text = runs[0].text.split_off(6);
+            runs.insert(1, tail);
+        };
+        let base = fingerprint(&original);
+        assert_eq!(with_runs(&split), base, "a split");
+        assert_eq!(
+            with_runs(&|runs| {
+                split(runs);
+                let mut marker = runs[0].clone();
+                marker.text.clear();
+                marker.comment_reference_ids = vec!["0".to_string()];
+                runs.insert(1, marker.clone());
+                marker.comment_reference_ids.clear();
+                runs.push(marker);
+            }),
+            base,
+            "a comment reference and an empty run"
+        );
+        assert_ne!(with_runs(&|runs| runs[0].text.push('!')), base, "new text");
+        assert_ne!(
+            with_runs(&|runs| {
+                split(runs);
+                runs[1].properties.get_or_insert_with(Default::default).bold = Some(true);
+            }),
+            base,
+            "part of it bold"
+        );
+    }
+
+    /// A Word package of `body`.
+    fn docx_with_body(body: &str) -> Vec<u8> {
+        use std::io::Write;
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        );
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, bytes) in [
+                (
+                    "[Content_Types].xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                ),
+                ("word/document.xml", document.as_str()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    /// A 240px-wide "Resize shape to fit text" box of two lines, saved 24px
+    /// (a line) tall, placed `offset_emu` below its `relative_from`.
+    fn fitted_box_drawing(
+        id: u32,
+        layout_in_cell: u8,
+        relative_from: &str,
+        offset_emu: i64,
+    ) -> String {
+        format!(
+            r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{id}" behindDoc="0" locked="0" layoutInCell="{layout_in_cell}" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{relative_from}"><wp:posOffset>{offset_emu}</wp:posOffset></wp:positionV><wp:extent cx="2286000" cy="228600"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="Box {id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2286000" cy="228600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="6350"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">Resize shape to fit text</w:t></w:r></w:p><w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t"><a:spAutoFit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+        )
+    }
+
+    /// Two boxes with the same text, unedited, are told apart: making one's
+    /// text larger refits that one alone and saves its height alone, which
+    /// ever of the two it is.
+    #[test]
+    fn identical_fitted_boxes_refit_on_their_own() {
+        use crate::commands::set_font_size::SetFontSizeCommand;
+        use crate::commands::{Command, CommandContext};
+        let body = format!(
+            "<w:p>{}<w:r><w:t>First host</w:t></w:r></w:p><w:p>{}<w:r><w:t>Second host</w:t></w:r></w:p>",
+            fitted_box_drawing(1, 1, "page", 914400),
+            fitted_box_drawing(2, 1, "page", 914400 * 4),
+        );
+        for edited in [0, 1] {
+            let mut word_doc = futures::executor::block_on(WordDocument::load(
+                &docx_with_body(&body),
+                &Options::default(),
+            ))
+            .unwrap();
+            let boxes = |word_doc: &WordDocument| {
+                let (mut regions, heights) = render_text_boxes(word_doc);
+                regions.sort_by(|a, b| a.y.total_cmp(&b.y));
+                assert_eq!(regions.len(), 2, "{regions:?}");
+                (regions, heights)
+            };
+            let (opened, heights) = boxes(&word_doc);
+            assert!(heights.is_empty());
+            assert!(
+                (opened[0].height - opened[1].height).abs() < 0.01,
+                "{opened:?}"
+            );
+            let target = &opened[edited];
+            let surface = (0..word_doc.paragraph_count())
+                .find(|&index| {
+                    word_doc
+                        .text_box_host_for_surface(index)
+                        .is_some_and(|host| {
+                            host.paragraph_index == target.paragraph_index
+                                && host.run_index == target.run_index
+                        })
+                })
+                .expect("the edited box's first paragraph");
+            let range = SelectionRange {
+                anchor: TextPosition::new(surface, 0),
+                focus: TextPosition::new(surface, 6),
+            };
+            let mut selection = Some(range);
+            SetFontSizeCommand::new(range, 30.0)
+                .apply(&mut CommandContext::new(&mut word_doc, &mut selection))
+                .expect("set the font size");
+            let (sized, heights) = boxes(&word_doc);
+            let other = 1 - edited;
+            assert!(
+                sized[edited].height > opened[edited].height + 10.0,
+                "edited {edited}: {sized:?}"
+            );
+            assert!(
+                (sized[other].height - opened[other].height).abs() < 0.01,
+                "untouched {other}: {sized:?}"
+            );
+            assert_eq!(heights.len(), 1, "{heights:?}");
+            assert!((heights[0].1 - sized[edited].height).abs() < 1e-9);
+        }
+    }
+
+    /// A fitted box anchored in a table cell, in the cell's layout or not,
+    /// refits after typing and saves the height it is drawn at.
+    #[test]
+    fn a_refitted_box_in_a_table_cell_saves_its_fitted_height() {
+        use crate::commands::insert_text::InsertTextCommand;
+        use crate::commands::{Command, CommandContext};
+        let docx = |layout_in_cell: u8| {
+            docx_with_body(&format!(
+                r#"<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr><w:p>{}<w:r><w:t>Host</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+                fitted_box_drawing(1, layout_in_cell, "paragraph", 0)
+            ))
+        };
+        let cell_box = |regions: &[ObjectDebugInfo]| {
+            regions
+                .iter()
+                .find(|region| (region.width - 240.0).abs() < 0.01)
+                .unwrap_or_else(|| panic!("the cell's box: {regions:?}"))
+                .clone()
+        };
+        for layout_in_cell in [0, 1] {
+            let mut word_doc = futures::executor::block_on(WordDocument::load(
+                &docx(layout_in_cell),
+                &Options::default(),
+            ))
+            .unwrap();
+            let (opened, _) = render_text_boxes(&word_doc);
+            let opened = cell_box(&opened);
+            let surface = (0..word_doc.paragraph_count())
+                .find(|&index| word_doc.text_box_host_for_surface(index).is_some())
+                .expect("the box's first paragraph");
+            let mut selection = Some(SelectionRange::collapsed(TextPosition::new(surface, 0)));
+            InsertTextCommand::new(selection.unwrap(), LONG_TYPING.to_string(), None)
+                .apply(&mut CommandContext::new(&mut word_doc, &mut selection))
+                .expect("type into the box");
+            let (typed, heights) = render_text_boxes(&word_doc);
+            let typed = cell_box(&typed);
+            assert!(
+                typed.height > opened.height + 10.0,
+                "layoutInCell={layout_in_cell}: refits {typed:?}"
+            );
+            assert_eq!(
+                heights.len(),
+                1,
+                "layoutInCell={layout_in_cell}: {heights:?}"
+            );
+            assert!((heights[0].1 - typed.height).abs() < 1e-9);
+
+            let saved = word_doc.export_docx_with_layout(&[], &heights).unwrap();
+            let reopened =
+                futures::executor::block_on(WordDocument::load(&saved, &Options::default()))
+                    .unwrap();
+            let (regions, heights) = render_text_boxes(&reopened);
+            assert!(heights.is_empty(), "unedited once reopened: {heights:?}");
+            let reopened = cell_box(&regions);
+            assert!(
+                (reopened.height - typed.height).abs() < 0.01,
+                "layoutInCell={layout_in_cell}: reopened {reopened:?} vs {typed:?}"
+            );
+        }
+    }
+
+    /// Collaboration projects the shared XML and each peer opens it: the
+    /// content a peer opens is its baseline. A box another peer typed into
+    /// and refitted, before that peer saved its height, opens unedited:
+    /// fitted as it opens on Windows, at the height the XML saves on Mac.
+    /// Saving (`export_docx_with_layout`) writes the fitted height.
+    #[test]
+    fn a_peer_opens_a_projected_fitted_box_at_the_height_its_xml_saves() {
+        use crate::commands::insert_text::InsertTextCommand;
+        use crate::commands::{Command, CommandContext};
+        let options = Options::default();
+        let mut word_doc = load_fixture("textbox-autofit");
+        word_doc.ensure_roundtrip_xml().unwrap();
+        let mut live = crate::crdt_live::LiveDocument::create(
+            "work",
+            "base",
+            &word_doc.export_docx().unwrap(),
+            word_doc.raw_document.as_ref(),
+        )
+        .unwrap();
+        word_doc.raw_document.as_mut().unwrap().track_changes();
+        let (opened, surface) = short_fitted_box(&word_doc);
+        let mut selection = Some(SelectionRange::collapsed(TextPosition::new(surface, 0)));
+        InsertTextCommand::new(selection.unwrap(), LONG_TYPING.to_string(), None)
+            .apply(&mut CommandContext::new(&mut word_doc, &mut selection))
+            .expect("type into the box");
+        let (typed, _) = short_fitted_box(&word_doc);
+        assert!(
+            typed.height > opened.height + 10.0,
+            "the typing peer refits: {typed:?}"
+        );
+        assert!(live
+            .capture_changed("a", word_doc.raw_document.as_ref().unwrap())
+            .unwrap());
+
+        let peer = futures::executor::block_on(WordDocument::load(
+            &live.projected_docx().unwrap(),
+            &options,
+        ))
+        .unwrap();
+        let (_, peer_surface) = short_fitted_box(&peer);
+        let text = |document: &WordDocument, surface: usize| {
+            document
+                .paragraph(surface)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(text(&peer, peer_surface), text(&word_doc, surface));
+        let (peer_box, _) = short_fitted_box(&peer);
+        let (_, heights) = render_text_boxes(&peer);
+        assert!(
+            heights.is_empty(),
+            "the peer's box is unedited: {heights:?}"
+        );
+        // Windows Word fits the box as it opens it; Word for Mac shows the
+        // height the XML saves.
+        let expected = if fits_on_open() { typed.height } else { 24.0 };
+        assert!((peer_box.height - expected).abs() < 0.01, "{peer_box:?}");
     }
 
     /// Renders a loaded document and returns its text boxes' regions.
