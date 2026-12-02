@@ -6,6 +6,55 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::SelectionRange;
+use std::collections::HashMap;
+
+/// One reference mark: its note, and which of that note's marks in the
+/// body it is, in document order. The ordinal stays the same while a text
+/// edit splits the runs around it, as the edit neither adds nor removes marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteMark {
+    pub note_id: String,
+    pub is_footnote: bool,
+    pub occurrence: usize,
+}
+
+/// The reference marks that lie wholly inside a rendered range of body
+/// paragraphs, in document order.
+pub fn note_marks_in_rendered_range(
+    document: &WordDocument,
+    range: SelectionRange,
+) -> Vec<NoteMark> {
+    let (start, end) = range.normalized();
+    let mut marks = Vec::new();
+    if start == end {
+        return marks;
+    }
+    let mut seen: HashMap<(String, bool), usize> = HashMap::new();
+    for paragraph in 0..=end.paragraph {
+        let mut rendered = 0usize;
+        for span in document.reference_marker_spans(paragraph) {
+            let mark_start = span.model_offset + rendered;
+            let mark_end = mark_start + span.rendered_len;
+            rendered += span.rendered_len;
+            let count = seen
+                .entry((span.note_id.clone(), span.is_footnote))
+                .or_default();
+            let occurrence = *count;
+            *count += 1;
+            let after_start = paragraph > start.paragraph
+                || (paragraph == start.paragraph && mark_start >= start.offset);
+            let before_end = paragraph < end.paragraph || mark_end <= end.offset;
+            if after_start && before_end {
+                marks.push(NoteMark {
+                    note_id: span.note_id,
+                    is_footnote: span.is_footnote,
+                    occurrence,
+                });
+            }
+        }
+    }
+    marks
+}
 
 /// The notes whose reference marks lie wholly inside a rendered range of
 /// body paragraphs: `(note id, is footnote)`, each once.
@@ -13,25 +62,11 @@ pub fn notes_in_rendered_range(
     document: &WordDocument,
     range: SelectionRange,
 ) -> Vec<(String, bool)> {
-    let (start, end) = range.normalized();
     let mut notes: Vec<(String, bool)> = Vec::new();
-    if start == end {
-        return notes;
-    }
-    for paragraph in start.paragraph..=end.paragraph {
-        let mut rendered = 0usize;
-        for span in document.reference_marker_spans(paragraph) {
-            let mark_start = span.model_offset + rendered;
-            let mark_end = mark_start + span.rendered_len;
-            rendered += span.rendered_len;
-            let after_start = paragraph > start.paragraph || mark_start >= start.offset;
-            let before_end = paragraph < end.paragraph || mark_end <= end.offset;
-            if after_start && before_end {
-                let note = (span.note_id, span.is_footnote);
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
+    for mark in note_marks_in_rendered_range(document, range) {
+        let note = (mark.note_id, mark.is_footnote);
+        if !notes.contains(&note) {
+            notes.push(note);
         }
     }
     notes
@@ -42,15 +77,15 @@ pub fn notes_in_rendered_range(
 /// parts are in.
 pub struct DeleteRangeNotesCommand {
     inner: Box<dyn Command>,
-    notes: Vec<(String, bool)>,
+    marks: Vec<NoteMark>,
     snapshot: Option<(WordDocumentSnapshot, Option<SelectionRange>)>,
 }
 
 impl DeleteRangeNotesCommand {
-    pub fn new(inner: Box<dyn Command>, notes: Vec<(String, bool)>) -> Self {
+    pub fn new(inner: Box<dyn Command>, marks: Vec<NoteMark>) -> Self {
         Self {
             inner,
-            notes,
+            marks,
             snapshot: None,
         }
     }
@@ -70,20 +105,33 @@ impl Command for DeleteRangeNotesCommand {
         let outcome = self.inner.apply(ctx).and_then(|()| {
             // Tracked, the marks are marked deleted and the notes stay
             // until the deletion is accepted, as in Word.
+            // From the last, so a mark taken out outright (the author's
+            // own insertion) leaves the ordinals of those before it.
             if ctx.document.revision_session().is_some() {
-                for (id, is_footnote) in &self.notes {
+                for mark in self.marks.iter().rev() {
                     ctx.document
-                        .apply_note_reference_deletion_revision(id, *is_footnote);
+                        .apply_note_reference_deletion_revision(
+                            &mark.note_id,
+                            mark.is_footnote,
+                            mark.occurrence,
+                        )
+                        .map_err(CommandError::Custom)?;
                 }
                 return Ok(());
             }
-            for (id, is_footnote) in &self.notes {
-                let deleted = if *is_footnote {
-                    ctx.document.delete_footnote(id)
+            let mut deleted: Vec<(&str, bool)> = Vec::new();
+            for mark in &self.marks {
+                let note = (mark.note_id.as_str(), mark.is_footnote);
+                if deleted.contains(&note) {
+                    continue;
+                }
+                deleted.push(note);
+                let result = if mark.is_footnote {
+                    ctx.document.delete_footnote(&mark.note_id)
                 } else {
-                    ctx.document.delete_endnote(id)
+                    ctx.document.delete_endnote(&mark.note_id)
                 };
-                deleted.map_err(CommandError::Custom)?;
+                result.map_err(CommandError::Custom)?;
             }
             Ok(())
         });

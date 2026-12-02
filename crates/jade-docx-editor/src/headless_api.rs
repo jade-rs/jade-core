@@ -2190,12 +2190,12 @@ fn try_apply_headless_text_command(
             };
             // The notes whose reference marks the range holds go with
             // them, as in Word.
-            let notes = crate::commands::range_notes::notes_in_rendered_range(word_doc, range);
-            let command: Box<dyn Command> = if notes.is_empty() {
+            let marks = crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range);
+            let command: Box<dyn Command> = if marks.is_empty() {
                 command
             } else {
                 Box::new(crate::commands::range_notes::DeleteRangeNotesCommand::new(
-                    command, notes,
+                    command, marks,
                 ))
             };
             let mut ctx = CommandContext::new(word_doc, selection);

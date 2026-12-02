@@ -8,6 +8,7 @@ use crate::word_document::{WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
+use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result,
@@ -538,7 +539,27 @@ impl DeleteTextCommand {
                     .document
                     .snapshot_including_package()
                     .ok_or(CommandError::DocumentUnavailable)?;
-                let result = if is_footnote {
+                // Tracked, the mark is marked deleted and the note stays until
+                // the deletion is accepted.
+                let tracked = ctx.document.revision_session().is_some();
+                let result = if tracked {
+                    let mark = note_marks_in_rendered_range(
+                        ctx.document,
+                        SelectionRange::new(
+                            TextPosition::new(start.paragraph, mark_start),
+                            TextPosition::new(start.paragraph, usize::MAX),
+                        ),
+                    )
+                    .into_iter()
+                    .next();
+                    mark.map_or(Ok(()), |mark| {
+                        ctx.document.apply_note_reference_deletion_revision(
+                            &mark.note_id,
+                            mark.is_footnote,
+                            mark.occurrence,
+                        )
+                    })
+                } else if is_footnote {
                     ctx.document.delete_footnote(&note_id)
                 } else {
                     ctx.document.delete_endnote(&note_id)
@@ -547,11 +568,18 @@ impl DeleteTextCommand {
                     ctx.document.restore_snapshot(snapshot);
                     return Err(CommandError::Custom(error));
                 }
+                // Delete steps over a mark it marks deleted, as over text.
+                let caret = if tracked && self.direction == DeleteDirection::Forward {
+                    reference_mark_end_at(ctx.document, start.paragraph, mark_start)
+                        .unwrap_or(mark_start)
+                } else {
+                    mark_start
+                };
                 self.previous_snapshot = Some(snapshot);
                 self.previous_selection = previous_selection;
                 *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
                     start.paragraph,
-                    mark_start,
+                    caret,
                 )));
                 return Ok(());
             }
@@ -1275,6 +1303,23 @@ fn deletes_field_code(
 
 /// The note reference mark right before (Backward) or right after (Forward)
 /// the rendered offset: `(mark start, note id, is footnote)`.
+/// Where the reference mark that starts at rendered `mark_start` ends.
+fn reference_mark_end_at(
+    document: &WordDocument,
+    paragraph: usize,
+    mark_start: usize,
+) -> Option<usize> {
+    let mut rendered = 0usize;
+    for span in document.reference_marker_spans(paragraph) {
+        let start = span.model_offset + rendered;
+        rendered += span.rendered_len;
+        if start == mark_start {
+            return Some(start + span.rendered_len);
+        }
+    }
+    None
+}
+
 fn adjacent_reference_mark(
     document: &WordDocument,
     direction: DeleteDirection,

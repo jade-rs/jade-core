@@ -14603,8 +14603,23 @@ impl WordDocument {
                 self.refresh_paragraph_mark_revision(index);
             }
         }
-        for (kind, note_id) in unreferenced_notes {
-            if self.note_is_referenced(kind, &note_id) {
+        let mut decided_notes: Vec<(NoteKind, String)> = Vec::new();
+        for note in unreferenced_notes {
+            if !decided_notes.contains(&note) {
+                decided_notes.push(note);
+            }
+        }
+        for (kind, note_id) in decided_notes {
+            // A mark whose note the file lacks, or that names a separator,
+            // has nothing to take with it.
+            let deletable = self.document.as_ref().is_some_and(|document| {
+                match kind {
+                    NoteKind::Footnote => document.footnotes.get(&note_id),
+                    NoteKind::Endnote => document.endnotes.get(&note_id),
+                }
+                .is_some_and(|note| note.note_type.is_none())
+            });
+            if !deletable || self.note_is_referenced(kind, &note_id) {
                 continue;
             }
             if let Err(error) = self.delete_note(kind, &note_id) {
@@ -34948,43 +34963,112 @@ impl WordDocument {
         true
     }
 
-    /// Marks the reference mark of a footnote or endnote deleted while
-    /// change tracking records, as Word does for a tracked deletion over the
-    /// mark: the mark's run goes into a `w:del` and the note stays until the
+    /// Marks a reference mark of a footnote or endnote deleted while change
+    /// tracking records, as Word does for a tracked deletion over the mark:
+    /// the mark's run goes into a `w:del` and the note stays until the
     /// deletion is accepted. The deletion joins a deletion of this session
-    /// right next to the mark. `false` when nothing records or the mark is
-    /// not in the body.
+    /// right next to the mark. A mark that is still the author's own tracked
+    /// insertion goes outright, with its note when nothing else refers to it,
+    /// as own inserted text does.
+    ///
+    /// `occurrence` is which of the note's marks in the body it is, in
+    /// document order ([`crate::commands::range_notes::NoteMark`]). Nothing
+    /// changes when nothing records or there is no such mark.
     pub(crate) fn apply_note_reference_deletion_revision(
         &mut self,
         note_id: &str,
         is_footnote: bool,
-    ) -> bool {
+        occurrence: usize,
+    ) -> Result<(), String> {
         let Some(session) = self.recording_revision_session() else {
-            return false;
+            return Ok(());
         };
-        let holds = |run: &Run| {
-            let ids = if is_footnote {
+        let ids = |run: &Run| {
+            if is_footnote {
                 &run.footnote_reference_ids
             } else {
                 &run.endnote_reference_ids
+            }
+            .iter()
+            .filter(|id| *id == note_id)
+            .count()
+        };
+        let mut seen = 0usize;
+        let mut found = None;
+        'paragraphs: for paragraph_index in 0..self.paragraph_count() {
+            if !self.is_body_paragraph_surface(paragraph_index) {
+                continue;
+            }
+            let Some(paragraph) = self.paragraph(paragraph_index) else {
+                continue;
             };
-            ids.iter().any(|id| id == note_id)
-        };
-        let Some((paragraph_index, run_index)) =
-            (0..self.paragraph_count()).find_map(|paragraph_index| {
-                if !self.is_body_paragraph_surface(paragraph_index) {
-                    return None;
+            for (run_index, run) in paragraph.runs.iter().enumerate() {
+                seen += ids(run);
+                if seen > occurrence {
+                    found = Some((paragraph_index, run_index));
+                    break 'paragraphs;
                 }
-                let run_index = self
-                    .paragraph(paragraph_index)?
-                    .runs
-                    .iter()
-                    .position(holds)?;
-                Some((paragraph_index, run_index))
-            })
-        else {
-            return false;
+            }
+        }
+        let Some((paragraph_index, run_index)) = found else {
+            return Ok(());
         };
+        let Some(runs) = self.paragraph(paragraph_index).map(|p| &p.runs) else {
+            return Ok(());
+        };
+        let target = &runs[run_index];
+        if target
+            .revision
+            .as_ref()
+            .is_some_and(RevisionMark::is_deletion)
+        {
+            return Ok(());
+        }
+        let own_insertion = target.revision.as_ref().is_some_and(|mark| {
+            mark.kind == RevisionKind::Inserted && mark.author == session.author
+        });
+        if own_insertion {
+            let kind = if is_footnote {
+                NoteKind::Footnote
+            } else {
+                NoteKind::Endnote
+            };
+            if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
+                let run = &mut paragraph.runs[run_index];
+                let ids = if is_footnote {
+                    &mut run.footnote_reference_ids
+                } else {
+                    &mut run.endnote_reference_ids
+                };
+                if let Some(at) = ids.iter().position(|id| id == note_id) {
+                    ids.remove(at);
+                }
+                if run.footnote_reference_ids.is_empty() {
+                    run.has_footnote_ref = false;
+                }
+                if run.endnote_reference_ids.is_empty() {
+                    run.has_endnote_ref = false;
+                }
+                let empty = run.text.is_empty()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.field.is_none()
+                    && run.comment_reference_ids.is_empty()
+                    && run.footnote_reference_ids.is_empty()
+                    && run.endnote_reference_ids.is_empty();
+                if empty {
+                    paragraph.runs.remove(run_index);
+                } else {
+                    run.node_id = None;
+                }
+            }
+            self.sync_paragraph_text_preserving_drawings(paragraph_index);
+            if !self.note_is_referenced(kind, note_id) {
+                self.delete_note(kind, note_id)?;
+            }
+            return Ok(());
+        }
         let matches_session = |mark: &RevisionMark| {
             mark.kind == RevisionKind::Deleted
                 && mark.id.is_some()
@@ -34992,16 +35076,6 @@ impl WordDocument {
                 && mark.date == session.date
                 && mark.date_utc == session.date_utc
         };
-        let Some(runs) = self.paragraph(paragraph_index).map(|p| &p.runs) else {
-            return false;
-        };
-        if runs[run_index]
-            .revision
-            .as_ref()
-            .is_some_and(|mark| mark.is_deletion())
-        {
-            return false;
-        }
         let neighbor = run_index
             .checked_sub(1)
             .and_then(|before| runs.get(before))
@@ -35022,16 +35096,15 @@ impl WordDocument {
             },
         };
         mark.insertion = None;
-        let Some(run) = self
+        if let Some(run) = self
             .paragraph_mut(paragraph_index)
             .and_then(|paragraph| paragraph.runs.get_mut(run_index))
-        else {
-            return false;
-        };
-        run.revision = Some(deleted_over(run.revision.take(), &mark));
-        run.revision_node_id = None;
+        {
+            run.revision = Some(deleted_over(run.revision.take(), &mark));
+            run.revision_node_id = None;
+        }
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
-        true
+        Ok(())
     }
 
     /// Package metadata (`docProps/core.xml` and the extended/custom parts),
