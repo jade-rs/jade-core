@@ -11284,6 +11284,37 @@ fn compute_inline_body_table_x_inner(
             _ => x + spacing_frame_width(row, table, TableBorderSide::Left) * 0.5,
         };
     }
+    if let Some(row) = first_row.filter(|_| {
+        separated
+            && windows_ltr_spaced_slots(table)
+            && matches!(compatibility_mode, Some(12 | 14))
+            && leading_text_inset >= 0.0
+            && !ignored_indent
+            && !automatic_indent
+    }) {
+        // Legacy Word keeps the aligned grid independent of the numeric
+        // table indent. Trailing placement includes both outer spacing
+        // slots and the separate frame edge.
+        let indent = effective_indent.unwrap_or(0.0);
+        if centered {
+            let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+            return x - indent + if positive_spacing { 0.0 } else { frame * 0.5 };
+        }
+        if trailing {
+            let spacing = resolve_cell_spacing_px(row, table);
+            let frame = spacing_frame_width(row, table, TableBorderSide::Right);
+            let inset = if positive_spacing {
+                2.0 * spacing + frame
+            } else {
+                // Explicit zero keeps separate cell edges.
+                1.5 * frame
+            };
+            return x - indent + inset;
+        }
+        if row_justified && !positive_spacing {
+            return x - spacing_frame_width(row, table, TableBorderSide::Left) * 0.5;
+        }
+    }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
         || leading_text_inset < 0.0
         || (table.bidi_visual && (leading_text_inset == 0.0 || has_indent))
@@ -31543,7 +31574,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_legacy_inline_offsets_preserve_mac_and_unmeasured_contexts() {
+    fn windows_inline_offsets_match_aligned_tables_and_preserve_mac() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -31571,17 +31602,29 @@ mod tests {
                 table.style.insert("margin-left".into(), "18pt".into());
                 table.style.insert("text-align".into(), "right".into());
                 let base = compute_table_x(100.0, 400.0, 240.0, &table, 8.0);
-                assert_eq!(
-                    compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode),
-                    if legacy_windows { 268.0 } else { base }
-                );
-                // Captures establish ordinary, contiguous inline body tables.
-                // Other contexts retain their policy until separately measured.
+                let aligned = compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode);
+                if platform == WordLayoutPlatform::Windows && mode == Some(15) {
+                    table.style.remove("margin-left");
+                    assert_eq!(
+                        aligned,
+                        compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode)
+                    );
+                    table.style.insert("margin-left".into(), "18pt".into());
+                } else {
+                    assert_eq!(aligned, if legacy_windows { 268.0 } else { base });
+                }
                 table.cell_spacing = Some(2.0);
-                assert_eq!(
-                    compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode),
-                    base
-                );
+                let spaced = compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode);
+                if platform == WordLayoutPlatform::Windows && matches!(mode, Some(12 | 14 | 15)) {
+                    table.style.remove("margin-left");
+                    assert_eq!(
+                        spaced,
+                        compute_inline_body_table_x(100.0, 400.0, 240.0, &table, 8.0, mode)
+                    );
+                    table.style.insert("margin-left".into(), "18pt".into());
+                } else {
+                    assert_eq!(spaced, base);
+                }
                 table.cell_spacing = None;
                 table.bidi_visual = true;
                 assert_eq!(
