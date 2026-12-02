@@ -12,6 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Cursor;
 
+thread_local! {
+    static FULL_INDEX_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub use mapping::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
     attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
@@ -655,16 +659,23 @@ impl DocxXmlDocument {
         index: usize,
         nodes: Vec<XmlNode>,
     ) -> Result<(), DocxXmlError> {
-        fn validate_ids(node: &XmlNode, index: &NodeIndex) -> Result<(), DocxXmlError> {
+        fn validate_ids(
+            node: &XmlNode,
+            index: &NodeIndex,
+            batch: &mut HashSet<XmlNodeId>,
+        ) -> Result<(), DocxXmlError> {
             if let XmlNode::Element(element) = node {
-                if element.id.raw() == 0 || index.contains_key(&element.id) {
+                if element.id.raw() == 0
+                    || index.contains_key(&element.id)
+                    || !batch.insert(element.id)
+                {
                     return Err(DocxXmlError::InvalidInsertion(format!(
                         "element id {} is not available for preserved insertion",
                         element.id.raw()
                     )));
                 }
                 for child in &element.children {
-                    validate_ids(child, index)?;
+                    validate_ids(child, index, batch)?;
                 }
             }
             Ok(())
@@ -673,8 +684,10 @@ impl DocxXmlDocument {
         let parent_path = self
             .path(parent_id)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
+        // An id twice in the batch would index two elements as one.
+        let mut batch = HashSet::new();
         for node in &nodes {
-            validate_ids(node, &self.index)?;
+            validate_ids(node, &self.index, &mut batch)?;
         }
         let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
@@ -814,6 +827,7 @@ impl DocxXmlDocument {
 
     /// インデックスを再構築する。挿入 / 削除後に呼び出す。
     pub fn rebuild_index(&mut self) {
+        FULL_INDEX_REBUILDS.with(|count| count.set(count.get() + 1));
         let max_before = self.root.max_node_id();
         let first_placeholder_id = max_before
             .map(|id| id.raw().saturating_add(1))
@@ -845,6 +859,13 @@ impl DocxXmlDocument {
         // back under a new table with their ids) still holds ids above the
         // live maximum, and handing those out again gave two elements one id,
         // whose parent links then looped.
+    }
+
+    /// How many full [`Self::rebuild_index`] walks this thread has made, for
+    /// tests that bound an edit's work by counting them rather than timing it.
+    #[doc(hidden)]
+    pub fn full_index_rebuilds() -> usize {
+        FULL_INDEX_REBUILDS.with(std::cell::Cell::get)
     }
 
     /// 指定した要素のサブツリーのみインデックスを再構築する。
@@ -2919,6 +2940,39 @@ pub(crate) mod tests {
             prop_assert_eq!(ids, original_ids);
             assert_index_matches_tree(&document);
         }
+    }
+
+    #[test]
+    fn a_batch_holding_one_id_twice_is_refused_and_changes_nothing() {
+        let mut document = DocxXmlDocument::parse(
+            r#"<w:document xmlns:w="w"><w:body><w:p/></w:body></w:document>"#,
+        )
+        .expect("parse");
+        let Some(XmlNode::Element(body)) = document.root().children.first() else {
+            panic!("no body");
+        };
+        let body = body.id;
+        let before = document.to_string().expect("serialize");
+        let run = document.create_element("w:r", Vec::new(), Vec::new());
+        let nodes = vec![XmlNode::Element(run.clone()), XmlNode::Element(run)];
+        assert!(matches!(
+            document.insert_nodes_preserving_ids(body, 0, nodes),
+            Err(DocxXmlError::InvalidInsertion(_))
+        ));
+        assert_eq!(document.to_string().expect("serialize"), before);
+        assert_index_matches_tree(&document);
+
+        let first = document.create_element("w:r", Vec::new(), Vec::new());
+        let second = document.create_element("w:r", Vec::new(), Vec::new());
+        document
+            .insert_nodes_preserving_ids(
+                body,
+                1,
+                vec![XmlNode::Element(first), XmlNode::Element(second)],
+            )
+            .expect("distinct ids go in");
+        assert_eq!(document.element(body).expect("body").children.len(), 3);
+        assert_index_matches_tree(&document);
     }
 
     #[test]

@@ -2685,16 +2685,9 @@ mod tests {
         );
     }
 
-    /// A long table goes to text without work per cell that grows with the
-    /// document. Moving its paragraphs out reindexed the whole document's XML
-    /// once per paragraph, and each join scanned every paragraph surface for
-    /// its own: 600 rows took seconds in a debug build. The timing is taken
-    /// tracked, where a join deletes a mark in place; untracked, each join
-    /// still removes a paragraph through the editor's own delete.
-    #[test]
-    fn a_long_table_becomes_text_in_linear_time() {
-        const ROWS: usize = 600;
-        let cells: Vec<[String; 3]> = (0..ROWS)
+    /// `rows` rows of three cells, every seventh with its middle cell empty.
+    fn long_table_cells(rows: usize) -> Vec<[String; 3]> {
+        (0..rows)
             .map(|row| {
                 let middle = if row % 7 == 0 {
                     String::new()
@@ -2703,13 +2696,16 @@ mod tests {
                 };
                 [format!("r{row}a"), middle, format!("r{row}c")]
             })
-            .collect();
+            .collect()
+    }
+
+    /// A title, a table of `cells` and `tail` paragraphs after it.
+    fn long_table_package(cells: &[[String; 3]], tail: &[String]) -> Vec<u8> {
         let refs: Vec<[&str; 3]> = cells
             .iter()
             .map(|row| [row[0].as_str(), row[1].as_str(), row[2].as_str()])
             .collect();
         let rows: Vec<&[&str]> = refs.iter().map(|row| row.as_slice()).collect();
-        let tail: Vec<String> = (0..1000).map(|index| format!("tail {index}")).collect();
         let body = format!(
             "<w:p><w:r><w:t>title</w:t></w:r></w:p>{}{}",
             table(&rows),
@@ -2717,13 +2713,29 @@ mod tests {
                 .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
                 .collect::<String>()
         );
-        let source = package(&body, None);
-        let convert = HeadlessEditRequest {
-            commands: vec![HeadlessCommand::ConvertTableToText {
-                table_order_index: 0,
-                separator: "tab".to_string(),
-            }],
-        };
+        package(&body, None)
+    }
+
+    fn convert_first_table_with_tabs() -> HeadlessCommand {
+        HeadlessCommand::ConvertTableToText {
+            table_order_index: 0,
+            separator: "tab".to_string(),
+        }
+    }
+
+    fn track_changes(document: &mut WordDocument) {
+        document.set_revision_session(Some(RevisionSession {
+            author: Some("Reviewer".to_string()),
+            date: None,
+            date_utc: None,
+        }));
+    }
+
+    #[test]
+    fn a_long_table_becomes_text_saves_and_undoes() {
+        let cells = long_table_cells(100);
+        let tail: Vec<String> = (0..20).map(|index| format!("tail {index}")).collect();
+        let source = long_table_package(&cells, &tail);
 
         // One paragraph per row, the cells joined by tabs, as saved and
         // reopened; undo gives the table back as it was.
@@ -2734,7 +2746,9 @@ mod tests {
             &mut document,
             &mut executor,
             None,
-            &convert,
+            &HeadlessEditRequest {
+                commands: vec![convert_first_table_with_tabs()],
+            },
         )
         .expect("converts");
         let expected: Vec<String> = std::iter::once("title".to_string())
@@ -2752,17 +2766,10 @@ mod tests {
             before
         );
 
-        // Tracked, each cell keeps its paragraph and its mark is deleted;
-        // nothing but moving the paragraphs out is left to cost.
+        // Tracked, each cell keeps its paragraph and its mark is deleted.
         let mut document = load(&source);
-        document.set_revision_session(Some(RevisionSession {
-            author: Some("Reviewer".to_string()),
-            date: None,
-            date_utc: None,
-        }));
-        let started = std::time::Instant::now();
-        apply(&mut document, convert.commands[0].clone());
-        let elapsed = started.elapsed();
+        track_changes(&mut document);
+        apply(&mut document, convert_first_table_with_tabs());
         let expected: Vec<String> = std::iter::once("title".to_string())
             .chain(cells.iter().flat_map(|row| {
                 [
@@ -2774,12 +2781,48 @@ mod tests {
             .chain(tail.iter().cloned())
             .collect();
         assert_eq!(texts(&document), expected);
-        // Quadratic, this took over two seconds in a debug build; linear,
-        // well under a tenth of one.
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "converting {ROWS} rows took {elapsed:?}"
-        );
+    }
+
+    /// The whole-document walks a tracked conversion makes do not grow with
+    /// the table. Moving the paragraphs out of it reindexed all of
+    /// document.xml once per cell, so 200 rows made four times the walks 50
+    /// did. Untracked, each join still rebuilds every paragraph surface
+    /// through the editor's delete (#1114), so that case is not counted here.
+    #[test]
+    fn converting_a_table_to_text_walks_the_document_a_fixed_number_of_times() {
+        let walks = |rows: usize| {
+            let tail: Vec<String> = (0..20).map(|index| format!("tail {index}")).collect();
+            let mut document = load(&long_table_package(&long_table_cells(rows), &tail));
+            track_changes(&mut document);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            apply(&mut document, convert_first_table_with_tabs());
+            (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            )
+        };
+        assert_eq!(walks(50), walks(200));
+    }
+
+    // No timing thresholds in CI: run this ignored probe with an optimized
+    // profile before and after a change to compare how the conversion scales.
+    #[test]
+    #[ignore]
+    fn benchmark_table_to_text_scaling() {
+        let tail: Vec<String> = (0..2000).map(|index| format!("tail {index}")).collect();
+        for rows in [200, 400, 800] {
+            let source = long_table_package(&long_table_cells(rows), &tail);
+            for tracked in [false, true] {
+                let mut document = load(&source);
+                if tracked {
+                    track_changes(&mut document);
+                }
+                let started = std::time::Instant::now();
+                apply(&mut document, convert_first_table_with_tabs());
+                eprintln!("rows={rows} tracked={tracked} {:?}", started.elapsed());
+            }
+        }
     }
 
     #[test]
