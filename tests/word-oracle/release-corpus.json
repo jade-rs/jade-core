@@ -41599,6 +41599,22 @@
     "fixture": "word-windows-edge-paragraph-double-separator-double-box-indent-size8-space4-hairline-between",
     "docx_sha256": "49a29e543c7c7ff54f99296e24961c561b5ac6c4e5e1e6addc301ea6ea77d519"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-dotted-size16-keep-next-unmarked-column",
+    "docx_sha256": "3af9fdf6df9eee7819dd4992566f69d086be782a668b2c198be816b4594098c5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-dotted-size16-keep-next-unmarked-page",
+    "docx_sha256": "de58096b74821217633f9fa1b65ba3f519a116243f5b8fe76aba84c61b9f0534"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-dotted-size8-keep-next-unmarked-column",
+    "docx_sha256": "de633c3c14d3a5e04df384300b72419a9d9035408c572920d2efc40da3b27455"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-dotted-size8-keep-next-unmarked-page",
+    "docx_sha256": "4c2a068735568da308448ad4a02fe1de5d04a90dd79c413317c47e43e4bd71fc"
+  },
     {
       "fixture": "word-windows-edge-paragraph-far-tab-multi-far-adjacent-10020-compat12",
       "docx_sha256": "47d72204ed1f2a002e2666087bdac93a1edcbfef4fab1164623a6454f9bcbf5a"
