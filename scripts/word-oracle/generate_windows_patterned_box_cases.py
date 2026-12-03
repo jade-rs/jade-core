@@ -88,6 +88,13 @@ def one_sided_corner_variants():
         yield seed, f'{base}-right-different', {'right': (8, other)}
 
 
+def mixed_double_variants():
+    for pattern, axis, lines, width in product(PATTERNS, ('horizontal', 'vertical'), (1, 2), (8, 16)):
+        base = f'{PREFIX}pattern-box-{pattern.lower()}-{axis}-lines{lines}-size{width}'
+        double_sides = ('left', 'right') if axis == 'horizontal' else ('top', 'bottom')
+        yield base, f'{base}-double', dict.fromkeys(double_sides, (width, 'double'))
+
+
 def generate_corners(output, fixtures=FIXTURES, *, variants=corner_variants):
     for seed, name, sides in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -139,4 +146,6 @@ if __name__ == '__main__':
     for name in generate_boxes(FIXTURES, variants=rtl_box_variants):
         print(name)
     for name in generate_corners(FIXTURES, variants=one_sided_corner_variants):
+        print(name)
+    for name in generate_corners(FIXTURES, variants=mixed_double_variants):
         print(name)
