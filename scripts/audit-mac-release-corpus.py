@@ -137,6 +137,11 @@ def structural_sequence(
             # The exporter places paragraph properties before all inline content.
             # Preserve the relative order of every other paragraph child.
             ordered_children.sort(key=lambda child: child.tag != WORD + "pPr")
+        if source and not include_run_properties and element.tag == WORD + "tr":
+            # CT_Row: the exporter writes tblPrEx, then trPr, before the cells.
+            # Preserve the relative order of every other row child.
+            leading = {WORD + "tblPrEx": 0, WORD + "trPr": 1}
+            ordered_children.sort(key=lambda child: leading.get(child.tag, 2))
         children = [visit(child) for child in ordered_children]
         if element.tag in PROPERTY_CONTAINERS and not include_run_properties:
             children.sort()

@@ -103,6 +103,22 @@ class CorpusAuditTests(unittest.TestCase):
         self.assertNotEqual(expected, audit.structural_sequence(source, False))
         self.assertNotEqual(expected, audit.structural_sequence(paragraph(props + end + start), False))
 
+    def test_source_row_properties_are_normalized_to_schema_order(self) -> None:
+        def row(content: str) -> bytes:
+            return f'<w:tr xmlns:w="{audit.WORD[1:-1]}">{content}</w:tr>'.encode()
+
+        exception = '<w:tblPrEx><w:tblCellMar><w:top w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPrEx>'
+        properties = '<w:trPr><w:trHeight w:val="500"/></w:trPr>'
+        cells = '<w:tc><w:p/></w:tc><w:tc><w:tcPr/><w:p/></w:tc>'
+        # Generated sources may put trPr ahead of tblPrEx; the export repairs it.
+        source = row(properties + exception + cells)
+        expected = audit.structural_sequence(source, False, source=True)
+        self.assertEqual(expected, audit.structural_sequence(row(exception + properties + cells), False))
+        self.assertNotEqual(expected, audit.structural_sequence(source, False))
+        swapped_cells = '<w:tc><w:tcPr/><w:p/></w:tc><w:tc><w:p/></w:tc>'
+        self.assertNotEqual(
+            expected, audit.structural_sequence(row(exception + properties + swapped_cells), False))
+
     def test_text_typed_beside_an_object_may_take_its_own_run(self) -> None:
         def document(runs: str) -> bytes:
             return (
