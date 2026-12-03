@@ -27999,8 +27999,15 @@ where
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         let [left_width, right_width] = sides.map(|edge| edge.map_or(0.0, |edge| edge.width_px));
-        let [left_patterned, right_patterned] =
-            sides.map(|edge| edge.is_some_and(|edge| windows_paragraph_dash_pattern(edge.kind).is_some()));
+        let [left_matches, right_matches] = sides.map(|side| {
+            side.is_some_and(|side| side.kind == edge.kind && side.width_px == edge.width_px)
+        });
+        let [left_print_width, right_print_width] = sides.map(|side| {
+            side.map_or(0.0, |side| windows_word_dash_width_px(side.width_px))
+        });
+        let left_corner = left + left_width;
+        let right_corner = right - right_width;
+        let left = left_corner - left_print_width;
         let top = if side == border_styles::BorderSide::Top {
             outer
         } else {
@@ -28011,24 +28018,23 @@ where
         } else {
             Self::fill_border_rect
         };
-        // When both edges are patterned, Word paints a solid corner in
-        // the horizontal edge's colour before starting the separate run.
-        let start = if left_patterned {
-            fill(self, left, top, left_width, edge.width_px, &edge.color, commands_out);
-            left + left_width
+        // Equal styles and widths form a solid corner in the horizontal
+        // edge's colour. Different edges get a separately patterned cap.
+        let start = if left_matches {
+            fill(self, left, top, left_print_width, edge.width_px, &edge.color, commands_out);
+            left_corner
         } else {
             left
         };
-        let right_corner = right - right_width;
         self.paint_paragraph_border_edge(
             edge, side, start, right_corner - start, outer, edge.width_px, None, true, commands_out,
         );
-        if right_patterned {
-            fill(self, right_corner, top, right_width, edge.width_px, &edge.color, commands_out);
+        if right_matches {
+            fill(self, right_corner, top, right_print_width, edge.width_px, &edge.color, commands_out);
         } else {
-            // A solid side leaves a separately patterned horizontal cap.
             self.paint_paragraph_border_edge(
-                edge, side, right_corner, right_width, outer, edge.width_px, None, true, commands_out,
+                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true,
+                commands_out,
             );
         }
     }

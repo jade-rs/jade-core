@@ -66,6 +66,41 @@ def separator_variants():
         yield seed, name, pattern, width
 
 
+def corner_variants():
+    for pattern, axis, (horizontal, vertical) in product(
+            ('dashed', 'dotted'), ('horizontal', 'vertical', 'full'), ((8, 16), (16, 8))):
+        base = f'{PREFIX}pattern-box-{pattern}-{axis}'
+        yield f'{base}-lines1-size8', f'{base}-h{horizontal}-v{vertical}', horizontal, vertical, None
+    for pattern, width in product(('dashed', 'dotted'), (8, 16)):
+        base = f'{PREFIX}pattern-box-{pattern}'
+        yield f'{base}-full-lines1-size{width}', f'{base}-dotdash-size{width}', width, width, 'dotDash'
+
+
+def generate_corners(output, fixtures=FIXTURES):
+    for seed, name, horizontal, vertical, vertical_pattern in corner_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+
+        def replace(match):
+            side, pattern = match.groups()
+            if side in ('top', 'bottom'):
+                width = horizontal
+            else:
+                width = vertical
+                pattern = vertical_pattern or pattern
+            return f'<w:{side} w:val="{pattern}" w:sz="{width}"'
+
+        xml, count = re.subn(
+            r'<w:(top|bottom|left|right) w:val="([^"]+)" w:sz="[0-9]+"',
+            replace, parts['word/document.xml'].decode(),
+        )
+        if count != 4:
+            raise ValueError(f'Expected four borders in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 def generate_separators(output, fixtures=FIXTURES):
     for seed, name, pattern, width in separator_variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -90,7 +125,7 @@ def generate_separators(output, fixtures=FIXTURES):
 
 
 if __name__ == '__main__':
-    for generate in (generate_boxes, generate_separators):
+    for generate in (generate_boxes, generate_separators, generate_corners):
         for name in generate(FIXTURES):
             print(name)
     for name in generate_boxes(FIXTURES, variants=rtl_box_variants):
