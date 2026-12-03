@@ -1436,6 +1436,85 @@ fn deleting_a_section_mark_gives_the_merged_text_the_following_sections_properti
 }
 
 #[test]
+fn word_keeps_the_footer_blank_after_replacing_a_section_and_unlinking() {
+    let check = |session: &Session, word: &[u8], phase: &str| {
+        let actual = inspect(&session.save());
+        let word = inspect(word);
+        assert_eq!(actual.sections.len(), word.sections.len(), "{phase}");
+        for (actual, expected) in actual.sections.iter().zip(&word.sections) {
+            for role in ROLES {
+                assert_eq!(
+                    actual.shown[&(role, "default")],
+                    expected.shown[&(role, "default")],
+                    "{phase}: {role}"
+                );
+            }
+        }
+        actual
+    };
+    for kind in 0..3 {
+        let mut session = Session::open(SEEDS[1]);
+        let original = inspect(&session.save());
+        session.apply(&original, &Op::DeleteMark(0, kind)).unwrap();
+        assert!(session.undo());
+        let before = check(
+            &session,
+            include_bytes!("../../../public/fixtures/word-windows-edge-footer-unlink-before.docx"),
+            "undo",
+        );
+        assert_eq!(before, original);
+        session
+            .apply(&before, &Op::Replace(0, 0, 4, 0, String::new()))
+            .unwrap();
+        let replaced = check(
+            &session,
+            include_bytes!(
+                "../../../public/fixtures/word-windows-edge-footer-unlink-replaced.docx"
+            ),
+            "replace",
+        );
+        session
+            .apply(&replaced, &Op::Insert(0, 0, String::new()))
+            .unwrap();
+        session.apply(&replaced, &Op::Break(0, 0, 0)).unwrap();
+        check(
+            &session,
+            include_bytes!("../../../public/fixtures/word-windows-edge-footer-unlink-split.docx"),
+            "insert section break",
+        );
+
+        session
+            .run(HeadlessCommand::SetHeaderFooterLink {
+                section: 1,
+                role: "footer".into(),
+                variant: "default".into(),
+                linked: false,
+            })
+            .unwrap();
+        check(
+            &session,
+            include_bytes!(
+                "../../../public/fixtures/word-windows-edge-footer-unlink-unlinked.docx"
+            ),
+            "unlink",
+        );
+        let previous = session.doc.hf_edit_section.replace(1);
+        session
+            .run(HeadlessCommand::SetFooterParagraphText {
+                paragraph: 0,
+                text: "a".into(),
+            })
+            .unwrap();
+        session.doc.hf_edit_section = previous;
+        check(
+            &session,
+            include_bytes!("../../../public/fixtures/word-windows-edge-footer-unlink-edited.docx"),
+            "edit footer",
+        );
+    }
+}
+
+#[test]
 fn unlinked_story_edit_leaves_the_previous_section_alone() {
     for seed in SEEDS {
         for role in 0..2 {
