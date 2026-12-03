@@ -93,6 +93,9 @@ impl InsertTextCommand {
     fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
+        if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
+            return self.apply_across_hosted_stories(ctx, start, end, joins);
+        }
         // A collapsed caret right after a reference mark: the model offset
         // is the mark's own, and the text goes behind it.
         let after_mark = start == end
@@ -1033,6 +1036,91 @@ impl InsertTextCommand {
         self.previous_selection = previous_selection;
         *ctx.selection = Some(new_selection);
 
+        Ok(())
+    }
+}
+
+/// For a range from one body paragraph to a later sibling with paragraphs of
+/// other stories listed between them — a footnote follows the paragraph that
+/// references it, a text box its host — the number of paragraph marks the
+/// range deletes. `None` for any other range, which the fold handles.
+fn joins_across_hosted_stories(
+    document: &crate::word_document::WordDocument,
+    start: TextPosition,
+    end: TextPosition,
+) -> Option<usize> {
+    if start.paragraph == end.paragraph || document.revision_session().is_some() {
+        return None;
+    }
+    let mut joins = 0;
+    let mut paragraph = start.paragraph;
+    while paragraph < end.paragraph {
+        let next = document.story_neighbor(paragraph, true)?;
+        if next > end.paragraph || !document.paragraphs_share_a_container(start.paragraph, next) {
+            return None;
+        }
+        joins += 1;
+        paragraph = next;
+    }
+    (paragraph == end.paragraph && end.paragraph - start.paragraph > joins).then_some(joins)
+}
+
+impl InsertTextCommand {
+    /// Replaces a range whose paragraphs have other stories listed between
+    /// them ([`joins_across_hosted_stories`]): the paragraph marks go one by
+    /// one, as Delete at the end of the first paragraph removes them, and the
+    /// range, now in one paragraph, is replaced there. Undone from a package
+    /// snapshot, which the notes' parts are in.
+    fn apply_across_hosted_stories(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        start: TextPosition,
+        end: TextPosition,
+        joins: usize,
+    ) -> CommandResult<()> {
+        let previous_selection = *ctx.selection;
+        let snapshot = ctx
+            .document
+            .snapshot_including_package()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        let range = self.range;
+        let result = (|| {
+            // Rendered offsets: joining appends each paragraph, note numbers
+            // included, to the first, so the range ends as far into the
+            // joined paragraph as the first was long before the last join.
+            let mut end_offset = end.offset;
+            for _ in 0..joins {
+                let first_len = ctx.document.rendered_paragraph_len(start.paragraph);
+                let count = ctx.document.paragraph_count();
+                let mut join = DeleteTextCommand::new(
+                    SelectionRange::collapsed(TextPosition::new(start.paragraph, first_len)),
+                    DeleteDirection::Forward,
+                );
+                join.apply(ctx)?;
+                if ctx.document.paragraph_count() >= count {
+                    return Err(CommandError::Custom(
+                        "the paragraphs of the range could not be joined".into(),
+                    ));
+                }
+                end_offset = end.offset + first_len;
+            }
+            self.range = SelectionRange::new(start, TextPosition::new(start.paragraph, end_offset));
+            self.apply_edit(ctx)
+        })();
+        self.range = range;
+        self.raw_xml_undo.discard(ctx);
+        if let Err(error) = result {
+            ctx.document.restore_snapshot(snapshot);
+            *ctx.selection = previous_selection;
+            return Err(error);
+        }
+        self.in_place = None;
+        self.note_range_deletion = None;
+        self.previous_paragraphs = None;
+        self.previous_runs = None;
+        self.previous_snapshot = Some(snapshot);
+        self.previous_selection = previous_selection;
+        self.paragraph_index = start.paragraph;
         Ok(())
     }
 }

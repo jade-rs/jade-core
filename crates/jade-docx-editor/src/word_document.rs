@@ -2,6 +2,11 @@ type PreparedCrossReference = (String, CrossReferenceKind, Option<(NoteKind, Str
 
 #[path = "formatting_revisions.rs"]
 mod formatting_revisions;
+#[path = "metafile_round_rect.rs"]
+mod metafile_round_rect;
+#[cfg(windows)]
+#[path = "windows_wmf.rs"]
+mod windows_wmf;
 use crate::chart::{
     build_chart_workbook, build_chart_xml, chart_preview_data_uri, parse_chart_xml,
     parse_chart_xml_for_preview, validate_chart,
@@ -691,6 +696,10 @@ struct PreservedTableRowXml {
     properties: Option<XmlElement>,
     cells: Vec<Option<PreservedTableCellXml>>,
 }
+
+/// A settings part with nothing set, what a package without one is read as.
+const EMPTY_SETTINGS_XML: &str =
+    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
 
 /// Previous page dimensions captured before a page-setup edit, so the change
 /// (orientation/size) can be undone by re-applying these values.
@@ -8832,7 +8841,7 @@ impl WordDocument {
             return None;
         }
         let to_svg = |data: &[u8]| {
-            let records = crate::metafile_round_rect::expand_emf_round_rects(data);
+            let records = metafile_round_rect::expand_emf_round_rects(data);
             let wmf_player = wmf_core::converter::SVGPlayer::new();
             let emf_player = emf_core::converter::SVGPlayer::new();
             let svg =
@@ -8856,10 +8865,9 @@ impl WordDocument {
                 if jade_docx_reader::word_platform::word_layout_platform()
                     == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
                 {
-                    let (replay, view_box) = crate::windows_wmf::replay_vector(bytes)?;
+                    let replay = windows_wmf::replay_vector(bytes)?;
                     let svg = to_svg(&replay)?;
-                    return crate::windows_wmf::with_replay_frame(&svg, view_box)
-                        .map(String::into_bytes);
+                    return windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
                 }
                 None
             })
@@ -12166,6 +12174,7 @@ impl WordDocument {
             comment_markers: Vec::new(),
         };
         self.fill_load_defaults(&mut paragraph);
+        let mut merge_fixes = Vec::new();
         let break_body_index = {
             let document = self
                 .document_mut()
@@ -12182,6 +12191,27 @@ impl WordDocument {
                         let mut tail = table.as_ref().clone();
                         tail.rows = tail_rows;
                         tail.node_id = new_table_node_id;
+                        // A vertical merge cut by the split ends in the first
+                        // half and restarts at the top of the second.
+                        for half in [table.as_mut(), &mut tail] {
+                            let before: Vec<Vec<Option<String>>> = half
+                                .rows
+                                .iter()
+                                .map(|row| {
+                                    row.cells.iter().map(|c| c.vertical_merge.clone()).collect()
+                                })
+                                .collect();
+                            Self::normalize_vertical_merges(half);
+                            for (row, old) in half.rows.iter().zip(before) {
+                                for (cell, old) in row.cells.iter().zip(old) {
+                                    if cell.vertical_merge != old {
+                                        if let Some(id) = cell.node_id {
+                                            merge_fixes.push((id, cell.vertical_merge.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         tail
                     }
                     _ => return Err("section break table is unavailable".into()),
@@ -12197,6 +12227,12 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
             break_body_index
         };
+        if let Some(raw) = self.raw_document.as_mut() {
+            for (cell_id, merge) in merge_fixes {
+                Self::set_raw_cell_vertical_merge(raw, cell_id, merge.as_deref());
+            }
+            raw.rebuild_index();
+        }
         self.rebuild_paragraph_surfaces();
         if split {
             for table_id in [table_node_id, new_table_node_id].into_iter().flatten() {
@@ -12204,6 +12240,41 @@ impl WordDocument {
             }
         }
         Ok((break_paragraph_index, break_body_index))
+    }
+
+    /// Rewrites an existing cell's `w:vMerge` in place (it keeps its schema
+    /// position in `w:tcPr`), or removes it for `None`.
+    fn set_raw_cell_vertical_merge(
+        raw: &mut DocxXmlDocument,
+        cell_id: XmlNodeId,
+        merge: Option<&str>,
+    ) {
+        let Some(cell) = raw.element_mut(cell_id) else {
+            return;
+        };
+        let Some(properties) = cell.children.iter_mut().find_map(|child| match child {
+            XmlNode::Element(element) if element.name == "w:tcPr" => Some(element),
+            _ => None,
+        }) else {
+            return;
+        };
+        let is_merge = |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name == "w:vMerge");
+        match merge {
+            None => properties.children.retain(|node| !is_merge(node)),
+            Some(value) => {
+                if let Some(XmlNode::Element(element)) =
+                    properties.children.iter_mut().find(|node| is_merge(node))
+                {
+                    element
+                        .attributes
+                        .retain(|attribute| attribute.name != "w:val");
+                    element.attributes.push(XmlAttribute {
+                        name: "w:val".to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
     }
 
     /// The body-paragraph form of [`Self::insert_section_break_at`].
@@ -12862,13 +12933,27 @@ impl WordDocument {
     /// `enabled = true` inserts a bare `<name/>` (OOXML on/off elements default
     /// to true) if absent; `enabled = false` removes the element. The edited
     /// settings part is stashed into [`Self::parts`] so [`Self::export_docx`]
-    /// emits it. Returns the previous settings XML for undo, or an error string
-    /// if the settings part is missing or cannot be parsed/serialized.
+    /// emits it. A package without a settings part (Word always writes one,
+    /// generated documents may not) gets an empty one, reached from the main
+    /// document as Word reaches it, when a flag is turned on. Returns the
+    /// previous settings XML for undo — empty when there was no settings
+    /// part, which [`Self::restore_settings_xml`] restores as an empty one —
+    /// or an error string if the settings part cannot be parsed/serialized.
     pub fn set_settings_flag(&mut self, name: &str, enabled: bool) -> Result<String, String> {
         const SETTINGS_PATH: &str = "word/settings.xml";
-        let previous = self
-            .settings_xml_content()
-            .ok_or_else(|| "settings.xml is not present in this package".to_string())?;
+        let previous = match self.settings_xml_content() {
+            Some(previous) => previous,
+            None => {
+                if !enabled {
+                    return Ok(String::new());
+                }
+                let path = self.tracking_settings_path();
+                self.write_tracking_settings_xml(&path, EMPTY_SETTINGS_XML.to_string())?;
+                // Edited below as any settings part is; undo leaves the new
+                // part, reached from the document, empty.
+                EMPTY_SETTINGS_XML.to_string()
+            }
+        };
 
         let mut doc = DocxXmlDocument::parse(&previous)
             .map_err(|err| format!("failed to parse settings.xml: {err:?}"))?;
@@ -12933,8 +13018,16 @@ impl WordDocument {
     }
 
     /// Restores `word/settings.xml` to a previously captured snapshot (used by
-    /// the settings-toggle command's undo).
+    /// the settings-toggle command's undo). Empty content is a package that
+    /// had no settings part: nothing is written unless one has been added
+    /// since, which is left empty rather than unreferenced or dangling.
     pub fn restore_settings_xml(&mut self, content: String) {
+        if content.is_empty() {
+            if self.settings_xml_content().is_none() {
+                return;
+            }
+            return self.restore_settings_xml(EMPTY_SETTINGS_XML.to_string());
+        }
         let path = self.tracking_settings_path();
         self.upsert_xml_part_content(&path, content);
     }
@@ -13396,11 +13489,11 @@ impl WordDocument {
                 continue;
             }
             if ids.len() != 1
-                || index + 1 >= self.paragraph_count()
-                || (!self.paragraphs_share_a_container(index, index + 1)
-                    && self
-                        .paragraph_after_removed_tables(index, &removed_tables)
-                        .is_none())
+                || (!self.joins_next_paragraph(index)
+                    && (index + 1 >= self.paragraph_count()
+                        || self
+                            .paragraph_after_removed_tables(index, &removed_tables)
+                            .is_none()))
             {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
@@ -13769,9 +13862,9 @@ impl WordDocument {
         if self.revision_session.is_none() {
             return Err("paragraph break has no revision session".into());
         }
-        if paragraph_index + 1 >= self.paragraph_count()
-            || !self.paragraphs_share_a_container(paragraph_index, paragraph_index + 1)
-        {
+        // The next paragraph of the story: footnotes the paragraph lists
+        // after itself are not in the way, as for an untracked join.
+        if !self.joins_next_paragraph(paragraph_index) {
             return Err("paragraph break does not join sibling paragraphs".into());
         }
         if self.is_own_inserted_paragraph_break(paragraph_index) {
@@ -14462,8 +14555,14 @@ impl WordDocument {
                 }
                 return Err("paragraph selected for revision join was lost".into());
             };
-            let position =
-                self.model_to_rendered_text_position(TextPosition::new(index, model_offset));
+            // After the note numbers that end the paragraph: Delete in front
+            // of one deletes the note, not the paragraph mark.
+            let position = TextPosition::new(
+                index,
+                self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
+                    .offset
+                    .max(self.rendered_paragraph_len(index)),
+            );
             let range = SelectionRange::collapsed(position);
             let mut selection = Some(range);
             let mut context = CommandContext::new(self, &mut selection);
@@ -21510,6 +21609,39 @@ impl WordDocument {
         }
     }
 
+    /// Whether deleting the mark of paragraph `index` joins it with the next
+    /// paragraph of its story ([`Self::story_neighbor`]).
+    pub(crate) fn joins_next_paragraph(&self, index: usize) -> bool {
+        self.story_neighbor(index, true)
+            .is_some_and(|next| self.paragraphs_share_a_container(index, next))
+    }
+
+    /// The paragraph that `index` joins with when its mark (`forward`) or the
+    /// previous paragraph's mark is deleted: the neighbouring surface, past
+    /// the stories other paragraphs host between the two — the footnotes
+    /// listed after the paragraph that references them, the text boxes after
+    /// their host. Those are not part of this story; a body paragraph holding
+    /// a footnote reference still joins the body paragraph after it.
+    pub fn story_neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        let hosted = |surface: &ParagraphSurface| match surface {
+            ParagraphSurface::Note { .. } | ParagraphSurface::TextBox { .. } => true,
+            ParagraphSurface::Math { text_box, note, .. } => text_box.is_some() || note.is_some(),
+            ParagraphSurface::Body { .. } => false,
+        };
+        let mut neighbor = index;
+        loop {
+            neighbor = if forward {
+                neighbor + 1
+            } else {
+                neighbor.checked_sub(1)?
+            };
+            let surface = self.paragraph_surfaces.get(neighbor)?;
+            if !hosted(surface) || self.paragraphs_share_a_container(index, neighbor) {
+                return Some(neighbor);
+            }
+        }
+    }
+
     /// Ids of every comment the body currently points at.
     ///
     /// Used to tell which comments an edit unanchored; a comment that lives
@@ -28397,9 +28529,27 @@ impl WordDocument {
                     .find(|boundary| boundary.start <= grid_column && grid_column < boundary.end)
                     .and_then(|boundary| template.cells.get(boundary.cell_index))
             };
+            // The new cells cover the grid columns between the template's
+            // gridBefore and gridAfter — and every merge the row continues,
+            // which a template away from the insertion point may skip.
+            let (template_before, template_after) = template.as_ref().map_or((0, 0), |template| {
+                (
+                    template.grid_before.unwrap_or(0) as usize,
+                    template.grid_after.unwrap_or(0) as usize,
+                )
+            });
+            let grid_before = continuation_ranges
+                .first()
+                .map_or(template_before, |&(start, _)| template_before.min(start));
+            let cell_columns = continuation_ranges
+                .last()
+                .map_or(column_count.saturating_sub(template_after), |&(_, end)| {
+                    column_count.saturating_sub(template_after).max(end)
+                });
+            let grid_after = column_count.saturating_sub(cell_columns);
             let mut cells = Vec::new();
-            let mut col = 0usize;
-            while col < column_count {
+            let mut col = grid_before.min(cell_columns);
+            while col < cell_columns {
                 if let Some(source) = template_cell_at(col) {
                     templates.push(Self::cell_template(insert_at, cells.len(), source));
                 }
@@ -28431,6 +28581,7 @@ impl WordDocument {
                 row.style = template.style.clone();
                 row.class_name = template.class_name.clone();
                 row.cant_split = template.cant_split;
+                row.is_header = template.is_header;
                 row.cell_spacing = template.cell_spacing;
                 row.cell_margins = template.cell_margins.clone();
                 row.borders = template.borders.clone();
@@ -28441,6 +28592,28 @@ impl WordDocument {
                 row.grid_after = template.grid_after;
                 row.width_before = template.width_before.clone();
                 row.width_after = template.width_after.clone();
+            }
+            if grid_before != template_before {
+                row.grid_before = (grid_before > 0).then_some(grid_before as u32);
+                row.width_before = (grid_before > 0)
+                    .then(|| Self::summed_column_width(&table.columns, 0, grid_before))
+                    .flatten();
+            }
+            if grid_after != template_after {
+                row.grid_after = (grid_after > 0).then_some(grid_after as u32);
+                row.width_after = (grid_after > 0)
+                    .then(|| Self::summed_column_width(&table.columns, cell_columns, column_count))
+                    .flatten();
+            }
+            // Word copies the row's 見出し行の繰り返し with the rest of its
+            // trPr, and repeats only a leading block of header rows: a row
+            // added inside the block is a header, one added below it is not,
+            // and one added right after it takes the template's flag.
+            let headers = table.rows.iter().take_while(|row| row.is_header).count();
+            if insert_at < headers {
+                row.is_header = true;
+            } else if insert_at > headers {
+                row.is_header = false;
             }
             if let Some(styles) = styles.as_ref() {
                 let table_style = Self::table_style_paragraph_defaults(table, styles);
@@ -28574,7 +28747,12 @@ impl WordDocument {
         Ok(())
     }
 
-    /// Removes one unmerged cell while leaving the table grid intact.
+    /// Word's セルの削除 of one unmerged cell. Shifting left removes it and
+    /// the rest of its row moves one grid column left, leaving a
+    /// `w:gridAfter` slot. Shifting up keeps the grid rectangular, as Word
+    /// does: the cells below it in its column move up one row, merges among
+    /// them included, and the column's last cell is left blank with its own
+    /// formatting.
     pub fn delete_table_cell(
         &mut self,
         table_order_index: usize,
@@ -28582,6 +28760,7 @@ impl WordDocument {
         column: usize,
         shift_up: bool,
     ) -> Result<(), String> {
+        let mut templates = Vec::new();
         {
             let table = self
                 .table_mut_by_order(table_order_index)
@@ -28595,49 +28774,39 @@ impl WordDocument {
             if target.end - target.start != 1 || target_cell.vertical_merge.is_some() {
                 return Err("split merged cells before deleting an individual cell".to_string());
             }
-            if table.rows[row_index].cells.len() == 1 {
-                return Err("delete the row or table instead of its only physical cell".to_string());
-            }
 
             if shift_up {
                 let mut chain = Vec::new();
                 for current_row in row_index..table.rows.len() {
                     let boundary = Self::find_row_boundary(&table.rows[current_row], target.start)
+                        .filter(|boundary| {
+                            boundary.start == target.start && boundary.end == target.end
+                        })
                         .ok_or_else(|| {
-                            format!("column {} has no cell in row {current_row}", target.start)
+                            "shift-up deletion requires a one-column cell in every row below"
+                                .to_string()
                         })?;
-                    let cell = &table.rows[current_row].cells[boundary.cell_index];
-                    if boundary.start != target.start
-                        || boundary.end != target.end
-                        || cell.vertical_merge.is_some()
-                    {
-                        return Err(
-                            "shift-up deletion requires unmerged cells in the target column"
-                                .to_string(),
-                        );
-                    }
                     chain.push((current_row, boundary.cell_index));
                 }
+                let (last_row, last_cell) = *chain.last().expect("target row is in the chain");
+                let last = table.rows[last_row].cells[last_cell].clone();
                 for pair in chain.windows(2) {
                     let (upper_row, upper_cell) = pair[0];
                     let (lower_row, lower_cell) = pair[1];
                     table.rows[upper_row].cells[upper_cell] =
                         table.rows[lower_row].cells[lower_cell].clone();
                 }
-                let (last_row, last_cell) = *chain.last().expect("target row is in the chain");
-                if table.rows[last_row].cells.len() == 1 {
+                // A merge in the column moved up with its cells; the blank
+                // takes no part in it.
+                table.rows[last_row].cells[last_cell] = Self::empty_cell_formatted_like(&last);
+                templates.push(Self::cell_template(last_row, last_cell, &last));
+                Self::normalize_vertical_merges(table);
+            } else {
+                if table.rows[row_index].cells.len() == 1 {
                     return Err(
-                        "shift-up deletion cannot leave the last row without a cell".to_string()
+                        "delete the row or table instead of its only physical cell".to_string()
                     );
                 }
-                table.rows[last_row].cells.remove(last_cell);
-                table.rows[last_row].grid_after = Some(
-                    table.rows[last_row]
-                        .grid_after
-                        .unwrap_or(0)
-                        .saturating_add(1),
-                );
-            } else {
                 // The cells after the target move one grid column left; a
                 // vertical merge among them would lose its partners above or
                 // below, which stay where they are.
@@ -28653,11 +28822,13 @@ impl WordDocument {
                         .unwrap_or(0)
                         .saturating_add(1),
                 );
+                Self::refresh_omitted_row_widths(table);
             }
-            Self::refresh_omitted_row_widths(table);
         }
 
+        let templates = self.cell_templates_xml(templates);
         self.rewrite_table_xml_from_model(table_order_index)?;
+        self.give_new_cells_template_xml(table_order_index, templates);
         self.rebuild_paragraph_surfaces();
         self.refresh_table_paragraph_properties(table_order_index);
         Ok(())
@@ -29427,7 +29598,7 @@ impl WordDocument {
     /// Removes orphan vertical-merge markers after row insertion/deletion.
     /// A restart is meaningful only with an immediately following continuation,
     /// and a continuation is meaningful only below the same active range.
-    fn normalize_vertical_merges(table: &mut Table) {
+    pub(crate) fn normalize_vertical_merges(table: &mut Table) {
         for row_index in 0..table.rows.len() {
             let boundaries = Self::row_cell_boundaries(&table.rows[row_index]);
             for boundary in boundaries {
@@ -29468,8 +29639,24 @@ impl WordDocument {
                     _ => true,
                 };
                 if !valid {
+                    // A continuation cut off from its restart starts the merge
+                    // of the cells continuing below it; alone it is a plain cell.
+                    let continued_below = marker == Some("continue")
+                        && table.rows.get(row_index + 1).is_some_and(|next_row| {
+                            Self::find_row_boundary(next_row, boundary.start).is_some_and(
+                                |next_boundary| {
+                                    next_boundary.start == boundary.start
+                                        && next_boundary.end == boundary.end
+                                        && next_row.cells.get(next_boundary.cell_index).is_some_and(
+                                            |cell| {
+                                                cell.vertical_merge.as_deref() == Some("continue")
+                                            },
+                                        )
+                                },
+                            )
+                        });
                     if let Some(cell) = table.rows[row_index].cells.get_mut(boundary.cell_index) {
-                        cell.vertical_merge = None;
+                        cell.vertical_merge = continued_below.then(|| "restart".to_string());
                     }
                 }
             }
@@ -30059,6 +30246,43 @@ impl WordDocument {
                 }],
                 Vec::new(),
             )));
+        }
+        // A row built from the model (an inserted or cloned row, a split
+        // cell's new rows) keeps the flags and height it copied from its
+        // source row; a surviving row's own trPr replaces these on
+        // restoration.
+        let flag = |raw: &mut DocxXmlDocument, name: &str| {
+            XmlNode::Element(raw.create_element(name, Vec::new(), Vec::new()))
+        };
+        if row.cant_split {
+            children.push(flag(raw, "w:cantSplit"));
+        }
+        if let Some(height) = row.height.filter(|height| height.is_finite()) {
+            let mut attributes = vec![XmlAttribute {
+                name: "w:val".to_string(),
+                value: (((height.max(0.0) as f64) * 20.0).round() as i64).to_string(),
+            }];
+            // Without `w:hRule` Word reads the height as a minimum, which is
+            // what a model row with no rule means.
+            if let Some(rule) = row.height_rule {
+                attributes.push(XmlAttribute {
+                    name: "w:hRule".to_string(),
+                    value: match rule {
+                        TableRowHeightRule::Auto => "auto",
+                        TableRowHeightRule::AtLeast => "atLeast",
+                        TableRowHeightRule::Exact => "exact",
+                    }
+                    .to_string(),
+                });
+            }
+            children.push(XmlNode::Element(raw.create_element(
+                "w:trHeight",
+                attributes,
+                Vec::new(),
+            )));
+        }
+        if row.is_header {
+            children.push(flag(raw, "w:tblHeader"));
         }
         raw.create_element("w:trPr", Vec::new(), children)
     }

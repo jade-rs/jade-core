@@ -80,14 +80,6 @@ pub mod serializer;
 #[allow(dead_code)]
 pub(crate) mod text_box_fit;
 
-#[path = "../../jade-docx-editor/src/metafile_round_rect.rs"]
-mod metafile_round_rect;
-
-// `word_document` replays raw WMF pictures through GDI on Windows.
-#[cfg(any(windows, test))]
-#[path = "../../jade-docx-editor/src/windows_wmf.rs"]
-mod windows_wmf;
-
 #[path = "../../jade-docx-editor/src/word_document.rs"]
 pub mod word_document;
 

@@ -58,9 +58,6 @@ def metafile(frame, micrometers, *, corner=None):
         record(14, 0, 16, 20),
     )
     extensions = () if micrometers is None else (0, 0, 0, *micrometers)
-    # The capture machine's display, as Word records it in converted
-    # metafiles. CAPTURE_DISPLAY_PIXELS in
-    # crates/jade-docx-editor/src/windows_wmf.rs pins the same device.
     header_size = 88 + len(extensions) * 4
     header = struct.pack(
         f'<{header_size // 4}i', 1, header_size, 10, 10, 88, 51, *frame,
