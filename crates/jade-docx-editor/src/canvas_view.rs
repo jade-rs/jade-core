@@ -16860,7 +16860,29 @@ impl OffscreenDocumentView {
         // Optimization: When backspace at paragraph start (offset == 0) with collapsed selection,
         // the paragraph will merge with the previous one. Set dirty_from to the previous paragraph
         // to avoid unnecessary hash scanning of upstream paragraphs.
+        // A join past the footnotes or text boxes a paragraph lists after
+        // itself removes a paragraph that is not the next one; the cached
+        // indices cannot simply shift, so it renders as a structural edit.
+        let joins_across_stories = selected_object.is_none()
+            && selection_before.is_collapsed()
+            && self
+                .state
+                .borrow()
+                .word_doc
+                .as_ref()
+                .is_some_and(|word_doc| {
+                    let focus = selection_before.focus.paragraph;
+                    match direction {
+                        DeleteDirection::Backward => focus.checked_sub(1).is_some_and(|previous| {
+                            word_doc.story_neighbor(focus, false) != Some(previous)
+                        }),
+                        DeleteDirection::Forward => word_doc
+                            .story_neighbor(focus, true)
+                            .is_some_and(|next| next != focus + 1),
+                    }
+                });
         let will_merge_with_previous = selected_object.is_none()
+            && !joins_across_stories
             && direction == DeleteDirection::Backward
             && selection_before.is_collapsed()
             && selection_before.focus.offset == 0
@@ -16873,6 +16895,17 @@ impl OffscreenDocumentView {
         } else if will_merge_with_previous {
             // Merge will happen at the previous paragraph
             selection_before.focus.paragraph.saturating_sub(1)
+        } else if joins_across_stories
+            && direction == DeleteDirection::Backward
+            && selection_before.focus.offset == 0
+        {
+            let focus = selection_before.focus.paragraph;
+            self.state
+                .borrow()
+                .word_doc
+                .as_ref()
+                .and_then(|word_doc| word_doc.story_neighbor(focus, false))
+                .unwrap_or(focus)
         } else {
             selection_before
                 .anchor
@@ -17083,7 +17116,8 @@ impl OffscreenDocumentView {
 
         // Both Backspace at paragraph start and Delete at paragraph end can
         // remove the following paragraph. Their cached indices must shift.
-        let merged_one_adjacent_paragraph = merged_paragraphs && selection_before.is_collapsed();
+        let merged_one_adjacent_paragraph =
+            merged_paragraphs && selection_before.is_collapsed() && !joins_across_stories;
         // Apply cache optimizations based on operation type
         if will_merge_with_previous || merged_one_adjacent_paragraph {
             // Paragraph merge: use specialized optimization that handles

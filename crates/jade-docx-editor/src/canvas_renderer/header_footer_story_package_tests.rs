@@ -889,8 +889,18 @@ fn section_values(word_doc: &WordDocument, read: SectionReader) -> Vec<String> {
 /// to write a middle section's change into the derived section range only,
 /// which the break's rebuild of the ranges dropped while the saved
 /// `w:sectPr` kept it.
+///
+/// Pinned to Word for Mac: Windows Word reads endnote placement from
+/// settings.xml for every section, so there the endnote position setter
+/// writes no section property (see
+/// `windows_endnote_position_changes_settings_for_every_section`).
 #[test]
 fn middle_section_properties_survive_a_section_break() {
+    use jade_docx_reader::word_platform::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+    let previous_platform = word_layout_platform();
+    set_word_layout_platform(WordLayoutPlatform::Mac);
     for (name, set, read) in section_setters() {
         for at in [0, 2] {
             let label = format!("{name}, break in section {at}");
@@ -916,6 +926,7 @@ fn middle_section_properties_survive_a_section_break() {
             );
         }
     }
+    set_word_layout_platform(previous_platform);
 }
 
 /// Debug builds catch a section property written into a range alone when
