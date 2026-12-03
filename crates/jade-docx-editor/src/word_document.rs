@@ -14127,9 +14127,12 @@ impl WordDocument {
             })
             .collect();
         // A mark another author inserted takes the deletion after the
-        // insertion, as Word stacks them; a mark already deleted or moved
-        // has no room for another change.
-        if !matches!(existing_marks[..], [] | ["ins"]) {
+        // insertion, as Word stacks them, and so does a mark a move put
+        // here: its deletion sits on the move as a deletion of moved text
+        // sits in its `w:moveTo`, whoever moved it (taking out the
+        // destination would leave the move's source without it). A mark
+        // already deleted or moved away has no room for another change.
+        if !matches!(existing_marks[..], [] | ["ins"] | ["moveTo"]) {
             return Err("paragraph break already has a review marker".into());
         }
         let attributes = self.paragraph_mark_revision_attributes()?;
@@ -46926,9 +46929,21 @@ fn deleted_over(previous: Option<RevisionMark>, deletion: &RevisionMark) -> Revi
 
 fn collect_max_revision_id(element: &XmlElement) -> u32 {
     fn recurse(element: &XmlElement, max_id: &mut u32) {
+        // A move's ids are revision ids too: left out, a change recorded
+        // on a moved paragraph mark took the id of the `w:moveTo` beside
+        // it, and a decision by that id reached the move instead.
         if matches!(
             element.name.as_str(),
-            "w:ins" | "w:del" | "w:rPrChange" | "w:pPrChange"
+            "w:ins"
+                | "w:del"
+                | "w:moveFrom"
+                | "w:moveTo"
+                | "w:moveFromRangeStart"
+                | "w:moveFromRangeEnd"
+                | "w:moveToRangeStart"
+                | "w:moveToRangeEnd"
+                | "w:rPrChange"
+                | "w:pPrChange"
         ) {
             for attr in &element.attributes {
                 if attr.name == "w:id" {

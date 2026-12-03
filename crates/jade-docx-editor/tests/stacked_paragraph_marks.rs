@@ -489,3 +489,158 @@ fn tracked_range_deletion_stacks_on_another_authors_inserted_mark() {
         }
     }
 }
+
+/// The paragraph mark of "Aaa", and the text, moved there by A
+/// (`w:moveTo`), then "Bbb".
+fn moved_by_a() -> WordDocument {
+    common::load(&common::package(
+        &format!(
+            r#"<w:p><w:pPr><w:rPr><w:moveTo w:id="1" w:author="A" {DATE}/></w:rPr></w:pPr><w:moveTo w:id="2" w:author="A" {DATE}><w:r><w:t>Aaa</w:t></w:r></w:moveTo></w:p><w:p><w:r><w:t>Bbb</w:t></w:r></w:p>"#
+        ),
+        &[],
+    ))
+}
+
+/// The changes on the first paragraph mark of `xml`, as (element, author).
+fn first_mark_changes(xml: &str) -> Vec<(String, String)> {
+    let p_pr = &xml[xml.find("<w:pPr>").unwrap()..];
+    let r_pr = &p_pr[p_pr.find("<w:rPr>").unwrap() + 7..p_pr.find("</w:rPr>").unwrap()];
+    r_pr.split('<')
+        .filter_map(|tag| {
+            let name = tag.strip_prefix("w:")?.split(' ').next()?.to_owned();
+            let at = tag.find(r#"w:author=""#)? + 10;
+            Some((name, tag[at..at + tag[at..].find('"')?].to_owned()))
+        })
+        .collect()
+}
+
+/// #1153 follow-up: Backspace or Delete onto a paragraph mark a move put
+/// there (`w:moveTo`) stacks a deletion on the move, as it does on an
+/// insertion, and as a deletion of the moved text is saved inside its
+/// `w:moveTo`. The current author's own moved mark too: unlike an own
+/// insertion it is not taken out, which would leave the move's source
+/// without its destination. Accepting the deletion joins the paragraphs;
+/// rejecting it leaves the move.
+#[test]
+fn tracked_backspace_and_delete_stack_on_a_moved_paragraph_mark() {
+    for author in ["B", "A"] {
+        for backward in [true, false] {
+            let case = format!("{author} backward={backward}");
+            let make = || {
+                let mut document = moved_by_a();
+                let mut executor = CommandExecutor::new();
+                start_tracking(&mut document, &mut executor, author);
+                let at = if backward { (1, 0) } else { (0, 3) };
+                let caret = delete_key(&mut document, &mut executor, at, backward);
+                assert_eq!(caret, (0, 3), "{case}");
+                (document, executor)
+            };
+            let (document, _) = make();
+            for document in [&document, &reload(&document)] {
+                let xml = common::document_xml(document);
+                assert_eq!(texts(document), ["Aaa", "Bbb"], "{case}: {xml}");
+                assert_eq!(
+                    first_mark_changes(&xml),
+                    // The schema's order (`CT_ParaRPr`): ins, del, moveFrom,
+                    // moveTo. The reader layers them either way.
+                    [
+                        ("del".to_owned(), author.to_owned()),
+                        ("moveTo".to_owned(), "A".to_owned())
+                    ],
+                    "{case}: {xml}"
+                );
+                assert_revision_ids_distinct(&xml);
+                // The deletion's id is none of the move's.
+                let ids: Vec<&str> = ["<w:del ", "<w:moveTo "]
+                    .iter()
+                    .flat_map(|tag| xml.match_indices(tag))
+                    .map(|(at, _)| {
+                        let id = &xml[at..][xml[at..].find(r#"w:id=""#).unwrap() + 6..];
+                        &id[..id.find('"').unwrap()]
+                    })
+                    .collect();
+                let mut distinct = ids.clone();
+                distinct.sort();
+                distinct.dedup();
+                assert_eq!(distinct.len(), ids.len(), "{case}: {xml}");
+                let mark = document
+                    .paragraph(0)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_deref())
+                    .unwrap();
+                assert_eq!(mark.kind, RevisionKind::Deleted, "{case}");
+                assert_eq!(
+                    mark.insertion.as_deref().map(|layer| &layer.kind),
+                    Some(&RevisionKind::MovedTo),
+                    "{case}"
+                );
+            }
+            let xml = common::document_xml(&document);
+            let del = &xml[xml.find("<w:del ").unwrap()..];
+            let del_id = &del[del.find(r#"w:id=""#).unwrap() + 6..];
+            let del_id = &del_id[..del_id.find('"').unwrap()];
+            for (command, joins) in [
+                (
+                    json!({ "type": "accept_revisions", "revision_id": del_id }),
+                    true,
+                ),
+                (
+                    json!({ "type": "reject_revisions", "revision_id": del_id }),
+                    false,
+                ),
+                (
+                    json!({ "type": "accept_revisions", "kind": "deleted" }),
+                    true,
+                ),
+                (
+                    json!({ "type": "reject_revisions", "kind": "deleted" }),
+                    false,
+                ),
+            ] {
+                let label = format!("{case} {command}");
+                let (mut live, mut executor) = make();
+                let live_xml = common::document_xml(&live);
+                try_apply(&mut live, &mut executor, json!([command]))
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                for document in [&live, &reload(&live)] {
+                    let xml = common::document_xml(document);
+                    let texts = texts(document);
+                    assert_eq!(texts[0] == "AaaBbb", joins, "{label}: {xml}");
+                    if !joins {
+                        assert_eq!(
+                            first_mark_changes(&xml),
+                            [("moveTo".to_owned(), "A".to_owned())],
+                            "{label}: {xml}"
+                        );
+                    }
+                }
+                let mut selection = None;
+                let mut ctx = CommandContext::new(&mut live, &mut selection);
+                assert!(executor.undo(&mut ctx).unwrap());
+                assert_eq!(common::document_xml(&live), live_xml, "undo of {label}");
+            }
+        }
+    }
+}
+
+/// The moved text itself: a tracked deletion of it is saved inside its
+/// `w:moveTo`, the layering the moved mark's deletion follows.
+#[test]
+fn a_tracked_deletion_of_moved_text_stays_inside_the_move() {
+    let mut document = moved_by_a();
+    let mut executor = CommandExecutor::new();
+    start_tracking(&mut document, &mut executor, "B");
+    delete_key(&mut document, &mut executor, (0, 3), true);
+    let xml = common::document_xml(&document);
+    let body = &xml[xml.find("</w:pPr>").unwrap()..];
+    let deleted = body.find("<w:del ").unwrap();
+    let before = &body[..deleted];
+    assert!(
+        before.rfind("<w:moveTo ") > before.rfind("</w:moveTo>"),
+        "{xml}"
+    );
+    assert!(
+        body[deleted..].find("<w:delText>a</w:delText>") < body[deleted..].find("</w:moveTo>"),
+        "{xml}"
+    );
+}
