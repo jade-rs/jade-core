@@ -51,8 +51,11 @@ def main():
             if b'<w:trPr' in row:
                 row = re.sub(rb'<w:trHeight\b[^>]*/>', b'', row)
                 return row.replace(b'</w:trPr>', height + b'</w:trPr>', 1)
-            return re.sub(rb'(<w:tr\b[^>]*>)',
-                          lambda tag: tag[1] + b'<w:trPr>' + height + b'</w:trPr>',
+            if not height:
+                return row
+            # A row's table-property exceptions precede its own properties.
+            opening = rb'(<w:tr\b[^>]*>(?:\s*<w:tblPrEx\b[^>]*>.*?</w:tblPrEx>)?)'
+            return re.sub(opening, lambda tag: tag[1] + b'<w:trPr>' + height + b'</w:trPr>',
                           row, count=1)
 
         document, row_count = re.subn(rb'<w:tr\b[^>]*>.*?</w:tr>', replace_height, document)
