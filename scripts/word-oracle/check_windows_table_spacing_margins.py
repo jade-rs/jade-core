@@ -7,11 +7,13 @@ from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
 from generate_windows_table_asymmetric_border_cases import variants as asymmetric_variants
+from generate_windows_table_cell_margin_cases import variants as cell_margin_variants
 from generate_windows_table_spacing_margin_cases import variants
 
 MARGIN_SHA256 = '6df314fb8661d6f7df93ba3a9518bec961fd9136c7dc0edf210dbe8756717a14'
 TRAILING_SHA256 = '6de0cbce95e692b8e159dfee4689db1b4160061c901ea5a8acdb93254fdae058'
 ASYMMETRIC_SHA256 = '3988cbcec664c4bcf9271130c4960dd4c074932d09ced78158f7b75dae4e449f'
+CELL_MARGIN_SHA256 = 'c7912e9117ec97adeb6b5d5f5badeb3597c583197766349cb447c9a6d449bb44'
 
 
 def compare_rules(word_pdf, native_pdf, fixture):
@@ -33,6 +35,8 @@ if __name__ == '__main__':
          {name for name, *_, trailing in variants() if trailing is not None}),
         ('table-spacing-asymmetric-rules', ASYMMETRIC_SHA256,
          {name for name, *_ in asymmetric_variants()}),
+        ('table-spacing-cell-overrides', CELL_MARGIN_SHA256,
+         {name for name, *_ in cell_margin_variants()}),
     )
     for group, digest, names in groups:
         check_capture(CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
