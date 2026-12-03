@@ -4590,10 +4590,39 @@ pub fn word_paragraph_between_border_extent_pt(edge: Option<&BorderEdge>) -> f32
     })
 }
 
+fn word_windows_paragraph_border_edges_match(
+    upper: Option<&BorderEdge>,
+    lower: Option<&BorderEdge>,
+    preserve_nil: bool,
+) -> bool {
+    let participates = |edge: &&BorderEdge| {
+        edge.is_visible() || (preserve_nil && edge.val.as_deref() == Some("nil"))
+    };
+    match (upper.filter(participates), lower.filter(participates)) {
+        (None, None) => true,
+        (Some(upper), Some(lower)) => {
+            let BorderEdge {
+                val,
+                size_eighths,
+                space,
+                color,
+                theme_color,
+            } = upper;
+            val == &lower.val
+                && size_eighths == &lower.size_eighths
+                && space.unwrap_or_default() == lower.space.unwrap_or_default()
+                && color == &lower.color
+                && theme_color == &lower.theme_color
+        }
+        _ => false,
+    }
+}
+
 /// Whether Word draws two adjacent paragraphs in one border box: both have
 /// matching borders, side indents, and hanging indents. Word for Windows
-/// ignores invisible border edges when matching borders. A positive first-line
-/// indent stays inside the box. The upper paragraph then
+/// treats omitted edge spacing as zero and keeps outer `nil` edges distinct
+/// from omitted edges. A positive first-line indent stays inside the box.
+/// The upper paragraph then
 /// leaves out its bottom border and the lower one its top border, with the
 /// `w:between` border, if any, between them. Word for Mac 16.113 sets the
 /// second of two boxed paragraphs at the plain pitch, and one indented by
@@ -4616,14 +4645,21 @@ pub fn word_paragraphs_share_border_box(
                 (&borders.bottom, &lower_borders.bottom),
                 (&borders.left, &lower_borders.left),
                 (&borders.right, &lower_borders.right),
-                (&borders.between, &lower_borders.between),
-                (&borders.bar, &lower_borders.bar),
             ]
             .into_iter()
             .all(|(upper, lower)| {
-                upper.as_ref().filter(|edge| edge.is_visible())
-                    == lower.as_ref().filter(|edge| edge.is_visible())
-            }));
+                word_windows_paragraph_border_edges_match(upper.as_ref(), lower.as_ref(), true)
+            })
+            && word_windows_paragraph_border_edges_match(
+                borders.between.as_ref(),
+                lower_borders.between.as_ref(),
+                false,
+            )
+            && word_windows_paragraph_border_edges_match(
+                borders.bar.as_ref(),
+                lower_borders.bar.as_ref(),
+                false,
+            ));
     if !matching_borders {
         return false;
     }
