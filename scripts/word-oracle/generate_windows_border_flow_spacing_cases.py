@@ -40,14 +40,25 @@ def break_before_variants():
         yield seed, f'{base}-size{width}-{divider}-page-break-before', divider
 
 
-def generate_break_before(output, fixtures=FIXTURES):
-    for seed, name, _ in break_before_variants():
+def break_before_value_variants():
+    for pattern, width, enabled in product(PATTERNS, (8, 16), ('0', '1')):
+        seed = f'{PREFIX}pattern-group-{pattern.lower()}-full-size{width}-matching-divider'
+        yield seed, f'{seed}-page-break-before-{enabled}', enabled
+
+
+def generate_break_before(output, fixtures=FIXTURES, *, explicit_values=False):
+    if explicit_values:
+        variants = break_before_value_variants()
+    else:
+        variants = ((seed, name, None) for seed, name, _ in break_before_variants())
+    for seed, name, enabled in variants:
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {part: archive.read(part) for part in archive.namelist()}
         xml = parts['word/document.xml'].decode()
+        tag = '<w:pageBreakBefore/>' if enabled is None else f'<w:pageBreakBefore w:val="{enabled}"/>'
         xml, count = re.subn(
             r'<w:p><w:pPr>(?=<w:pBdr>(?:(?!</w:p>).)*<w:t>Second paragraph</w:t>)',
-            '<w:p><w:pPr><w:pageBreakBefore/>', xml,
+            '<w:p><w:pPr>' + tag, xml,
         )
         if count != 1:
             raise ValueError(f'Expected the second grouped paragraph in {seed}')
@@ -60,4 +71,6 @@ if __name__ == '__main__':
     for name in generate_spacing_flow(FIXTURES, gaps=(0, 8)):
         print(name)
     for name in generate_break_before(FIXTURES):
+        print(name)
+    for name in generate_break_before(FIXTURES, explicit_values=True):
         print(name)
