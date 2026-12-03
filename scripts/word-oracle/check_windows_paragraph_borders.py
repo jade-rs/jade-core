@@ -15,7 +15,7 @@ from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
-from generate_windows_patterned_box_cases import box_variants
+from generate_windows_patterned_box_cases import box_variants, separator_variants
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
 CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
@@ -35,6 +35,7 @@ PATTERNED_RULE_CAPTURE_SHA256 = 'b1efa0e9060953cdc57a30333759a61b95a757b1ca99f7c
 SMALL_GAP_CAPTURE_SHA256 = 'b6147312f6ffffea87846c040e7480d40177a41c4ccc21ded1997d252b2445c5'
 THIN_PATTERN_CAPTURE_SHA256 = 'b9538288ceb358697f3ed5ed38ba5336bcfb2d441350dd8ab3bfab686fd96988'
 PATTERNED_BOX_CAPTURE_SHA256 = '9073f515784fb6f34d2bd594de33a60106d95e41411e9e512b2e36abcba92541'
+PATTERNED_SEPARATOR_CAPTURE_SHA256 = 'abec87c782e08da95e208c36c519cd8996578ac367b592211c3e24fc216ccaa4'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -69,6 +70,12 @@ def compare_patterned_borders(word_pdf, native_pdf, fixture):
 
 def compare_patterned_boxes(word_pdf, native_pdf, fixture):
     compare_coloured_borders(word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles)
+
+
+def compare_patterned_separators(word_pdf, native_pdf, fixture):
+    compare_coloured_borders(
+        word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles, between=True,
+    )
 
 
 def compare_small_gap_borders(word_pdf, native_pdf, fixture):
@@ -176,3 +183,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-separators' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_SEPARATOR_CAPTURE_SHA256, {name for _, name, *_ in separator_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_separators)

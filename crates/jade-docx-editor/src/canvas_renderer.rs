@@ -22441,7 +22441,7 @@ where
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_box_borders.is_some_and(|borders| {
                 borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
-                    && [&borders.top, &borders.bottom, &borders.left, &borders.right, &borders.between]
+                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
                         .into_iter()
                         .flatten()
                         .filter(|edge| edge.is_visible())
@@ -22449,6 +22449,13 @@ where
                             parse_border_kind(edge.val.as_ref()),
                             BorderKind::Single | BorderKind::Double
                         ))
+                    && borders.between.as_ref().is_none_or(|edge| {
+                        let kind = parse_border_kind(edge.val.as_ref());
+                        !edge.is_visible()
+                            || matches!(kind, BorderKind::Single | BorderKind::Double)
+                            || kind != BorderKind::DashSmallGap
+                                && windows_paragraph_dash_pattern(kind).is_some()
+                    })
             });
         let prefix_replay = self
             .prefix_replay_until
