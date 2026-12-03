@@ -36,5 +36,6 @@ def generate_keep_flow(output, fixtures=FIXTURES, *, kind):
 
 
 if __name__ == '__main__':
-    for name in generate_keep_flow(FIXTURES, kind='lines'):
-        print(name)
+    for kind in ('lines', 'next'):
+        for name in generate_keep_flow(FIXTURES, kind=kind):
+            print(name)

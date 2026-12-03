@@ -3309,9 +3309,8 @@ impl ResolvedParagraphBorders {
             && self.bar.is_none()
     }
 
-    fn new_flow_separator(&self, flow: (usize, usize)) -> Option<&ResolvedBorderEdge> {
-        self.incoming.filter(|join| join.flow != flow)?;
-        self.top.as_ref()
+    fn continues_from_other_flow(&self, flow: (usize, usize)) -> bool {
+        self.incoming.is_some_and(|join| join.flow != flow)
     }
 
     fn incoming_in_flow(
@@ -3323,7 +3322,7 @@ impl ResolvedParagraphBorders {
         if incoming.flow == flow {
             return Some(incoming);
         }
-        let separator = self.new_flow_separator(flow)?;
+        let separator = self.top.as_ref()?;
         Some(ParagraphBorderContinuation {
             flow,
             previous_line_bottom: text_top - separator.space_px - separator.width_px,
@@ -23825,20 +23824,29 @@ where
         let incoming_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
             .map(|borders| {
-                let flow = (self.current_page_number, self.column_index);
-                let after = self.trailing_spacing_after
+                let current_flow = (self.current_page_number, self.column_index);
+                // A keepNext group can already have moved before its first
+                // paragraph arrives here. Its divider still joins the prior
+                // box on the recorded page and column.
+                let (flow, end, after) = self.trailing_spacing_after
                     .filter(|&(page, column, end_y, _)| {
-                        (page, column) == flow && (end_y - self.current_y).abs() <= 1e-3
+                        (page, column) != current_flow || (end_y - self.current_y).abs() <= 1e-3
                     })
-                    .filter(|_| previous_body_element.is_some_and(|previous| {
-                        !self.contextual_suppresses_spacing_after(previous)
-                    }))
-                    .map_or(0.0, |(_, _, _, spacing)| spacing);
+                    .map_or((current_flow, self.current_y, 0.0), |(page, column, end, spacing)| {
+                        ((page, column), end, spacing)
+                    });
+                let after = if previous_body_element.is_some_and(|previous| {
+                    self.contextual_suppresses_spacing_after(previous)
+                }) {
+                    0.0
+                } else {
+                    after
+                };
                 let separator = points_to_px(word_paragraph_between_border_extent_pt(borders.between.as_ref()));
                 ParagraphBorderContinuation {
                     flow,
-                    previous_line_bottom: self.current_y - after - separator,
-                    separator_text_top: self.current_y,
+                    previous_line_bottom: end - after - separator,
+                    separator_text_top: end,
                 }
             });
         let mut applied_spacing_before = 0.0;
@@ -26135,6 +26143,14 @@ where
                 self.column_index,
                 self.current_y,
                 spacing_after,
+            ));
+        } else if windows_grouped_border && border_box_continues && !paragraph_ended_with_page_break {
+            // Preserve the join's original flow even with no authored spacing.
+            self.trailing_spacing_after = Some((
+                self.current_page_number,
+                self.column_index,
+                self.current_y,
+                0.0,
             ));
         }
 
@@ -30068,14 +30084,14 @@ where
                 self.ensure_space(fit_height)?;
                 if line_index == 0 && leading_page_breaks == 0 {
                     let flow = (self.current_page_number, self.column_index);
-                    if let Some(separator) = paragraph_borders.as_ref()
-                        .and_then(|borders| borders.new_flow_separator(flow))
+                    if let Some(borders) = paragraph_borders.as_ref()
+                        .filter(|borders| borders.continues_from_other_flow(flow))
                     {
                         // Word prints a group's incoming separator at the
                         // top of the new column or page, before its first line.
-                        let extent = separator.width_px + separator.space_px;
+                        let extent = borders.top.as_ref().map_or(0.0, |edge| edge.width_px + edge.space_px);
                         self.current_y = self.current_column_top();
-                        if fit_height + extent <= self.effective_body_bottom() - self.current_y {
+                        if extent > 0.0 && fit_height + extent <= self.effective_body_bottom() - self.current_y {
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;
