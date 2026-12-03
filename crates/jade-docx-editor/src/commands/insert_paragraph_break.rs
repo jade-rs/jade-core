@@ -2645,4 +2645,219 @@ mod tests {
             check(&reload(&doc), &format!("delete at {offset}, reloaded"));
         }
     }
+
+    /// `body` in `comment.docx`, with a footnote with id 1 for a reference
+    /// mark in it.
+    fn commented_docx_with_body_and_footnote(body: &str) -> Vec<u8> {
+        use std::io::Read;
+        let data = commented_docx_with_body(body);
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).expect("zip");
+        let mut files = std::collections::HashMap::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("entry");
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).expect("read part");
+            files.insert(entry.name().expect("entry name").into_owned(), contents);
+        }
+        let edit = |name: &str, before: &str, insert: &str| {
+            let mut xml = String::from_utf8(files[name].clone()).expect("UTF-8 part");
+            let at = xml.rfind(before).expect("insertion point");
+            xml.insert_str(at, insert);
+            (name.to_string(), xml.into_bytes())
+        };
+        let overrides = std::collections::HashMap::from([
+            edit(
+                "[Content_Types].xml",
+                "</Types>",
+                r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+            ),
+            edit(
+                "word/_rels/document.xml.rels",
+                "</Relationships>",
+                r#"<Relationship Id="rIdFootnotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+            ),
+            (
+                "word/footnotes.xml".to_string(),
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> note</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ]);
+        jade_docx_writer::write_docx(&files, &overrides).expect("build package")
+    }
+
+    /// The range markers and comment references in `xml`, each written out
+    /// whole, in document order.
+    fn marker_tags(xml: &str) -> Vec<&str> {
+        let mut tags = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find("<w:") {
+            let from = &rest[start..];
+            let end = from.find('>').expect("tag end") + 1;
+            let tag = &from[..end];
+            if [
+                "<w:bookmarkStart ",
+                "<w:bookmarkEnd ",
+                "<w:commentRangeStart ",
+                "<w:commentRangeEnd ",
+                "<w:commentReference ",
+            ]
+            .iter()
+            .any(|name| tag.starts_with(name))
+            {
+                tags.push(tag);
+            }
+            rest = &from[end..];
+        }
+        tags
+    }
+
+    /// The markers inside each `w:fldSimple` of `xml`, field by field.
+    fn markers_by_field(xml: &str) -> Vec<Vec<&str>> {
+        let mut fields = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find("<w:fldSimple ") {
+            let from = &rest[start..];
+            let end = from.find("</w:fldSimple>").expect("field end");
+            fields.push(marker_tags(&from[..end]));
+            rest = &from[end..];
+        }
+        fields
+    }
+
+    /// Enter at every offset of a paragraph holding two simple fields, one
+    /// of them holding range markers, or a commented simple field next to a
+    /// note reference mark. The XML split counts a QUOTE or AUTHOR field's
+    /// cached result and not the note mark, so its offset is not the model's:
+    /// a field placed by it went to one paragraph while its run went to the
+    /// other, and the sync rebuilt the field as plain text without its
+    /// markers. Each field must stay a field holding its own markers, each
+    /// marker written once with a comment's reference after its range end,
+    /// tracked or not, after a reload, after Backspace joins the paragraphs
+    /// again, and undo and redo must give back the XML byte for byte.
+    #[test]
+    fn enter_keeps_markers_in_a_simple_field_beside_another_field_or_a_note_mark() {
+        let commented = |instr: &str| {
+            format!(
+                r#"<w:fldSimple w:instr=" {instr} "><w:commentRangeStart w:id="0"/><w:r><w:t>xyz</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:fldSimple>"#
+            )
+        };
+        let bookmarked = |instr: &str| {
+            format!(
+                r#"<w:fldSimple w:instr=" {instr} "><w:bookmarkStart w:id="7" w:name="mark"/><w:r><w:t>uvw</w:t></w:r><w:bookmarkEnd w:id="7"/></w:fldSimple>"#
+            )
+        };
+        let plain = |instr: &str| {
+            format!(r#"<w:fldSimple w:instr=" {instr} "><w:r><w:t>pqr</w:t></w:r></w:fldSimple>"#)
+        };
+        let text = |text: &str| format!(r#"<w:r><w:t>{text}</w:t></w:r>"#);
+        let note = r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#;
+        let mut paragraphs = Vec::new();
+        for instr in ["AUTHOR", r#"QUOTE &quot;q&quot;"#] {
+            paragraphs.extend([
+                [text("ab"), plain(instr), bookmarked(instr), text("cd")].concat(),
+                [
+                    text("ab"),
+                    commented(instr),
+                    text("mn"),
+                    plain(instr),
+                    text("cd"),
+                ]
+                .concat(),
+                [text("ab"), commented(instr), plain(instr), text("cd")].concat(),
+                [text("ab"), commented(instr), note.into(), text("cd")].concat(),
+                [text("ab"), note.into(), commented(instr), text("cd")].concat(),
+            ]);
+        }
+        for paragraph in paragraphs {
+            let body = format!(r#"<w:p>{paragraph}</w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#);
+            let data = commented_docx_with_body_and_footnote(&body);
+            let loaded =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+            let original = document_xml(&loaded);
+            let original_fields = markers_by_field(&original);
+            let original_text = paragraph_text(loaded.paragraph(0).expect("paragraph"));
+            let check = |doc: &WordDocument, at: &str| {
+                let xml = document_xml(doc);
+                assert_eq!(markers_by_field(&xml), original_fields, "{at}: {xml}");
+                let tags = marker_tags(&xml);
+                for tag in marker_tags(&original) {
+                    assert_eq!(
+                        tags.iter().filter(|written| **written == tag).count(),
+                        1,
+                        "{tag} {at}: {xml}"
+                    );
+                }
+                if let Some(start) = xml.find(r#"<w:commentRangeStart w:id="0"/>"#) {
+                    let end = xml.find(r#"<w:commentRangeEnd w:id="0"/>"#).expect("end");
+                    let reference = xml.find(r#"<w:commentReference w:id="0"/>"#).expect("ref");
+                    assert!(start < end && end < reference, "{at}: {xml}");
+                }
+                let reloaded = reload(doc);
+                assert_eq!(document_xml(&reloaded), xml, "{at}: reload");
+                let texts = |doc: &WordDocument| {
+                    (0..doc.paragraph_count())
+                        .map(|index| paragraph_text(doc.paragraph(index).expect("paragraph")))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(texts(doc), texts(&reloaded), "{at}: live model and reload");
+            };
+            for tracked in [false, true] {
+                for offset in 0..=original_text.chars().count() {
+                    let at = format!("{paragraph} tracked={tracked}, Enter at {offset}");
+                    let mut doc =
+                        executor::block_on(WordDocument::load(&data, &Options::default()))
+                            .expect("load");
+                    if tracked {
+                        doc.set_revision_session(Some(crate::word_document::RevisionSession {
+                            author: Some("reviewer".into()),
+                            date: Some("2026-09-25T00:00:00Z".into()),
+                            date_utc: None,
+                        }));
+                    }
+                    let range = SelectionRange::collapsed(
+                        doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
+                    );
+                    let mut selection = Some(range);
+                    let mut executor = CommandExecutor::new();
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    executor
+                        .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+                        .expect("break");
+                    let split = document_xml(ctx.document);
+                    assert!(executor.undo(&mut ctx).expect("undo"), "{at}");
+                    assert_eq!(document_xml(ctx.document), original, "{at}: undo");
+                    assert!(executor.redo(&mut ctx).expect("redo"), "{at}");
+                    assert_eq!(document_xml(ctx.document), split, "{at}: redo");
+                    check(&doc, &at);
+
+                    // Backspace at the start of the new paragraph joins them.
+                    // A note's paragraph is listed among the surfaces too.
+                    let second = doc.surface_index_for_body(1).expect("new paragraph");
+                    let range = SelectionRange::collapsed(
+                        doc.model_to_rendered_text_position(TextPosition::new(second, 0)),
+                    );
+                    let mut selection = Some(range);
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    CommandExecutor::new()
+                        .execute(
+                            Box::new(crate::commands::delete_text::DeleteTextCommand::new(
+                                range,
+                                crate::commands::delete_text::DeleteDirection::Backward,
+                            )),
+                            &mut ctx,
+                        )
+                        .expect("backspace");
+                    check(&doc, &format!("{at} and Backspace"));
+                    if !tracked {
+                        assert_eq!(
+                            paragraph_text(doc.paragraph(0).expect("paragraph")),
+                            original_text,
+                            "{at} and Backspace"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
