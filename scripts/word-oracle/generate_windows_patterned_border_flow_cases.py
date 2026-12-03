@@ -11,14 +11,16 @@ EXPLICIT_FLOWS = ('explicit-page', 'explicit-column')
 AUTOMATIC_FLOWS = ('automatic-page', 'automatic-column')
 
 
-def flow_variants(flows=EXPLICIT_FLOWS):
+def flow_variants(flows=EXPLICIT_FLOWS, *, matching_divider=False):
     for pattern, width, flow in product(PATTERNS, (8, 16), flows):
         seed = f'{PREFIX}pattern-group-{pattern.lower()}-full-size{width}'
+        if matching_divider:
+            seed += '-matching-divider'
         yield seed, f'{seed}-{flow}', flow
 
 
-def generate_flow(output, fixtures=FIXTURES, *, flows=EXPLICIT_FLOWS):
-    for seed, name, flow in flow_variants(flows):
+def generate_flow(output, fixtures=FIXTURES, *, flows=EXPLICIT_FLOWS, matching_divider=False):
+    for seed, name, flow in flow_variants(flows, matching_divider=matching_divider):
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {part: archive.read(part) for part in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -76,4 +78,6 @@ if __name__ == '__main__':
     for name in generate_flow(FIXTURES, flows=EXPLICIT_FLOWS + AUTOMATIC_FLOWS):
         print(name)
     for name in generate_related_flow(FIXTURES):
+        print(name)
+    for name in generate_flow(FIXTURES, flows=AUTOMATIC_FLOWS, matching_divider=True):
         print(name)

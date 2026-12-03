@@ -15,7 +15,7 @@ from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
-from generate_windows_patterned_border_flow_cases import flow_variants, related_flow_variants
+from generate_windows_patterned_border_flow_cases import AUTOMATIC_FLOWS, flow_variants, related_flow_variants
 from generate_windows_patterned_box_cases import (
     box_variants, corner_variants, group_line_variants, patterned_group_spacing_variants,
     mixed_double_variants, one_sided_corner_variants,
@@ -58,6 +58,7 @@ AUTOMATIC_PATTERNED_FLOW_CAPTURE_SHA256 = {
     'automatic-column': 'ec9d89ea3ae543046ef0d5480d2ecffdc89e08bddadd2e7d8f5c838a5c7fb9bf',
 }
 RELATED_BORDER_FLOW_CAPTURE_SHA256 = '7ff4829a483d1bc011c5487ea1ff42a390ce13c328297c4c922837aa1beb1726'
+MATCHING_DIVIDER_FLOW_CAPTURE_SHA256 = '30910e6315a57d11c2310a29514004a4b9d7a8df6dd6df7ca0d13da0b9c1afdb'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -277,6 +278,13 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-border-automatic-flow' / f'word-{WORD_VERSION}.zip',
                   RELATED_BORDER_FLOW_CAPTURE_SHA256, {name for _, name, *_ in related_flow_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-divider-flow' / f'word-{WORD_VERSION}.zip',
+                  MATCHING_DIVIDER_FLOW_CAPTURE_SHA256,
+                  {name for _, name, _ in flow_variants(AUTOMATIC_FLOWS, matching_divider=True)},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
