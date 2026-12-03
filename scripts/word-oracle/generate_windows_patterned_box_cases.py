@@ -20,14 +20,35 @@ def box_variants():
         yield seed,name,pattern,axis,lines
 
 
-def generate_boxes(output, fixtures=FIXTURES):
-    for seed, name, pattern, axis, lines in box_variants():
+def rtl_box_variants():
+    for alignment, axis, pattern in product(
+            ('left-legacy', 'end-logical'), ('horizontal', 'vertical', 'full'), ('dashed', 'dotted')):
+        seed = f'word-windows-edge-rtl-paragraph-outline-{alignment}-compat15'
+        yield seed, f'{seed}-pattern-{pattern}-{axis}', pattern, axis, 1
+
+
+def generate_boxes(output, fixtures=FIXTURES, *, variants=box_variants):
+    for seed, name, pattern, axis, lines in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
-        sides={'horizontal':'top|bottom','vertical':'left|right','full':'top|bottom|left|right'}[axis]
-        xml, count = re.subn(rf'(<w:(?:{sides}) w:val=)"single"',rf'\1"{pattern}"',parts['word/document.xml'].decode())
-        if count != (4 if axis=='full' else 2):
-            raise ValueError(seed)
+        sides = {
+            'horizontal': {'top', 'bottom'},
+            'vertical': {'left', 'right'},
+            'full': {'top', 'bottom', 'left', 'right'},
+        }[axis]
+
+        def replace(match):
+            rule, side = match.group(1, 2)
+            if side in sides:
+                rule = rule.replace('w:val="single"', f'w:val="{pattern}"')
+            return f'{rule}"{COLOURS[side]}"'
+
+        xml, count = re.subn(
+            r'(<w:(top|bottom|left|right) w:val="single"[^>]*w:color=)"[0-9A-F]{6}"',
+            replace, parts['word/document.xml'].decode(),
+        )
+        if count != 4:
+            raise ValueError(f'Expected four single borders in {seed}')
         if lines==2:
             text='<w:t>Bordered paragraph</w:t>'
             if xml.count(text) != 1:
@@ -72,3 +93,5 @@ if __name__ == '__main__':
     for generate in (generate_boxes, generate_separators):
         for name in generate(FIXTURES):
             print(name)
+    for name in generate_boxes(FIXTURES, variants=rtl_box_variants):
+        print(name)

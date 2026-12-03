@@ -901,6 +901,54 @@
     "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-mixed-vertical",
     "docx_sha256": "619b5a2092c31dde3883dece4f0463263dea4db060e97945e3657579246d8f47"
   },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dashed-full",
+    "docx_sha256": "f8a6675e33573779c60b5c1274cf8ba1df4a38d94eff060dc7d69407aa919364"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dashed-horizontal",
+    "docx_sha256": "1c9e94981e4927ce1b710e0d78a902446e0fe44c9fb5f205b0a95f36b8fb330b"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dashed-vertical",
+    "docx_sha256": "13d5d27a3ca99d3b6971bb6b353d666761b1295491a32f21578e0af9dd61df34"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dotted-full",
+    "docx_sha256": "8531412b0cbeaa6b3f74882c60a0f459ee23f1aa7f18d99b0d2ddace59927382"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dotted-horizontal",
+    "docx_sha256": "c5547ec5296de19840c16a4d9b1ddba44150dd1e3ee67ba4a69ba64d396b4f94"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-end-logical-compat15-pattern-dotted-vertical",
+    "docx_sha256": "45412bd62c54b2723efe2abf45ae37a9ab671ce833a3a491c28bc1afc4d9d4c4"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dashed-full",
+    "docx_sha256": "86f570f26608e8293fc01013813d17ce35e4f05fe353f19ff7846db6a79dd546"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dashed-horizontal",
+    "docx_sha256": "0582c9b65588b7f99a4a537369f58fc6fcc927beb68aeb390ed06d9d3eb8b0c1"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dashed-vertical",
+    "docx_sha256": "0280e55ffc0a74507edf78b127974fb4cb04b2fa6e9a11465942a174709dadf3"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dotted-full",
+    "docx_sha256": "bf4f361577d36c5ab0e30d3f55a9eee89e8112d03d8facd9c672a071c7aec430"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dotted-horizontal",
+    "docx_sha256": "c2f637227ded691835f8679614a229cc64fb42452627d9d05b499a5bcf51d640"
+  },
+  {
+    "fixture": "word-windows-edge-rtl-paragraph-outline-left-legacy-compat15-pattern-dotted-vertical",
+    "docx_sha256": "427089998b7f760b4c263820049d79aff30b7d2a3e8b7262fc37fa339676d6d2"
+  },
     {
       "fixture": "word-windows-edge-run-position",
       "docx_sha256": "51d1cc390dd83e0f4cae80ca8920321b7644e7126148d505fa3139413a5df9c9"
