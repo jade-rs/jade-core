@@ -5,9 +5,10 @@ from pathlib import Path
 
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
-from compare_windows_borders import compare
+from compare_windows_borders import compare, rectangles, uncovered
 from generate_windows_mixed_paragraph_border_cases import (
-    double_box_spacing_variants, double_separator_variants, mixed_box_variants, rtl_mixed_box_variants,
+    COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
+    mixed_box_variants, rtl_mixed_box_variants,
 )
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
@@ -26,6 +27,7 @@ MIXED_BOX_CAPTURE_SHA256 = '6eab2964da05db64a98e2abef7214c2dfd7d75d279ee47788e8d
 DOUBLE_SEPARATOR_CAPTURE_SHA256 = '77f4e3f0d80bc1cf28b98ffffb6b5efb381848dcd57c6a2081fc457ab345bd79'
 DOUBLE_BOX_SPACING_CAPTURE_SHA256 = '8534574af7e73500edf50a3c7fb02ea2090e8ca4d24e80f7429d31641acfeb84'
 RTL_MIXED_BOX_CAPTURE_SHA256 = 'cfc1bb44b96d811c38225b6833e83593d0cd196a111105c69ba470cc664fa068'
+COLOURED_JOIN_CAPTURE_SHA256 = 'f18ef88be3cadffffdac4f787449fd84de6f6af9735710da1e2fc2849618da82'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -33,6 +35,25 @@ def compare_borders(word_pdf, native_pdf, fixture):
                  if not page['word_rectangles'] or page['word_uncovered_count']
                  or page['native_uncovered_count']]
     require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
+
+
+def compare_coloured_borders(word_pdf, native_pdf, fixture):
+    def visible_rectangles(pdf, ink):
+        # Equivalent PDF clip and fill coordinates can round to different
+        # floats and leave a sub-millipoint sliver after clipping.
+        return [[r for r in page if r[2] - r[0] >= .001 and r[3] - r[1] >= .001]
+                for page in rectangles(pdf, ink=ink, visible_ink_only=True)]
+
+    for side, hex_colour in COLOURS.items():
+        ink = tuple(value / 255 for value in bytes.fromhex(hex_colour))
+        word = visible_rectangles(word_pdf, ink)
+        native = visible_rectangles(native_pdf, ink)
+        require(len(word) == len(native) == 1, f'{fixture}: expected one painted page')
+        if side != 'between' or '-colour-group-' in fixture:
+            require(word[0], f'{fixture}: Word has no {side} ink')
+        missing, extra = uncovered(word[0], native[0]), uncovered(native[0], word[0])
+        require(not missing and not extra,
+                f'{fixture}: {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
 
 
 if __name__ == '__main__':
@@ -106,3 +127,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-coloured-joins' / f'word-{WORD_VERSION}.zip',
+                  COLOURED_JOIN_CAPTURE_SHA256, {name for _, name, _ in coloured_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_coloured_borders)
