@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'public/fixtures'
 PREFIX = 'word-windows-edge-paragraph-'
 PATTERNS = ('dotted', 'dashed', 'dotDash')
+SMALL_GAP_PATTERNS = ('dashSmallGap',)
 
 
 def patterned_variants(patterns=PATTERNS):
@@ -33,5 +34,5 @@ def generate(output, fixtures=FIXTURES, *, patterns=PATTERNS):
 
 
 if __name__ == '__main__':
-    for name in generate(FIXTURES):
+    for name in generate(FIXTURES, patterns=PATTERNS + SMALL_GAP_PATTERNS):
         print(name)
