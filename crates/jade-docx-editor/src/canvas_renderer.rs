@@ -266,6 +266,25 @@ struct SectionSeekGeometry {
     footer_distance: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrailingParagraphSpacing {
+    flow: (usize, usize),
+    end_y: f64,
+    amount: f64,
+    border_box_crossed_flow: bool,
+}
+
+impl TrailingParagraphSpacing {
+    fn new(page: usize, column: usize, end_y: f64, amount: f64) -> Self {
+        Self {
+            flow: (page, column),
+            end_y,
+            amount,
+            border_box_crossed_flow: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PageStartSeekSnapshot {
     paragraph_index: usize,
@@ -276,7 +295,7 @@ struct PageStartSeekSnapshot {
     page_offset_y: f64,
     current_y: f64,
     last_line_baseline: f64,
-    trailing_spacing_after: Option<(usize, usize, f64, f64)>,
+    trailing_spacing_after: Option<TrailingParagraphSpacing>,
     column_layout: ColumnLayout,
     current_text_direction: Option<TextDirection>,
     current_doc_grid: Option<DocGrid>,
@@ -5226,7 +5245,7 @@ where
     /// exactly that spot overlaps its spacing-before with it
     /// ([`collapsed_spacing_before`]); anything drawn in between (a table, a
     /// page break) moves the cursor and so leaves both in full.
-    trailing_spacing_after: Option<(usize, usize, f64, f64)>,
+    trailing_spacing_after: Option<TrailingParagraphSpacing>,
     /// Shared so a render handed the same lines again (a page-bitmap fetch,
     /// a keystroke) keeps them instead of copying them; see
     /// [`Self::adopt_header_footer_lines`].
@@ -8097,7 +8116,8 @@ where
         }
 
         jade_docx_layout::line_metrics::resolve_preceding_body_spacing_after(
-            self.trailing_spacing_after,
+            self.trailing_spacing_after
+                .map(|tail| (tail.flow.0, tail.flow.1, tail.end_y, tail.amount)),
             self.current_page_number,
             self.column_index,
             self.current_y,
@@ -20569,7 +20589,7 @@ where
         self.column_index = after.column_index;
         self.last_line_baseline = after.last_line_baseline;
         self.trailing_spacing_after = layout.trailing_spacing_after.map(|amount| {
-            (
+            TrailingParagraphSpacing::new(
                 self.current_page_number,
                 self.column_index,
                 self.current_y,
@@ -20815,12 +20835,11 @@ where
             .map_or(0.0, |amount| amount.px_with_line_unit(line_box.height));
         let preceding_after = self
             .trailing_spacing_after
-            .filter(|&(page, column, y, _)| {
-                page == self.current_page_number
-                    && column == self.column_index
-                    && (y - self.current_y).abs() <= 0.01
+            .filter(|tail| {
+                tail.flow == (self.current_page_number, self.column_index)
+                    && (tail.end_y - self.current_y).abs() <= 0.01
             })
-            .map_or(0.0, |(_, _, _, amount)| amount);
+            .map_or(0.0, |tail| tail.amount);
         let before = collapsed_spacing_before(before, preceding_after);
         if self.rendering_page_footnotes
             && self.note_area_bottom.is_some_and(|bottom| {
@@ -20974,7 +20993,7 @@ where
     fn advance_past_math_block(&mut self, line_height: f64, baseline: f64, after: f64) {
         self.last_line_baseline = self.current_y + baseline;
         self.current_y += line_height + after;
-        self.trailing_spacing_after = Some((
+        self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
             self.current_page_number,
             self.column_index,
             self.current_y,
@@ -22331,7 +22350,7 @@ where
             let previous_page = self.current_page_number;
             self.force_page_break()?;
             if preceding_after > 0.0 && self.current_page_number != previous_page {
-                self.trailing_spacing_after = Some((
+                self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
                     self.current_page_number,
                     self.column_index,
                     self.current_y,
@@ -22693,7 +22712,7 @@ where
                                 self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                                 self.trailing_spacing_after =
                                     entry.end_spacing_after.map(|amount| {
-                                        (
+                                        TrailingParagraphSpacing::new(
                                             self.current_page_number,
                                             self.column_index,
                                             self.current_y,
@@ -22798,7 +22817,7 @@ where
                             self.current_y = entry.end_y + y_offset;
                             self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                             self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                                (
+                                TrailingParagraphSpacing::new(
                                     self.current_page_number,
                                     self.column_index,
                                     self.current_y,
@@ -22894,7 +22913,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -23099,7 +23118,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -23253,7 +23272,7 @@ where
                                 self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                                 self.trailing_spacing_after =
                                     entry.end_spacing_after.map(|amount| {
-                                        (
+                                        TrailingParagraphSpacing::new(
                                             self.current_page_number,
                                             self.column_index,
                                             self.current_y,
@@ -23359,7 +23378,7 @@ where
                             self.current_y = entry.end_y + y_offset;
                             self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                             self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                                (
+                                TrailingParagraphSpacing::new(
                                     self.current_page_number,
                                     self.column_index,
                                     self.current_y,
@@ -23533,7 +23552,7 @@ where
                         self.current_y = entry.end_y + y_offset;
                         self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                         self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                            (
+                            TrailingParagraphSpacing::new(
                                 self.current_page_number,
                                 self.column_index,
                                 self.current_y,
@@ -23635,7 +23654,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -23659,6 +23678,7 @@ where
             self.drawing_uncached_paragraph = true;
         }
 
+        let mut first_border_flow = None;
         let mut cache_commands: Vec<DrawCommand> = Vec::new();
         let mut cache_selection_text = String::new();
         let mut cache_selection_lines: Vec<SelectionLineLayout> = Vec::new();
@@ -23872,12 +23892,12 @@ where
                 // A keepNext group can already have moved before its first
                 // paragraph arrives here. Its divider still joins the prior
                 // box on the recorded page and column.
-                let (flow, end, after) = self.trailing_spacing_after
-                    .filter(|&(page, column, end_y, _)| {
-                        (page, column) != current_flow || (end_y - self.current_y).abs() <= 1e-3
-                    })
-                    .map_or((current_flow, self.current_y, 0.0), |(page, column, end, spacing)| {
-                        ((page, column), end, spacing)
+                let trailing = self.trailing_spacing_after.filter(|tail| {
+                    tail.flow != current_flow || (tail.end_y - self.current_y).abs() <= 1e-3
+                });
+                let (flow, end, after) =
+                    trailing.map_or((current_flow, self.current_y, 0.0), |tail| {
+                        (tail.flow, tail.end_y, tail.amount)
                     });
                 let after = if previous_body_element.is_some_and(|previous| {
                     self.contextual_suppresses_spacing_after(previous)
@@ -23887,19 +23907,7 @@ where
                     after
                 };
                 let separator = points_to_px(word_paragraph_between_border_extent_pt(borders.between.as_ref()));
-                // An inline break can move the preceding paragraph before
-                // its trailing position is recorded in the current flow.
-                let preserve_subdot_end = borders.between.as_ref().is_some_and(|edge| {
-                    edge.size_eighths.is_none()
-                        && matches!(edge.val.as_deref(), Some("single" | "double"))
-                }) && previous_body_element
-                    .and_then(|previous| self.spacing_scan_body_elements().get(previous))
-                    .and_then(BodyElement::as_paragraph)
-                    .is_some_and(|paragraph| {
-                        paragraph.runs.iter().any(|run| {
-                            run.text.contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
-                        })
-                    });
+                let preserve_subdot_end = trailing.is_some_and(|tail| tail.border_box_crossed_flow);
                 ParagraphBorderContinuation {
                     flow,
                     previous_line_bottom: end - after - separator,
@@ -25872,6 +25880,7 @@ where
                             )
                         })
                         .map(Rc::new),
+                    &mut first_border_flow,
                     if cache_eligible {
                         Some(&mut cache_commands)
                     } else {
@@ -26196,7 +26205,7 @@ where
             }
             // Word collapses the next paragraph's before spacing against the
             // specified after spacing even when contextual spacing hides it.
-            self.trailing_spacing_after = Some((
+            self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
                 self.current_page_number,
                 self.column_index,
                 self.current_y,
@@ -26204,12 +26213,23 @@ where
             ));
         } else if windows_grouped_border && border_box_continues && !paragraph_ended_with_page_break {
             // Preserve the join's original flow even with no authored spacing.
-            self.trailing_spacing_after = Some((
+            self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
                 self.current_page_number,
                 self.column_index,
                 self.current_y,
                 0.0,
             ));
+        }
+
+        if windows_grouped_border && border_box_continues {
+            if let Some(tail) = self.trailing_spacing_after.as_mut() {
+                let flow = tail.flow;
+                // This paragraph can resume the box or cross a break itself.
+                // Later paragraphs in the same box use the same clipping rule.
+                tail.border_box_crossed_flow = incoming_border.is_some_and(|join| {
+                    join.preserve_subdot_end || join.flow != flow
+                }) || first_border_flow.is_some_and(|first| first != flow);
+            }
         }
 
         for object in floating_paint_objects
@@ -26314,7 +26334,7 @@ where
                         ),
                         end_spacing_after: self
                             .trailing_spacing_after
-                            .map(|(_, _, _, amount)| amount),
+                            .map(|tail| tail.amount),
                         end_spacing_after_consumed: self
                             .current_spacing_after_consumed()
                             .unwrap_or(f64::NAN),
@@ -26621,7 +26641,7 @@ where
                 self.last_line_baseline + self.page_offset_y,
             );
             result.trailing_spacing_after =
-                self.trailing_spacing_after.map(|(_, _, _, amount)| amount);
+                self.trailing_spacing_after.map(|tail| tail.amount);
             result.trailing_spacing_after_consumed =
                 self.current_spacing_after_consumed().unwrap_or(f64::NAN);
             let marks = self.band_paint_marks.take();
@@ -28466,6 +28486,7 @@ where
         paragraph_shading: Option<ShadingPaint>,
         windows_shading_continuation: bool,
         paragraph_borders: Option<Rc<ResolvedParagraphBorders>>,
+        first_border_flow: &mut Option<(usize, usize)>,
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
@@ -30522,6 +30543,9 @@ where
                     (paragraph_base_x, default_right_limit)
                 };
                 let flow = (self.current_page_number, self.column_index);
+                if windows_box {
+                    first_border_flow.get_or_insert(flow);
+                }
                 let incoming = if line_index != 0 {
                     None
                 } else if leading_page_breaks == 0 {
@@ -44935,9 +44959,9 @@ where
                 {
                     let delta = natural_start + gap.shift - self.current_y;
                     self.current_y += delta;
-                    if let Some((page, _, y, _)) = self.trailing_spacing_after.as_mut() {
-                        if *page == gap.page {
-                            *y += delta;
+                    if let Some(tail) = self.trailing_spacing_after.as_mut() {
+                        if tail.flow.0 == gap.page {
+                            tail.end_y += delta;
                         }
                     }
                     self.valign_gap_applied = (gap.page, gap.shift);
@@ -54599,7 +54623,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let trailing = Some((1, 0, renderer.current_y, 8.0));
+        let trailing = Some(TrailingParagraphSpacing::new(1, 0, renderer.current_y, 8.0));
         renderer.trailing_spacing_after = trailing;
         let body = doc_with_paragraph_texts(&["header"]).body.unwrap();
         renderer
