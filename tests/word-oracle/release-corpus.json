@@ -5751,6 +5751,78 @@
     "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size8-unmarked-groups-changed-top-space2",
     "docx_sha256": "27b540ec7ef6a41bc089677113fe4b41a97838312bdf1d83d71e2c2ea464fa5e"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size16-unmarked-groups-theme-different-colour",
+    "docx_sha256": "87cee7c90fffba61d851f14e68f6436a13621642ba5bc0ae9934c9c5cf1bfc80"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size16-unmarked-groups-theme-same-colour",
+    "docx_sha256": "fcd7ba9c4d51adb107ddd4c44c5d59a4570f96b373a42215fb1cde4927b8f124"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size16-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "cb1669562fa6124b3d18df66fd41326196b82b5dc721992617995c9d306ae5c9"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size8-unmarked-groups-theme-different-colour",
+    "docx_sha256": "66b86512724187b1bcf92ce8ab9683aac0548dd8a61a2fc60d2667f79001ec75"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size8-unmarked-groups-theme-same-colour",
+    "docx_sha256": "3fc38c5085b7174e41d811dc9f94a0624d15e92c5b1fa8ec48cba06cb4d3f44e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-size8-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "1c2e26bd3201f6e5eebb27dba48114af782b2bdd6dc5f056d7174b8083e2b774"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size16-unmarked-groups-theme-different-colour",
+    "docx_sha256": "7094d18e6dab61839063cb3a95e8536fe104addf3252dcff8fe65f38f63d96db"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size16-unmarked-groups-theme-same-colour",
+    "docx_sha256": "2ef6279bb5fa4a4436740f15ae08c3a212e6e507e9917f5c36979595ac2fba70"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size16-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "fa3271e37b8ef2d4eeea0eb036fd563c863cdaafd37001d040f4fe4804238668"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size8-unmarked-groups-theme-different-colour",
+    "docx_sha256": "d421fd6013ba3d44be1438754537e7132c6501893f839abe8e2538200b9e7fcd"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size8-unmarked-groups-theme-same-colour",
+    "docx_sha256": "16962e08a7f659d92a8269098dfd2ebb612c55250624780f23a727f95ed0d2ec"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotdash-size8-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "96a2d3ca66639c7aae502b81f9a31b331ddd01775f10a9121c9c19e1f05fef9f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size16-unmarked-groups-theme-different-colour",
+    "docx_sha256": "60ebc5e4ab337ad0bd3b3b38e3f234503784d83419f7e8a4a9480b4099cd8291"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size16-unmarked-groups-theme-same-colour",
+    "docx_sha256": "cbee409ac643d64223c4357cd8d4e55f7c7e1a4960cab9fa495ff419652317cd"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size16-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "b7594f60e1f9d70a7b704619ff6565fbbe4aa7b15fe7d17dc4c084dd9130aad6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size8-unmarked-groups-theme-different-colour",
+    "docx_sha256": "5c152cc2c6d25cfb6ef36cabd37c53a582ff793615a09f0c9b224046755971e5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size8-unmarked-groups-theme-same-colour",
+    "docx_sha256": "f18e118266d2505c8ea293853d0ef4faf18e55773615f6279b4448edd03f8e92"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-size8-unmarked-groups-theme-stale-fallback",
+    "docx_sha256": "05c1fdab1165c119ca3b949205db94a80a2fd69d1ab9091ba8f60a81fafa09a6"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

@@ -13,6 +13,12 @@ def border_spacing_variants():
         yield seed, f'{seed}-changed-{mode}', mode
 
 
+def themed_border_variants():
+    for pattern, width, mode in product(PATTERNS, (8, 16), ('same-colour', 'stale-fallback', 'different-colour')):
+        seed = f'{PREFIX}pattern-group-{pattern.lower()}-size{width}-unmarked-groups'
+        yield seed, f'{seed}-theme-{mode}', mode
+
+
 def generate_variants(output, fixtures, variants, replace_box):
     for seed, name, mode in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -46,7 +52,22 @@ def generate_border_spacing(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, border_spacing_variants, replace_box)
 
 
+def generate_themed_borders(output, fixtures=FIXTURES):
+    def replace_box(box, index, mode):
+        if index != 1:
+            return box
+        theme = 'accent2' if mode == 'different-colour' else 'accent1'
+        fallback = 'EE2233' if mode == 'stale-fallback' else '4F81BD'
+        return update_edge(box, 'top', lambda edge: edge.replace(
+            'w:color="4F81BD"', f'w:color="{fallback}" w:themeColor="{theme}"',
+        ))
+
+    yield from generate_variants(output, fixtures, themed_border_variants, replace_box)
+
+
 if __name__ == '__main__':
     for fixture in generate_border_spacing(FIXTURES):
         print(fixture)
 
+    for fixture in generate_themed_borders(FIXTURES):
+        print(fixture)
