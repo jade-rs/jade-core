@@ -1974,6 +1974,125 @@ mod tests {
         }
     }
 
+    /// A REF or PAGEREF (with `\h`) whose result already spans paragraphs
+    /// stays one field when it is edited again: Enter in the part after the
+    /// break once the file is saved and opened again, Enter in the part
+    /// before it, and bold on part of either, with nothing but the field's
+    /// own `end` or `begin` (or neither) in the paragraph edited. Bold on
+    /// part of a result in one paragraph too.
+    ///
+    /// Each cut-off piece of the result was written as a new
+    /// `<w:fldSimple w:dirty="true">` nested in the open field (after a
+    /// reload, the piece no longer named its field's `begin`, and a middle
+    /// paragraph had neither `begin` nor `end` to show it was in one).
+    #[test]
+    fn a_ref_result_spanning_paragraphs_stays_one_field_when_edited_again() {
+        fn check(doc: &WordDocument, at: &str) {
+            let xml = document_xml(doc);
+            assert!(!xml.contains("<w:fldSimple"), "{at}: {xml}");
+            assert!(!xml.contains("w:dirty"), "{at}: {xml}");
+            assert!(!xml.contains("<w:hyperlink"), "{at}: {xml}");
+            assert_eq!(
+                xml.matches("w:instr=\"").count() + xml.matches("<w:instrText").count(),
+                1,
+                "{at}: {xml}"
+            );
+            assert_eq!(
+                field_char_kinds(&xml),
+                ["begin", "separate", "end"],
+                "{at}: {xml}"
+            );
+        }
+        fn run(doc: &mut WordDocument, command: Box<dyn crate::commands::Command>, at: &str) {
+            let mut selection = None;
+            let mut ctx = CommandContext::new(doc, &mut selection);
+            CommandExecutor::new()
+                .execute(command, &mut ctx)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+        }
+        fn enter(doc: &mut WordDocument, paragraph: usize, offset: usize, at: &str) {
+            let range = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
+            run(doc, Box::new(InsertParagraphBreakCommand::new(range)), at);
+        }
+        fn bold(doc: &mut WordDocument, paragraph: usize, from: usize, to: usize, at: &str) {
+            let range = SelectionRange::new(
+                TextPosition::new(paragraph, from),
+                TextPosition::new(paragraph, to),
+            );
+            run(
+                doc,
+                Box::new(crate::commands::apply_bold::ApplyBoldCommand::new(range)),
+                at,
+            );
+        }
+        let bookmark = r#"<w:p><w:bookmarkStart w:id="9" w:name="bm"/><w:r><w:t>next</w:t></w:r><w:bookmarkEnd w:id="9"/></w:p>"#;
+        for code in [r" REF bm \h ", r" PAGEREF bm \h "] {
+            for field in [
+                format!(
+                    r#"<w:fldSimple w:instr="{code}"><w:r><w:t>xyuv</w:t></w:r></w:fldSimple>"#
+                ),
+                format!(
+                    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{code}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>xyuv</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+                ),
+            ] {
+                let data = build_docx_with_body(&format!(
+                    r#"<w:p><w:r><w:t>ab</w:t></w:r>{field}<w:r><w:t>cd</w:t></w:r></w:p>{bookmark}"#
+                ));
+                let load = |bytes: &[u8]| {
+                    executor::block_on(WordDocument::load(bytes, &Options::default()))
+                        .expect("load")
+                };
+
+                // Enter in the result, save, open, Enter in the part after.
+                let at = format!("{field}: Enter, reload, Enter after");
+                let mut doc = load(&data);
+                enter(&mut doc, 0, 3, &at);
+                let mut doc = reload(&doc);
+                enter(&mut doc, 1, 1, &at);
+                check(&doc, &at);
+                check(&reload(&doc), &at);
+
+                // The same, with bold on part of the part after instead.
+                let at = format!("{field}: Enter, reload, bold after");
+                let mut doc = load(&data);
+                enter(&mut doc, 0, 3, &at);
+                let mut doc = reload(&doc);
+                bold(&mut doc, 1, 0, 1, &at);
+                check(&doc, &at);
+
+                // Enter in the result, then Enter in the part before it.
+                let at = format!("{field}: Enter, Enter before");
+                let mut doc = load(&data);
+                enter(&mut doc, 0, 4, &at);
+                enter(&mut doc, 0, 3, &at);
+                check(&doc, &at);
+                check(&reload(&doc), &at);
+                let xml = document_xml(&doc);
+                let paragraphs = body_paragraphs(&xml)
+                    .into_iter()
+                    .map(field_char_kinds)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    paragraphs[..3],
+                    [vec!["begin", "separate"], vec![], vec!["end"]],
+                    "{at}"
+                );
+
+                // Bold on part of the result in one paragraph.
+                let at = format!("{field}: bold");
+                let mut doc = load(&data);
+                bold(&mut doc, 0, 3, 4, &at);
+                let xml = document_xml(&doc);
+                assert!(!xml.contains("w:dirty"), "{at}: {xml}");
+                assert_eq!(
+                    xml.matches("w:instr=\"").count() + xml.matches("<w:instrText").count(),
+                    1,
+                    "{at}: {xml}"
+                );
+            }
+        }
+    }
+
     /// A simple field made complex for Enter: its code takes no part in the
     /// result's revisions, and the field's attributes and private data go to
     /// its `begin`.

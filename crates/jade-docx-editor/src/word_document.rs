@@ -2336,6 +2336,14 @@ impl RevisionDecision {
     }
 }
 
+/// A complex field's marks, as a run holds them.
+enum FieldEvent {
+    Begin,
+    Code(String),
+    Separate,
+    End,
+}
+
 /// What [`WordDocument::split_paragraph_element`] copied into the new
 /// paragraph: each moved XML element mapped to its copy.
 #[derive(Default)]
@@ -39238,16 +39246,28 @@ impl WordDocument {
                     let Some(paragraph_id) = paragraph.node_id else {
                         return;
                     };
+                    // Only an unbound run of an existing field needs to know
+                    // which fields the paragraph starts inside of.
+                    let open_at_start = if paragraph
+                        .runs
+                        .iter()
+                        .any(|run| run.node_id.is_none() && run.field.is_some())
+                    {
+                        Self::fields_open_before(doc, paragraph_id)
+                    } else {
+                        Vec::new()
+                    };
                     let Some(paragraph_element) = doc.element_mut(paragraph_id) else {
                         return;
                     };
                     let old_children = std::mem::take(&mut paragraph_element.children);
 
-                    let mut new_children = Self::build_paragraph_children(
+                    let mut new_children = Self::build_paragraph_children_in(
                         doc,
                         old_children,
                         &mut paragraph.runs,
                         preserve_drawings,
+                        &open_at_start,
                     );
                     Self::reanchor_comment_markers(
                         &mut new_children,
@@ -43385,6 +43405,19 @@ impl WordDocument {
         runs: &mut [Run],
         preserve_drawings: bool,
     ) -> Vec<XmlNode> {
+        Self::build_paragraph_children_in(doc, old_children, runs, preserve_drawings, &[])
+    }
+
+    /// [`Self::build_paragraph_children`] for a paragraph that starts inside
+    /// the results of the complex fields `open_at_start`, which an earlier
+    /// paragraph began (see [`Self::fields_open_before`]).
+    fn build_paragraph_children_in(
+        doc: &mut DocxXmlDocument,
+        old_children: Vec<XmlNode>,
+        runs: &mut [Run],
+        preserve_drawings: bool,
+        open_at_start: &[String],
+    ) -> Vec<XmlNode> {
         use std::collections::VecDeque;
 
         // A deletion can leave only a note reference and an empty text run.
@@ -43469,9 +43502,9 @@ impl WordDocument {
         let in_instructions = Self::runs_in_field_instructions(&old_children);
         let in_field_instruction =
             |run: &Run| run.node_id.is_some_and(|id| in_instructions.contains(&id));
-        // The runs before an `end` whose field began in an earlier paragraph
-        // (Enter inside its result left it open there) are its result.
-        let open_field_end = Self::runs_continuing_open_field(&old_children, runs);
+        // The field each run is in the result of, the fields an earlier
+        // paragraph left open included.
+        let result_codes = Self::result_field_codes(&old_children, runs, open_at_start);
         let mut tokens = VecDeque::new();
         for node in old_children {
             flatten_node(node, &mut tokens);
@@ -44097,15 +44130,22 @@ impl WordDocument {
             // the logical Run stores. Subsequent paragraph edits can therefore
             // update the cached result without dropping the field wrapper.
             //
-            // A run of an existing field that continues one an earlier
-            // paragraph opened is a piece of that field's result, cut off
-            // with its `end`: authored as a field of its own, a REF or
-            // PAGEREF was nested in the open field as a second, dirty one.
-            let continues_open_field = run_index < open_field_end
-                && runs[run_index]
-                    .field
-                    .as_ref()
-                    .is_some_and(|field| field.source_field_id.is_some());
+            // A run of the kind of field it sits in the result of is a piece
+            // of that result (cut off by Enter, or by formatting part of it),
+            // whether the field began in this paragraph or an earlier one:
+            // authored as a field of its own, a REF or PAGEREF was nested in
+            // the open field as a second, dirty one. A field inserted into
+            // another field's result (a REF in a TOC) is still authored.
+            let continues_open_field = runs[run_index].field.as_ref().is_some_and(|field| {
+                result_codes
+                    .get(run_index)
+                    .and_then(|code| code.as_deref())
+                    .and_then(DocumentParser::parse_field_instruction)
+                    .is_some_and(|kind| {
+                        std::mem::discriminant(kind.base_kind())
+                            == std::mem::discriminant(field.kind.base_kind())
+                    })
+            });
             if runs[run_index].node_id.is_none()
                 && runs[run_index].field.is_some()
                 && !continues_open_field
@@ -44421,56 +44461,153 @@ impl WordDocument {
         Self::is_source_of_zero_width_field(element, run)
     }
 
-    /// How many of `runs` lead up to an `end` among `children` that no
-    /// `begin` before it in the paragraph opened: the result of a field an
-    /// earlier paragraph began, which this one continues. Zero when none.
-    fn runs_continuing_open_field(children: &[XmlNode], runs: &[Run]) -> usize {
-        fn field_chars(nodes: &[XmlNode], chars: &mut HashMap<XmlNodeId, Vec<String>>) {
-            for node in nodes {
-                let XmlNode::Element(element) = node else {
-                    continue;
-                };
-                if element.name == "w:r" {
-                    let kinds: Vec<String> = element
-                        .children
-                        .iter()
-                        .filter_map(|child| match child {
-                            XmlNode::Element(fld) if fld.name == "w:fldChar" => fld
-                                .attributes
-                                .iter()
-                                .find(|attr| attr.name == "w:fldCharType")
-                                .map(|attr| attr.value.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !kinds.is_empty() {
-                        chars.insert(element.id, kinds);
-                    }
-                } else {
-                    field_chars(&element.children, chars);
-                }
-            }
-        }
-        let mut chars = HashMap::new();
-        field_chars(children, &mut chars);
-        if chars.is_empty() {
-            return 0;
-        }
-        let mut depth = 0usize;
-        for (index, run) in runs.iter().enumerate() {
-            let Some(kinds) = run.node_id.and_then(|id| chars.get(&id)) else {
+    /// The field events of the `w:r` elements in `nodes`, in document
+    /// order, by run.
+    fn collect_field_events(nodes: &[XmlNode], events: &mut Vec<(XmlNodeId, FieldEvent)>) {
+        for node in nodes {
+            let XmlNode::Element(element) = node else {
                 continue;
             };
-            for kind in kinds {
-                match kind.as_str() {
-                    "begin" => depth += 1,
-                    "end" if depth == 0 => return index,
-                    "end" => depth -= 1,
-                    _ => {}
+            if element.name != "w:r" {
+                Self::collect_field_events(&element.children, events);
+                continue;
+            }
+            for child in &element.children {
+                let XmlNode::Element(child) = child else {
+                    continue;
+                };
+                let event = match child.name.as_str() {
+                    "w:fldChar" => match child
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.name == "w:fldCharType")
+                        .map(|attr| attr.value.as_str())
+                    {
+                        Some("begin") => FieldEvent::Begin,
+                        Some("separate") => FieldEvent::Separate,
+                        Some("end") => FieldEvent::End,
+                        _ => continue,
+                    },
+                    "w:instrText" => FieldEvent::Code(
+                        child
+                            .children
+                            .iter()
+                            .filter_map(|text| match text {
+                                XmlNode::Text(text) | XmlNode::CData(text) => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => continue,
+                };
+                events.push((element.id, event));
+            }
+        }
+    }
+
+    /// The codes of the complex fields still open where the element
+    /// `element_id` starts, outermost first: the fields an earlier paragraph
+    /// began and none has ended, which this one continues the result of.
+    fn fields_open_before(doc: &DocxXmlDocument, element_id: XmlNodeId) -> Vec<String> {
+        let mut open = Vec::new();
+        let mut unmatched_ends = 0usize;
+        let mut code: Vec<String> = Vec::new();
+        let mut current = element_id;
+        while let Some(parent_id) = doc.parent_id(current) {
+            let Some(parent) = doc.element(parent_id) else {
+                break;
+            };
+            let index = parent
+                .children
+                .iter()
+                .position(|child| matches!(child, XmlNode::Element(child) if child.id == current))
+                .unwrap_or(0);
+            let mut events = Vec::new();
+            Self::collect_field_events(&parent.children[..index], &mut events);
+            // Backwards: a field's code comes before its `separate`.
+            for (_, event) in events.into_iter().rev() {
+                match event {
+                    FieldEvent::End => {
+                        unmatched_ends += 1;
+                        code.clear();
+                    }
+                    FieldEvent::Separate => code.clear(),
+                    FieldEvent::Code(text) => code.push(text),
+                    FieldEvent::Begin if unmatched_ends > 0 => {
+                        unmatched_ends -= 1;
+                        code.clear();
+                    }
+                    FieldEvent::Begin => {
+                        open.push(code.drain(..).rev().collect::<String>());
+                    }
+                }
+            }
+            if parent.name == "w:body" {
+                break;
+            }
+            current = parent_id;
+        }
+        open.reverse();
+        open
+    }
+
+    /// For each of `runs`, the code of the innermost complex field whose
+    /// result it is in, starting from the fields `open_at_start` that an
+    /// earlier paragraph left open. Empty when no run needs it: only an
+    /// unbound run of an existing field asks.
+    fn result_field_codes(
+        children: &[XmlNode],
+        runs: &[Run],
+        open_at_start: &[String],
+    ) -> Vec<Option<String>> {
+        if !runs
+            .iter()
+            .any(|run| run.node_id.is_none() && run.field.is_some())
+        {
+            return Vec::new();
+        }
+        let mut events: HashMap<XmlNodeId, Vec<FieldEvent>> = HashMap::new();
+        let mut ordered = Vec::new();
+        Self::collect_field_events(children, &mut ordered);
+        for (id, event) in ordered {
+            events.entry(id).or_default().push(event);
+        }
+        // Each open field's code, and whether its code is still being read.
+        let mut stack: Vec<(String, bool)> = open_at_start
+            .iter()
+            .map(|code| (code.clone(), false))
+            .collect();
+        let mut codes = Vec::with_capacity(runs.len());
+        for run in runs {
+            codes.push(
+                stack
+                    .last()
+                    .filter(|(_, in_code)| !in_code)
+                    .map(|(code, _)| code.clone()),
+            );
+            let Some(run_events) = run.node_id.and_then(|id| events.get(&id)) else {
+                continue;
+            };
+            for event in run_events {
+                match event {
+                    FieldEvent::Begin => stack.push((String::new(), true)),
+                    FieldEvent::Code(text) => {
+                        if let Some((code, true)) = stack.last_mut() {
+                            code.push_str(text);
+                        }
+                    }
+                    FieldEvent::Separate => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = false;
+                        }
+                    }
+                    FieldEvent::End => {
+                        stack.pop();
+                    }
                 }
             }
         }
-        0
+        codes
     }
 
     fn create_hyperlink_element(
