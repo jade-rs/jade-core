@@ -634,6 +634,7 @@ jobs:
         run: |
           python scripts/word-oracle/check_windows_table_rows.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-justification
           python scripts/word-oracle/check_windows_table_row_edits.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-edits
+          python scripts/word-oracle/check_windows_table_spacing_margins.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-spacing-margins
       - name: Assert versioned Windows section endnote printing
         run: python scripts/word-oracle/check_windows_section_endnotes.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-endnotes
       - name: Assert versioned Windows section footer unlink printing

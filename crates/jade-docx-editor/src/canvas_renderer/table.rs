@@ -11085,7 +11085,7 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
             &format,
             side,
             true,
-            cell_spacing,
+            cell_spacing > f64::EPSILON,
             painted_width,
         )
     } else {
@@ -11275,10 +11275,9 @@ fn compute_inline_body_table_x_inner(
     {
         return x + leading_cell_border_half_px(table, true);
     }
-    if !ignored_indent
+    if unindented
         && !table.bidi_visual
         && separated
-        && !has_indent
         && compatibility_mode.is_some_and(|mode| mode >= 15)
     {
         let row = first_row.expect("spacing requires a row");
@@ -11286,7 +11285,10 @@ fn compute_inline_body_table_x_inner(
             Some(value)
                 if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
             {
-                x
+                let left = spacing_frame_width(row, table, TableBorderSide::Left);
+                let right = spacing_frame_width(row, table, TableBorderSide::Right);
+                // Word centers the outside of the painted table frame.
+                x + (left - right) * 0.25
             }
             Some(value)
                 if value.eq_ignore_ascii_case("right") || value.eq_ignore_ascii_case("end") =>
@@ -11307,37 +11309,23 @@ fn compute_inline_body_table_x_inner(
         // Legacy Word keeps the aligned grid independent of the numeric
         // table indent. Trailing placement includes both outer spacing
         // slots, the separate frame edge and the leading cell margin.
-        // Without a physical gap, the frame's half-rule moves the grid only
-        // where the leading cell margin cannot hold it.
         let indent = effective_indent.unwrap_or(0.0);
-        let padding = row
-            .cells
-            .first()
-            .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
-        let uncovered_half_frame = |frame: f64| {
-            if positive_spacing {
-                0.0
-            } else {
-                (frame * 0.5 - padding).max(0.0)
-            }
-        };
         if centered {
-            let frame = spacing_frame_width(row, table, TableBorderSide::Left);
-            return x - indent + uncovered_half_frame(frame);
+            return x - indent;
         }
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
-            let frame = spacing_frame_width(row, table, TableBorderSide::Right);
-            // An explicit zero keeps separate cell edges.
-            let inset = 2.0 * spacing + frame + padding + uncovered_half_frame(frame);
+            let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+            let padding = row
+                .cells
+                .first()
+                .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
+            // Legacy right placement follows the leading cell's frame.
+            let inset = 2.0 * spacing + frame + padding;
             return x - indent + inset;
         }
         if row_justified && !positive_spacing {
-            return x - uncovered_half_frame(spacing_frame_width(
-                row,
-                table,
-                TableBorderSide::Left,
-            ));
+            return x - spacing_frame_width(row, table, TableBorderSide::Left);
         }
     }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
@@ -12493,7 +12481,7 @@ impl WindowsPositiveSpacingGrid {
                         &format,
                         TableBorderSide::Left,
                         physical_edges[2],
-                        spacing,
+                        spacing > f64::EPSILON,
                         left,
                     );
                     let right = spaced_content_border_width(
@@ -12503,7 +12491,7 @@ impl WindowsPositiveSpacingGrid {
                         &format,
                         TableBorderSide::Right,
                         physical_edges[3],
-                        spacing,
+                        spacing > f64::EPSILON,
                         right,
                     );
                     (padding.horizontal(), left, right)
@@ -14907,6 +14895,21 @@ fn nested_border_frame_insets(
 fn windows_collapsed_cell_padding(mut padding: CellPadding, left: f64, right: f64) -> CellPadding {
     let horizontal = padding.horizontal().max((left + right) * 0.5);
     padding.left = padding.left.max(left * 0.5);
+    padding.right = horizontal - padding.left;
+    padding
+}
+
+/// With explicit zero spacing, Word reserves both full rules and the authored
+/// margins. The leading margin and the inner half-rule can share space, so
+/// any unused part of the total inset goes on the trailing side.
+fn windows_zero_spacing_cell_padding(
+    mut padding: CellPadding,
+    left: f64,
+    right: f64,
+) -> CellPadding {
+    let horizontal = padding.horizontal() + left + right;
+    let leading_half = left * 0.5;
+    padding.left = padding.left.max(leading_half) + leading_half;
     padding.right = horizontal - padding.left;
     padding
 }
@@ -17604,10 +17607,10 @@ fn spaced_content_border_width(
     format: &TableStyleCellFormat,
     side: TableBorderSide,
     outside: bool,
-    spacing: f64,
+    separated: bool,
     painted_width: f64,
 ) -> f64 {
-    if !outside || spacing <= f64::EPSILON || !windows_ltr_spaced_slots(table) {
+    if !outside || !separated || !windows_ltr_spaced_slots(table) {
         return painted_width;
     }
     let name = if matches!(side, TableBorderSide::Left) {
@@ -17954,7 +17957,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 &style_format,
                 TableBorderSide::Left,
                 edges[2],
-                cell_spacing,
+                separated,
                 painted_border_widths[0],
             ),
             spaced_content_border_width(
@@ -17964,59 +17967,71 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 &style_format,
                 TableBorderSide::Right,
                 edges[3],
-                cell_spacing,
+                separated,
                 painted_border_widths[1],
             ),
         ];
         let spaced_border_overhang = std::array::from_fn(|index| {
             let painted = painted_border_widths[index];
-            if painted > f64::EPSILON {
-                painted - spacing_border_widths[index]
-            } else {
+            let overhang = painted - spacing_border_widths[index];
+            if painted <= f64::EPSILON {
                 0.0
+            } else if cell_spacing <= f64::EPSILON {
+                // A narrower cell rule fits inside a wider outer frame.
+                overhang.min(0.0)
+            } else {
+                overhang
             }
         });
-        let border_inset = if separated {
-            let windows = jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-            let factor = if windows && cell_spacing > f64::EPSILON {
-                if config.windows_legacy_spaced_text_margins {
-                    // This legacy separated RTL grid measures its text frame
-                    // from the authored margins without charging the rule again.
+        let border_inset =
+            if separated && cell_spacing <= f64::EPSILON && windows_ltr_spaced_slots(table) {
+                padding = windows_zero_spacing_cell_padding(
+                    padding,
+                    spacing_border_widths[0],
+                    spacing_border_widths[1],
+                );
+                0.0
+            } else if separated {
+                let windows = jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                let factor = if windows && cell_spacing > f64::EPSILON {
+                    if config.windows_legacy_spaced_text_margins {
+                        // This legacy separated RTL grid measures its text frame
+                        // from the authored margins without charging the rule again.
+                        0.0
+                    } else {
+                        1.0
+                    }
+                } else {
+                    0.5
+                };
+                let [left, right] = spacing_border_widths.map(|width| width * factor);
+                padding.left += left;
+                padding.right += right;
+                if windows {
                     0.0
                 } else {
-                    1.0
+                    left + right
                 }
             } else {
-                0.5
-            };
-            let [left, right] = spacing_border_widths.map(|width| width * factor);
-            padding.left += left;
-            padding.right += right;
-            if windows {
-                0.0
-            } else {
-                left + right
-            }
-        } else {
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
-                padding = windows_collapsed_cell_padding(
-                    padding,
-                    visible_border_width(&border_left),
-                    visible_border_width(&border_right),
-                );
-                if let Some((_, offset)) = wrap_context
-                    .floating_cell_text_frame
-                    .filter(|(body_table, _)| std::ptr::eq(*body_table, table))
+                if jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 {
-                    padding.left += offset;
-                    padding.right -= offset;
+                    padding = windows_collapsed_cell_padding(
+                        padding,
+                        visible_border_width(&border_left),
+                        visible_border_width(&border_right),
+                    );
+                    if let Some((_, offset)) = wrap_context
+                        .floating_cell_text_frame
+                        .filter(|(body_table, _)| std::ptr::eq(*body_table, table))
+                    {
+                        padding.left += offset;
+                        padding.right -= offset;
+                    }
                 }
-            }
-            0.0
-        };
+                0.0
+            };
 
         // Word normally reserves one line for the non-printing end-of-cell
         // marker. `w:hideMark` removes only that marker from row-height
@@ -18792,7 +18807,7 @@ pub(crate) fn windows_nested_resize_grid(
                     cell, row, table, &format, name, side, edges, spacing,
                 ));
                 spaced_content_border_width(
-                    cell, row, table, &format, side, outside, spacing, painted,
+                    cell, row, table, &format, side, outside, separated, painted,
                 )
             };
             [
@@ -18800,7 +18815,9 @@ pub(crate) fn windows_nested_resize_grid(
                 border_width("right", TableBorderSide::Right, edges[3]),
             ]
         };
-        if separated {
+        if separated && !table.bidi_visual && spacing <= f64::EPSILON {
+            padding = windows_zero_spacing_cell_padding(padding, left, right);
+        } else if separated {
             let factor = if spacing > 0.0 { 1.0 } else { 0.5 };
             padding.left += left * factor;
             padding.right += right * factor;
