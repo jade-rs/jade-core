@@ -3260,6 +3260,12 @@ struct ParagraphBorderContinuation {
     separator_text_top: f64,
 }
 
+#[derive(Clone, Copy)]
+struct DoubleParagraphBorderJoin {
+    end_trim: [f64; 2],
+    inner_gap: Option<[f64; 2]>,
+}
+
 /// Renderer-ready paragraph borders, including the incoming edge of a group.
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
@@ -22422,7 +22428,10 @@ where
                         .into_iter()
                         .flatten()
                         .filter(|edge| edge.is_visible())
-                        .all(|edge| parse_border_kind(edge.val.as_ref()) == BorderKind::Single)
+                        .all(|edge| matches!(
+                            parse_border_kind(edge.val.as_ref()),
+                            BorderKind::Single | BorderKind::Double
+                        ))
             });
         let prefix_replay = self
             .prefix_replay_until
@@ -27859,6 +27868,12 @@ where
         let bar_outer = borders.bar.as_ref().map_or(base_x, |edge| {
             box_left - edge.space_px - edge.width_px
         });
+        let double_separator = incoming.zip(top_edge)
+            .filter(|(_, edge)| edge.kind == BorderKind::Double);
+        let separator_gap = double_separator.map(|(join, edge)| {
+            let inner = join.separator_text_top - edge.space_px;
+            [inner - edge.width_px * (2.0 / 3.0), inner - edge.width_px / 3.0]
+        });
         for (edge, side, outer) in [
             (borders.left.as_ref(), BorderSide::Left, box_left),
             (borders.bar.as_ref(), BorderSide::Left, bar_outer),
@@ -27875,7 +27890,7 @@ where
                         (horizontal.space_px + corner, corner)
                     })
             };
-            let (top_gap, top_corner) = extension(top_edge);
+            let (top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
             let (bottom_gap, bottom_corner) = extension(bottom_edge);
             let top_gap = incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
             self.paint_paragraph_border_edge(
@@ -27885,7 +27900,10 @@ where
                 line_box_height + top_gap + bottom_gap,
                 outer,
                 edge.width_px,
-                double.then_some([top_corner, bottom_corner]),
+                double.then_some(DoubleParagraphBorderJoin {
+                    end_trim: [top_corner, bottom_corner],
+                    inner_gap: separator_gap,
+                }),
                 commands_out,
             );
         }
@@ -27895,14 +27913,29 @@ where
                 // A group's separator follows the upper paragraph's space
                 // after. Any extra space before the lower text follows it.
                 let rule_top = incoming.map_or(top, |join| join.separator_text_top);
+                let trim = |edge: Option<&ResolvedBorderEdge>| edge.map_or(0.0, |edge| {
+                    if edge.kind == BorderKind::Double {
+                        edge.width_px * (2.0 / 3.0)
+                    } else {
+                        edge.width_px
+                    }
+                });
+                let (left_trim, right_trim, end_trim) = if incoming.is_some() {
+                    (trim(borders.left.as_ref()), trim(borders.right.as_ref()), [0.0; 2])
+                } else {
+                    (0.0, 0.0, horizontal_corners)
+                };
                 self.paint_paragraph_border_edge(
                     edge,
                     BorderSide::Top,
-                    box_left,
-                    box_width,
+                    box_left + left_trim,
+                    box_width - left_trim - right_trim,
                     rule_top - edge.space_px - edge.width_px,
                     edge.width_px,
-                    (windows_box && edge.kind == BorderKind::Double).then_some(horizontal_corners),
+                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
+                        end_trim,
+                        inner_gap: None,
+                    }),
                     commands_out,
                 );
             }
@@ -27916,7 +27949,10 @@ where
                     box_width,
                     top + line_box_height + edge.space_px + edge.width_px,
                     edge.width_px,
-                    (windows_box && edge.kind == BorderKind::Double).then_some(horizontal_corners),
+                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
+                        end_trim: horizontal_corners,
+                        inner_gap: None,
+                    }),
                     commands_out,
                 );
             }
@@ -27936,7 +27972,7 @@ where
         length: f64,
         outer: f64,
         thickness: f64,
-        double_corners: Option<[f64; 2]>,
+        double_join: Option<DoubleParagraphBorderJoin>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
@@ -27950,7 +27986,7 @@ where
         };
         let horizontal = matches!(side, BorderSide::Top | BorderSide::Bottom);
         let fill = if self.page_export_mode
-            && (edge.kind == BorderKind::Single || double_corners.is_some())
+            && (edge.kind == BorderKind::Single || double_join.is_some())
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -27981,7 +28017,7 @@ where
             // The outer stroke spans the corner. The inner stroke meets the
             // inner stripe of the perpendicular rule.
             let [leading_trim, trailing_trim] =
-                double_corners.map_or([0.0, 0.0], |corners| corners.map(|w| w * stripe.start));
+                double_join.map_or([0.0, 0.0], |join| join.end_trim.map(|w| w * stripe.start));
             let stripe_length = (length - leading_trim - trailing_trim).max(0.0);
             let start = start + leading_trim;
             let near = stripe.start * thickness;
@@ -27992,13 +28028,17 @@ where
                 border_styles::Tone::Line => Rc::clone(&edge.color),
                 tone => Rc::from(border_styles::tone_color(&edge.color, tone, side)),
             };
-            for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
+            let paint = |from: f64, to: f64, commands_out: &mut Option<&mut Vec<DrawCommand>>| {
+                if to <= from {
+                    return;
+                }
+                let span = to - from;
                 if horizontal {
                     fill(
                         self,
-                        start + offset,
+                        from,
                         band_start,
-                        run,
+                        span,
                         band,
                         &color,
                         commands_out,
@@ -28007,12 +28047,26 @@ where
                     fill(
                         self,
                         band_start,
-                        start + offset,
+                        from,
                         band,
-                        run,
+                        span,
                         &color,
                         commands_out,
                     );
+                }
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
+                let from = start + offset;
+                let to = from + run;
+                // At an internal double separator the outside rail remains
+                // continuous. The inside rail meets both separator strokes.
+                if let Some([gap_top, gap_bottom]) =
+                    double_join.and_then(|join| join.inner_gap).filter(|_| stripe.start > 0.0)
+                {
+                    paint(from, to.min(gap_top), commands_out);
+                    paint(from.max(gap_bottom), to, commands_out);
+                } else {
+                    paint(from, to, commands_out);
                 }
             }
         }
