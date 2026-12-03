@@ -235,7 +235,7 @@ impl Command for InsertParagraphBreakCommand {
             .rendered_position_follows_reference_mark(position);
         let after_objects = ctx.document.rendered_objects_before_caret(position);
 
-        let split_at_end = caret_offset >= paragraph_len;
+        let split_at_end = at_rendered_end(ctx.document, position);
 
         if ctx.document.is_note_paragraph_surface(position.paragraph) {
             self.previous_snapshot = Some(
@@ -317,6 +317,14 @@ impl Command for InsertParagraphBreakCommand {
         *ctx.selection = self.previous_selection;
         Ok(())
     }
+}
+
+/// Whether rendered `position` is at the very end of its paragraph, where
+/// Enter starts the style's `w:next` paragraph. The model offset alone put
+/// the caret before a picture that ends a heading ("Heading|🖼") there too,
+/// and the new paragraph that gets the picture took `w:next` (#1153).
+fn at_rendered_end(document: &WordDocument, position: TextPosition) -> bool {
+    position.offset >= document.rendered_paragraph_len(position.paragraph)
 }
 
 /// Gives the freshly split paragraph its style's `w:next` style: the style
@@ -518,7 +526,7 @@ impl Command for InsertParagraphBreaksCommand {
                 .document
                 .rendered_position_follows_reference_mark(position);
             let after_objects = ctx.document.rendered_objects_before_caret(position);
-            let split_at_end = caret_offset >= paragraph_len;
+            let split_at_end = at_rendered_end(ctx.document, position);
 
             if !ctx.document.split_paragraph_at_keeping(
                 position.paragraph,

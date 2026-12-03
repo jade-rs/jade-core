@@ -37806,6 +37806,77 @@ impl WordDocument {
             .splice(first..first, ids[..3].iter().map(|&id| code_model_run(id)));
     }
 
+    /// After a split, moves the comment references that start the second
+    /// paragraph `tail` to the end of the first, `head`, when `head`'s XML
+    /// kept their ranges' ends: Word keeps a reference right after its
+    /// range end. The XML split leaves an end at the split before it, but
+    /// the reference's run went with the text after, so Enter right after
+    /// the text or picture a comment ends with ("AB🖼]※|CD") ended the range
+    /// in one paragraph and referenced it from the next (#1153). The runs
+    /// moved keep their ids, which the head's XML holds.
+    fn keep_comment_references_with_range_ends(&mut self, head: usize, tail: usize) {
+        let ends: HashSet<String> = self
+            .paragraph(head)
+            .and_then(|paragraph| paragraph.node_id)
+            .and_then(|id| self.raw_document.as_ref()?.element(id))
+            .map(|paragraph| {
+                paragraph
+                    .children
+                    .iter()
+                    .filter_map(|child| match child {
+                        XmlNode::Element(element) if element.name == "w:commentRangeEnd" => element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "w:id")
+                            .map(|attribute| attribute.value.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ends.is_empty() {
+            return;
+        }
+        let Some(tail_paragraph) = self.paragraph_mut(tail) else {
+            return;
+        };
+        let count = tail_paragraph
+            .runs
+            .iter()
+            .take_while(|run| {
+                run.text.is_empty()
+                    && !run.comment_reference_ids.is_empty()
+                    && run.comment_reference_ids.iter().all(|id| ends.contains(id))
+            })
+            .count();
+        if count == 0 {
+            return;
+        }
+        let moved: Vec<Run> = tail_paragraph.runs.drain(..count).collect();
+        let mut markers = Vec::new();
+        tail_paragraph.comment_markers.retain(|marker| {
+            let moves = marker.position == 0
+                && moved
+                    .iter()
+                    .any(|run| run.comment_reference_ids.contains(&marker.id));
+            if moves {
+                markers.push(marker.clone());
+            }
+            !moves
+        });
+        let Some(head_paragraph) = self.paragraph_mut(head) else {
+            return;
+        };
+        let head_len = paragraph_text_len(head_paragraph);
+        head_paragraph.runs.extend(moved);
+        head_paragraph
+            .comment_markers
+            .extend(markers.into_iter().map(|mut marker| {
+                marker.position = head_len;
+                marker
+            }));
+    }
+
     /// [`Self::split_paragraph_at`], with the note references at `offset`
     /// kept before the split when `references_before`: Enter with the caret
     /// after a reference mark ("Hello¹|") leaves the mark where it is. So
@@ -37898,6 +37969,12 @@ impl WordDocument {
 
                 if !self.update_paragraph_surfaces_after_body_split(surface_index, &original_path) {
                     self.rebuild_paragraph_surfaces();
+                }
+                if let (Some(head), Some(tail)) = (
+                    self.surface_index_for_body(body_index),
+                    self.surface_index_for_body(body_index + 1),
+                ) {
+                    self.keep_comment_references_with_range_ends(head, tail);
                 }
                 if let Some(surface_idx) = self.surface_index_for_body(body_index + 1) {
                     if let Some(paragraph) = self.paragraph_mut(surface_idx) {

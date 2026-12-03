@@ -1120,10 +1120,13 @@ impl ZeroWidthRuns {
     }
 
     /// Whether `run` is a note reference, or a part of a field with no text
-    /// of its own, that a split at it leaves before it.
+    /// of its own, that a split at it leaves before it. An inline picture
+    /// or text box is not: it is drawn after the caret Word shows behind a
+    /// mark ("AB¹|🖼CD"), and Enter there moves it down (#1153).
     fn stays_before_split(&self, run: &Run) -> bool {
         self.references_before_split
             && run.text.is_empty()
+            && !crate::word_document::WordDocument::is_inline_object_run(run)
             && (!run.footnote_reference_ids.is_empty()
                 || !run.endnote_reference_ids.is_empty()
                 || run.field.is_some()
