@@ -3289,11 +3289,20 @@ fn resolve_paragraph_borders(
         if !edge.is_visible() {
             return None;
         }
+        let kind = parse_border_kind(edge.val.as_ref());
+        let width_px = if kind == BorderKind::Single
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
+        } else {
+            border_edge_width_px(edge.size_eighths)
+        };
         Some(ResolvedBorderEdge {
-            width_px: border_edge_width_px(edge.size_eighths),
+            width_px,
             space_px: points_to_px(edge.space.unwrap_or(0) as f32),
             color: Rc::from(edge.color.as_deref().unwrap_or("#000000")),
-            kind: parse_border_kind(edge.val.as_ref()),
+            kind,
         })
     }
     let resolved = ResolvedParagraphBorders {
@@ -30008,10 +30017,10 @@ where
                         .flatten()
                         .all(|edge| edge.kind == BorderKind::Single);
                 let (border_left, border_right) = if windows_single_rules {
-                    let inset = points_to_px(1.0);
+                    let outset = points_to_px(1.5);
                     (
-                        paragraph_base_x + paragraph_style.first_line_indent.min(0.0) - inset,
-                        default_right_limit + inset,
+                        paragraph_base_x + paragraph_style.first_line_indent.min(0.0) - outset,
+                        default_right_limit + outset,
                     )
                 } else {
                     (paragraph_base_x, default_right_limit)
