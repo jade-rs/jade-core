@@ -15,7 +15,9 @@ from generate_windows_paragraph_border_boundary_cases import (
     changed_box_variants, invisible_bar_flow_variants, invisible_outer_variants,
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
-from generate_windows_paragraph_border_flow_boundary_cases import changed_style_variants
+from generate_windows_paragraph_border_flow_boundary_cases import (
+    changed_style_variants, patterned_hairline_flow_variants, shared_colour_hairline_variants,
+)
 from generate_windows_paragraph_border_property_cases import (
     border_spacing_variants, continuous_default_width_variants, continuous_separator_width_variants,
     default_width_variants,
@@ -99,6 +101,8 @@ RIGHT_CONTINUOUS_WIDTH_CAPTURE_SHA256 = 'cbad8e2453eb488dd27d62275b40e7909aabeaa
 OTHER_CONTINUOUS_WIDTH_CAPTURE_SHA256 = '8869862904cd78fa3c2756ef80254dea044d897f59f568758280d60370c54d53'
 CONTINUOUS_SEPARATOR_WIDTH_CAPTURE_SHA256 = 'e3e1ad887cac27c469db4dd488f0d07e8647e3d1c1e5fc543c33a15705948e04'
 CHANGED_EDGE_STYLE_CAPTURE_SHA256 = 'e674092d0d16eacbcede93b2fbc16d078047fa5749f4e3cd096ebae6eef7ee82'
+PATTERNED_WIDTH_FLOW_CAPTURE_SHA256 = '3736fddd541e535d5e228f8e3694763f79badeda6bb0ec754b5061310019a401'
+SHARED_COLOUR_HAIRLINE_CAPTURE_SHA256 = 'bf3e2b01f0f822bdf9d5f991f2babd01230b6995f05afce6fc8503c6510f1614'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -192,6 +196,15 @@ def compare_continuous_hairlines(word_pdf, native_pdf, fixture):
         if strokes == 2:
             require(all(abs(starts[i + 1] - starts[i] - .24) <= .02 for i in range(0, len(starts), 2)),
                     f'{fixture}: double hairline strokes have unexpected spacing: {starts}')
+
+
+def compare_shared_colour_hairlines(word_pdf, native_pdf, fixture):
+    compare_borders(word_pdf, native_pdf, fixture)
+    for pdf in (word_pdf, native_pdf):
+        rules = rectangles(pdf, ink=BORDER_INK, visible_ink_only=True)[0]
+        starts = sorted({round(y0, 2) for x0, y0, x1, y1 in rules if x1 - x0 > 100 and .10 <= y1 - y0 <= .14})
+        require(len(starts) == 4 and all(abs(starts[i + 1] - starts[i] - .24) <= .02 for i in (0, 2)),
+                f'{fixture}: unexpected strokes in shared-colour hairline dividers: {starts}')
 
 
 def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
@@ -488,3 +501,15 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-width-flow' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_WIDTH_FLOW_CAPTURE_SHA256, {name for _, name, _ in patterned_hairline_flow_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-shared-colour-hairline' / f'word-{WORD_VERSION}.zip',
+                  SHARED_COLOUR_HAIRLINE_CAPTURE_SHA256, {name for _, name, _ in shared_colour_hairline_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_shared_colour_hairlines)
