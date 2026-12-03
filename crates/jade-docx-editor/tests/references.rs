@@ -1975,3 +1975,107 @@ fn typing_at_the_start_of_a_footnote_leaves_its_number_alone() {
 fn typing_at_the_start_of_an_endnote_leaves_its_number_alone() {
     typing_at_the_start_of_a_note_leaves_its_number_alone(Note::End);
 }
+
+/// #1133: author A's typing, saved and reopened; author B types before it,
+/// then replaces from inside A's insertion into the plain text after it, and
+/// edits the footnote. A's insertion is split around the replaced text; each
+/// piece written, and every later change, has an id of its own.
+fn a_tracked_replacement_after_reopening(replacement: &str) -> WordDocument {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with(Note::Foot);
+    start_tracking(&mut document, &mut executor, "A");
+    let world = paragraph_of(&document, "World");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_text", "paragraph": world, "offset": 0, "text": "R1" }]),
+    );
+
+    let mut document = reload(&document);
+    let mut executor = CommandExecutor::new();
+    start_tracking(&mut document, &mut executor, "B");
+    let world = paragraph_of(&document, "R1");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_text", "paragraph": world, "offset": 0, "text": "R2" }]),
+    );
+    // "1W" of "R2R1World".
+    replace_range(
+        &mut document,
+        &mut executor,
+        (world, 3),
+        (world, 5),
+        replacement,
+    );
+    let note = note_paragraph(&document, "note");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_text", "paragraph": note, "offset": 1, "text": "N" }]),
+    );
+    for document in [&document, &reload(&document)] {
+        assert_revision_ids_distinct(document, Note::Foot);
+    }
+
+    // Undone and redone, the ids are still distinct.
+    let edited = body_xml(&document);
+    undo(&mut document, &mut executor);
+    redo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), edited);
+    assert_revision_ids_distinct(&document, Note::Foot);
+    document
+}
+
+#[test]
+fn a_tracked_replacement_over_another_authors_insertion_after_reopening() {
+    let document = a_tracked_replacement_after_reopening("Q");
+    for document in [&document, &reload(&document)] {
+        let xml = body_xml(document);
+        // The selected "1" of A's insertion and "W" are deleted, and "Q" is
+        // B's insertion after them.
+        assert!(inside_deletion(&xml, "<w:delText>1</w:delText>"), "{xml}");
+        assert!(inside_insertion(&xml, "<w:delText>1</w:delText>"), "{xml}");
+        assert!(inside_deletion(&xml, "<w:delText>W</w:delText>"), "{xml}");
+        assert!(inside_insertion(&xml, "<w:t>Q</w:t>"), "{xml}");
+        let q = &xml[..xml.find("<w:t>Q</w:t>").unwrap()];
+        assert!(
+            q[q.rfind("<w:ins ").unwrap()..].contains(r#"w:author="B""#),
+            "{xml}"
+        );
+        assert!(
+            xml.find("<w:delText>W</w:delText>") < xml.find("<w:t>Q</w:t>"),
+            "{xml}"
+        );
+    }
+
+    let mut accepted = reload(&document);
+    apply(
+        &mut accepted,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert!(text(&accepted, paragraph_of(&accepted, "R2")).starts_with("R2RQorld"));
+    assert_eq!(Note::Foot.texts(&accepted).len(), 1);
+
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions" }]),
+    );
+    assert!(text(&rejected, paragraph_of(&rejected, "World")).starts_with("World"));
+    let notes = part(&rejected, Note::Foot.part());
+    assert!(notes.contains(Note::Foot.own_number()), "{notes}");
+    assert!(!tracks_changes(&notes), "{notes}");
+}
+
+/// The case as #1133 reported it: the replacement ends with the selection's
+/// last character, so the headless edit trims it and records only "1"
+/// deleted; the ids stay distinct all the same.
+#[test]
+fn a_trimmed_tracked_replacement_after_reopening_gives_each_change_its_own_id() {
+    let document = a_tracked_replacement_after_reopening("W");
+    let xml = body_xml(&document);
+    assert!(inside_deletion(&xml, "<w:delText>1</w:delText>"), "{xml}");
+}

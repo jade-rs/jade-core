@@ -13150,7 +13150,12 @@ impl WordDocument {
             }
         }
 
-        let xml = raw_document.to_string()?;
+        // The pieces of a split revision share its id in the model; each
+        // is written with an id of its own, past every id handed out to any
+        // part so far, so a fresh one repeats none of the notes' ids.
+        let (xml, _) = raw_document.to_string_with_revision_ids_above(u64::from(
+            self.next_revision_id.saturating_sub(1),
+        ))?;
         let mut overrides = HashMap::new();
         overrides.insert("word/document.xml".to_string(), xml.into_bytes());
 
@@ -39647,10 +39652,26 @@ impl WordDocument {
             paragraph_element.children = new_children;
         }
         notes_doc.rebuild_index_for_subtree(note_element_id);
-        let serialized = notes_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&notes_doc)?;
         self.upsert_xml_part_content(&part_path, serialized);
         Ok(())
     }
+
+    /// A story part other than the main document, written now rather than at
+    /// export. The pieces of a split revision share its id in the model and
+    /// are written with ids of their own; those come from the document's
+    /// allocator, past every id handed out so far, and stay handed out, so no
+    /// later edit or the main document's export gives one out again.
+    fn serialize_story_part(&mut self, raw: &DocxXmlDocument) -> Result<String, String> {
+        let floor = u64::from(self.next_revision_id.saturating_sub(1));
+        let (serialized, next) = raw
+            .to_string_with_revision_ids_above(floor)
+            .map_err(|err| err.to_string())?;
+        let next = u32::try_from(next).unwrap_or(u32::MAX);
+        self.next_revision_id = self.next_revision_id.max(next);
+        Ok(serialized)
+    }
+
     /// Takes the first element named `name` out of `element`'s subtree.
     fn take_descendant(element: &mut XmlElement, name: &str) -> Option<XmlElement> {
         let at = element
