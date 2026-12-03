@@ -13,6 +13,12 @@ def changed_box_variants():
         yield seed, f'{seed}-changed-{mode}', mode
 
 
+def invisible_rule_variants():
+    for pattern, width, mode in product(('dashed', 'dotted'), (8, 16), ('between-nil', 'between-none', 'bar-none')):
+        seed = f'{PREFIX}pattern-group-{pattern}-size{width}-unmarked-groups'
+        yield seed, f'{seed}-{mode}', mode
+
+
 def generate_changed_boxes(output, fixtures=FIXTURES):
     for seed, name, mode in changed_box_variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -41,7 +47,26 @@ def generate_changed_boxes(output, fixtures=FIXTURES):
         yield name
 
 
+def generate_invisible_rules(output, fixtures=FIXTURES):
+    for seed, name, mode in invisible_rule_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        edge, value = mode.split('-', 1)
+        xml, count = re.subn(
+            r'(</w:pBdr>)(?=(?:(?!</w:p>).)*<w:t>Second paragraph</w:t>)',
+            lambda match: f'<w:{edge} w:val="{value}"/>' + match[1], xml,
+        )
+        if count != 1:
+            raise ValueError(f'Expected the second bordered paragraph in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_changed_boxes(FIXTURES):
         print(fixture)
 
+    for fixture in generate_invisible_rules(FIXTURES):
+        print(fixture)

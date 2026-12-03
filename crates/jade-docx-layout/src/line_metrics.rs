@@ -4591,7 +4591,8 @@ pub fn word_paragraph_between_border_extent_pt(edge: Option<&BorderEdge>) -> f32
 }
 
 /// Whether Word draws two adjacent paragraphs in one border box: both have
-/// the same `w:pBdr`, side indents, and hanging indents. A positive first-line
+/// matching borders, side indents, and hanging indents. Word for Windows
+/// ignores invisible border edges when matching borders. A positive first-line
 /// indent stays inside the box. The upper paragraph then
 /// leaves out its bottom border and the lower one its top border, with the
 /// `w:between` border, if any, between them. Word for Mac 16.113 sets the
@@ -4604,10 +4605,26 @@ pub fn word_paragraphs_share_border_box(
     let (Some(upper), Some(lower)) = (upper, lower) else {
         return false;
     };
-    let Some(borders) = upper.borders.as_ref() else {
+    let (Some(borders), Some(lower_borders)) = (upper.borders.as_ref(), lower.borders.as_ref())
+    else {
         return false;
     };
-    if lower.borders.as_ref() != Some(borders) {
+    let matching_borders = borders == lower_borders
+        || (word_layout_platform() == WordLayoutPlatform::Windows
+            && [
+                (&borders.top, &lower_borders.top),
+                (&borders.bottom, &lower_borders.bottom),
+                (&borders.left, &lower_borders.left),
+                (&borders.right, &lower_borders.right),
+                (&borders.between, &lower_borders.between),
+                (&borders.bar, &lower_borders.bar),
+            ]
+            .into_iter()
+            .all(|(upper, lower)| {
+                upper.as_ref().filter(|edge| edge.is_visible())
+                    == lower.as_ref().filter(|edge| edge.is_visible())
+            }));
+    if !matching_borders {
         return false;
     }
     let box_indents = |properties: &ParagraphProperties| {
