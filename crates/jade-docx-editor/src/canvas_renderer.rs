@@ -3276,6 +3276,12 @@ struct ParagraphBorderContinuation {
     separator_text_top: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ParagraphBorderAfter {
+    spacing: f64,
+    separator: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Copy)]
 struct DoubleParagraphBorderJoin {
     end_trim: [f64; 2],
@@ -3286,8 +3292,7 @@ struct DoubleParagraphBorderJoin {
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
     incoming: Option<ParagraphBorderContinuation>,
-    // Space after the last line and the padding before the separator, respectively.
-    outgoing_patterned_side_spacing: (f64, f64),
+    outgoing: Option<ParagraphBorderAfter>,
     top: Option<ResolvedBorderEdge>,
     bottom: Option<ResolvedBorderEdge>,
     left: Option<ResolvedBorderEdge>,
@@ -3336,6 +3341,7 @@ fn resolve_paragraph_borders(
 ) -> Option<ResolvedParagraphBorders> {
     fn resolve(
         edge: &Option<jade_docx_reader::document::BorderEdge>,
+        vertical_side: bool,
     ) -> Option<ResolvedBorderEdge> {
         let edge = edge.as_ref()?;
         if !edge.is_visible() {
@@ -3349,9 +3355,16 @@ fn resolve_paragraph_borders(
                 if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() => {
                 points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
-            (true, BorderKind::Double) => points_to_px(
-                jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge),
-            ),
+            (true, BorderKind::Double) => {
+                let width = points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge));
+                // Word's vertical double rules occupy three separately
+                // quantized lanes: two strokes and their gap.
+                if vertical_side {
+                    3.0 * windows_word_dash_width_px(width / 3.0)
+                } else {
+                    width
+                }
+            }
             _ => border_edge_width_px(edge.size_eighths),
         };
         Some(ResolvedBorderEdge {
@@ -3363,12 +3376,12 @@ fn resolve_paragraph_borders(
     }
     let resolved = ResolvedParagraphBorders {
         incoming: None,
-        outgoing_patterned_side_spacing: (0.0, 0.0),
-        top: resolve(&borders.top),
-        bottom: resolve(&borders.bottom),
-        left: resolve(&borders.left),
-        right: resolve(&borders.right),
-        bar: resolve(&borders.bar),
+        outgoing: None,
+        top: resolve(&borders.top, false),
+        bottom: resolve(&borders.bottom, false),
+        left: resolve(&borders.left, true),
+        right: resolve(&borders.right, true),
+        bar: resolve(&borders.bar, false),
     };
     if resolved.is_empty() {
         None
@@ -3386,7 +3399,7 @@ fn resolve_paragraph_box_borders(
     continues: bool,
     windows_grouped_border: bool,
     incoming: Option<ParagraphBorderContinuation>,
-    outgoing_patterned_side_spacing: (f64, f64),
+    outgoing: Option<ParagraphBorderAfter>,
 ) -> Option<ResolvedParagraphBorders> {
     if !continues_from_previous && !continues {
         return resolve_paragraph_borders(borders);
@@ -3405,7 +3418,7 @@ fn resolve_paragraph_box_borders(
     }
     let mut resolved = resolve_paragraph_borders(&boxed)?;
     resolved.incoming = incoming;
-    resolved.outgoing_patterned_side_spacing = outgoing_patterned_side_spacing;
+    resolved.outgoing = outgoing;
     Some(resolved)
 }
 
@@ -23791,26 +23804,23 @@ where
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
-        let outgoing_patterned_side_spacing = paragraph_box_borders
+        let outgoing_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues)
-            .filter(|borders| {
-                [&borders.left, &borders.right].into_iter().flatten().any(|edge| {
-                    edge.is_visible() && vector_pattern(parse_border_kind(edge.val.as_ref()))
-                })
-            })
-            .map_or((0.0, 0.0), |borders| {
-                let space_after = if self.contextual_suppresses_spacing_after(body_element_index) {
+            .map(|borders| {
+                let spacing = if self.contextual_suppresses_spacing_after(body_element_index) {
                     0.0
                 } else {
                     jade_docx_layout::text_extract::spacing_after_px_on_grid(
                         paragraph, line_height_points, self.paragraph_spacing_grid_pitch_pt(paragraph),
                     )
                 };
-                let separator_space = borders.between.as_ref()
+                let separator = borders.between.as_ref()
                     .filter(|separator| separator.is_visible())
-                    .and_then(|separator| separator.space)
-                    .unwrap_or_default();
-                (space_after, points_to_px(separator_space as f32))
+                    .map(|separator| (
+                        points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(separator)),
+                        points_to_px(separator.space.unwrap_or_default() as f32),
+                    ));
+                ParagraphBorderAfter { spacing, separator }
             });
         let incoming_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
@@ -25792,7 +25802,7 @@ where
                                 border_box_continues,
                                 windows_grouped_border,
                                 incoming_border.filter(|_| !resuming),
-                                outgoing_patterned_side_spacing,
+                                outgoing_border,
                             )
                         })
                         .map(Rc::new),
@@ -27989,14 +27999,16 @@ where
                     top_gap = top_gap.max(top - join.previous_line_bottom);
                 }
             }
-            let (space_after, separator_space) = borders.outgoing_patterned_side_spacing;
-            if patterned && is_last_line && (space_after > 0.0 || separator_space > 0.0) {
+            if let Some(outgoing) = borders.outgoing.filter(|outgoing| {
+                windows_box && is_last_line && (patterned || outgoing.separator.is_some())
+            }) {
                 let line_bottom = top + line_box_height;
                 // Space after stops at the body foot. The side still crosses
                 // the separator's leading padding before the flow advances.
                 let body_space = (self.effective_body_bottom() - line_bottom).max(0.0);
                 let page_space = (self.page_height - line_bottom).max(0.0);
-                bottom_gap = (space_after.min(body_space) + separator_space).min(page_space);
+                let separator_space = outgoing.separator.map_or(0.0, |(_, space)| space);
+                bottom_gap = (outgoing.spacing.min(body_space) + separator_space).min(page_space);
             }
             self.paint_paragraph_border_edge(
                 edge,
@@ -28084,7 +28096,13 @@ where
             side.is_some_and(|side| side.kind == edge.kind && side.width_px == edge.width_px)
         });
         let [left_print_width, right_print_width] = sides.map(|side| {
-            side.map_or(0.0, |side| windows_word_dash_width_px(side.width_px))
+            side.map_or(0.0, |side| {
+                if side.kind == BorderKind::Double {
+                    side.width_px
+                } else {
+                    windows_word_dash_width_px(side.width_px)
+                }
+            })
         });
         let left_corner = left + left_width;
         let right_corner = right - right_width;
@@ -30038,6 +30056,13 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
+                let outgoing_width = paragraph_borders.as_ref()
+                    .filter(|_| line_index + 1 == lines_len
+                        && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
+                    .and_then(|borders| borders.outgoing)
+                    .and_then(|outgoing| outgoing.separator)
+                    .map_or(0.0, |(width, _)| width);
+                let fit_height = fit_height + outgoing_width;
                 self.ensure_space(fit_height)?;
                 if line_index == 0 && leading_page_breaks == 0 {
                     let flow = (self.current_page_number, self.column_index);
@@ -30047,7 +30072,8 @@ where
                         // Word prints a group's incoming separator at the
                         // top of the new column or page, before its first line.
                         let extent = separator.width_px + separator.space_px;
-                        if fit_height + extent <= self.effective_body_bottom() - self.effective_body_top() {
+                        self.current_y = self.current_column_top();
+                        if fit_height + extent <= self.effective_body_bottom() - self.current_y {
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;

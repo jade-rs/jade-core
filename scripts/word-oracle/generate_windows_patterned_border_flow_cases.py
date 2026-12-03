@@ -39,6 +39,41 @@ def generate_flow(output, fixtures=FIXTURES, *, flows=EXPLICIT_FLOWS):
         yield name
 
 
+def related_flow_variants():
+    for style, width, flow in product(('single', 'double', 'unmarked'), (8, 16), ('page', 'column')):
+        if style == 'unmarked':
+            seed = f'{PREFIX}pattern-group-dashed-size{width}-unmarked-groups'
+        else:
+            seed = f'{PREFIX}colour-group-size{width}-space4'
+        yield seed, f'{PREFIX}border-flow-{style}-size{width}-automatic-{flow}', style, flow
+
+
+def generate_related_flow(output, fixtures=FIXTURES):
+    for seed, name, style, flow in related_flow_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        if style == 'single':
+            xml, count = re.subn(
+                r'(<w:(?:top|bottom|left|right|between) w:val=)"double"',
+                lambda m: m[1] + '"single"', xml,
+            )
+            if count != 15:
+                raise ValueError(f'Expected three double paragraph boxes in {seed}')
+        xml, count = re.subn(r'(<w:pgSz\b[^>]* w:h=)"15840"', lambda m: m[1] + '"3900"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one page size in {seed}')
+        if flow == 'column':
+            xml, count = re.subn(r'<w:cols w:space="720"/>', '<w:cols w:space="720" w:num="2"/>', xml)
+            if count != 1:
+                raise ValueError(f'Expected one column layout in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for name in generate_flow(FIXTURES, flows=EXPLICIT_FLOWS + AUTOMATIC_FLOWS):
+        print(name)
+    for name in generate_related_flow(FIXTURES):
         print(name)
