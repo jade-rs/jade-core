@@ -2974,6 +2974,8 @@ where
         if table.rows.is_empty() {
             return Ok(());
         }
+        let visual_table = windows_word_grid_for_single_visible_column(table);
+        let table = visual_table.as_ref().unwrap_or(table);
 
         // Tables do not participate in the paragraph render cache, so the normal
         // cache-miss path that promotes pages to dirty never fires for them.
@@ -3612,7 +3614,8 @@ where
             node_id: table.node_id.map(|id| id.raw()),
             column_widths: column_widths.clone(),
             resize_geometry: None,
-            save_resolved_grid: body_element_index != usize::MAX
+            save_resolved_grid: visual_table.is_none()
+                && body_element_index != usize::MAX
                 && !self.pageless_mode
                 && !self.rendering_header_footer_story
                 && !self.rendering_note_story
@@ -10704,8 +10707,18 @@ where
                 Self::stroke_parallel(context, start_x, start_y, end_x, end_y, -offset);
             }
             BorderKind::Dashed => {
-                context.set_line_width(base_width);
-                Self::apply_line_dash(context, &[base_width * 4.0, base_width * 2.0])
+                let windows_print = !self.dark_mode_text
+                    && spec.width_px > 0.0
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                let (width, mark, gap) = if windows_print {
+                    let width = windows_word_dash_width_px(spec.width_px);
+                    (width, width * 3.0, width)
+                } else {
+                    (base_width, base_width * 4.0, base_width * 2.0)
+                };
+                context.set_line_width(width);
+                Self::apply_line_dash(context, &[mark, gap])
                     .map_err(PainterError::into_js_value)?;
                 Self::stroke_segment(context, start_x, start_y, end_x, end_y);
             }
@@ -11311,6 +11324,17 @@ fn compute_inline_body_table_x_inner(
         x
     };
     let unindented = !ignored_indent && (!has_indent || ignores_numeric_indent);
+    let x = if centered
+        && !separated
+        && !automatic_indent
+        && !ignored_indent
+        && (unindented || effective_indent == Some(0.0))
+        && compatibility_mode.is_some_and(|mode| mode >= 15)
+    {
+        x + windows_centered_single_cell_dash_offset(table)
+    } else {
+        x
+    };
     if table.bidi_visual && separated && !ignored_indent && !automatic_indent {
         let row = first_row.expect("separate borders require a row");
         if (unindented || effective_indent == Some(0.0))
@@ -11343,8 +11367,23 @@ fn compute_inline_body_table_x_inner(
             let margin = windows_rtl_leading_cell_margin(table, row);
             // Word hangs the table by the text edge of the first cell.
             // In an RTL grid that edge can face the next cell.
-            let rule = 2.0 * first_cell_border_half_px(table, true, true);
-            let offset = resolve_cell_spacing_px(row, table) + rule + margin - leading_text_inset;
+            let rule = if trailing && row.grid_before.unwrap_or_default() > 0 {
+                2.0 * trailing_cell_border_half_px(table)
+            } else {
+                2.0 * first_cell_border_half_px(table, true, true)
+            };
+            let single_column = table.columns.len() == 1
+                && row.grid_before.unwrap_or_default() == 0
+                && row.grid_after.unwrap_or_default() == 0
+                && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1);
+            let spacing = resolve_cell_spacing_px(row, table);
+            // Word includes both spacing slots when it aligns a single column.
+            let gap = if single_column {
+                spacing * 2.0
+            } else {
+                spacing
+            };
+            let offset = gap + rule + margin - leading_text_inset;
             return if trailing {
                 x + indent - offset
             } else {
@@ -11475,9 +11514,13 @@ fn compute_inline_body_table_x_inner(
         if centered {
             return x - indent;
         }
+        let frame = if row.grid_before.unwrap_or_default() > 0 || row.cells.is_empty() {
+            spacing_frame_width(row, table, TableBorderSide::Left)
+        } else {
+            2.0 * leading_cell_border_half_px(table, true)
+        };
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
-            let frame = 2.0 * leading_cell_border_half_px(table, true);
             let padding = row
                 .cells
                 .first()
@@ -11487,7 +11530,7 @@ fn compute_inline_body_table_x_inner(
             return x - indent + inset;
         }
         if row_justified && !positive_spacing {
-            return x - 2.0 * leading_cell_border_half_px(table, true);
+            return x - frame;
         }
     }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
@@ -12796,6 +12839,49 @@ fn word_windows_percentage_cell_grid(
             .map(|value| available_width * fraction * value)
             .collect(),
     )
+}
+
+/// Windows Word opens a fixed grid with a single occupied column in every
+/// row as one full-width column. Preserve the authored grid for editing.
+fn windows_word_grid_for_single_visible_column(table: &Table) -> Option<Table> {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    if table.columns.len() <= 1
+        || word_layout_platform() != WordLayoutPlatform::Windows
+        || resolve_table_layout_mode(table) != TableLayoutMode::Fixed
+        || table_floats(table)
+    {
+        return None;
+    }
+    let first = table.rows.first()?;
+    let before = first.grid_before.unwrap_or_default() as usize;
+    let after = first.grid_after.unwrap_or_default() as usize;
+    if before.saturating_add(after).saturating_add(1) != table.columns.len()
+        || !table.rows.iter().all(|row| {
+            row.grid_before.unwrap_or_default() as usize == before
+                && row.grid_after.unwrap_or_default() as usize == after
+                && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1)
+        })
+    {
+        return None;
+    }
+    let width = table.columns.iter().try_fold(0.0, |total, column| {
+        column
+            .width
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .map(|width| total + width)
+    })?;
+    if !width.is_finite() {
+        return None;
+    }
+    let mut visual = table.clone();
+    visual.columns = vec![crate::document::TableColumn { width: Some(width) }];
+    for row in &mut visual.rows {
+        row.grid_before = None;
+        row.grid_after = None;
+        row.width_before = None;
+        row.width_after = None;
+    }
+    Some(visual)
 }
 
 fn compute_column_widths(table: &Table, column_count: usize, available_width: f64) -> Vec<f64> {
@@ -14953,6 +15039,49 @@ fn glyph_ink_intersects_vertical_clip(
         return true;
     }
     baseline - ascent < bottom && baseline + descent > top
+}
+
+fn windows_word_dash_width_px(width_px: f64) -> f64 {
+    // Windows Word rounds the width down to a whole dot in its 600 dpi
+    // print grid before multiplying it into the dash pattern.
+    let device_dot = 96.0 / 600.0;
+    (width_px / device_dot).floor().max(1.0) * device_dot
+}
+
+fn windows_centered_single_cell_dash_offset(table: &Table) -> f64 {
+    let [row] = table.rows.as_slice() else {
+        return 0.0;
+    };
+    let [cell] = row.cells.as_slice() else {
+        return 0.0;
+    };
+    if table.columns.len() != 1
+        || row.grid_before.unwrap_or_default() != 0
+        || row.grid_after.unwrap_or_default() != 0
+        || cell.span.unwrap_or(1) != 1
+    {
+        return 0.0;
+    }
+    let format = table.table_style_cell_format(table_style_cell_position(row, 0, 1, 0));
+    let resolve = |name, side| {
+        resolve_cell_border_side(cell, row, table, &format, name, side, [true; 4], 0.0)
+    };
+    let left = resolve("left", TableBorderSide::Left);
+    let right = resolve("right", TableBorderSide::Right);
+    if resolve("top", TableBorderSide::Top).kind != BorderKind::None
+        || resolve("bottom", TableBorderSide::Bottom).kind != BorderKind::None
+    {
+        return 0.0;
+    }
+    // With one painted side, Word moves the centered cell toward the
+    // inside edge of that rule by one quarter of its printed width.
+    match (left.kind, right.kind) {
+        (BorderKind::Dashed, BorderKind::None) => windows_word_dash_width_px(left.width_px) * 0.25,
+        (BorderKind::None, BorderKind::Dashed) => {
+            -windows_word_dash_width_px(right.width_px) * 0.25
+        }
+        _ => 0.0,
+    }
 }
 
 fn visible_border_width(border: &CellBorderSpec) -> f64 {
@@ -30881,7 +31010,7 @@ mod tests {
                         .insert(format!("border-{side}-style"), "nil".into());
                 }
                 if index == 0 {
-                    let side = if bidi { "left" } else { "right" };
+                    let side = if bidi && !windows { "left" } else { "right" };
                     cell.style
                         .insert(format!("border-{side}-style"), "single".into());
                     cell.style
