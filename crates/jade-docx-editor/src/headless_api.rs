@@ -1080,7 +1080,7 @@ enum AppliedSnapshotTransform {
 /// The paragraph surfaces a replacement from `start` to `end` removes: the
 /// paragraphs of the story it joins onto the first (not the footnotes or
 /// text boxes other paragraphs list between them, which stay), and the
-/// paragraphs of the notes whose references it deletes. Sorted.
+/// paragraphs of the notes whose references it deletes untracked. Sorted.
 fn snapshot_removed_surfaces(
     word_doc: &WordDocument,
     start: SnapshotPosition,
@@ -1107,13 +1107,18 @@ fn snapshot_removed_surfaces(
             removed = (start.paragraph + 1..=end.paragraph).collect();
         }
     }
-    let notes = crate::commands::range_notes::notes_in_rendered_range(
-        word_doc,
-        SelectionRange::new(
-            TextPosition::new(start.paragraph, start.offset),
-            TextPosition::new(end.paragraph, end.offset),
-        ),
-    );
+    // Tracked, the notes stay until the deletion of their marks is accepted.
+    let notes = if word_doc.revision_session().is_some() {
+        Vec::new()
+    } else {
+        crate::commands::range_notes::notes_in_rendered_range(
+            word_doc,
+            SelectionRange::new(
+                TextPosition::new(start.paragraph, start.offset),
+                TextPosition::new(end.paragraph, end.offset),
+            ),
+        )
+    };
     if !notes.is_empty() {
         for surface in 0..word_doc.paragraph_count() {
             let note = match word_doc.paragraph_story(surface) {
@@ -2185,12 +2190,12 @@ fn try_apply_headless_text_command(
             };
             // The notes whose reference marks the range holds go with
             // them, as in Word.
-            let notes = crate::commands::range_notes::notes_in_rendered_range(word_doc, range);
-            let command: Box<dyn Command> = if notes.is_empty() {
+            let marks = crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range);
+            let command: Box<dyn Command> = if marks.is_empty() {
                 command
             } else {
                 Box::new(crate::commands::range_notes::DeleteRangeNotesCommand::new(
-                    command, notes,
+                    command, marks,
                 ))
             };
             let mut ctx = CommandContext::new(word_doc, selection);
