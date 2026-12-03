@@ -10978,17 +10978,7 @@ fn pre_2013_table_text_inset_px(
         // moves its contents without moving the unindented table grid.
         return 0.0;
     }
-    let padding = resolve_cell_padding(
-        cell.margins.as_ref(),
-        row.cell_margins.as_ref(),
-        table.effective_cell_margins(),
-        table.bidi_visual,
-        table_default_horizontal_padding_px(
-            table,
-            jade_docx_layout::line_metrics::word_layout_platform(),
-        ),
-        0.0,
-    );
+    let padding = first_cell_padding(table, row, cell);
     let outer_spacing = table
         .cell_spacing
         .map(points_to_px)
@@ -11014,6 +11004,20 @@ fn pre_2013_table_text_inset_px(
         } else {
             padding.left
         }
+}
+
+fn first_cell_padding(table: &Table, row: &TableRow, cell: &TableCell) -> CellPadding {
+    resolve_cell_padding(
+        cell.margins.as_ref(),
+        row.cell_margins.as_ref(),
+        table.effective_cell_margins(),
+        table.bidi_visual,
+        table_default_horizontal_padding_px(
+            table,
+            jade_docx_layout::line_metrics::word_layout_platform(),
+        ),
+        0.0,
+    )
 }
 
 /// Word for Mac in compatibility mode 15 measures `w:tblInd` to the outer
@@ -11302,25 +11306,38 @@ fn compute_inline_body_table_x_inner(
     }) {
         // Legacy Word keeps the aligned grid independent of the numeric
         // table indent. Trailing placement includes both outer spacing
-        // slots and the separate frame edge.
+        // slots, the separate frame edge and the leading cell margin.
+        // Without a physical gap, the frame's half-rule moves the grid only
+        // where the leading cell margin cannot hold it.
         let indent = effective_indent.unwrap_or(0.0);
+        let padding = row
+            .cells
+            .first()
+            .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
+        let uncovered_half_frame = |frame: f64| {
+            if positive_spacing {
+                0.0
+            } else {
+                (frame * 0.5 - padding).max(0.0)
+            }
+        };
         if centered {
             let frame = spacing_frame_width(row, table, TableBorderSide::Left);
-            return x - indent + if positive_spacing { 0.0 } else { frame * 0.5 };
+            return x - indent + uncovered_half_frame(frame);
         }
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
             let frame = spacing_frame_width(row, table, TableBorderSide::Right);
-            let inset = if positive_spacing {
-                2.0 * spacing + frame
-            } else {
-                // Explicit zero keeps separate cell edges.
-                1.5 * frame
-            };
+            // An explicit zero keeps separate cell edges.
+            let inset = 2.0 * spacing + frame + padding + uncovered_half_frame(frame);
             return x - indent + inset;
         }
         if row_justified && !positive_spacing {
-            return x - spacing_frame_width(row, table, TableBorderSide::Left) * 0.5;
+            return x - uncovered_half_frame(spacing_frame_width(
+                row,
+                table,
+                TableBorderSide::Left,
+            ));
         }
     }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
@@ -27348,8 +27365,11 @@ mod tests {
             };
             let nested =
                 layout_nested_table(&context, &table, 100.0, &config, &|_| None, None).unwrap();
+            // Windows Word opens an exact row with the shared rule above it,
+            // so the growing row above ends at its content. The growing row
+            // below opens with its own rule (table-row-transitions captures).
             let expected = if exact_middle {
-                [22.0, 20.0, 21.0]
+                [21.0, 20.0, 22.0]
             } else {
                 [22.0, 21.0, 21.0]
             };
@@ -27361,8 +27381,19 @@ mod tests {
                 );
             }
             assert!((nested.height - expected.iter().sum::<f64>()).abs() < 1e-9);
-            assert_eq!(nested.rows[0].cells[0].page_top_inset, 1.0);
-            assert_eq!(nested.rows[1].cells[0].page_top_inset, 0.0);
+            let insets: Vec<_> = nested
+                .rows
+                .iter()
+                .map(|row| row.cells[0].page_top_inset)
+                .collect();
+            assert_eq!(
+                insets,
+                if exact_middle {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                }
+            );
         }
     }
 
@@ -33878,7 +33909,10 @@ mod tests {
 
     #[test]
     fn horizontal_at_least_floor_retains_cell_insets_in_original_word_rows() {
-        for (minimum, top_border, bottom_border, observed_word_height) in
+        // Word's rule centre-to-centre pitch of yokohama_table and table2x2
+        // rows. The minimum budgets the closing rule; the opening rule is
+        // the row above's closing rule, so half of each moves the pitch.
+        for (minimum, top_border, bottom_border, observed_word_pitch) in
             [(47.4, 1.5, 0.25, 56.28), (16.25, 0.25, 0.75, 24.72)]
         {
             let row = TableRow {
@@ -33892,9 +33926,16 @@ mod tests {
             cell.border_top.width_px = points_to_px(top_border);
             cell.border_bottom.width_px = points_to_px(bottom_border);
             let resolved_pt = resolve_row_height(points_to_px(10.0), 20.0, &row, &[cell]) * 0.75;
+            let (minimum, top_border, bottom_border) = (
+                f64::from(minimum),
+                f64::from(top_border),
+                f64::from(bottom_border),
+            );
+            assert!((resolved_pt - (minimum + 8.0 + bottom_border)).abs() < 1e-4);
+            let pitch = resolved_pt + (top_border - bottom_border) * 0.5;
             assert!(
-                (resolved_pt - observed_word_height).abs() <= 0.375,
-                "minimum={minimum}, resolved={resolved_pt}, Word={observed_word_height}"
+                (pitch - observed_word_pitch).abs() <= 0.375,
+                "minimum={minimum}, pitch={pitch}, Word={observed_word_pitch}"
             );
         }
     }
@@ -34799,6 +34840,105 @@ mod tests {
             }
         }
         set_word_layout_platform(previous);
+    }
+    #[test]
+    fn windows_legacy_aligned_spaced_tables_keep_the_leading_cell_margin() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // Left edges (pt) of vertical rules in Word 16.0.19127.20860 PDFs.
+        // The fixtures set 100 DXA cell margins, which legacy right and
+        // centered placement keeps beside the frame.
+        let right_spaced = [
+            257.33, 269.57, 353.11, 365.59, 449.11, 461.62, 545.14, 557.38,
+        ];
+        for (name, bytes, word) in [
+            (
+                "table-spacing-compat12",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../public/fixtures/word-windows-edge-table-spacing-compat12.docx"
+                ))
+                .as_slice(),
+                right_spaced.as_slice(),
+            ),
+            (
+                "table-spacing-compat14",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../public/fixtures/word-windows-edge-table-spacing-compat14.docx"
+                ))
+                .as_slice(),
+                right_spaced.as_slice(),
+            ),
+            (
+                // Zero spacing, 1pt and 3pt frames, centered and right.
+                "table-zero-spacing-ltr-border-widths-compat14",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../public/fixtures/word-windows-edge-table-zero-spacing-ltr-border-widths-compat14.docx"
+                ))
+                .as_slice(),
+                [155.54, 154.46, 203.09, 453.07, 246.53, 546.70].as_slice(),
+            ),
+        ] {
+            let model = futures::executor::block_on(
+                crate::word_document::WordDocument::load_for_initial_render(
+                    bytes,
+                    &crate::Options::default(),
+                ),
+            )
+            .unwrap();
+            let painter = RecordingPainter::with_width_per_char(7.0);
+            let mut renderer = CanvasRenderer::with_host(
+                Box::new(super::super::recording_host::RecordingHost {
+                    painter: painter.clone(),
+                }),
+                false,
+            )
+            .unwrap();
+            renderer.set_style_context(model.styles_part.clone().map(std::rc::Rc::new), None);
+            renderer
+                .render(
+                    model.document.as_deref().unwrap(),
+                    &crate::Options::default(),
+                )
+                .unwrap();
+            // Left edges (pt) of painted vertical strokes and filled rules.
+            let (mut rules, mut line_width, mut start) = (Vec::new(), 1.0, None);
+            for op in painter.ops() {
+                match op {
+                    Op::SetLineWidth(width) => line_width = width,
+                    Op::MoveTo(x, y) => start = Some((x, y)),
+                    Op::LineTo(x, y) => {
+                        if let Some((x0, _)) = start.filter(|&(x0, y0)| {
+                            (x0 - x).abs() < 1e-6 && (y0 - y).abs() > line_width
+                        }) {
+                            rules.push((x0 - line_width * 0.5) * 0.75);
+                        }
+                        start = Some((x, y));
+                    }
+                    Op::FillRect(x, _, width, height) if height > width => rules.push(x * 0.75),
+                    _ => {}
+                }
+            }
+            for &expected in word {
+                assert!(
+                    rules
+                        .iter()
+                        .any(|x| (x - expected).abs() <= 0.375),
+                    "{name}: no rule at Word's {expected}pt in {rules:?}"
+                );
+            }
+        }
     }
     #[test]
     fn rtl_merged_percentage_originals_share_the_same_column_frame() {
