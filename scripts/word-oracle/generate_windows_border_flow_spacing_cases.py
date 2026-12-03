@@ -3,7 +3,7 @@ from itertools import product
 import re
 from zipfile import ZipFile
 
-from generate_windows_patterned_box_cases import FIXTURES, PREFIX
+from generate_windows_patterned_box_cases import FIXTURES, PATTERNS, PREFIX
 from generate_windows_script_cases import write
 
 
@@ -33,6 +33,31 @@ def generate_spacing_flow(output, fixtures=FIXTURES, *, gaps=(0,)):
         yield name
 
 
+def break_before_variants():
+    for pattern, width, divider in product(PATTERNS, (8, 16), ('divider', 'unmarked')):
+        base = f'{PREFIX}pattern-group-{pattern.lower()}'
+        seed = f'{base}-full-size{width}' if divider == 'divider' else f'{base}-size{width}-unmarked-groups'
+        yield seed, f'{base}-size{width}-{divider}-page-break-before', divider
+
+
+def generate_break_before(output, fixtures=FIXTURES):
+    for seed, name, _ in break_before_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(
+            r'<w:p><w:pPr>(?=<w:pBdr>(?:(?!</w:p>).)*<w:t>Second paragraph</w:t>)',
+            '<w:p><w:pPr><w:pageBreakBefore/>', xml,
+        )
+        if count != 1:
+            raise ValueError(f'Expected the second grouped paragraph in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for name in generate_spacing_flow(FIXTURES, gaps=(0, 8)):
+        print(name)
+    for name in generate_break_before(FIXTURES):
         print(name)

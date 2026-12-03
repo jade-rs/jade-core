@@ -49895,6 +49895,14 @@ fn adjacent_paragraphs(
 /// right after it: one entry of [`compute_paragraph_border_box_continuations`].
 fn paragraph_border_box_continues_at(elements: &[BodyElement], upper_index: usize) -> bool {
     adjacent_paragraphs(elements, upper_index).is_some_and(|(upper, lower)| {
+        // Word for Windows closes the upper box and opens another when the
+        // lower paragraph itself requests a new page.
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && lower.properties.as_ref().is_some_and(|props| props.page_break_before == Some(true))
+        {
+            return false;
+        }
         word_paragraphs_share_border_box(upper.properties.as_ref(), lower.properties.as_ref())
     })
 }
