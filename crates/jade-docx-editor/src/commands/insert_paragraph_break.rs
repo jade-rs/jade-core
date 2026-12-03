@@ -230,9 +230,7 @@ impl Command for InsertParagraphBreakCommand {
             .min(paragraph_len);
         // After a reference mark ("Hello¹|") the mark stays in this paragraph,
         // and so does an inline object right before the caret ("AB🖼|C").
-        let behind_mark = ctx
-            .document
-            .rendered_position_follows_reference_mark(position);
+        let behind_mark = behind_reference_mark(ctx.document, position);
         let after_objects = ctx.document.rendered_objects_before_caret(position);
 
         let split_at_end = at_rendered_end(ctx.document, position);
@@ -317,6 +315,16 @@ impl Command for InsertParagraphBreakCommand {
         *ctx.selection = self.previous_selection;
         Ok(())
     }
+}
+
+/// Whether the caret is right behind a note reference mark, which Enter
+/// then leaves in this paragraph. A mark and a picture at the same model
+/// offset are told apart by which one the caret is right after: between a
+/// picture and the mark after it ("AB🖼|¹CD") the mark goes down, behind
+/// both ("AB🖼¹|CD") it stays.
+fn behind_reference_mark(document: &WordDocument, position: TextPosition) -> bool {
+    document.rendered_position_follows_reference_mark(position)
+        && !document.rendered_position_follows_object(position)
 }
 
 /// Whether rendered `position` is at the very end of its paragraph, where
@@ -522,9 +530,7 @@ impl Command for InsertParagraphBreaksCommand {
                 .rendered_to_model_text_position(position)
                 .offset
                 .min(paragraph_len);
-            let behind_mark = ctx
-                .document
-                .rendered_position_follows_reference_mark(position);
+            let behind_mark = behind_reference_mark(ctx.document, position);
             let after_objects = ctx.document.rendered_objects_before_caret(position);
             let split_at_end = at_rendered_end(ctx.document, position);
 

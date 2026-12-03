@@ -1147,6 +1147,11 @@ pub(crate) struct ObjectsBeforeSplit {
     /// Whether the paragraph's inline equations are object characters too
     /// (`WordDocument::equations_are_objects`).
     pub equations: bool,
+    /// Whether the caret is behind a note reference mark at the split
+    /// (`WordDocument::rendered_position_follows_reference_mark`): the
+    /// marks right after the kept objects stay with them, as a mark at the
+    /// split does ("AB🖼¹|CD" gives "AB🖼¹" / "CD").
+    pub references: bool,
 }
 
 impl ObjectsBeforeSplit {
@@ -1167,7 +1172,19 @@ impl ObjectsBeforeSplit {
             {
                 seen += 1;
                 if seen == self.count {
-                    head.extend(tail.drain(..=index));
+                    let marks = if self.references {
+                        tail[index + 1..]
+                            .iter()
+                            .take_while(|run| {
+                                run.text.is_empty()
+                                    && (!run.footnote_reference_ids.is_empty()
+                                        || !run.endnote_reference_ids.is_empty())
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                    head.extend(tail.drain(..=index + marks));
                     return;
                 }
             }

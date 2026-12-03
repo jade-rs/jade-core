@@ -379,3 +379,77 @@ fn enter_before_a_commented_picture_moves_the_comment_with_it() {
         }
     }
 }
+
+/// Enter with the caret right after a note's reference mark that follows a
+/// picture ("AB🖼¹|CD") leaves both in the first paragraph, as after a mark
+/// alone ("AB¹|CD"); between the picture and the mark ("AB🖼|¹CD") the mark
+/// goes down. At the end of the paragraph too, in the body and in a table
+/// cell.
+#[test]
+fn enter_after_a_note_mark_that_follows_a_picture_keeps_both() {
+    for cell in [false, true] {
+        for after in ["CD", ""] {
+            for tracked in [false, true] {
+                for after_mark in [true, false] {
+                    let case = format!(
+                        "cell={cell} after={after:?} tracked={tracked} after_mark={after_mark}"
+                    );
+                    let after_run = if after.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<w:r><w:t>{after}</w:t></w:r>")
+                    };
+                    let paragraph = format!(
+                        "<w:p><w:r><w:t>AB</w:t></w:r>{PICTURE}{NOTE_MARK}{after_run}</w:p>"
+                    );
+                    let body = if cell {
+                        format!(
+                            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{paragraph}</w:tc></w:tr></w:tbl>"#
+                        )
+                    } else {
+                        paragraph
+                    };
+                    let mut session = common::Session::new(common::load(&package(&body)));
+                    if tracked {
+                        start_tracking(&mut session);
+                    }
+                    let paragraph = paragraph_starting(&session.document, "AB");
+                    let shown = session.document.rendered_paragraph_text(paragraph);
+                    let object_end = shown.find(OBJECT).unwrap() + OBJECT.len_utf8();
+                    let offset = if after_mark {
+                        object_end + "1".len()
+                    } else {
+                        object_end
+                    };
+                    assert_eq!(&shown[object_end..], format!("1{after}"), "{case}");
+                    let saved = enter(&mut session, paragraph, offset, false, &case);
+                    assert_distinct_revision_ids(&saved, &case);
+                    for xml in [
+                        saved.clone(),
+                        common::document_xml(&reload(&session.document)),
+                    ] {
+                        let paragraphs = body_paragraphs(&xml);
+                        assert_eq!(paragraphs.len(), 3, "{case}: {xml}");
+                        assert!(paragraphs[0].contains("<w:drawing>"), "{case}: {xml}");
+                        assert!(!paragraphs[1].contains("<w:drawing>"), "{case}: {xml}");
+                        assert_eq!(
+                            paragraphs[0].contains("<w:footnoteReference "),
+                            after_mark,
+                            "{case}: {xml}"
+                        );
+                        assert_eq!(
+                            paragraphs[1].contains("<w:footnoteReference "),
+                            !after_mark,
+                            "{case}: {xml}"
+                        );
+                        assert_eq!(
+                            paragraphs[1].contains(">CD</w:t>"),
+                            !after.is_empty(),
+                            "{case}: {xml}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

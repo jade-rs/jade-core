@@ -36514,6 +36514,19 @@ impl WordDocument {
             .count()
     }
 
+    /// Whether the last thing drawn before rendered `position` is an inline
+    /// picture, text box or equation ("AB🖼|¹CD"). Behind a mark and an
+    /// object at the same model offset, it tells which of them the caret
+    /// is right after.
+    pub fn rendered_position_follows_object(&self, position: TextPosition) -> bool {
+        let model = self.rendered_to_model_text_position(position).offset;
+        self.object_character_starts(position.paragraph)
+            .iter()
+            .any(|(_, model_offset, start)| {
+                *model_offset == model && start + OBJECT_CHAR_LEN == position.offset
+            })
+    }
+
     /// Each inline picture and text box of paragraph `index` with its model
     /// offset and the rendered offset of its object character: past every
     /// object, reference mark and field result before it, the marks at its
@@ -37900,6 +37913,7 @@ impl WordDocument {
         let kept_objects = ObjectsBeforeSplit {
             count: objects_before,
             equations: self.equations_are_objects(index).0,
+            references: references_before,
         };
 
         match surface {
