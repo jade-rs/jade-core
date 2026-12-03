@@ -453,3 +453,92 @@ fn enter_after_a_note_mark_that_follows_a_picture_keeps_both() {
         }
     }
 }
+
+/// What sits between the picture and the note mark in
+/// [`enter_beside_a_picture_and_a_note_mark_with_runs_between`].
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    /// The picture is a comment's whole range; its reference follows.
+    Comment,
+    /// An XE entry: a field with no result.
+    IndexEntry,
+}
+
+/// Enter right after a note mark that follows a picture, with a comment's
+/// reference or an XE field between them ("AB🖼※¹|CD"), keeps all of it in
+/// the first paragraph, as after the mark alone; between the picture and
+/// the rest ("AB🖼|※¹CD") the mark goes down, and a comment's reference
+/// stays with its range end. Body and table cell, tracked and untracked.
+#[test]
+fn enter_beside_a_picture_and_a_note_mark_with_runs_between() {
+    const XE: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> XE "Entry" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    for between in [Between::IndexEntry, Between::Comment] {
+        for cell in [false, true] {
+            for tracked in [false, true] {
+                for after_mark in [true, false] {
+                    let case = format!(
+                        "{between:?} cell={cell} tracked={tracked} after_mark={after_mark}"
+                    );
+                    let (picture, marker) = match between {
+                        Between::Comment => (
+                            format!(
+                                r#"<w:commentRangeStart w:id="0"/>{PICTURE}<w:commentRangeEnd w:id="0"/>{COMMENT_REFERENCE}"#
+                            ),
+                            "<w:commentReference ",
+                        ),
+                        Between::IndexEntry => (format!("{PICTURE}{XE}"), "<w:instrText"),
+                    };
+                    let paragraph = format!(
+                        "<w:p><w:r><w:t>AB</w:t></w:r>{picture}{NOTE_MARK}<w:r><w:t>CD</w:t></w:r></w:p>"
+                    );
+                    let body = if cell {
+                        format!(
+                            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{paragraph}</w:tc></w:tr></w:tbl>"#
+                        )
+                    } else {
+                        paragraph
+                    };
+                    let mut session = common::Session::new(common::load(&package(&body)));
+                    if tracked {
+                        start_tracking(&mut session);
+                    }
+                    let paragraph = paragraph_starting(&session.document, "AB");
+                    let shown = session.document.rendered_paragraph_text(paragraph);
+                    let object_end = shown.find(OBJECT).unwrap() + OBJECT.len_utf8();
+                    let mark = object_end + shown[object_end..].find('1').unwrap();
+                    assert!(shown.ends_with("1CD"), "{case}: {shown:?}");
+                    let offset = if after_mark { mark + 1 } else { object_end };
+                    let saved = enter(&mut session, paragraph, offset, false, &case);
+                    assert_distinct_revision_ids(&saved, &case);
+                    for xml in [
+                        saved.clone(),
+                        common::document_xml(&reload(&session.document)),
+                    ] {
+                        let paragraphs = body_paragraphs(&xml);
+                        assert_eq!(paragraphs.len(), 3, "{case}: {xml}");
+                        let (first, second) = (paragraphs[0], paragraphs[1]);
+                        assert!(first.contains("<w:drawing>"), "{case}: {xml}");
+                        assert!(second.contains(">CD</w:t>"), "{case}: {xml}");
+                        assert_eq!(
+                            first.contains("<w:footnoteReference "),
+                            after_mark,
+                            "{case}: {xml}"
+                        );
+                        assert_eq!(
+                            second.contains("<w:footnoteReference "),
+                            !after_mark,
+                            "{case}: {xml}"
+                        );
+                        assert_eq!(xml.matches(marker).count(), 1, "{case}: {xml}");
+                        if after_mark || matches!(between, Between::Comment) {
+                            assert!(first.contains(marker), "{case}: {xml}");
+                        }
+                        if matches!(between, Between::Comment) {
+                            assert!(first.contains("<w:commentRangeEnd "), "{case}: {xml}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

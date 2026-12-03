@@ -1149,8 +1149,9 @@ pub(crate) struct ObjectsBeforeSplit {
     pub equations: bool,
     /// Whether the caret is behind a note reference mark at the split
     /// (`WordDocument::rendered_position_follows_reference_mark`): the
-    /// marks right after the kept objects stay with them, as a mark at the
-    /// split does ("AB🖼¹|CD" gives "AB🖼¹" / "CD").
+    /// marks after the kept objects stay with them, as a mark at the split
+    /// does ("AB🖼¹|CD" gives "AB🖼¹" / "CD"), and so does whatever empty
+    /// run sits between (a comment's reference, an XE field).
     pub references: bool,
 }
 
@@ -1172,15 +1173,29 @@ impl ObjectsBeforeSplit {
             {
                 seen += 1;
                 if seen == self.count {
+                    // Through the last mark before the next text or
+                    // object: a comment's reference or a field with no
+                    // text (an XE entry) between them goes along.
                     let marks = if self.references {
                         tail[index + 1..]
                             .iter()
                             .take_while(|run| {
                                 run.text.is_empty()
-                                    && (!run.footnote_reference_ids.is_empty()
-                                        || !run.endnote_reference_ids.is_empty())
+                                    && !crate::word_document::WordDocument::is_inline_object_run(
+                                        run,
+                                    )
+                                    && !(self.equations
+                                        && crate::word_document::WordDocument::is_inline_math_run(
+                                            run,
+                                        ))
                             })
-                            .count()
+                            .enumerate()
+                            .filter(|(_, run)| {
+                                !run.footnote_reference_ids.is_empty()
+                                    || !run.endnote_reference_ids.is_empty()
+                            })
+                            .last()
+                            .map_or(0, |(at, _)| at + 1)
                     } else {
                         0
                     };
