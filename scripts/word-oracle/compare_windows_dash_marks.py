@@ -7,7 +7,7 @@ import pymupdf
 from compare_windows_borders import TOLERANCE_PT, matches_ink, rect
 
 DASH_INK = tuple(component / 255 for component in (237, 125, 49))
-DASH_ARRAY = re.compile(r'\[\s*(\d*\.?\d+)\s+(\d*\.?\d+)\s*\]\s+0')
+DASH_ARRAY = re.compile(r'\[\s*((?:\d*\.?\d+\s+)*\d*\.?\d+)\s*\]\s+0')
 
 
 def filled_marks(items):
@@ -53,10 +53,12 @@ def filled_marks(items):
 def stroked_marks(drawing, vertical):
     pattern = DASH_ARRAY.fullmatch(drawing['dashes'])
     if not pattern or drawing['stroke_opacity'] != 1 or tuple(drawing['lineCap']) != (0, 0, 0):
-        raise ValueError('Expected a butt-capped stroke with two dash lengths and zero phase')
-    mark, gap = map(float, pattern.groups())
+        raise ValueError('Expected a butt-capped stroke with a dash array and zero phase')
+    lengths = [float(value) for value in pattern[1].split()]
+    if len(lengths) % 2:
+        raise ValueError('Expected alternating mark and gap lengths')
     width = drawing['width']
-    if not all(math.isfinite(value) and value > 0 for value in (mark, gap, width)):
+    if not all(math.isfinite(value) and value > 0 for value in (*lengths, width)):
         raise ValueError('Printed dash widths and periods must be positive')
     for item in drawing['items']:
         if item[0] != 'l':
@@ -66,41 +68,43 @@ def stroked_marks(drawing, vertical):
         across, across_end = (first.x, last.x) if vertical else (first.y, last.y)
         if abs(across_end - across) > 1e-6:
             raise ValueError('Expected an axis-aligned dashed line')
-        period = mark + gap
+        period = sum(lengths)
         direction = 1 if end > start else -1
         distance = abs(end - start)
         for offset in range(math.ceil(distance / period)):
             edge = offset * period
-            if edge >= distance - 1e-7:
-                break
-            low, high = sorted((start + direction * edge,
-                                start + direction * min(edge + mark, distance)))
-            half = width * .5
-            yield (across-half, low, across+half, high) if vertical else (
-                low, across-half, high, across+half)
+            for mark, gap in zip(lengths[::2], lengths[1::2], strict=True):
+                if edge >= distance - 1e-7:
+                    break
+                low, high = sorted((start + direction * edge,
+                                    start + direction * min(edge + mark, distance)))
+                half = width * .5
+                yield (across-half, low, across+half, high) if vertical else (
+                    low, across-half, high, across+half)
+                edge += mark + gap
 
 
-def marks(pdf, *, vertical):
+def marks(pdf, *, vertical, ink=DASH_INK):
     with pymupdf.open(pdf) as document:
         if len(document) != 1 or document[0].get_images():
             raise ValueError('Expected a one-page vector dash reference')
         painted = []
         for drawing in document[0].get_drawings():
-            if matches_ink(drawing.get('color'), DASH_INK):
+            if matches_ink(drawing.get('color'), ink):
                 painted.extend(stroked_marks(drawing, vertical))
-            if matches_ink(drawing.get('fill'), DASH_INK):
+            if matches_ink(drawing.get('fill'), ink):
                 if drawing['fill_opacity'] != 1:
                     raise ValueError('Expected opaque dash marks')
                 painted.extend(filled_marks(drawing['items']))
     return sorted(painted, key=lambda mark: mark[1 if vertical else 0])
 
 
-def compare_dash_marks(word_pdf, native_pdf, fixture):
+def compare_dash_marks(word_pdf, native_pdf, fixture, *, ink=DASH_INK):
     vertical = '-left-' in fixture
     axis = 1 if vertical else 0
 
     def comparable(pdf):
-        result = marks(pdf, vertical=vertical)
+        result = marks(pdf, vertical=vertical, ink=ink)
         # Rounding the endpoint may add a partial mark shorter than the
         # comparison tolerance. Only omit it at the ends of the stroke.
         if len(result) > 1 and result[0][axis+2] - result[0][axis] <= TOLERANCE_PT:

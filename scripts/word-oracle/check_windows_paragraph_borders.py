@@ -6,6 +6,7 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare, rectangles, uncovered
+from compare_windows_dash_marks import compare_dash_marks
 from generate_windows_mixed_paragraph_border_cases import (
     COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
     mixed_box_variants, rtl_mixed_box_variants,
@@ -13,6 +14,7 @@ from generate_windows_mixed_paragraph_border_cases import (
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
+from generate_windows_patterned_paragraph_border_cases import patterned_variants
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
 CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
@@ -28,6 +30,7 @@ DOUBLE_SEPARATOR_CAPTURE_SHA256 = '77f4e3f0d80bc1cf28b98ffffb6b5efb381848dcd57c6
 DOUBLE_BOX_SPACING_CAPTURE_SHA256 = '8534574af7e73500edf50a3c7fb02ea2090e8ca4d24e80f7429d31641acfeb84'
 RTL_MIXED_BOX_CAPTURE_SHA256 = 'cfc1bb44b96d811c38225b6833e83593d0cd196a111105c69ba470cc664fa068'
 COLOURED_JOIN_CAPTURE_SHA256 = 'f18ef88be3cadffffdac4f787449fd84de6f6af9735710da1e2fc2849618da82'
+PATTERNED_RULE_CAPTURE_SHA256 = 'b1efa0e9060953cdc57a30333759a61b95a757b1ca99f7cccb69a55d6c5e81cc'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -54,6 +57,10 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture):
         missing, extra = uncovered(word[0], native[0]), uncovered(native[0], word[0])
         require(not missing and not extra,
                 f'{fixture}: {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def compare_patterned_borders(word_pdf, native_pdf, fixture):
+    compare_dash_marks(word_pdf, native_pdf, fixture, ink=BORDER_INK)
 
 
 if __name__ == '__main__':
@@ -133,3 +140,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_coloured_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-rules' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_RULE_CAPTURE_SHA256, {name for _, name, _ in patterned_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_borders)

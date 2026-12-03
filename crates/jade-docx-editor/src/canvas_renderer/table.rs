@@ -15061,13 +15061,6 @@ fn glyph_ink_intersects_vertical_clip(
     baseline - ascent < bottom && baseline + descent > top
 }
 
-fn windows_word_dash_width_px(width_px: f64) -> f64 {
-    // Windows Word rounds the width down to a whole dot in its 600 dpi
-    // print grid before multiplying it into the dash pattern.
-    let device_dot = 96.0 / 600.0;
-    (width_px / device_dot).floor().max(1.0) * device_dot
-}
-
 fn windows_centered_single_cell_dash_offset(table: &Table) -> f64 {
     let [row] = table.rows.as_slice() else {
         return 0.0;
