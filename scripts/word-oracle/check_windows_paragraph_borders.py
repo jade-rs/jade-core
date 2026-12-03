@@ -7,7 +7,7 @@ from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
 from generate_windows_mixed_paragraph_border_cases import (
-    double_box_spacing_variants, double_separator_variants, mixed_box_variants,
+    double_box_spacing_variants, double_separator_variants, mixed_box_variants, rtl_mixed_box_variants,
 )
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
@@ -25,6 +25,7 @@ THIN_DOUBLE_CAPTURE_SHA256 = '294d5f530e5516dfcb6687c982e3bb45700cb4829c2419a157
 MIXED_BOX_CAPTURE_SHA256 = '6eab2964da05db64a98e2abef7214c2dfd7d75d279ee47788e8d7e85f207de5f'
 DOUBLE_SEPARATOR_CAPTURE_SHA256 = '77f4e3f0d80bc1cf28b98ffffb6b5efb381848dcd57c6a2081fc457ab345bd79'
 DOUBLE_BOX_SPACING_CAPTURE_SHA256 = '8534574af7e73500edf50a3c7fb02ea2090e8ca4d24e80f7429d31641acfeb84'
+RTL_MIXED_BOX_CAPTURE_SHA256 = 'cfc1bb44b96d811c38225b6833e83593d0cd196a111105c69ba470cc664fa068'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -96,6 +97,12 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-double-box-spacing' / f'word-{WORD_VERSION}.zip',
                   DOUBLE_BOX_SPACING_CAPTURE_SHA256, {name for _, name, _ in double_box_spacing_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-rtl-mixed-boxes' / f'word-{WORD_VERSION}.zip',
+                  RTL_MIXED_BOX_CAPTURE_SHA256, {name for _, name, _ in rtl_mixed_box_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)

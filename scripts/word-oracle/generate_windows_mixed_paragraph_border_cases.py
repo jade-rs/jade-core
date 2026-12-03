@@ -18,8 +18,15 @@ def mixed_box_variants():
         yield seed, f'word-windows-edge-paragraph-mixed-box-{sides}-{suffix}', sides
 
 
-def generate_mixed_boxes(output, fixtures=FIXTURES):
-    for seed, name, sides in mixed_box_variants():
+def rtl_mixed_box_variants():
+    for (alignment, indent), sides in product(
+            (('left', 'legacy'), ('end', 'logical')), ('horizontal', 'vertical', 'top')):
+        seed = f'word-windows-edge-rtl-paragraph-outline-{alignment}-{indent}-compat15'
+        yield seed, f'{seed}-mixed-{sides}', sides
+
+
+def generate_mixed_boxes(output, fixtures=FIXTURES, *, variants=mixed_box_variants):
+    for seed, name, sides in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {part: archive.read(part) for part in archive.namelist()}
         selected = {'horizontal': 'top|bottom', 'vertical': 'left|right', 'top': 'top'}[sides]
@@ -85,3 +92,5 @@ if __name__ == '__main__':
     for generate in (generate_mixed_boxes, generate_double_separators, generate_double_box_spacing):
         for name in generate(FIXTURES):
             print(name)
+    for name in generate_mixed_boxes(FIXTURES, variants=rtl_mixed_box_variants):
+        print(name)
