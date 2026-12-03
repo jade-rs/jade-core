@@ -52,6 +52,26 @@ def generate_shared_colour_hairlines(output, fixtures=FIXTURES):
     yield from generate_hairline_flow(output, fixtures, variants=shared_colour_hairline_variants)
 
 
+def solid_hairline_flow_variants():
+    for style, width, flow in product(('single', 'double'), (8, 16), ('page', 'column')):
+        seed = f'{PREFIX}pattern-group-dashed-full-size{width}-automatic-{flow}'
+        yield seed, f'{PREFIX}hairline-divider-{style}-size{width}-{flow}', style
+
+
+def generate_solid_hairline_flow(output, fixtures=FIXTURES):
+    yield from generate_hairline_flow(output, fixtures, variants=solid_hairline_flow_variants)
+
+
+def explicit_hairline_flow_variants():
+    for style, width, flow in product(('single', 'double'), (8, 16), ('page', 'column')):
+        seed = f'{PREFIX}pattern-group-dashed-full-size{width}-explicit-{flow}'
+        yield seed, f'{PREFIX}hairline-divider-{style}-size{width}-explicit-{flow}', style
+
+
+def generate_explicit_hairline_flow(output, fixtures=FIXTURES):
+    yield from generate_hairline_flow(output, fixtures, variants=explicit_hairline_flow_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_changed_styles(FIXTURES):
         print(fixture)
@@ -59,4 +79,8 @@ if __name__ == '__main__':
     for fixture in generate_hairline_flow(FIXTURES):
         print(fixture)
     for fixture in generate_shared_colour_hairlines(FIXTURES):
+        print(fixture)
+    for fixture in generate_solid_hairline_flow(FIXTURES):
+        print(fixture)
+    for fixture in generate_explicit_hairline_flow(FIXTURES):
         print(fixture)
