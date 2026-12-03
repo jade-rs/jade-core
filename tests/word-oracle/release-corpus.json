@@ -5383,6 +5383,38 @@
     "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size8-matching-divider-page-break-before-1",
     "docx_sha256": "b12b4145cb274d2ff040708b0798bdae4c7398588b5f55bc48168172d2465817"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-column-keep-lines",
+    "docx_sha256": "33cc04405dcf2b5f6a7d092b6f70ffa9aea2f066267dc1df09636a8df653a72a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-page-keep-lines",
+    "docx_sha256": "78e371f8843ad4f19d639b2fbb89bbeeca6c531c3deca1f3ee03c691e11e3c6a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-column-keep-lines",
+    "docx_sha256": "0160b3d21f6c6fed130941449a5c4148f25da5b406ef14c44561e4c9f2c702f2"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-page-keep-lines",
+    "docx_sha256": "1010285eea0f510f824acf7b23475f240747afafb19ac5c226969efcbe1b9b63"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size16-automatic-column-keep-lines",
+    "docx_sha256": "3dd753151764ab6698fb07cdeea3f0ad4a526b7dec5318cef2c1dbfebaba6940"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size16-automatic-page-keep-lines",
+    "docx_sha256": "616f0ccfca441e1015e39a23437376a712ff8f46a7df9f7bd7759e208d642ef5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size8-automatic-column-keep-lines",
+    "docx_sha256": "6bdf71b5889501f22181f81480e07759dca136755169e544620716c0a304e043"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size8-automatic-page-keep-lines",
+    "docx_sha256": "acb1fd6bf3628a7341436b1baecee73aa126abc7f4f6011383f1b86ca15bbc5a"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
