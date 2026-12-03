@@ -172,7 +172,7 @@ fn cell_by_a() -> WordDocument {
 }
 
 /// B's key onto A's mark: Backspace at the start of "Bbb" or Delete at the
-/// end of "Aaa" (`first` is "Aaa"'s paragraph), the caret left after "Aaa".
+/// end of "Aaa" (`first` is "Aaa"'s paragraph).
 fn press(
     document: &mut WordDocument,
     executor: &mut CommandExecutor,
@@ -181,9 +181,9 @@ fn press(
 ) {
     let at = if backward { (first + 1, 0) } else { (first, 3) };
     let caret = delete_key(document, executor, at, backward);
-    // Word puts the caret after a tracked Backspace before what it deleted;
-    // a tracked Delete leaves it where it was.
-    assert_eq!(caret, (first, 3));
+    // Word puts the caret after a tracked Backspace before what it deleted,
+    // and after a tracked Delete past it.
+    assert_eq!(caret, if backward { (first, 3) } else { (first + 1, 0) });
 }
 
 fn joined(texts: &[String], first: usize) -> bool {
@@ -388,9 +388,7 @@ fn count_two_keys_cross_another_authors_inserted_mark() {
                      "count": 2 }]),
         )
         .unwrap();
-        if backward {
-            assert_eq!(caret, Some((0, 3)));
-        }
+        assert_eq!(caret, Some(if backward { (0, 3) } else { (1, 1) }));
         let after = common::document_xml(&document);
         for document in [&document, &reload(&document)] {
             let xml = common::document_xml(document);
@@ -532,7 +530,7 @@ fn tracked_backspace_and_delete_stack_on_a_moved_paragraph_mark() {
                 start_tracking(&mut document, &mut executor, author);
                 let at = if backward { (1, 0) } else { (0, 3) };
                 let caret = delete_key(&mut document, &mut executor, at, backward);
-                assert_eq!(caret, (0, 3), "{case}");
+                assert_eq!(caret, if backward { (0, 3) } else { (1, 0) }, "{case}");
                 (document, executor)
             };
             let (document, _) = make();

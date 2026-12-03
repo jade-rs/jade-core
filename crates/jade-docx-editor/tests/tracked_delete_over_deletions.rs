@@ -145,7 +145,8 @@ fn repeated_tracked_backspace_steps_over_deleted_marks_and_text() {
 }
 
 /// Delete at the end of "Aaa" six times: its mark, then "Bbb" letter by
-/// letter past that mark, then the mark after "Bbb", then "C".
+/// letter past that mark, then the mark after "Bbb", then "C". Each press
+/// leaves the caret after what it deleted, as Word does (#1153 follow-up).
 #[test]
 fn repeated_tracked_delete_steps_over_deleted_marks_and_text() {
     let mut executor = CommandExecutor::new();
@@ -156,7 +157,7 @@ fn repeated_tracked_delete_steps_over_deleted_marks_and_text() {
         &mut executor,
         (0, 3),
         false,
-        &[(0, 3), (1, 0), (1, 1), (1, 2), (1, 3), (2, 0)],
+        &[(1, 0), (1, 1), (1, 2), (1, 3), (2, 0), (2, 1)],
     );
     for document in [&document, &reload(&document)] {
         let xml = common::document_xml(document);
@@ -192,7 +193,7 @@ fn tracked_backspace_and_delete_from_the_caret_they_leave() {
         let xml = common::document_xml(&document);
         assert_eq!(deleted_marks(&xml), 2, "{xml}");
         assert_eq!(deleted_text(&xml), "Cd", "{xml}");
-        assert_eq!(caret, if backward { (0, 2) } else { (1, 2) });
+        assert_eq!(caret, if backward { (0, 2) } else { (2, 0) });
         assert_revision_ids_distinct(&xml);
         assert_eq!(texts(&decided(&document, "accept_revisions")), ["AbEf"]);
         assert_eq!(
@@ -303,7 +304,7 @@ fn repeated_tracked_backspace_and_delete_stop_at_a_cell_edge() {
         let (at, carets) = if backward {
             ((2, 0), [(1, 2), (1, 1), (1, 0), (1, 0), (1, 0)])
         } else {
-            ((1, 2), [(1, 2), (2, 0), (2, 1), (2, 2), (2, 2)])
+            ((1, 2), [(2, 0), (2, 1), (2, 2), (2, 2), (2, 2)])
         };
         press_at(&mut document, &mut executor, at, backward, &carets);
         for document in [&document, &reload(&document)] {
@@ -326,4 +327,41 @@ fn repeated_tracked_backspace_and_delete_stop_at_a_cell_edge() {
             ["Before", "Ab", "Cd", "Ef", "After"]
         );
     }
+}
+
+/// Tracked Delete leaves the caret after the character it marks deleted,
+/// so holding Delete strikes the text out moving forward, as in Word. Text
+/// the current author inserted goes outright and the caret stays; a mark
+/// it deletes puts the caret at the start of the next paragraph.
+#[test]
+fn tracked_delete_moves_the_caret_past_what_it_deletes() {
+    let date = r#"w:date="2026-01-01T00:00:00Z""#;
+    let body = format!(
+        r#"<w:p><w:ins w:id="1" w:author="A" {date}><w:r><w:t>Xy</w:t></w:r></w:ins><w:r><w:t>Zz</w:t></w:r></w:p><w:p><w:r><w:t>Cd</w:t></w:r></w:p>"#
+    );
+    let mut executor = CommandExecutor::new();
+    let mut document = common::load(&common::package(&body, &[]));
+    start_tracking(&mut document, &mut executor, "A");
+    let mut caret = (0, 0);
+    let mut carets = Vec::new();
+    for _ in 0..6 {
+        caret = common::delete_key(
+            &mut document,
+            &mut executor,
+            caret,
+            false,
+            &common::document_xml,
+        );
+        carets.push(caret);
+    }
+    assert_eq!(carets, [(0, 0), (0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]);
+    for document in [&document, &reload(&document)] {
+        let xml = common::document_xml(document);
+        assert_eq!(texts(document), ["Zz", "Cd"], "{xml}");
+        assert_eq!(deleted_marks(&xml), 1, "{xml}");
+        assert_eq!(deleted_text(&xml), "ZzC", "{xml}");
+        assert_revision_ids_distinct(&xml);
+    }
+    assert_eq!(texts(&decided(&document, "accept_revisions")), ["d"]);
+    assert_eq!(texts(&decided(&document, "reject_revisions")), ["Zz", "Cd"]);
 }

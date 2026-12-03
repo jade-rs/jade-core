@@ -1804,8 +1804,8 @@ fn repeated_tracked_backspace_and_delete_in_a_text_box() {
         } else {
             (
                 (first, 3),
+                // Each press leaves the caret past what it marks deleted.
                 &[
-                    (0, 3),
                     (1, 0),
                     (1, 1),
                     (1, 2),
@@ -1815,6 +1815,7 @@ fn repeated_tracked_backspace_and_delete_in_a_text_box() {
                     (2, 2),
                     (2, 3),
                     (2, 4),
+                    (2, 5),
                     (2, 5),
                 ],
                 "twothree",
@@ -1899,7 +1900,7 @@ fn tracked_backspace_and_delete_stack_on_another_authors_inserted_box_mark() {
         let before = text_box_xml(&document);
         let at = if backward { (first + 1, 0) } else { (first, 1) };
         let caret = common::delete_key(&mut document, &mut executor, at, backward, &xml);
-        assert_eq!(caret, (first, 1));
+        assert_eq!(caret, if backward { (first, 1) } else { (first + 1, 0) });
         for document in [&document, &reload(&document)] {
             let xml = text_box_xml(document);
             assert_eq!(box_texts(document), ["o", "ne", "two"], "{xml}");

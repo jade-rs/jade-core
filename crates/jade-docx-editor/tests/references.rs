@@ -3427,9 +3427,10 @@ fn repeated_tracked_delete_keys_in_a_note(kind: Note, backward: bool) {
         ];
         ((first + 2, 0), carets, "onetwo", "three")
     } else {
-        let mut carets = vec![(0, number + 3), (1, 0), (1, 1), (1, 2), (1, 3)];
+        // Each press leaves the caret past what it marks deleted.
+        let mut carets = vec![(1, 0), (1, 1), (1, 2), (1, 3)];
         carets.extend((0..=5).map(|offset| (2, offset)));
-        carets.push((2, 5));
+        carets.extend([(2, 5), (2, 5)]);
         ((first, number + 3), carets, "twothree", "one")
     };
     // Undoing a deletion of text in a note writes the note's part again,

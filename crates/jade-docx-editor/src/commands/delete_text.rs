@@ -123,6 +123,33 @@ impl DeleteTextCommand {
         }
     }
 
+    /// Where a tracked deletion of `delete_start..delete_end` in
+    /// `paragraph` leaves the caret (model offsets), `paragraph_text` being
+    /// the text before it and `caret` where an untracked one would put it.
+    /// Word moves the caret past what a tracked Delete strikes out, so that
+    /// holding Delete keeps going forward; text the author inserted
+    /// themselves goes outright, and the caret stays before what follows it.
+    fn tracked_caret(
+        &self,
+        ctx: &CommandContext<'_>,
+        paragraph: usize,
+        paragraph_text: &str,
+        caret: usize,
+        delete_end: usize,
+        collapsed: bool,
+    ) -> usize {
+        if self.direction != DeleteDirection::Forward || !collapsed {
+            return caret;
+        }
+        let removed = paragraph_text.len().saturating_sub(
+            ctx.document
+                .paragraph(paragraph)
+                .map(paragraph_len)
+                .unwrap_or_default(),
+        );
+        delete_end.saturating_sub(removed).max(caret)
+    }
+
     /// Joins `paragraph_index` onto `prev_index`, the previous paragraph of
     /// its story ([`WordDocument::story_neighbor`]).
     fn merge_with_previous(
@@ -222,9 +249,20 @@ impl DeleteTextCommand {
                 .paragraph(paragraph_index)
                 .map(paragraph_len)
                 .ok_or(CommandError::ParagraphUnavailable)?;
+            // The author's own inserted mark goes, joining the paragraphs
+            // at the caret. Any other is marked deleted and the caret goes
+            // past it, to the start of the next paragraph, as Word moves it
+            // past whatever a tracked Delete strikes out.
+            let joins = ctx
+                .document
+                .is_own_inserted_paragraph_break(paragraph_index);
             self.mark_tracked_join(ctx, paragraph_index)?;
             self.paragraph_index = paragraph_index;
-            return Ok(TextPosition::new(paragraph_index, current_len));
+            return Ok(if joins {
+                TextPosition::new(paragraph_index, current_len)
+            } else {
+                TextPosition::new(next_index, 0)
+            });
         }
         // Delete in an empty paragraph removes it, as Backspace from the
         // other side does: the next paragraph keeps its own formatting.
@@ -789,7 +827,19 @@ impl DeleteTextCommand {
                 }
                 self.keep_anchored_undo(ctx, anchored.take());
                 self.previous_selection = previous_selection;
-                let new_focus = TextPosition::new(start.paragraph, delete_start);
+                let caret = if recording {
+                    self.tracked_caret(
+                        ctx,
+                        start.paragraph,
+                        &paragraph_text,
+                        delete_start,
+                        delete_end,
+                        start_offset == end_offset,
+                    )
+                } else {
+                    delete_start
+                };
+                let new_focus = TextPosition::new(start.paragraph, caret);
                 *ctx.selection = Some(SelectionRange::collapsed(
                     ctx.document.model_to_rendered_text_position(new_focus),
                 ));
@@ -808,7 +858,15 @@ impl DeleteTextCommand {
                     self.previous_runs = recorded_runs;
                     self.keep_anchored_undo(ctx, anchored.take());
                     self.previous_selection = previous_selection;
-                    let new_focus = TextPosition::new(start.paragraph, caret_offset);
+                    let caret = self.tracked_caret(
+                        ctx,
+                        start.paragraph,
+                        &paragraph_text,
+                        caret_offset,
+                        delete_end,
+                        start_offset == end_offset,
+                    );
+                    let new_focus = TextPosition::new(start.paragraph, caret);
                     *ctx.selection = Some(SelectionRange::collapsed(
                         ctx.document.model_to_rendered_text_position(new_focus),
                     ));
@@ -2491,10 +2549,24 @@ impl Command for DeleteTextRunCommand {
                     TextPosition::new(start.paragraph, span_start),
                     TextPosition::new(start.paragraph, span_end),
                 );
+                let length_before = ctx.document.rendered_paragraph_len(start.paragraph);
                 self.apply_step(ctx, range)?;
+                // Tracked, Delete leaves the caret past what it struck out,
+                // as Word does, so the next press goes on from there. Text
+                // the author inserted themselves is gone outright and
+                // does not count.
+                let caret = if ctx.document.revision_session().is_some()
+                    && self.direction == DeleteDirection::Forward
+                {
+                    let removed = length_before
+                        .saturating_sub(ctx.document.rendered_paragraph_len(start.paragraph));
+                    span_end.saturating_sub(removed).max(span_start)
+                } else {
+                    span_start
+                };
                 *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
                     start.paragraph,
-                    span_start,
+                    caret,
                 )));
                 done = characters;
             }
@@ -4605,7 +4677,8 @@ mod tests {
             // Pressed again at the same place, the key steps over the
             // deleted mark (#1151): Backspace then over the deleted "Hello"
             // to the document's start, where nothing is left to delete;
-            // Delete on to the "W" after it, which it marks deleted.
+            // Delete on to the "W" after it, which it marks deleted, leaving
+            // the caret past it.
             executor
                 .execute(
                     Box::new(DeleteTextCommand::new(range, direction)),
@@ -4617,7 +4690,7 @@ mod tests {
                 assert!(xml.contains("<w:delText>W</w:delText>"), "{xml}");
                 assert_eq!(
                     selection,
-                    Some(SelectionRange::collapsed(TextPosition::new(1, 0)))
+                    Some(SelectionRange::collapsed(TextPosition::new(1, 1)))
                 );
                 executor
                     .undo(&mut CommandContext::new(&mut word_doc, &mut selection))
