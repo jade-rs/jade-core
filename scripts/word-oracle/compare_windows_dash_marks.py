@@ -1,10 +1,11 @@
 """Compare the individual marks of an isolated Windows Word dashed rule."""
 import math
 import re
+from itertools import groupby
 
 import pymupdf
 
-from compare_windows_borders import TOLERANCE_PT, matches_ink, rect
+from compare_windows_borders import TOLERANCE_PT, matches_ink, rect, uncovered
 
 DASH_INK = tuple(component / 255 for component in (237, 125, 49))
 DASH_ARRAY = re.compile(r'\[\s*((?:\d*\.?\d+\s+)*\d*\.?\d+)\s*\]\s+0')
@@ -119,3 +120,64 @@ def compare_dash_marks(word_pdf, native_pdf, fixture, *, ink=DASH_INK):
     for index, (a, b) in enumerate(zip(word, rendered), 1):
         if any(abs(x-y) > TOLERANCE_PT for x, y in zip(a, b)):
             raise ValueError(f'{fixture}: dash mark {index} differs: Word {a}, JADE-CORE {b}')
+
+
+def tiled_marks(pdf, ink):
+    """Project the marked columns of Word's horizontal PDF image tiles."""
+    rgb = tuple(round(value * 255) for value in ink)
+    with pymupdf.open(pdf) as document:
+        if len(document) != 1:
+            raise ValueError('Expected one page of tiled marks')
+        page = document[0]
+        masks = {image[0]: image[1] for image in page.get_images(full=True)}
+        runs = {}
+        painted = []
+        for item in page.get_image_info(xrefs=True):
+            xref = item['xref']
+            if not masks.get(xref) or item['transform'][1:3] != (0.0, 0.0):
+                raise ValueError('Expected axis-aligned marks with a soft mask')
+            if xref not in runs:
+                mask = pymupdf.Pixmap(document, masks[xref])
+                image = pymupdf.Pixmap(document, xref)
+                if mask.n != 1 or image.n != 3 or mask.width != image.width or mask.height != image.height:
+                    raise ValueError('Unexpected dash tile colour or mask shape')
+                samples = mask.samples
+                rows = {samples[y * mask.stride:y * mask.stride + mask.width] for y in range(mask.height)}
+                if len(rows) != 1:
+                    raise ValueError('The mark must occupy complete columns of its tile')
+                columns = rows.pop()
+                if any(value not in (0, 255) for value in columns):
+                    raise ValueError('Expected a binary coverage mask')
+                if any(image.pixel(x, y) != rgb for x, alpha in enumerate(columns) if alpha
+                       for y in range(image.height)):
+                    raise ValueError('Unexpected colour in a painted dash tile')
+                spans = []
+                offset = 0
+                for alpha, group in groupby(columns):
+                    length = len(list(group))
+                    if alpha:
+                        spans.append((offset, offset + length))
+                    offset += length
+                runs[xref] = spans
+            x0, y0, x1, y1 = rect(item['bbox'])
+            pixel_width = (x1 - x0) / item['width']
+            painted.extend((x0 + start * pixel_width, y0, x0 + end * pixel_width, y1)
+                           for start, end in runs[xref])
+    return sorted(painted)
+
+
+def compare_tiled_dash_marks(word_pdf, native_pdf, fixture, *, ink):
+    def without_short_ends(items):
+        if len(items) > 1 and items[0][2] - items[0][0] <= TOLERANCE_PT:
+            items = items[1:]
+        if len(items) > 1 and items[-1][2] - items[-1][0] <= TOLERANCE_PT:
+            items = items[:-1]
+        return items
+
+    word = without_short_ends(tiled_marks(word_pdf, ink))
+    native = without_short_ends(marks(native_pdf, vertical=False, ink=ink))
+    if not word or not native:
+        raise ValueError(f'{fixture}: missing dash marks')
+    missing, extra = uncovered(word, native), uncovered(native, word)
+    if missing or extra:
+        raise ValueError(f'{fixture}: tiled dash marks differ: missing {missing[:2]}, extra {extra[:2]}')

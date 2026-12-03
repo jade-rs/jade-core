@@ -3226,6 +3226,7 @@ fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
         BorderKind::Dashed => Some(&[3.0, 1.0]),
         BorderKind::Dotted => Some(&[1.0, 1.0]),
         BorderKind::DotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
+        BorderKind::DashSmallGap => Some(&[4.0, 1.0]),
         _ => None,
     }
 }
@@ -28013,6 +28014,15 @@ where
             .filter(|_| windows_horizontal_pattern && horizontal)
         {
             let width = windows_word_dash_width_px(thickness);
+            let end = start + length;
+            // Word tiles the close-dash design relative to the page, then
+            // clips the tiles to the paragraph rule's span.
+            let pattern_start = if edge.kind == BorderKind::DashSmallGap {
+                let period = width * pattern.iter().sum::<f64>();
+                (start / period).floor() * period
+            } else {
+                start
+            };
             let pattern = border_styles::Pattern::Dash(pattern);
             let center = across(thickness * 0.5);
             let fill = if self.page_export_mode {
@@ -28020,12 +28030,14 @@ where
             } else {
                 Self::fill_border_rect
             };
-            for (offset, run) in border_styles::pattern_runs(pattern, length / width, 1.0) {
+            for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
+                let mark = pattern_start + offset * width;
+                let visible_start = start.max(mark);
                 fill(
                     self,
-                    start + offset * width,
+                    visible_start,
                     center - width * 0.5,
-                    run * width,
+                    (mark + run * width).min(end) - visible_start,
                     width,
                     &edge.color,
                     commands_out,
