@@ -9,17 +9,30 @@ from generate_windows_script_cases import write
 from generate_windows_table_spacing_margin_cases import PREFIX as TABLE_PREFIX
 
 PREFIX = 'word-windows-edge-table-coloured-joins-'
+HORIZONTAL_RULES = {
+    'thin-horizontal': (4, '000000'),
+    'wide-horizontal': (20, '000000'),
+    'colour-horizontal': (4, 'C65911'),
+}
+
+
+def rule_variants(styles):
+    for direction, merged, style in product(('ltr', 'rtl'), (False, True), styles):
+        kind = 'merged' if merged else 'aligned'
+        suffix = f'-{style}' if style else ''
+        yield f'{PREFIX}{direction}-{kind}{suffix}', direction, merged, style
 
 
 def variants():
-    for direction, merged, thin in product(('ltr', 'rtl'), (False, True), (False, True)):
-        kind = 'merged' if merged else 'aligned'
-        suffix = '-thin-horizontal' if thin else ''
-        yield f'{PREFIX}{direction}-{kind}{suffix}', direction, merged, thin
+    return rule_variants(('', 'thin-horizontal'))
+
+
+def priority_variants():
+    return rule_variants(('wide-horizontal', 'colour-horizontal'))
 
 
 def generate(output, fixtures=FIXTURES):
-    for name, direction, merged, thin in variants():
+    for name, direction, merged, style in (*variants(), *priority_variants()):
         seed = (f'{RTL_PREFIX}center-gap0-left20-compat15' if direction == 'rtl'
                 else f'{TABLE_PREFIX}center-spacing0-leading20-compat15')
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -41,11 +54,13 @@ def generate(output, fixtures=FIXTURES):
             wide = cells[0].replace(b'<w:tcW w:w="1440" w:type="dxa"/>',
                                     b'<w:tcW w:w="2880" w:type="dxa"/><w:gridSpan w:val="2"/>')
             xml = xml.replace(middle, middle.replace(cells[0] + cells[1], wide), 1)
-        if thin:
+        if style:
             old = b'<w:insideH w:val="single" w:sz="12" w:color="000000"/>'
             if xml.count(old) != 1:
                 raise ValueError(f'Expected an inside horizontal rule in {seed}')
-            xml = xml.replace(old, old.replace(b'w:sz="12"', b'w:sz="4"'), 1)
+            width, colour = HORIZONTAL_RULES[style]
+            new = f'<w:insideH w:val="single" w:sz="{width}" w:color="{colour}"/>'.encode()
+            xml = xml.replace(old, new, 1)
         parts['word/document.xml'] = xml
         write(output / f'{name}.docx', parts)
         yield name

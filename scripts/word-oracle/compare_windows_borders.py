@@ -1,8 +1,9 @@
-"""Compare monochrome table rules against immutable, versioned Word PDFs.
+"""Compare table rules against immutable, versioned Word PDFs.
 
 Compare unions of painted rectangles in both directions, without translation,
 scaling, raster thresholds or a permitted failure count. Unsupported black
 geometry fails closed. Gray editing guides are outside this monochrome gate.
+The named-color gate also checks visible crossings after opaque overpainting.
 """
 import argparse
 import hashlib
@@ -41,11 +42,14 @@ def subtract(a, b):
             if p[2] > p[0] + 1e-8 and p[3] > p[1] + 1e-8]
 
 
-def black(color):
-    return color is not None and len(color) == 3 and all(abs(c) < 1e-6 for c in color)
+def matches_ink(color, ink):
+    # Word rounds nonblack PDF color components to three decimal places.
+    tolerance = .00051 if any(ink) else 1e-6
+    return color is not None and len(color) == 3 and all(
+        abs(component - target) < tolerance for component, target in zip(color, ink))
 
 
-def rectangles(path):
+def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False):
     result = []
     with pymupdf.open(path) as document:
         for page in document:
@@ -75,29 +79,31 @@ def rectangles(path):
                     clip = intersect(clip, area) if clip is not None else None
                 if clip is None:
                     continue
-                paints = []
-                if drawing['fill'] == (1., 1., 1.):
+                def apply(paints, selected):
+                    for paint in paints:
+                        if (area := intersect(paint, clip)) is None:
+                            continue
+                        if selected:
+                            rows.append(area)
+                        else:
+                            rows[:] = [part for previous in rows for part in subtract(previous, area)]
+
+                fill = drawing['fill']
+                selected_fill = matches_ink(fill, ink)
+                if fill is not None and (selected_fill or visible_ink_only or fill == (1., 1., 1.)):
                     if drawing['fill_opacity'] != 1:
-                        raise ValueError('Transparent white occlusion requires explicit support')
-                    for item in drawing['items']:
-                        if item[0] != 're':
-                            raise ValueError('White occlusion is not a rectangle')
-                        area = intersect(rect(item[1]), clip)
-                        if area is not None:
-                            rows = [part for previous in rows for part in subtract(previous, area)]
-                if black(drawing['fill']):
-                    if drawing['fill_opacity'] != 1:
-                        raise ValueError('Transparent black fill requires explicit support')
-                    for item in drawing['items']:
-                        if item[0] != 're':
-                            raise ValueError('Black fill is not a rectangle')
-                        paints.append(rect(item[1]))
-                if black(drawing['color']):
+                        raise ValueError('Transparent fill requires explicit support')
+                    if any(item[0] != 're' for item in drawing['items']):
+                        raise ValueError('Fill is not a rectangle')
+                    apply((rect(item[1]) for item in drawing['items']), selected_fill)
+                selected_stroke = matches_ink(drawing['color'], ink)
+                if drawing['color'] is not None and (selected_stroke or visible_ink_only):
                     if drawing['stroke_opacity'] != 1 or drawing['dashes'] != '[] 0':
                         raise ValueError('Transparent or patterned stroke requires explicit support')
                     if tuple(drawing['lineCap']) != (0, 0, 0):
                         raise ValueError('Non-butt cap requires explicit support')
                     half = drawing['width'] * .5
+                    paints = []
                     for item in drawing['items']:
                         if item[0] != 'l':
                             raise ValueError('Stroke is not a separate line segment')
@@ -108,7 +114,7 @@ def rectangles(path):
                             paints.append((a.x-half, min(a.y, b.y), a.x+half, max(a.y, b.y)))
                         else:
                             raise ValueError('Non-axis-aligned stroke requires explicit support')
-                rows.extend(clipped for paint in paints if (clipped := intersect(paint, clip)))
+                    apply(paints, selected_stroke)
             result.append(rows)
     return result
 
@@ -127,14 +133,15 @@ def uncovered(source, target, tolerance=TOLERANCE_PT):
     return failures
 
 
-def compare(word_path, native_path):
+def compare(word_path, native_path, *, ink=(0., 0., 0.), visible_ink_only=False):
     with pymupdf.open(word_path) as word_document, pymupdf.open(native_path) as native_document:
         if len(word_document) != len(native_document):
             raise ValueError('Page count differs')
         for a, b in zip(word_document, native_document):
             if any(abs(x - y) > TOLERANCE_PT for x, y in zip(a.rect, b.rect)):
                 raise ValueError('Unscaled page geometry differs')
-    word, native = rectangles(word_path), rectangles(native_path)
+    word = rectangles(word_path, ink=ink, visible_ink_only=visible_ink_only)
+    native = rectangles(native_path, ink=ink, visible_ink_only=visible_ink_only)
     if len(word) != len(native):
         raise ValueError('Page count differs')
     result = []
