@@ -10589,18 +10589,12 @@ where
                 Self::stroke_segment(context, start_x, start_y, end_x, end_y);
             }
             BorderKind::Double => {
-                use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-                let platform = word_layout_platform();
-                // A double's complete Mac band contains two authored rules
-                // and their gap. Keep thin rules at their authored size so
-                // this presentation uses the same geometry as pagination.
-                let width = if platform == WordLayoutPlatform::Mac {
-                    spec.width_px
-                } else {
-                    base_width
-                };
-                let metrics =
-                    jade_docx_layout::border_geometry::double_border_metrics(width, platform);
+                // The two printed rules and their gap use the same authored
+                // width that table layout reserves.
+                let metrics = jade_docx_layout::border_geometry::double_border_metrics(
+                    spec.width_px,
+                    jade_docx_layout::line_metrics::word_layout_platform(),
+                );
                 context.set_line_width(metrics.stripe_width);
                 Self::apply_line_dash(context, &[]).map_err(PainterError::into_js_value)?;
                 Self::stroke_parallel(
@@ -11056,6 +11050,10 @@ fn modern_leading_border_half_px(table: &Table, enabled: bool) -> f64 {
 }
 
 fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
+    first_cell_border_half_px(table, include_spacing, !table.bidi_visual)
+}
+
+fn first_cell_border_half_px(table: &Table, include_spacing: bool, physical_left: bool) -> f64 {
     let visible_row_count = table
         .rows
         .iter()
@@ -11065,9 +11063,8 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
         return 0.0;
     };
     let cell_spacing = resolve_cell_spacing_px(row, table);
-    if row.grid_before.unwrap_or(0) > 0
-        || (!include_spacing && row_uses_separate_cell_borders(row, table))
-    {
+    let separated = row_uses_separate_cell_borders(row, table);
+    if row.grid_before.unwrap_or(0) > 0 || (!include_spacing && separated) {
         return 0.0;
     }
     let Some(cell) = row.cells.first() else {
@@ -11077,10 +11074,10 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
     let spans_row = cell.span.unwrap_or(1).max(1) as usize >= total_columns;
     let format =
         table.table_style_cell_format(table_style_cell_position(row, 0, visible_row_count, 0));
-    let (name, side) = if table.bidi_visual {
-        ("right", TableBorderSide::Right)
-    } else {
+    let (name, side) = if physical_left {
         ("left", TableBorderSide::Left)
+    } else {
+        ("right", TableBorderSide::Right)
     };
     let (left_col, right_col) = if table.bidi_visual {
         (spans_row, true)
@@ -11106,7 +11103,7 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
             &format,
             side,
             true,
-            cell_spacing > f64::EPSILON,
+            separated,
             painted_width,
         )
     } else {
@@ -11264,11 +11261,9 @@ fn compute_inline_body_table_x_inner(
             // Legacy RTL placement follows the leading cell margin.
             // The nominal edge already includes the legacy text inset.
             let margin = windows_rtl_leading_cell_margin(table, row);
-            let rule = if trailing {
-                2.0 * trailing_cell_border_half_px(table)
-            } else {
-                2.0 * leading_cell_border_half_px(table, true)
-            };
+            // Word hangs the table by the text edge of the first cell.
+            // In an RTL grid that edge can face the next cell.
+            let rule = 2.0 * first_cell_border_half_px(table, true, true);
             let offset = resolve_cell_spacing_px(row, table) + rule + margin - leading_text_inset;
             return if trailing {
                 x + indent - offset
@@ -11302,7 +11297,7 @@ fn compute_inline_body_table_x_inner(
                 x - leading_text_inset
             };
             if indent == 0.0 && compatibility_mode.is_some_and(|mode| mode >= 15) {
-                let right = spacing_frame_width(row, table, TableBorderSide::Right);
+                let right = 2.0 * leading_cell_border_half_px(table, false);
                 let anchor = (right + interior) * 0.5;
                 return grid
                     - if centered {
@@ -11320,7 +11315,7 @@ fn compute_inline_body_table_x_inner(
                 } else if trailing {
                     grid + indent - margin
                 } else {
-                    grid + margin.max(interior * 0.5)
+                    grid + margin.max(leading_cell_border_half_px(table, false))
                 };
             }
         }
@@ -11343,6 +11338,13 @@ fn compute_inline_body_table_x_inner(
         if !separated && trailing {
             return x - trailing_cell_border_half_px(table);
         }
+        if !separated && centered {
+            if let Some(row) = first_row {
+                let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+                let outer = 2.0 * leading_cell_border_half_px(table, false);
+                return x + (outer - frame).max(0.0) * 0.25;
+            }
+        }
     }
     if !ignored_indent
         && positive_spacing
@@ -11364,7 +11366,8 @@ fn compute_inline_body_table_x_inner(
             Some(value)
                 if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
             {
-                let left = spacing_frame_width(row, table, TableBorderSide::Left);
+                let left = spacing_frame_width(row, table, TableBorderSide::Left)
+                    .max(2.0 * leading_cell_border_half_px(table, true));
                 let right = spacing_frame_width(row, table, TableBorderSide::Right);
                 // Word centers the outside of the painted table frame.
                 x + (left - right) * 0.25
@@ -11394,7 +11397,7 @@ fn compute_inline_body_table_x_inner(
         }
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
-            let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+            let frame = 2.0 * leading_cell_border_half_px(table, true);
             let padding = row
                 .cells
                 .first()
@@ -11404,7 +11407,7 @@ fn compute_inline_body_table_x_inner(
             return x - indent + inset;
         }
         if row_justified && !positive_spacing {
-            return x - spacing_frame_width(row, table, TableBorderSide::Left);
+            return x - 2.0 * leading_cell_border_half_px(table, true);
         }
     }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
@@ -16899,10 +16902,22 @@ fn cell_border_property<'a>(
         ("right", false) | ("left", true) => Some("end"),
         _ => None,
     };
+    let legacy_side = if table.bidi_visual
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        match physical_side {
+            "left" => "right",
+            "right" => "left",
+            side => side,
+        }
+    } else {
+        physical_side
+    };
     let lookup = |style: &'a crate::document::StyleMap| {
         logical_side
             .and_then(|side| border_style_entry(style, side, property))
-            .or_else(|| border_style_entry(style, physical_side, property))
+            .or_else(|| border_style_entry(style, legacy_side, property))
     };
     lookup(&cell.style).or_else(|| lookup(&table.cell_style))
 }
