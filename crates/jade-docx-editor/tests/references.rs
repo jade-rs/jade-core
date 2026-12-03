@@ -2999,3 +2999,313 @@ fn deciding_a_deletion_stacked_on_an_inserted_footnote_mark() {
 fn deciding_a_deletion_stacked_on_an_inserted_endnote_mark() {
     deciding_a_deletion_stacked_on_an_inserted_note_mark(Note::End);
 }
+
+/// Whether `needle` is written inside a `tag` element (`w:ins`/`w:del`) of
+/// `xml`, leaving out the empty ones a paragraph mark's `w:rPr` holds.
+fn inside_wrapper(xml: &str, tag: &str, needle: &str) -> bool {
+    let at = xml
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} missing: {xml}"));
+    let open = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let mut depth = 0usize;
+    let mut rest = &xml[..at];
+    while let Some(start) = rest.find('<') {
+        let end = rest[start..]
+            .find('>')
+            .map_or(rest.len(), |end| start + end + 1);
+        let element = &rest[start..end];
+        if element.starts_with(&open) && !element.ends_with("/>") {
+            depth += 1;
+        } else if element == close {
+            depth = depth.saturating_sub(1);
+        }
+        rest = &rest[end..];
+    }
+    depth > 0
+}
+
+/// The `w:pStyle` of note 2's first paragraph in `xml`, if any.
+fn first_note_paragraph_style(xml: &str, kind: Note) -> Option<String> {
+    let tag = kind.reference().strip_suffix("Reference").unwrap();
+    let start = xml
+        .find(&format!(r#"<{tag} w:id="2">"#))
+        .unwrap_or_else(|| panic!("{tag}: {xml}"));
+    let paragraph = &xml[start + xml[start..].find("<w:p>").unwrap()..];
+    let paragraph = &paragraph[..paragraph.find("</w:p>").unwrap()];
+    let style = paragraph.find("<w:pStyle ")?;
+    let end = style + paragraph[style..].find("/>").unwrap() + 2;
+    Some(paragraph[style..end].to_owned())
+}
+
+/// #1140: a range from right after a note's own number (model offset 0 of
+/// its first paragraph) into its first or last paragraph, replaced by
+/// `typed`. In Word the number is never part of an edit made in the note
+/// text: it is not marked deleted, and accepting keeps it and the first
+/// paragraph's style; untracked, it stays.
+fn replacing_from_a_notes_number(kind: Note, count: usize, tracked: bool, typed: &str) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with_note_paragraphs(kind, count);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_texts = note_texts(&document);
+    let original_body = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    let style = first_note_paragraph_style(&original_notes, kind);
+    assert!(style.is_some(), "{original_notes}");
+    let first = note_paragraph(&document, "one");
+    let last = first + count - 1;
+    let start = document
+        .model_to_rendered_text_position(TextPosition::new(first, 0))
+        .offset;
+    assert_eq!(start, 1);
+    let prefix_len = original_texts[0].find("one").unwrap();
+    let end = if count == 1 {
+        document
+            .model_to_rendered_text_position(TextPosition::new(first, prefix_len + 2))
+            .offset
+    } else {
+        2
+    };
+    let joined = vec![format!(
+        "{typed}{}",
+        &["one", "two", "three"][count - 1][2..]
+    )];
+    replace_range(
+        &mut document,
+        &mut executor,
+        (first, start),
+        (last, end),
+        typed,
+    );
+
+    let keeps_number = |document: &WordDocument| {
+        let notes = part(document, kind.part());
+        assert!(notes.contains(kind.own_number()), "{notes}");
+        assert!(
+            !inside_wrapper(&notes, "w:del", kind.own_number()),
+            "{notes}"
+        );
+        assert!(
+            !inside_wrapper(&notes, "w:ins", kind.own_number()),
+            "{notes}"
+        );
+        assert_eq!(first_note_paragraph_style(&notes, kind), style, "{notes}");
+        notes
+    };
+    for document in [&document, &reload(&document)] {
+        assert_eq!(body_xml(document), original_body);
+        let notes = keeps_number(document);
+        if tracked {
+            assert_eq!(note_texts(document).len(), count, "{notes}");
+            assert!(tracks_changes(&notes), "{notes}");
+            assert_revision_ids_distinct(document, kind);
+        } else {
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(document), joined, "{notes}");
+        }
+    }
+
+    if tracked {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        for accepted in [&accepted, &reload(&accepted)] {
+            let notes = keeps_number(accepted);
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(accepted), joined, "{notes}");
+        }
+        let mut rejected = reload(&document);
+        apply(
+            &mut rejected,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "reject_revisions" }]),
+        );
+        for rejected in [&rejected, &reload(&rejected)] {
+            let notes = keeps_number(rejected);
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(rejected), original_texts, "{notes}");
+        }
+    }
+
+    let replaced = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    assert_eq!(note_texts(&document), original_texts);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), replaced);
+    assert_revision_ids_distinct(&document, kind);
+}
+
+#[test]
+fn tracked_deleting_from_a_footnotes_number() {
+    replacing_from_a_notes_number(Note::Foot, 1, true, "");
+}
+
+#[test]
+fn tracked_replacing_from_a_footnotes_number() {
+    replacing_from_a_notes_number(Note::Foot, 1, true, "X");
+}
+
+#[test]
+fn deleting_from_a_footnotes_number() {
+    replacing_from_a_notes_number(Note::Foot, 1, false, "");
+}
+
+#[test]
+fn replacing_from_a_footnotes_number() {
+    replacing_from_a_notes_number(Note::Foot, 1, false, "X");
+}
+
+#[test]
+fn tracked_deleting_from_a_footnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::Foot, 2, true, "");
+}
+
+#[test]
+fn tracked_replacing_from_a_footnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::Foot, 2, true, "X");
+}
+
+#[test]
+fn deleting_from_a_footnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::Foot, 2, false, "");
+}
+
+#[test]
+fn replacing_from_a_footnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::Foot, 2, false, "X");
+}
+
+#[test]
+fn tracked_deleting_from_an_endnotes_number() {
+    replacing_from_a_notes_number(Note::End, 1, true, "");
+}
+
+#[test]
+fn tracked_replacing_from_an_endnotes_number() {
+    replacing_from_a_notes_number(Note::End, 1, true, "X");
+}
+
+#[test]
+fn deleting_from_an_endnotes_number() {
+    replacing_from_a_notes_number(Note::End, 1, false, "");
+}
+
+#[test]
+fn replacing_from_an_endnotes_number() {
+    replacing_from_a_notes_number(Note::End, 1, false, "X");
+}
+
+#[test]
+fn tracked_deleting_from_an_endnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::End, 2, true, "");
+}
+
+#[test]
+fn tracked_replacing_from_an_endnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::End, 2, true, "X");
+}
+
+#[test]
+fn deleting_from_an_endnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::End, 2, false, "");
+}
+
+#[test]
+fn replacing_from_an_endnotes_number_across_paragraphs() {
+    replacing_from_a_notes_number(Note::End, 2, false, "X");
+}
+
+/// #1140: Backspace right after a note's own number has nothing of the
+/// note's text to delete, and Delete there deletes the text after the
+/// number: either way the number stays, tracked or not.
+fn delete_key_at_the_start_of_a_note(kind: Note, tracked: bool, forward: bool) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with(kind);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_notes = part(&document, kind.part());
+    let original_body = body_xml(&document);
+    let original_texts = note_texts(&document);
+    let note = note_paragraph(&document, "note");
+    let direction = if forward { "forward" } else { "backward" };
+    let _ = try_apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "delete_text", "paragraph": note, "offset": 0,
+                 "direction": direction, "count": 1 }]),
+    );
+    for document in [&document, &reload(&document)] {
+        assert_eq!(body_xml(document), original_body);
+        let notes = part(document, kind.part());
+        assert!(notes.contains(kind.own_number()), "{notes}");
+        assert!(
+            !inside_wrapper(&notes, "w:del", kind.own_number()),
+            "{notes}"
+        );
+        if !forward {
+            assert_eq!(notes, original_notes);
+        } else if !tracked {
+            let expected = &original_texts[0][1..];
+            assert_eq!(note_texts(document), [expected], "{notes}");
+        }
+    }
+    if tracked && forward {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        let notes = part(&accepted, kind.part());
+        assert!(notes.contains(kind.own_number()), "{notes}");
+        assert!(!tracks_changes(&notes), "{notes}");
+        assert_revision_ids_distinct(&document, kind);
+    }
+}
+
+#[test]
+fn backspace_at_the_start_of_a_footnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::Foot, false, false);
+}
+
+#[test]
+fn tracked_backspace_at_the_start_of_a_footnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::Foot, true, false);
+}
+
+#[test]
+fn delete_at_the_start_of_a_footnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::Foot, false, true);
+}
+
+#[test]
+fn tracked_delete_at_the_start_of_a_footnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::Foot, true, true);
+}
+
+#[test]
+fn backspace_at_the_start_of_an_endnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::End, false, false);
+}
+
+#[test]
+fn tracked_backspace_at_the_start_of_an_endnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::End, true, false);
+}
+
+#[test]
+fn delete_at_the_start_of_an_endnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::End, false, true);
+}
+
+#[test]
+fn tracked_delete_at_the_start_of_an_endnote_keeps_its_number() {
+    delete_key_at_the_start_of_a_note(Note::End, true, true);
+}

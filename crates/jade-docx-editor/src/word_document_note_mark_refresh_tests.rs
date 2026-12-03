@@ -10,9 +10,12 @@ fn apply(document: &mut WordDocument, executor: &mut CommandExecutor, commands: 
     apply_headless_commands_with_executor_to_document(document, executor, None, &request).unwrap();
 }
 
-/// How many times the notes part is parsed while Backspace cancels a
-/// tracked Enter in the body of "Hello" with `notes` footnotes.
-fn note_part_parses_for_body_marks(notes: usize) -> usize {
+/// "Hello" with `notes` footnotes after "He", change tracking on, and the
+/// index of its first body paragraph.
+fn tracked_hello_with_footnotes(
+    notes: usize,
+    executor: &mut CommandExecutor,
+) -> (WordDocument, usize) {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../public/fixtures/hello.docx");
     let mut document = executor::block_on(WordDocument::load(
@@ -20,23 +23,30 @@ fn note_part_parses_for_body_marks(notes: usize) -> usize {
         &Default::default(),
     ))
     .unwrap();
-    let mut executor = CommandExecutor::new();
     let body = (0..document.paragraph_count())
         .find(|&index| document.is_body_paragraph_surface(index))
         .unwrap();
     for _ in 0..notes {
         apply(
             &mut document,
-            &mut executor,
+            executor,
             json!([{ "type": "insert_footnote", "paragraph": body, "offset": 2,
                      "text": "one" }]),
         );
     }
     apply(
         &mut document,
-        &mut executor,
+        executor,
         json!([{ "type": "start_change_tracking", "author": "A" }]),
     );
+    (document, body)
+}
+
+/// How many times the notes part is parsed while Backspace cancels a
+/// tracked Enter in the body of "Hello" with `notes` footnotes.
+fn note_part_parses_for_body_marks(notes: usize) -> usize {
+    let mut executor = CommandExecutor::new();
+    let (mut document, body) = tracked_hello_with_footnotes(notes, &mut executor);
     let before = NOTE_PART_PARSES.with(|parses| parses.get());
     apply(
         &mut document,
@@ -57,4 +67,32 @@ fn deciding_a_body_mark_does_not_parse_the_notes_part_per_note() {
         note_part_parses_for_body_marks(2),
         note_part_parses_for_body_marks(12)
     );
+}
+
+/// How many times the notes part is parsed while `decision` decides a
+/// tracked Enter in the body of "Hello" with `notes` footnotes.
+fn note_part_parses_for_all_revisions(notes: usize, decision: &str) -> usize {
+    let mut executor = CommandExecutor::new();
+    let (mut document, body) = tracked_hello_with_footnotes(notes, &mut executor);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_paragraph_break", "paragraph": body, "offset": 1 }]),
+    );
+    let before = NOTE_PART_PARSES.with(|parses| parses.get());
+    apply(&mut document, &mut executor, json!([{ "type": decision }]));
+    NOTE_PART_PARSES.with(|parses| parses.get()) - before
+}
+
+/// Accept All and Reject All read the notes part once, not once per note
+/// paragraph (#1141: with 300 footnotes, Accept All took 1.2 s).
+#[test]
+fn deciding_all_revisions_does_not_parse_the_notes_part_per_note() {
+    for decision in ["accept_revisions", "reject_revisions"] {
+        assert_eq!(
+            note_part_parses_for_all_revisions(2, decision),
+            note_part_parses_for_all_revisions(12, decision),
+            "{decision}"
+        );
+    }
 }

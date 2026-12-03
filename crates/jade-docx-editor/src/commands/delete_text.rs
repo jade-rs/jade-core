@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::document::{Paragraph, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::word_document::{is_note_own_number, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
@@ -400,14 +400,15 @@ impl DeleteTextCommand {
 }
 
 /// An empty paragraph Word removes whole when Backspace/Delete joins it with
-/// a neighbour: no text or inline objects, no comment anchors, and no
-/// section break on its mark (deleting that mark joins two sections, which
-/// the ordinary join handles).
+/// a neighbour: no text or inline objects, no comment anchors, no note's own
+/// number (it goes only with its note), and no section break on its mark
+/// (deleting that mark joins two sections, which the ordinary join handles).
 fn paragraph_is_removable_empty(ctx: &CommandContext<'_>, index: usize) -> bool {
     ctx.document.paragraph(index).is_some_and(|paragraph| {
         paragraph_mark_is_removable(paragraph)
             && paragraph.runs.iter().all(|run| {
                 run.text.is_empty()
+                    && !is_note_own_number(run)
                     && run.image.is_none()
                     && run.text_box.is_none()
                     && run.math.is_none()
@@ -1088,12 +1089,7 @@ impl DeleteTextCommand {
                 .document
                 .paragraph_mut(start.paragraph)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let _ = split_runs_at_preserving_source(
-                &mut paragraph.runs,
-                start_offset,
-                &folded.zero_width,
-            );
-            paragraph.runs.retain(|run| !folded.drops(run));
+            folded.keep_before(&mut paragraph.runs, start_offset);
         }
 
         let suffix_runs = {
@@ -1689,6 +1685,21 @@ impl FoldedSelection {
     /// zero-width run of a field the selection holds whole.
     pub(super) fn drops(&self, run: &Run) -> bool {
         self.zero_width.keeps(run) && run.node_id.is_some_and(|id| self.dropped.contains(&id))
+    }
+
+    /// Cuts the first paragraph's `runs` at `offset`, where the selection
+    /// starts, and drops what the fold drops of the runs before it. A
+    /// note's own number takes no text offset, so a selection from right
+    /// after it starts before it: it stays, as it goes only with its note.
+    pub(super) fn keep_before(&self, runs: &mut Vec<Run>, offset: usize) {
+        let selected = split_runs_at_preserving_source(runs, offset, &self.zero_width);
+        runs.retain(|run| !self.drops(run));
+        runs.extend(
+            selected
+                .into_iter()
+                .take_while(|run| run.text.is_empty())
+                .filter(is_note_own_number),
+        );
     }
 
     /// Puts the XML of the field code kept from the paragraphs the fold

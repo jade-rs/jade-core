@@ -890,12 +890,7 @@ impl InsertTextCommand {
                     .document
                     .paragraph_mut(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let _ = split_runs_at_preserving_source(
-                    &mut paragraph.runs,
-                    start_offset,
-                    &folded.zero_width,
-                );
-                paragraph.runs.retain(|run| !folded.drops(run));
+                folded.keep_before(&mut paragraph.runs, start_offset);
             }
             let retained_first = ctx
                 .document

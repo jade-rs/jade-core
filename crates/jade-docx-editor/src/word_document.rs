@@ -35130,6 +35130,7 @@ impl WordDocument {
         middle.retain(|run| {
             let end = offset + run.text.len();
             let cancel = !zero_width.keeps(run)
+                && !is_note_own_number(run)
                 && run.revision.as_ref().is_some_and(|mark| {
                     mark.kind == RevisionKind::Inserted && mark.author == session.author
                 });
@@ -35144,7 +35145,10 @@ impl WordDocument {
                 rebase_comment_anchors_for_edit(paragraph, from, to, 0);
             }
         }
-        if middle.iter().all(|run| zero_width.keeps(run)) {
+        if middle
+            .iter()
+            .all(|run| zero_width.keeps(run) || is_note_own_number(run))
+        {
             left.extend(middle);
             left.extend(tail);
             normalize_break_runs(&mut left);
@@ -35201,10 +35205,15 @@ impl WordDocument {
         // A result-less field before the range's first text (an XE entry, a
         // computed field) sits at its edge, where an untracked deletion
         // leaves it. Marked deleted, it was saved outside the `w:del`, and
-        // accepting the deletion took it out of the model alone.
+        // accepting the deletion took it out of the model alone. Nor is a
+        // note's own number, which takes no text offset, part of a deletion
+        // that starts right after it: it goes only with its note.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
-            if zero_width.keeps(run) || (index < before_text && is_empty_field_result(run)) {
+            if zero_width.keeps(run)
+                || is_note_own_number(run)
+                || (index < before_text && is_empty_field_result(run))
+            {
                 continue;
             }
             run.revision = Some(deleted_over(run.revision.take(), &revision_mark));
@@ -35694,6 +35703,25 @@ impl WordDocument {
         &self,
         index: usize,
     ) -> Option<(String, DocxXmlDocument, XmlNodeId)> {
+        let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
+            return None;
+        };
+        let (part, raw) = self.parse_notes_part(*kind)?;
+        let id = self.note_paragraph_xml_id(index, &raw)?;
+        Some((part, raw, id))
+    }
+
+    /// The path and parsed XML of the notes part of `kind`.
+    fn parse_notes_part(&self, kind: NoteKind) -> Option<(String, DocxXmlDocument)> {
+        let part = self.resolve_existing_notes_part_path(kind).ok()?;
+        #[cfg(test)]
+        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+        let raw = DocxXmlDocument::parse(&self.read_xml_part_content(&part)?).ok()?;
+        Some((part, raw))
+    }
+
+    /// The `w:p` of note paragraph `index` in `raw`, its notes part.
+    fn note_paragraph_xml_id(&self, index: usize, raw: &DocxXmlDocument) -> Option<XmlNodeId> {
         let ParagraphSurface::Note {
             kind,
             note_id,
@@ -35704,10 +35732,6 @@ impl WordDocument {
         };
         let note = kind.notes(self.document.as_ref()?).get(note_id)?;
         let ordinal = Self::paragraph_ordinal_for_path(&note.body, path)?;
-        let part = self.resolve_existing_notes_part_path(*kind).ok()?;
-        #[cfg(test)]
-        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
-        let raw = DocxXmlDocument::parse(&self.read_xml_part_content(&part)?).ok()?;
         let note = raw.root().children.iter().find_map(|node| match node {
             XmlNode::Element(element)
                 if element.name == kind.note_tag()
@@ -35720,9 +35744,30 @@ impl WordDocument {
             }
             _ => None,
         })?;
-        let ids = self.note_paragraph_element_ids(*kind, note_id, note, &raw);
-        let id = *ids.get(ordinal)?;
-        Some((part, raw, id))
+        let ids = self.note_paragraph_element_ids(*kind, note_id, note, raw);
+        ids.get(ordinal).copied()
+    }
+
+    /// The XML of note paragraph `index` as [`Self::note_paragraph_xml`]
+    /// gives it, from `parts`, which parses each notes part once for a pass
+    /// over many paragraphs.
+    pub(crate) fn note_paragraph_xml_in<'a>(
+        &self,
+        index: usize,
+        parts: &'a mut NoteParts,
+    ) -> Option<(&'a DocxXmlDocument, XmlNodeId)> {
+        let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
+            return None;
+        };
+        let slot = match kind {
+            NoteKind::Footnote => &mut parts.footnotes,
+            NoteKind::Endnote => &mut parts.endnotes,
+        };
+        let (_, raw) = slot
+            .get_or_insert_with(|| self.parse_notes_part(*kind))
+            .as_ref()?;
+        let id = self.note_paragraph_xml_id(index, raw)?;
+        Some((raw, id))
     }
 
     pub(crate) fn paragraph_xml_element(&self, index: usize) -> Option<XmlElement> {
@@ -45979,7 +46024,7 @@ fn collect_paragraph_mark_revision_ids(
 
 /// Whether `run` is a note's own number: the `w:footnoteRef` or
 /// `w:endnoteRef` that opens a footnote or endnote, with no text of its own.
-fn is_note_own_number(run: &Run) -> bool {
+pub(crate) fn is_note_own_number(run: &Run) -> bool {
     (run.has_footnote_ref || run.has_endnote_ref)
         && run.text.is_empty()
         && run.footnote_reference_ids.is_empty()
@@ -46887,6 +46932,14 @@ pub(crate) struct LiveBookmarkMarkers {
 /// before the first run can only be one between paragraphs.
 fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
     run == 0 && offset > 0
+}
+
+/// The notes parts a pass over note paragraphs read, each parsed once
+/// ([`WordDocument::note_paragraph_xml_in`]).
+#[derive(Default)]
+pub(crate) struct NoteParts {
+    footnotes: Option<Option<(String, DocxXmlDocument)>>,
+    endnotes: Option<Option<(String, DocxXmlDocument)>>,
 }
 
 #[cfg(test)]

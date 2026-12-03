@@ -453,16 +453,16 @@ impl WordDocument {
             return Vec::new();
         };
         let mut result = Vec::new();
+        // Each notes part is parsed once, not once per note paragraph.
+        let mut note_parts = NoteParts::default();
         for index in 0..self.paragraph_count() {
             let Some(paragraph) = self.paragraph(index) else {
                 continue;
             };
-            let note = self.note_paragraph_xml(index);
-            let bound = note
-                .as_ref()
-                .map(|(_, raw, id)| bind_note_paragraph(paragraph, raw, *id));
+            let note = self.note_paragraph_xml_in(index, &mut note_parts);
+            let bound = note.map(|(raw, id)| bind_note_paragraph(paragraph, raw, id));
             let paragraph = bound.as_ref().unwrap_or(paragraph);
-            let raw = note.as_ref().map(|(_, raw, _)| raw).unwrap_or(raw);
+            let raw = note.map(|(raw, _)| raw).unwrap_or(raw);
             let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
             let mut append = |parent_id: Option<XmlNodeId>,
                               property: &str,
