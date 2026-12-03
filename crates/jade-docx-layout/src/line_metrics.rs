@@ -4574,7 +4574,7 @@ pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
         && edge.val.as_deref().is_some_and(|value| value.eq_ignore_ascii_case("double"))
     {
         // The authored width applies to each stroke and to the gap.
-        3.0 * edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0
+        edge.size_eighths.map_or(0.0, |size| 3.0 * size.max(2) as f32 / 8.0)
     } else {
         edge.size_eighths.unwrap_or(0) as f32 / 8.0
     }

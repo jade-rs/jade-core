@@ -16,7 +16,9 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_paragraph_border_property_cases import (
-    border_spacing_variants, default_width_variants, extra_default_width_variants, themed_border_variants,
+    border_spacing_variants, continuous_default_width_variants, default_width_variants,
+    extra_default_width_variants, other_continuous_width_variants, right_continuous_width_variants,
+    themed_border_variants,
 )
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
@@ -90,6 +92,9 @@ CHANGED_EDGE_SPACING_CAPTURE_SHA256 = '1b5e05b9550f95d195a1c7ed2dd022d15a55052bb
 THEMED_EDGE_CAPTURE_SHA256 = 'a1e503b7bfd07d8ddeb4a3260571018ee6cb9d1f639b9f5979304de1d79384f7'
 DEFAULT_EDGE_WIDTH_CAPTURE_SHA256 = 'f3eb14ceffecc5013c26d25fa5dc5f92dde5a6d336c75d42cfb6ca6a18f0c845'
 EXTRA_DEFAULT_WIDTH_CAPTURE_SHA256 = 'cec15d68684cfd262d55db081ca560bb25b035b6dc7a2fc84abb3e0cef293496'
+CONTINUOUS_DEFAULT_WIDTH_CAPTURE_SHA256 = '468a9d357677dcfdd53f4db5960c4ea4a4f363a86f1f747c8f607fd8bb9dcb66'
+RIGHT_CONTINUOUS_WIDTH_CAPTURE_SHA256 = 'cbad8e2453eb488dd27d62275b40e7909aabeaa54a5a8ddc2ded0a7d0a2113a9'
+OTHER_CONTINUOUS_WIDTH_CAPTURE_SHA256 = '8869862904cd78fa3c2756ef80254dea044d897f59f568758280d60370c54d53'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -160,6 +165,24 @@ def compare_patterned_hairlines(word_pdf, native_pdf, fixture):
     native_marks = count_hairline_marks(native_pdf)
     require(word_marks > 20 and abs(native_marks - word_marks) <= max(8, word_marks * .02),
             f'{fixture}: Word and native hairline mark counts differ: {word_marks} vs {native_marks}')
+
+
+def compare_continuous_hairlines(word_pdf, native_pdf, fixture):
+    style, side = fixture.split('-width-default')[0].rsplit('-', 2)[-2:]
+    compare_patterned_boxes(word_pdf, native_pdf, fixture)
+    ink = tuple(value / 255 for value in bytes.fromhex(COLOURS[side]))
+    def stroke_starts(pdf):
+        marks = rectangles(pdf, ink=ink, visible_ink_only=True, dash_rectangles=axis_aligned_dash_rectangles)[0]
+        axis = 0 if side in ('left', 'right') else 1
+        return sorted({round(mark[axis], 2) for mark in marks
+                       if .10 <= mark[axis + 2] - mark[axis] <= .14
+                       and mark[(1 - axis) + 2] - mark[1 - axis] >= 5})
+
+    count = 2 if style == 'double' else 1
+    for pdf in (word_pdf, native_pdf):
+        starts = stroke_starts(pdf)
+        require(len(starts) == count and (count == 1 or abs(starts[1] - starts[0] - .24) <= .02),
+                f'{fixture}: unexpected {style} hairline strokes: {starts}')
 
 
 def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
@@ -438,3 +461,14 @@ if __name__ == '__main__':
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_hairlines)
+
+    for mode, digest, variants in (
+        ('continuous-default-width', CONTINUOUS_DEFAULT_WIDTH_CAPTURE_SHA256, continuous_default_width_variants),
+        ('continuous-right-width', RIGHT_CONTINUOUS_WIDTH_CAPTURE_SHA256, right_continuous_width_variants),
+        ('continuous-other-width', OTHER_CONTINUOUS_WIDTH_CAPTURE_SHA256, other_continuous_width_variants),
+    ):
+        check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
+                      digest, {name for _, name, _ in variants()},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=compare_continuous_hairlines)
