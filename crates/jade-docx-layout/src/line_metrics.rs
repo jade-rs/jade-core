@@ -4564,8 +4564,20 @@ pub fn word_space_for_underline_depth_pt(
 /// after a 1pt bottom border 6pt from it 7pt lower.
 pub fn word_paragraph_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
     edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0 + edge.space.unwrap_or(0) as f32
+        word_paragraph_border_width_pt(edge) + edge.space.unwrap_or(0) as f32
     })
+}
+
+/// Painted width of a paragraph border, excluding its spacing.
+pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
+    if word_layout_platform() == WordLayoutPlatform::Windows
+        && edge.val.as_deref().is_some_and(|value| value.eq_ignore_ascii_case("double"))
+    {
+        // The authored width applies to each stroke and to the gap.
+        3.0 * edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0
+    } else {
+        edge.size_eighths.unwrap_or(0) as f32 / 8.0
+    }
 }
 
 /// How far a `w:between` border pushes apart two paragraphs that share a
@@ -4574,7 +4586,7 @@ pub fn word_paragraph_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
 /// border 2pt away, 9pt for one 4pt away and 3pt for a 3pt one 0pt away.
 pub fn word_paragraph_between_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
     edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0 + 2.0 * edge.space.unwrap_or(0) as f32
+        word_paragraph_border_width_pt(edge) + 2.0 * edge.space.unwrap_or(0) as f32
     })
 }
 

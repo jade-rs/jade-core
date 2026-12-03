@@ -6,13 +6,14 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
-from generate_windows_paragraph_border_cases import continuation_names, variants
+from generate_windows_paragraph_border_cases import continuation_names, double_variants, variants
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
 CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
 RTL_CAPTURE_SHA256 = 'b2a4af9e9afa94eba2a297eea7fcf0f29e266d0058c103b72d6779a1eb06b907'
 CONTINUATION_CAPTURE_SHA256 = 'c4dd652e210a58bf829d7a6436c42eef8c66c3b4c32d93ad40c20f45edd2c4d2'
 BORDER_INK = tuple(component / 255 for component in (79, 129, 189))
+DOUBLE_CAPTURE_SHA256 = '78ee29128ff4c8b4ce0cc7c3d644d6e145af2a5a07a1b9a0af92bc14cba5aacf'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -42,6 +43,12 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-border-continuations' / f'word-{WORD_VERSION}.zip',
                   CONTINUATION_CAPTURE_SHA256, set(continuation_names()),
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-double-borders' / f'word-{WORD_VERSION}.zip',
+                  DOUBLE_CAPTURE_SHA256, {name for _, name in double_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)
