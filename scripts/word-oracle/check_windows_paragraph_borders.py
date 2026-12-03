@@ -15,6 +15,7 @@ from generate_windows_paragraph_border_boundary_cases import (
     changed_box_variants, invisible_bar_flow_variants, invisible_outer_variants,
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
+from generate_windows_paragraph_border_property_cases import border_spacing_variants
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
@@ -83,6 +84,7 @@ OMITTED_SPACE_CAPTURE_SHA256 = '4b4ee16123de7265659950c0396b536a0ed65cd538d41a51
 INVISIBLE_BAR_FLOW_CAPTURE_SHA256 = 'b120f3a2d7b22c41c397ea62b37385fc06436da6a4adae88b0836d0afde192dd'
 INVISIBLE_OUTER_CAPTURE_SHA256 = 'fdbe079371fa09965f3003e2e0c6beb616bda4907694f300481292f536ba103a'
 OUTER_SENTINEL_CAPTURE_SHA256 = '61566847c74cadc2689adce1cb2aec27f854cfc2002d202c2517f73809050ebc'
+CHANGED_EDGE_SPACING_CAPTURE_SHA256 = '1b5e05b9550f95d195a1c7ed2dd022d15a55052bb33ca5f28dd2b6c03ec98d33'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -391,3 +393,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_invisible_outer_border)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-changed-edge-spacing' / f'word-{WORD_VERSION}.zip',
+                  CHANGED_EDGE_SPACING_CAPTURE_SHA256, {name for _, name, _ in border_spacing_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
