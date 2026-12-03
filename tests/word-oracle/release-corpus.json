@@ -46358,6 +46358,78 @@
     {
       "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-too-wide-compat15",
       "docx_sha256": "85b00683053fae7b5817481cf4f85ac81a0ff5906d84cb907e242f9354569e09"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-20-compat12",
+      "docx_sha256": "de49b9c2e0d658f845832356de1b89d4ca34eea5b25e6dfc371ca1f12868a781"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-21-compat12",
+      "docx_sha256": "29836acf6247b08cd224947f7f0d0404e4446900a9386589a063c86a0f765acc"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-22-compat12",
+      "docx_sha256": "1ebb53c496473014cc73d52a264148b9fd11907d271c7cea72e70a68134f4131"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-20-compat12",
+      "docx_sha256": "f6ebaaa92734f784fd50d5407f8fd2b8972410cdf6599604efc7cbcd88a43df5"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-21-compat12",
+      "docx_sha256": "5e9f21e9c37559cb6dd0bf84dddaa525b0361259902924e67472682538557d2b"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-22-compat12",
+      "docx_sha256": "b69abd886e9a048f1a8c9a465ca680c0988c03740bc9a51523dd2390135b7c65"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-20-compat14",
+      "docx_sha256": "7f41b0ca50b6150ba2cfb9f5059be6f0ce1a5d8b35bfa953c3dd2841bdb57f57"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-21-compat14",
+      "docx_sha256": "97646bed31455b72d18182099a8cf3213701b445d0b6ba3006fb32619be4fea5"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-22-compat14",
+      "docx_sha256": "0506a574066286fd6d112ed73e17eeb46b9a983906758d128285d13932df992d"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-20-compat14",
+      "docx_sha256": "71a1499c9d963ed151f7123520cec4761b96d8088c8aa1ec636e5bf740dc706c"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-21-compat14",
+      "docx_sha256": "1c2adb21ccb18d88245f86a277df1993e465641392427b1eb99b4c8d8f21d002"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-22-compat14",
+      "docx_sha256": "c7559dad7756f81b4d43cf33c6b7b6f9499c953d073fc1d6bfecfa22c7fbe94b"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-20-compat15",
+      "docx_sha256": "b380294173e5cb2e46362beab26c783ede900b3b7e6f0d7080e13d5638cbbf0b"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-21-compat15",
+      "docx_sha256": "3b42cb84471b837f56929a73e47400a1d9baea5f2655f0fd97e9363e353fda22"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-width-22-compat15",
+      "docx_sha256": "6cfaf3b80ca30565c2c558c4f0c48e5f55d8075ee710fac298556e7a5c74e7ec"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-20-compat15",
+      "docx_sha256": "6d74c4e7a444d8806ac755f11d9437b7f49d2b75aeb76d4d155ee7b813963904"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-21-compat15",
+      "docx_sha256": "18069eb8464eecfa517dc8189814de6f3cbeeb76c4f31ad6654aaa617dc72baa"
+    },
+    {
+      "fixture": "word-windows-edge-wmf-reference-height-22-compat15",
+      "docx_sha256": "7da6bead0dac61a38137bc09356505d09a0ef4fb18f49d0a267d26a4e2040e5b"
     }
   ]
 }
