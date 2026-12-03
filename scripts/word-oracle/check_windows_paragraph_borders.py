@@ -11,6 +11,7 @@ from generate_windows_mixed_paragraph_border_cases import (
     COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
     mixed_box_variants, rtl_mixed_box_variants,
 )
+from generate_windows_paragraph_border_boundary_cases import changed_box_variants
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
@@ -73,6 +74,7 @@ KEEP_BORDER_FLOW_CAPTURES = {
     'lines': '2e3e05831250ab24ad0ac22f70e462d7e8f8277c43196aa2361d34b0bdc81427',
     'next': 'fa3953e5861c7aa91680001c3d049f63033ae10c6245a3c6e008b0f46f21273b',
 }
+CHANGED_BOX_CAPTURE_SHA256 = '68db52cbd10fce47712b855d6aa9b9336f896f657484fb85349bd23412f5e9b8'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -336,3 +338,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-changed-boxes' / f'word-{WORD_VERSION}.zip',
+                  CHANGED_BOX_CAPTURE_SHA256, {name for _, name, _ in changed_box_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
