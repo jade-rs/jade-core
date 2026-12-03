@@ -1603,3 +1603,259 @@ fn rejecting_typing_after_a_tracked_footnote_leaves_the_footnote() {
         }
     }
 }
+
+/// "Before", a 1x2 table with cells "aaaa" and "bbbb", and "After", with
+/// footnote "bodynote" after "B" and footnote "cellnote" after the first "a":
+/// the document and the paragraphs of "Before" and the two cells.
+fn table_with_footnotes(executor: &mut CommandExecutor) -> (WordDocument, usize, usize, usize) {
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let body = format!(
+        r#"<w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p><w:sectPr>"#,
+        cell("aaaa"),
+        cell("bbbb"),
+    );
+    let mut document = with_document_xml(&hello(), |xml| {
+        let start = xml.find("<w:body>").unwrap();
+        let end = xml.find("<w:sectPr>").unwrap();
+        format!(
+            "{}{body}{}",
+            &xml[..start],
+            &xml[end + "<w:sectPr>".len()..]
+        )
+    });
+    let before = paragraph_of(&document, "Before");
+    apply(
+        &mut document,
+        executor,
+        json!([{ "type": "insert_footnote", "paragraph": before, "offset": 1, "text": "bodynote" }]),
+    );
+    let first = paragraph_of(&document, "aaaa");
+    apply(
+        &mut document,
+        executor,
+        json!([{ "type": "insert_footnote", "paragraph": first, "offset": 1, "text": "cellnote" }]),
+    );
+    let before = paragraph_of(&document, "Before");
+    let first = paragraph_of(&document, "aaaa");
+    let second = paragraph_of(&document, "bbbb");
+    assert!(!document.paragraphs_share_a_container(first, second));
+    assert_eq!(marks(&document, first).len(), 1);
+    // The note's paragraphs are listed between the two cells.
+    assert!(second > first + 1, "{first} {second}");
+    assert_eq!(Note::Foot.texts(&document), ["bodynote", "cellnote"]);
+    (document, before, first, second)
+}
+
+fn replace_range(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    (start_paragraph, start_offset): (usize, usize),
+    (end_paragraph, end_offset): (usize, usize),
+    text: &str,
+) {
+    apply(
+        document,
+        executor,
+        json!([{ "type": "replace_range", "start_paragraph": start_paragraph,
+                 "start_offset": start_offset, "end_paragraph": end_paragraph,
+                 "end_offset": end_offset, "text": text }]),
+    );
+}
+
+/// The body text of `document` with each paragraph on a line of its own.
+fn body_texts(document: &WordDocument) -> Vec<String> {
+    (0..document.paragraph_count())
+        .filter(|&index| document.is_body_paragraph_surface(index))
+        .map(|index| text(document, index))
+        .collect()
+}
+
+fn footnote_reference(id: &str) -> String {
+    format!(r#"<w:footnoteReference w:id="{id}"/>"#)
+}
+
+/// A range from `start` to `end` that crosses a cell boundary, with the
+/// cell's footnote outside it, replaced by "X" with change tracking off or
+/// on: only the selected body text changes; both notes stay as they were.
+fn a_range_into_a_cell_leaves_notes_outside_it(
+    tracked: bool,
+    range: impl Fn(&WordDocument, usize, usize, usize) -> ((usize, usize), (usize, usize)),
+    expected: [&str; 4],
+) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, before, first, second) = table_with_footnotes(&mut executor);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_notes = part(&document, Note::Foot.part());
+    let original_body = body_xml(&document);
+    let ids: Vec<String> = [before, first]
+        .into_iter()
+        .map(|paragraph| marks(&document, paragraph)[0].0.clone())
+        .collect();
+    let (start, end) = range(&document, before, first, second);
+    replace_range(&mut document, &mut executor, start, end, "X");
+
+    for document in [&document, &reload(&document)] {
+        assert_eq!(part(document, Note::Foot.part()), original_notes);
+        assert_eq!(Note::Foot.texts(document), ["bodynote", "cellnote"]);
+        let xml = body_xml(document);
+        for id in &ids {
+            assert!(xml.contains(&footnote_reference(id)), "{xml}");
+            assert!(!inside_deletion(&xml, &footnote_reference(id)), "{xml}");
+        }
+        if tracked {
+            assert_revision_ids_distinct(document, Note::Foot);
+            assert!(xml.contains("<w:delText>"), "{xml}");
+        } else {
+            assert!(!tracks_changes(&xml), "{xml}");
+            assert_eq!(&body_texts(document)[..4], expected);
+        }
+    }
+    if tracked {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        assert_eq!(Note::Foot.texts(&accepted), ["bodynote", "cellnote"]);
+        assert_eq!(&body_texts(&accepted)[..4], expected);
+    }
+
+    let replaced = body_xml(&document);
+    undo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), original_body);
+    assert_eq!(part(&document, Note::Foot.part()), original_notes);
+    redo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), replaced);
+    assert_eq!(part(&document, Note::Foot.part()), original_notes);
+}
+
+/// From "a¹a|aa" in the first cell to "bb|bb" in the second.
+fn cell_to_cell(
+    _: &WordDocument,
+    _: usize,
+    first: usize,
+    second: usize,
+) -> ((usize, usize), (usize, usize)) {
+    ((first, 3), (second, 2))
+}
+
+/// From "B¹e|fore" to "a|¹aaa" in the first cell.
+fn body_to_cell(
+    _: &WordDocument,
+    before: usize,
+    first: usize,
+    _: usize,
+) -> ((usize, usize), (usize, usize)) {
+    ((before, 3), (first, 1))
+}
+
+#[test]
+fn replacing_from_cell_to_cell_leaves_a_footnote_outside_the_range() {
+    a_range_into_a_cell_leaves_notes_outside_it(
+        false,
+        cell_to_cell,
+        ["Before", "aaX", "bb", "After"],
+    );
+}
+
+#[test]
+fn a_tracked_replacement_from_cell_to_cell_leaves_a_footnote_outside_the_range() {
+    a_range_into_a_cell_leaves_notes_outside_it(
+        true,
+        cell_to_cell,
+        ["Before", "aaX", "bb", "After"],
+    );
+}
+
+#[test]
+fn replacing_from_the_body_into_a_cell_leaves_footnotes_outside_the_range() {
+    a_range_into_a_cell_leaves_notes_outside_it(
+        false,
+        body_to_cell,
+        ["BeX", "aaa", "bbbb", "After"],
+    );
+}
+
+#[test]
+fn a_tracked_replacement_from_the_body_into_a_cell_leaves_footnotes_outside_the_range() {
+    a_range_into_a_cell_leaves_notes_outside_it(
+        true,
+        body_to_cell,
+        ["BeX", "aaa", "bbbb", "After"],
+    );
+}
+
+/// From "a|¹aaa" in the first cell to "bb|bb" in the second: the cell's
+/// footnote mark is inside the range. Untracked, the mark and its note go;
+/// tracked, the mark is marked deleted and the note stays until accepted.
+fn a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(tracked: bool) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, before, first, second) = table_with_footnotes(&mut executor);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_notes = part(&document, Note::Foot.part());
+    let original_body = body_xml(&document);
+    let body_note = marks(&document, before)[0].0.clone();
+    let cell_note = marks(&document, first)[0].0.clone();
+    replace_range(&mut document, &mut executor, (first, 1), (second, 2), "X");
+
+    for document in [&document, &reload(&document)] {
+        let xml = body_xml(document);
+        assert!(
+            !inside_deletion(&xml, &footnote_reference(&body_note)),
+            "{xml}"
+        );
+        let notes = part(document, Note::Foot.part());
+        assert!(!tracks_changes(&notes), "{notes}");
+        if tracked {
+            assert_revision_ids_distinct(document, Note::Foot);
+            assert!(
+                inside_deletion(&xml, &footnote_reference(&cell_note)),
+                "{xml}"
+            );
+            assert_eq!(Note::Foot.texts(document), ["bodynote", "cellnote"]);
+        } else {
+            assert!(!xml.contains(&footnote_reference(&cell_note)), "{xml}");
+            assert!(!notes.contains("cellnote"), "{notes}");
+            assert_eq!(Note::Foot.texts(document), ["bodynote"]);
+            assert_eq!(&body_texts(document)[..4], ["Before", "aX", "bb", "After"]);
+        }
+    }
+    if tracked {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        assert_eq!(Note::Foot.texts(&accepted), ["bodynote"]);
+        assert_eq!(&body_texts(&accepted)[..4], ["Before", "aX", "bb", "After"]);
+    }
+
+    let replaced = body_xml(&document);
+    let replaced_notes = part(&document, Note::Foot.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), original_body);
+    assert_eq!(part(&document, Note::Foot.part()), original_notes);
+    redo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), replaced);
+    assert_eq!(part(&document, Note::Foot.part()), replaced_notes);
+}
+
+#[test]
+fn replacing_from_cell_to_cell_over_a_footnote_mark_deletes_the_note() {
+    a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(false);
+}
+
+#[test]
+fn a_tracked_replacement_from_cell_to_cell_over_a_footnote_mark_marks_it_deleted() {
+    a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(true);
+}

@@ -374,6 +374,10 @@ impl InsertTextCommand {
                     .paragraphs_share_a_container(start.paragraph, index)
             })
         {
+            // The paragraphs of the notes and text boxes the range's
+            // paragraphs host are listed among them but are not part of it.
+            let range_paragraphs =
+                range_story_paragraphs(ctx.document, start.paragraph, end.paragraph);
             // Nothing is removed here, so the paragraphs, a journal of the XML
             // and the revision id counter restore the cleared cells exactly; a
             // note keeps its XML in its own part, which the journal does not
@@ -393,7 +397,7 @@ impl InsertTextCommand {
             let result = (|| -> CommandResult<usize> {
                 let recording = ctx.document.revision_session().is_some();
                 let mut insert_offset = start_offset;
-                for index in start.paragraph..=end.paragraph {
+                for &index in &range_paragraphs {
                     let len = ctx
                         .document
                         .paragraph(index)
@@ -1066,6 +1070,29 @@ fn sibling_story_paragraphs(
         paragraphs.push(paragraph);
     }
     Some(paragraphs)
+}
+
+/// The paragraphs of a range from `start` to `end` that crosses a container
+/// boundary (cell to cell, body to cell), in order, skipping the paragraphs
+/// of the notes and text boxes hosted in the range, which are listed right
+/// after their host. All of `start..=end` when `end` is not reached that way.
+fn range_story_paragraphs(
+    document: &crate::word_document::WordDocument,
+    start: usize,
+    end: usize,
+) -> Vec<usize> {
+    let mut paragraphs = vec![start];
+    let mut paragraph = start;
+    while paragraph < end {
+        match document.story_neighbor(paragraph, true) {
+            Some(next) if next <= end => {
+                paragraphs.push(next);
+                paragraph = next;
+            }
+            _ => return (start..=end).collect(),
+        }
+    }
+    paragraphs
 }
 
 /// For a range from one body paragraph to a later sibling with paragraphs of
