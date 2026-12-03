@@ -267,6 +267,19 @@ impl DocxXmlDocument {
         next
     }
 
+    /// Whether [`Self::allocate_drawing_object_id`] has counted the tree.
+    pub fn drawing_object_ids_primed(&self) -> bool {
+        self.next_drawing_object_id.is_some()
+    }
+
+    /// Makes every later [`Self::allocate_drawing_object_id`] hand out ids
+    /// above `used` as well as above the tree's own: ids another part of the
+    /// package holds, which a drawing added here should not repeat.
+    pub fn reserve_drawing_object_ids_through(&mut self, used: u32) {
+        let next = self.allocate_drawing_object_id();
+        self.next_drawing_object_id = Some(next.max(used.saturating_add(1)));
+    }
+
     /// XML 宣言 (`<?xml ...?>`) を含んだ文字列として書き出す。
     pub fn to_string(&self) -> Result<String, DocxXmlError> {
         let mut buffer = String::with_capacity(self.source_len + self.source_len / 8);
