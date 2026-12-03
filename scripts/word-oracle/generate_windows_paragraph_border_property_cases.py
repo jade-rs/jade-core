@@ -102,6 +102,50 @@ def generate_extra_default_width(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, extra_default_width_variants, replace_box)
 
 
+def continuous_width_variants(side):
+    for style, width in product(('single', 'double'), (8, 16)):
+        seed = f'{PREFIX}pattern-group-dashed-size{width}-unmarked-groups'
+        yield seed, f'{seed}-{style}-{side}-width-default', (side, style)
+
+
+def continuous_default_width_variants():
+    yield from continuous_width_variants('top')
+
+
+def right_continuous_width_variants():
+    yield from continuous_width_variants('right')
+
+
+def other_continuous_width_variants():
+    for side in ('left', 'bottom'):
+        yield from continuous_width_variants(side)
+
+
+def generate_continuous_width(output, fixtures, variants):
+    def replace_box(box, index, mode):
+        side, style = mode
+
+        def widthless(edge):
+            edge = re.sub(r' w:sz="[0-9]+"', '', edge)
+            return re.sub(r'w:val="[^"]+"', f'w:val="{style}"', edge)
+
+        return update_edge(box, side, widthless)
+
+    yield from generate_variants(output, fixtures, variants, replace_box)
+
+
+def generate_continuous_default_width(output, fixtures=FIXTURES):
+    yield from generate_continuous_width(output, fixtures, continuous_default_width_variants)
+
+
+def generate_right_continuous_width(output, fixtures=FIXTURES):
+    yield from generate_continuous_width(output, fixtures, right_continuous_width_variants)
+
+
+def generate_other_continuous_width(output, fixtures=FIXTURES):
+    yield from generate_continuous_width(output, fixtures, other_continuous_width_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_border_spacing(FIXTURES):
         print(fixture)
@@ -111,4 +155,10 @@ if __name__ == '__main__':
     for fixture in generate_default_width(FIXTURES):
         print(fixture)
     for fixture in generate_extra_default_width(FIXTURES):
+        print(fixture)
+    for fixture in generate_continuous_default_width(FIXTURES):
+        print(fixture)
+    for fixture in generate_right_continuous_width(FIXTURES):
+        print(fixture)
+    for fixture in generate_other_continuous_width(FIXTURES):
         print(fixture)

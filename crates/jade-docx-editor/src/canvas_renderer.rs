@@ -3231,6 +3231,15 @@ fn windows_paragraph_dash_width_px(width_px: f64) -> f64 {
     }
 }
 
+fn windows_paragraph_solid_hairline_width_px(kind: BorderKind) -> f64 {
+    let device_dot = windows_word_dash_width_px(0.0);
+    if kind == BorderKind::Double {
+        3.0 * device_dot
+    } else {
+        device_dot
+    }
+}
+
 fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
     match kind {
         BorderKind::Dashed => Some(&[3.0, 1.0]),
@@ -3360,18 +3369,17 @@ fn resolve_paragraph_borders(
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
-            (true, kind) if windows_paragraph_dash_pattern(kind).is_some() => {
+            (true, kind)
+                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
+            {
                 edge.size_eighths
                     .map_or(0.0, |size| points_to_px(size.max(2) as f32 / 8.0))
-            }
-            (true, BorderKind::Single) => {
-                points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
             (true, BorderKind::Double) => {
                 let width = points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge));
                 // Word's vertical double rules occupy three separately
                 // quantized lanes: two strokes and their gap.
-                if vertical_side {
+                if vertical_side && width > 0.0 {
                     3.0 * windows_word_dash_width_px(width / 3.0)
                 } else {
                     width
@@ -28147,7 +28155,9 @@ where
         });
         let [left_print_width, right_print_width] = sides.map(|side| {
             side.map_or(0.0, |side| {
-                if side.kind == BorderKind::Double {
+                if side.width_px == 0.0 && matches!(side.kind, BorderKind::Single | BorderKind::Double) {
+                    windows_paragraph_solid_hairline_width_px(side.kind)
+                } else if side.kind == BorderKind::Double {
                     side.width_px
                 } else {
                     windows_paragraph_dash_width_px(side.width_px)
@@ -28209,6 +28219,22 @@ where
         if length <= 0.0 {
             return;
         }
+        let (outer, thickness) = if thickness == 0.0
+            && windows_pattern
+            && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+        {
+            // A solid hairline has no layout width. Word puts its ink
+            // outside the box, with the top rule starting at the top edge.
+            let width = windows_paragraph_solid_hairline_width_px(edge.kind);
+            let outer = match side {
+                BorderSide::Top => outer,
+                BorderSide::Left => outer - width,
+                BorderSide::Bottom | BorderSide::Right => outer + width,
+            };
+            (outer, width)
+        } else {
+            (outer, thickness)
+        };
         // Position across the band, measured inwards from its outer edge.
         let across = |from_outer: f64| match side {
             BorderSide::Top | BorderSide::Left => outer + from_outer,
