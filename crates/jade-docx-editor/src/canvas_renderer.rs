@@ -3401,7 +3401,9 @@ fn resolve_paragraph_box_borders(
     outgoing: Option<ParagraphBorderAfter>,
 ) -> Option<ResolvedParagraphBorders> {
     if !continues_from_previous && !continues {
-        return resolve_paragraph_borders(borders);
+        let mut resolved = resolve_paragraph_borders(borders)?;
+        resolved.outgoing = outgoing;
+        return Some(resolved);
     }
     let mut boxed = borders.clone();
     if continues_from_previous {
@@ -22478,9 +22480,10 @@ where
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
+        let windows_word = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
-            && paragraph_style.word_platform
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
                 borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
                     && [&borders.top, &borders.bottom, &borders.left, &borders.right]
@@ -22497,6 +22500,21 @@ where
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
                             || vector_pattern(kind)
                     })
+            });
+        // Without a bottom rule, Word extends the patterned sides through the
+        // space after the paragraph. An explicit nil bottom stops at the line.
+        let windows_open_bottom = windows_word
+            && paragraph_box_borders.is_some_and(|borders| {
+                borders
+                    .bottom
+                    .as_ref()
+                    .and_then(|edge| edge.val.as_deref())
+                    .is_none_or(|value| value == "none")
+                    && borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
+                    && [&borders.left, &borders.right]
+                        .into_iter()
+                        .flatten()
+                        .any(|edge| vector_pattern(parse_border_kind(edge.val.as_ref())))
             });
         let prefix_replay = self
             .prefix_replay_until
@@ -22523,6 +22541,7 @@ where
         // be replayed incorrectly.
         if (prefix_replay || fast_replay || shift_replay)
             && !windows_grouped_border
+            && !windows_open_bottom
             && self.active_float_exclusions.is_empty()
             && !wraps_future_table
             && self.float_lookahead.is_none()
@@ -22882,6 +22901,7 @@ where
         let cache_eligible = !has_comment_anchors
             // The grouped outline spans the preceding paragraph's spacing.
             && !windows_grouped_border
+            && !windows_open_bottom
             // Full diagnostics must rebuild auxiliary metadata absent from
             // cached draw commands. Keep normal editing caches intact.
             && self.auxiliary_story_capture_mode != AuxiliaryStoryCaptureMode::Full
@@ -23803,8 +23823,9 @@ where
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
+        let windows_border_continues = windows_grouped_border && border_box_continues;
         let outgoing_border = paragraph_box_borders
-            .filter(|_| windows_grouped_border && border_box_continues)
+            .filter(|_| windows_border_continues || windows_open_bottom)
             .map(|borders| {
                 let spacing = if self.contextual_suppresses_spacing_after(body_element_index) {
                     0.0
@@ -23814,7 +23835,7 @@ where
                     )
                 };
                 let separator = borders.between.as_ref()
-                    .filter(|separator| separator.is_visible())
+                    .filter(|separator| windows_border_continues && separator.is_visible())
                     .map(|separator| (
                         points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(separator)),
                         points_to_px(separator.space.unwrap_or_default() as f32),
