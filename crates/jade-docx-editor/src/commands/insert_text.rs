@@ -953,7 +953,7 @@ impl InsertTextCommand {
                 .remove_paragraph_range_at(start.paragraph + 1, end.paragraph);
 
             ctx.document
-                .insert_paragraph_inline_xml(start.paragraph, tail_inline_xml, false)
+                .append_paragraph_inline_xml_copies(start.paragraph, tail_inline_xml)
                 .map_err(CommandError::Custom)?;
             {
                 let paragraph = ctx

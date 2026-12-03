@@ -1122,7 +1122,9 @@ impl DeleteTextCommand {
         for idx in (start.paragraph + 1..=end.paragraph).rev() {
             remove_paragraph_at_checked(ctx, idx)?;
         }
-        append_inline_xml(ctx, start.paragraph, tail_inline_xml)?;
+        ctx.document
+            .append_paragraph_inline_xml_copies(start.paragraph, tail_inline_xml)
+            .map_err(CommandError::Custom)?;
 
         let retained_first = ctx
             .document
@@ -1715,7 +1717,14 @@ impl FoldedSelection {
     /// out of it; the sync writes a revision back from the run. A copy the
     /// cut left in `tail` (a container cut in two takes its zero-width runs
     /// to both halves) goes, so the code is there once.
-    pub(super) fn prepend_moved_code(&self, ctx: &CommandContext<'_>, tail: &mut Vec<XmlNode>) {
+    ///
+    /// `tails` holds one tail per copy of a text box paragraph, as
+    /// [`range_tail_inline_xml`] gives them; each takes its own copy's code.
+    pub(super) fn prepend_moved_code(
+        &self,
+        ctx: &CommandContext<'_>,
+        tails: &mut [Option<Vec<XmlNode>>],
+    ) {
         fn is_moved(node: &XmlNode, ids: &HashSet<XmlNodeId>) -> bool {
             matches!(node, XmlNode::Element(element) if element.name == "w:r" && ids.contains(&element.id))
         }
@@ -1744,52 +1753,95 @@ impl FoldedSelection {
         if self.moved_code.is_empty() {
             return;
         }
-        let mut code = Vec::new();
-        for index in self.start_paragraph + 1..=self.end_paragraph {
-            for node in paragraph_inline_xml(ctx, index) {
-                collect(node, &self.moved_code, &mut code);
+        let paragraphs: Vec<_> = (self.start_paragraph + 1..=self.end_paragraph)
+            .map(|index| ctx.document.paragraph_xml_copies(index))
+            .collect();
+        for (slot, tail) in tails.iter_mut().enumerate() {
+            let Some(tail) = tail else {
+                continue;
+            };
+            let mut code = Vec::new();
+            let mut ids = HashSet::new();
+            for copy in paragraphs
+                .iter()
+                .filter_map(|copies| copies.get(slot)?.as_ref())
+            {
+                let moved: HashSet<XmlNodeId> = self
+                    .moved_code
+                    .iter()
+                    .filter_map(|&id| copy.run(id))
+                    .collect();
+                for node in copy.inline.iter().cloned() {
+                    collect(node, &moved, &mut code);
+                }
+                ids.extend(moved);
             }
+            strip(tail, &ids);
+            tail.splice(0..0, code);
         }
-        strip(tail, &self.moved_code);
-        tail.splice(0..0, code);
     }
 }
 
+/// The XML moving into the first paragraph of a range that spans
+/// paragraphs, one per copy of a text box paragraph (see
+/// [`WordDocument::paragraph_xml_copies`]): the last paragraph's past
+/// `end_offset`, with the markers of the paragraphs removed that have to
+/// stay. Each copy of a text box is cut in its own XML, so a box, group or
+/// picture in the part kept moves with all of its own XML in every copy.
 pub(super) fn range_tail_inline_xml(
     ctx: &CommandContext<'_>,
     start_paragraph: usize,
     end_paragraph: usize,
     end_offset: usize,
-) -> (Vec<XmlNode>, Vec<Run>) {
+) -> (Vec<Option<Vec<XmlNode>>>, Vec<Run>) {
     // The first paragraph's raw markers remain when its text is synced.
     // Only markers in paragraphs that are removed need to be transferred.
-    let first_inline_xml = paragraph_inline_xml(ctx, start_paragraph);
-    let mut deleted_range_markers = Vec::new();
-    for paragraph_index in start_paragraph + 1..end_paragraph {
-        deleted_range_markers.extend(
-            paragraph_inline_xml(ctx, paragraph_index)
-                .into_iter()
-                .filter(|node| {
-                    range_marker_key(node, true).is_some()
-                        || range_marker_key(node, false).is_some()
-                        || !comment_reference_ids(node).is_empty()
-                }),
+    let firsts = ctx.document.paragraph_xml_copies(start_paragraph);
+    let middles: Vec<_> = (start_paragraph + 1..end_paragraph)
+        .map(|index| ctx.document.paragraph_xml_copies(index))
+        .collect();
+    let lasts = ctx.document.paragraph_xml_copies(end_paragraph);
+    let (char_offset, run_lens) = model_cut(ctx, end_paragraph, end_offset);
+    let mut tails = Vec::with_capacity(lasts.len());
+    let mut transferred_comment_reference_ids = None;
+    for (slot, last) in lasts.into_iter().enumerate() {
+        let (Some(first), Some(last)) = (firsts.get(slot).and_then(Option::as_ref), last) else {
+            tails.push(None);
+            continue;
+        };
+        let deleted_range_markers = middles
+            .iter()
+            .filter_map(|copies| copies.get(slot)?.as_ref())
+            .flat_map(|copy| copy.inline.iter())
+            .filter(|node| {
+                range_marker_key(node, true).is_some()
+                    || range_marker_key(node, false).is_some()
+                    || !comment_reference_ids(node).is_empty()
+            })
+            .cloned()
+            .collect();
+        let run_lens = run_lens
+            .iter()
+            .filter_map(|(&id, &len)| Some((last.run(id)?, len)))
+            .collect();
+        let (before, after) = WordDocument::split_paragraph_children_at_model_offset(
+            last.inline,
+            char_offset,
+            &run_lens,
         );
+        let (tail, ids) =
+            paragraph_inline_xml_after_offset(before, after, deleted_range_markers, &first.inline);
+        transferred_comment_reference_ids.get_or_insert(ids);
+        tails.push(Some(tail));
     }
-    let (tail_inline_xml, transferred_comment_reference_ids) = paragraph_inline_xml_after_offset(
-        ctx,
-        end_paragraph,
-        end_offset,
-        deleted_range_markers,
-        &first_inline_xml,
-    );
+    let transferred_comment_reference_ids = transferred_comment_reference_ids.unwrap_or_default();
     let transferred_comment_reference_runs = (start_paragraph + 1..=end_paragraph)
         .filter_map(|index| ctx.document.paragraph(index))
         .flat_map(|paragraph| paragraph.runs.iter())
         .filter_map(|run| comment_reference_only_run(run, &transferred_comment_reference_ids))
         .collect::<Vec<_>>();
 
-    (tail_inline_xml, transferred_comment_reference_runs)
+    (tails, transferred_comment_reference_runs)
 }
 
 fn paragraph_inline_xml(ctx: &CommandContext<'_>, paragraph_index: usize) -> Vec<XmlNode> {
@@ -1812,14 +1864,11 @@ fn paragraph_inline_xml(ctx: &CommandContext<'_>, paragraph_index: usize) -> Vec
 }
 
 fn paragraph_inline_xml_after_offset(
-    ctx: &CommandContext<'_>,
-    paragraph_index: usize,
-    byte_offset: usize,
+    before: Vec<XmlNode>,
+    mut after: Vec<XmlNode>,
     mut deleted_range_markers: Vec<XmlNode>,
     first_inline_xml: &[XmlNode],
 ) -> (Vec<XmlNode>, std::collections::HashSet<String>) {
-    let (before, mut after) =
-        paragraph_inline_xml_split_at_offset(ctx, paragraph_index, byte_offset);
     deleted_range_markers.extend(before);
     // A range may cross the cut in either direction: its start can be deleted
     // while its end survives, or its start can survive while its end is deleted.
@@ -1890,13 +1939,17 @@ fn paragraph_inline_xml_after_offset(
     (after, transferred_comment_reference_ids)
 }
 
-fn paragraph_inline_xml_split_at_offset(
+/// Where the run model cuts paragraph `paragraph_index` at `byte_offset`:
+/// the characters before the cut, and the characters of model text each
+/// bound `w:r` holds.
+fn model_cut(
     ctx: &CommandContext<'_>,
     paragraph_index: usize,
     byte_offset: usize,
-) -> (Vec<XmlNode>, Vec<XmlNode>) {
+) -> (usize, std::collections::HashMap<XmlNodeId, usize>) {
+    let mut run_lens = std::collections::HashMap::new();
     let Some(paragraph) = ctx.document.paragraph(paragraph_index) else {
-        return (Vec::new(), Vec::new());
+        return (0, run_lens);
     };
     let text = paragraph
         .runs
@@ -1911,18 +1964,12 @@ fn paragraph_inline_xml_split_at_offset(
     let char_offset = text[..boundary].chars().count();
     // The runs after the cut move with this XML and stay bound to it, so it
     // has to be cut where they were.
-    let mut run_lens = std::collections::HashMap::new();
     for run in &paragraph.runs {
         if let Some(id) = run.node_id {
             *run_lens.entry(id).or_insert(0) += run.text.chars().count();
         }
     }
-    let inline = paragraph_inline_xml(ctx, paragraph_index);
-    crate::word_document::WordDocument::split_paragraph_children_at_model_offset(
-        inline,
-        char_offset,
-        &run_lens,
-    )
+    (char_offset, run_lens)
 }
 
 fn range_marker_key(node: &XmlNode, start: bool) -> Option<(&'static str, &str)> {
@@ -2028,16 +2075,6 @@ pub(crate) fn style_of(paragraph: &Paragraph) -> Option<&str> {
         .properties
         .as_ref()
         .and_then(|props| props.style.as_deref())
-}
-
-fn append_inline_xml(
-    ctx: &mut CommandContext<'_>,
-    paragraph_index: usize,
-    inline: Vec<XmlNode>,
-) -> CommandResult<()> {
-    ctx.document
-        .insert_paragraph_inline_xml(paragraph_index, inline, false)
-        .map_err(CommandError::Custom)
 }
 
 fn clear_run_xml_bindings(runs: &mut [Run]) {

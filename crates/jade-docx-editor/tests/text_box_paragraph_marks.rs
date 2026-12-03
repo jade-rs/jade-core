@@ -980,10 +980,9 @@ enum Nested {
 
 const NESTED: [Nested; 3] = [Nested::Box, Nested::Group, Nested::Picture];
 
-/// An editable box (with a VML fallback) whose first paragraph is "Outer",
-/// a `Nested` object, then "Tail", and whose second is "Second".
-fn nested_object_document(nested: Nested) -> WordDocument {
-    let object = match nested {
+/// The run of a `Nested` object.
+fn object_run(nested: Nested) -> String {
+    match nested {
         Nested::Box => format!(
             r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="457200" cy="228600"/><wp:docPr id="5" name="Inner 5"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Inner5" style="width:36pt;height:18pt"><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
             reviewed_paragraphs(80),
@@ -991,14 +990,41 @@ fn nested_object_document(nested: Nested) -> WordDocument {
         ),
         Nested::Group => grouped_box_run(&reviewed_paragraphs(80), &reviewed_paragraphs(90)),
         Nested::Picture => r#"<w:r><w:drawing><wp:inline><wp:extent cx="190500" cy="95250"/><wp:docPr id="7" name="Picture 7"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="7" name="Picture 7"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId10"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="190500" cy="95250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#.to_owned(),
+    }
+}
+
+/// An editable box (with a VML fallback) whose first paragraph is "Outer",
+/// a `Nested` object, then "Tail", and whose second is "Second".
+fn nested_object_document(nested: Nested) -> WordDocument {
+    let paragraphs = ["Outer*Tail", "Second"];
+    boxed_object_document(nested, &paragraphs, &paragraphs)
+}
+
+/// An editable box whose paragraphs are `paragraphs`, with a VML fallback
+/// whose paragraphs are `fallback`: `*` stands for a `Nested` object.
+fn boxed_object_document(nested: Nested, paragraphs: &[&str], fallback: &[&str]) -> WordDocument {
+    let content = |paragraphs: &[&str]| -> String {
+        paragraphs
+            .iter()
+            .map(|text| {
+                let runs: Vec<String> = text
+                    .split('*')
+                    .map(|text| {
+                        if text.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<w:r><w:t>{text}</w:t></w:r>")
+                        }
+                    })
+                    .collect();
+                format!("<w:p>{}</w:p>", runs.join(&object_run(nested)))
+            })
+            .collect()
     };
-    let content = format!(
-        "<w:p><w:r><w:t>Outer</w:t></w:r>{object}<w:r><w:t>Tail</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p>"
-    );
     common::load(&common::package(
         &format!(
             "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>",
-            text_box_run(&content, Some(&content))
+            text_box_run(&content(paragraphs), Some(&content(fallback)))
         ),
         &[("image1.png", common::png())],
     ))
@@ -1180,6 +1206,360 @@ fn editing_around_an_object_in_a_box_keeps_its_xml() {
         for (step, expected) in steps.iter().enumerate().skip(1) {
             redo(&mut document, &mut executor);
             assert_eq!(&xml(&document), expected, "{nested:?}: redo to {step}");
+        }
+    }
+}
+
+/// The rendered offset right after `prefix` of a paragraph, `*` standing
+/// for an object.
+fn rendered(prefix: &str) -> usize {
+    prefix.replace('*', "\u{fffc}").len()
+}
+
+/// Deletes from `start` to `end` (paragraph, the text before), as rendered,
+/// as Delete over a selection does.
+fn delete_range(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    start: (usize, &str),
+    end: (usize, &str),
+) {
+    use jade_docx_editor::commands::delete_text::{DeleteDirection, DeleteTextCommand};
+    use jade_docx_layout::selection::{SelectionRange, TextPosition};
+    let position =
+        |(paragraph, prefix): (usize, &str)| TextPosition::new(paragraph, rendered(prefix));
+    let range = SelectionRange {
+        anchor: position(start),
+        focus: position(end),
+    };
+    let mut selection = Some(range);
+    let mut context = jade_docx_editor::commands::CommandContext::new(document, &mut selection);
+    executor
+        .execute(
+            Box::new(DeleteTextCommand::new(range, DeleteDirection::Forward)),
+            &mut context,
+        )
+        .unwrap();
+}
+
+/// Replaces from `start` to `end` (paragraph, the text before), as rendered, by
+/// `typed`, as typing over a selection does.
+fn replace_range(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    start: (usize, &str),
+    end: (usize, &str),
+    typed: &str,
+) {
+    apply(
+        document,
+        executor,
+        json!([{ "type": "replace_range", "start_paragraph": start.0,
+                 "start_offset": rendered(start.1), "end_paragraph": end.0,
+                 "end_offset": rendered(end.1), "text": typed }]),
+    );
+}
+
+/// Both copies of the editable box with their ids left out, after checking
+/// that they hold the same XML.
+fn same_outer_copies(xml: &str, case: &str) -> String {
+    let copies = outer_copies(xml);
+    assert_eq!(copies.len(), 2, "{case}: {xml}");
+    assert_eq!(
+        without_ids(copies[0]),
+        without_ids(copies[1]),
+        "{case}: {xml}"
+    );
+    without_ids(copies[0])
+}
+
+/// #1148: Delete or typing over a selection across two or three paragraphs
+/// of an editable box, with a box, a group of boxes or a picture before the
+/// selection or after it, joins the paragraphs in both copies of the box
+/// and keeps the object's XML (both of a box's copies, and the changes
+/// reviewed in them), with changes tracked or not.
+#[test]
+fn editing_a_range_across_paragraphs_around_an_object_in_a_box_keeps_its_xml() {
+    // The paragraphs, then where the selection starts and ends.
+    type Place = (usize, &'static str);
+    let cases: [(&[&str], Place, Place); 4] = [
+        (
+            &["Outer*Tail", "Middle", "Second"],
+            (0, "Outer*T"),
+            (1, "Mi"),
+        ),
+        (
+            &["Outer*Tail", "Middle", "Second"],
+            (0, "Outer*T"),
+            (2, "Se"),
+        ),
+        (&["First", "Middle", "Sec*ond"], (1, "Mi"), (2, "Se")),
+        (&["First", "Middle", "Sec*ond"], (0, "Fi"), (2, "Se")),
+    ];
+    for nested in NESTED {
+        for (paragraphs, start, end) in cases {
+            for typed in ["", "xy"] {
+                for tracked in [false, true] {
+                    let case = format!(
+                        "{nested:?} {paragraphs:?} {start:?}-{end:?} {typed:?} tracked {tracked}"
+                    );
+                    let mut document =
+                        reload(&boxed_object_document(nested, paragraphs, paragraphs));
+                    let mut executor = CommandExecutor::new();
+                    if tracked {
+                        start_tracking(&mut document, &mut executor, "A");
+                    }
+                    let loaded = xml(&document);
+                    let (objects, _) = nested_objects(&loaded);
+                    assert_eq!(objects.len(), 2, "{case}: {loaded}");
+                    let txbx_count = loaded.matches("<w:txbxContent>").count();
+                    let first = first_box_paragraph(&document);
+                    let start = (first + start.0, start.1);
+                    let end = (first + end.0, end.1);
+                    if typed.is_empty() {
+                        delete_range(&mut document, &mut executor, start, end);
+                    } else {
+                        replace_range(&mut document, &mut executor, start, end, typed);
+                    }
+                    let edited = xml(&document);
+                    let mut expected: Vec<String> = paragraphs[..start.0 - first]
+                        .iter()
+                        .map(|text| text.to_string())
+                        .collect();
+                    expected.push(format!(
+                        "{}{typed}{}",
+                        start.1,
+                        &paragraphs[end.0 - first][end.1.len()..]
+                    ));
+                    expected.extend(
+                        paragraphs[end.0 - first + 1..]
+                            .iter()
+                            .map(|text| text.to_string()),
+                    );
+                    for saved in [edited.clone(), xml(&reload(&document))] {
+                        let (after, texts) = nested_objects(&saved);
+                        assert_eq!(after, objects, "{case}: {saved}");
+                        assert_eq!(
+                            saved.matches("<w:txbxContent>").count(),
+                            txbx_count,
+                            "{case}: {saved}"
+                        );
+                        same_outer_copies(&saved, &case);
+                        if !tracked {
+                            assert_eq!(texts, vec![expected.clone(); 2], "{case}: {saved}");
+                        }
+                    }
+                    if tracked {
+                        let accepted = decided(&document, "accept_revisions", json!({}));
+                        let (_, texts) = nested_objects(&xml(&accepted));
+                        assert_eq!(texts, vec![expected.clone(); 2], "{case}: accepted");
+                    }
+                    undo(&mut document, &mut executor);
+                    assert_eq!(xml(&document), loaded, "{case}: undo");
+                    redo(&mut document, &mut executor);
+                    assert_eq!(xml(&document), edited, "{case}: redo");
+                }
+            }
+        }
+    }
+}
+
+/// #1148: joining paragraphs of an editable box whose VML fallback lacks
+/// what its DrawingML copy has (a paragraph, or the object in one) does not
+/// write the object into the fallback from the editor's model, which gave
+/// it a box with no fallback of its own, nor pair the fallback's runs with
+/// the wrong ones: it gets the joined text, without the object.
+#[test]
+fn a_fallback_without_a_paragraph_or_object_is_not_written_from_the_model() {
+    // The DrawingML copy's paragraphs, the fallback's, the edit, and the
+    // text of each copy after it.
+    type Edit = fn(&mut WordDocument, &mut CommandExecutor, usize);
+    let backspace: Edit = |document, executor, first| {
+        apply(
+            document,
+            executor,
+            json!([{ "type": "delete_text", "paragraph": first + 1, "offset": 0,
+                     "direction": "backward", "count": 1 }]),
+        );
+    };
+    let range: Edit = |document, executor, first| {
+        delete_range(document, executor, (first, "Ou"), (first + 1, "Se"));
+    };
+    let replace: Edit = |document, executor, first| {
+        replace_range(document, executor, (first, "Ou"), (first + 1, "Se"), "xy");
+    };
+    type Paragraphs = &'static [&'static str];
+    let cases: [(Paragraphs, Paragraphs, &str, Edit, [Paragraphs; 2]); 6] = [
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer"],
+            "backspace",
+            backspace,
+            [&["OuterSec*ond"], &["OuterSecond"]],
+        ),
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer"],
+            "range",
+            range,
+            [&["Ouc*ond"], &["Oucond"]],
+        ),
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer"],
+            "replace",
+            replace,
+            [&["Ouxyc*ond"], &["Ouxycond"]],
+        ),
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer", "Second"],
+            "backspace",
+            backspace,
+            [&["OuterSec*ond"], &["OuterSecond"]],
+        ),
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer", "Second"],
+            "range",
+            range,
+            [&["Ouc*ond"], &["Oucond"]],
+        ),
+        (
+            &["Outer", "Sec*ond"],
+            &["Outer", "Second"],
+            "replace",
+            replace,
+            [&["Ouxyc*ond"], &["Ouxycond"]],
+        ),
+    ];
+    for nested in NESTED {
+        for (paragraphs, fallback, name, edit, expected) in cases {
+            let case = format!("{nested:?} {paragraphs:?} {fallback:?} {name}");
+            let mut document = reload(&boxed_object_document(nested, paragraphs, fallback));
+            let mut executor = CommandExecutor::new();
+            let loaded = xml(&document);
+            let (objects, _) = nested_objects(&loaded);
+            assert_eq!(objects.len(), 1, "{case}: {loaded}");
+            let txbx_count = loaded.matches("<w:txbxContent>").count();
+            let first = first_box_paragraph(&document);
+            edit(&mut document, &mut executor, first);
+            let edited = xml(&document);
+            for saved in [edited.clone(), xml(&reload(&document))] {
+                let (after, texts) = nested_objects(&saved);
+                assert_eq!(after, objects, "{case}: {saved}");
+                assert_eq!(
+                    saved.matches("<w:txbxContent>").count(),
+                    txbx_count,
+                    "{case}: {saved}"
+                );
+                assert_eq!(texts, expected.map(|copy| copy.to_vec()), "{case}: {saved}");
+            }
+            undo(&mut document, &mut executor);
+            assert_eq!(xml(&document), loaded, "{case}: undo");
+            redo(&mut document, &mut executor);
+            assert_eq!(xml(&document), edited, "{case}: redo");
+        }
+    }
+}
+
+/// The ids of the markers named `name` (`bookmarkStart`, `commentRangeEnd`
+/// ...) in each paragraph of `paragraphs`.
+fn marker_ids(paragraphs: &[&str], name: &str) -> Vec<Vec<String>> {
+    let open = format!("<w:{name} ");
+    paragraphs
+        .iter()
+        .map(|paragraph| {
+            let mut ids = Vec::new();
+            let mut rest = *paragraph;
+            while let Some(at) = rest.find(&open) {
+                rest = &rest[at + open.len()..];
+                let tag = &rest[..rest.find('>').unwrap()];
+                let id = &tag[tag.find(r#"w:id=""#).unwrap() + 6..];
+                ids.push(id[..id.find('"').unwrap()].to_owned());
+            }
+            ids
+        })
+        .collect()
+}
+
+/// #1148: Enter before a text box or after the text that follows it puts
+/// the bookmark end and the comment range after the box on the side of the
+/// break their place in the text is: the box's own text does not count, as
+/// it is not the paragraph's, and a marker after a box moving down moves
+/// with it. In a body paragraph and in a box's paragraph.
+#[test]
+fn enter_after_a_box_puts_the_markers_after_it_on_their_side() {
+    // "A", a bookmark start, "B", the box, the bookmark's end, a comment
+    // range around "C", then "D".
+    let markers = r#"<w:r><w:t>A</w:t></w:r><w:bookmarkStart w:id="1" w:name="mark"/><w:r><w:t>B</w:t></w:r>{box}<w:bookmarkEnd w:id="1"/><w:commentRangeStart w:id="2"/><w:r><w:t>C</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:t>D</w:t></w:r>"#;
+    let inner = "<w:p><w:r><w:t>Inner box text</w:t></w:r></w:p>";
+    let in_body = format!(
+        "<w:p>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>",
+        markers.replace("{box}", &text_box_run(inner, Some(inner)))
+    );
+    let boxed = format!(
+        "<w:p>{}</w:p>",
+        markers.replace("{box}", &object_run(Nested::Box))
+    );
+    let in_box = format!(
+        "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>",
+        text_box_run(&boxed, Some(&boxed))
+    );
+    // Where Enter goes, then the paragraph each marker ends up in:
+    // bookmark start and end, comment range start and end.
+    let cases: [(&str, [usize; 4]); 3] = [
+        ("AB", [0, 1, 1, 1]),
+        ("AB*C", [0, 0, 0, 0]),
+        ("AB*CD", [0, 0, 0, 0]),
+    ];
+    for (container, body) in [("body", &in_body), ("box", &in_box)] {
+        for (prefix, sides) in cases {
+            let case = format!("{container} {prefix}");
+            let mut document = reload(&common::load(&common::package(body, &[])));
+            let mut executor = CommandExecutor::new();
+            let paragraph = if container == "body" {
+                0
+            } else {
+                paragraph_with_text(&document, "AB")
+            };
+            let loaded = xml(&document);
+            apply(
+                &mut document,
+                &mut executor,
+                json!([{ "type": "insert_paragraph_break", "paragraph": paragraph,
+                         "offset": rendered(prefix) }]),
+            );
+            let edited = xml(&document);
+            for saved in [edited.clone(), xml(&reload(&document))] {
+                let scopes: Vec<&str> = if container == "body" {
+                    vec![&saved[saved.find("<w:body>").unwrap()..]]
+                } else {
+                    outer_copies(&saved)
+                };
+                for scope in scopes {
+                    let paragraphs = children(scope.trim_start_matches("<w:body>"), "w:p");
+                    for (name, side, id) in [
+                        ("bookmarkStart", sides[0], "1"),
+                        ("bookmarkEnd", sides[1], "1"),
+                        ("commentRangeStart", sides[2], "2"),
+                        ("commentRangeEnd", sides[3], "2"),
+                    ] {
+                        let ids = marker_ids(&paragraphs, name);
+                        let found: Vec<usize> = ids
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, ids)| ids.iter().any(|found| found == id))
+                            .map(|(at, _)| at)
+                            .collect();
+                        assert_eq!(found, [side], "{case} {name}: {saved}");
+                    }
+                }
+            }
+            undo(&mut document, &mut executor);
+            assert_eq!(xml(&document), loaded, "{case}: undo");
+            redo(&mut document, &mut executor);
+            assert_eq!(xml(&document), edited, "{case}: redo");
         }
     }
 }

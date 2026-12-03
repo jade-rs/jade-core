@@ -2359,6 +2359,29 @@ enum FieldEvent {
     End,
 }
 
+/// A paragraph's XML in one copy of a text box, as
+/// [`WordDocument::paragraph_xml_copies`] gives it.
+pub(crate) struct ParagraphXmlCopy {
+    /// The paragraph's children but its `w:pPr`.
+    pub(crate) inline: Vec<XmlNode>,
+    /// The copy's `w:r` for each `w:r` of the box's first copy, which the
+    /// model's runs are bound to; `None` in the first copy itself.
+    pub(crate) runs: Option<HashMap<XmlNodeId, XmlNodeId>>,
+}
+
+impl ParagraphXmlCopy {
+    /// This copy's run for `id`, a run of the first copy.
+    pub(crate) fn run(&self, id: XmlNodeId) -> Option<XmlNodeId> {
+        match &self.runs {
+            Some(runs) => runs.get(&id).copied(),
+            None => Some(id),
+        }
+    }
+}
+
+/// A run's `w:r` and its `w:t`, as a model run is bound to them.
+type RunBinding = (Option<XmlNodeId>, Option<XmlNodeId>);
+
 /// What [`WordDocument::split_paragraph_element`] copied into the new
 /// paragraph: each moved XML element mapped to its copy.
 #[derive(Default)]
@@ -6394,16 +6417,16 @@ impl WordDocument {
         // no `w:r` (text typed into a box whose text was all deleted) took
         // the next run's: in the VML fallback the text went into a nested
         // box's run, and the nested box was written a second time.
-        let primary_positions: Vec<Option<usize>> = {
-            let primary_runs: HashMap<XmlNodeId, usize> = raw
-                .element(content_ids[0])
-                .and_then(|content| Self::locate_text_box_paragraph_element(content, path))
-                .map(Self::collect_text_box_run_bindings)
+        let first_paragraph = raw
+            .element(content_ids[0])
+            .and_then(|content| Self::locate_text_box_paragraph_element(content, path));
+        let primary_positions: Vec<Option<(usize, bool)>> = {
+            let primary_runs: HashMap<XmlNodeId, (usize, bool)> = first_paragraph
+                .map(Self::text_box_runs)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(run_id, _)| run_id)
                 .enumerate()
-                .map(|(position, id)| (id, position))
+                .map(|(position, run)| (run.id, (position, Self::is_object_run_element(run))))
                 .collect();
             paragraph
                 .runs
@@ -6414,37 +6437,87 @@ impl WordDocument {
                 })
                 .collect()
         };
-        let mut primary_bindings: Option<Vec<(Option<XmlNodeId>, Option<XmlNodeId>)>> = None;
+        // Each copy's run for each of the first box's, read before the first
+        // box is written. `None` for a copy without the paragraph.
+        let copy_runs: Vec<Option<Vec<Option<RunBinding>>>> = content_ids
+            .iter()
+            .map(|&content_id| {
+                let first = first_paragraph?;
+                let copy = raw
+                    .element(content_id)
+                    .and_then(|content| Self::locate_text_box_paragraph_element(content, path))?;
+                Some(
+                    Self::pair_text_box_runs(first, copy)
+                        .into_iter()
+                        .map(|run| run.map(Self::run_binding))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut primary_bindings: Option<Vec<RunBinding>> = None;
         for (index, content_id) in content_ids.iter().copied().enumerate() {
-            let override_bindings = if index == 0 {
+            // A run the copy has at its place keeps that XML; text it has no
+            // XML for (typed, or joined on from a paragraph the copy lacks) is
+            // written anew. A box, group or picture the copy lacks (left out
+            // of a fallback, or joined on from beyond the fallback's last
+            // paragraph) is left out of it: written from the model, a box came
+            // back without a fallback of its own.
+            let override_bindings: Option<Vec<Option<RunBinding>>> = if index == 0 {
                 None
             } else {
-                raw.element(content_id).and_then(|content| {
-                    Self::locate_text_box_paragraph_element(content, path).map(|element| {
-                        let elements = Self::collect_text_box_run_bindings(element);
-                        primary_positions
-                            .iter()
-                            .map(|position| {
-                                position
-                                    .and_then(|position| elements.get(position).copied())
-                                    .unwrap_or((None, None))
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                copy_runs[index].as_ref().map(|runs| {
+                    primary_positions
+                        .iter()
+                        .map(|position| match position {
+                            Some((position, object)) => {
+                                match runs.get(*position).copied().flatten() {
+                                    Some(binding) => Some(binding),
+                                    None if *object => None,
+                                    None => Some((None, None)),
+                                }
+                            }
+                            None => Some((None, None)),
+                        })
+                        .collect()
                 })
             };
 
-            let override_slice = override_bindings.as_deref();
             // Keep both the DrawingML text box and its legacy VML fallback in sync so that
             // exported DOCX files display the edited content in all Word versions.
-            Self::apply_text_box_update(
-                raw,
-                content_id,
-                path,
-                paragraph,
-                override_slice,
-                preserve_drawings,
-            );
+            match override_bindings {
+                Some(bindings) if bindings.iter().any(Option::is_none) => {
+                    let mut kept = paragraph.clone();
+                    let mut kept_bindings = Vec::new();
+                    kept.runs = std::mem::take(&mut kept.runs)
+                        .into_iter()
+                        .zip(bindings)
+                        .filter_map(|(run, binding)| {
+                            kept_bindings.push(binding?);
+                            Some(run)
+                        })
+                        .collect();
+                    Self::apply_text_box_update(
+                        raw,
+                        content_id,
+                        path,
+                        &mut kept,
+                        Some(&kept_bindings),
+                        preserve_drawings,
+                    );
+                }
+                bindings => {
+                    let bindings: Option<Vec<RunBinding>> =
+                        bindings.map(|bindings| bindings.into_iter().flatten().collect());
+                    Self::apply_text_box_update(
+                        raw,
+                        content_id,
+                        path,
+                        paragraph,
+                        bindings.as_deref(),
+                        preserve_drawings,
+                    );
+                }
+            }
 
             // Use subtree-only index rebuild for each content element.
             // This avoids O(N) full tree traversal.
@@ -6474,7 +6547,7 @@ impl WordDocument {
         content_id: XmlNodeId,
         path: &[PathEntry],
         paragraph: &mut Paragraph,
-        override_run_ids: Option<&[(Option<XmlNodeId>, Option<XmlNodeId>)]>,
+        override_run_ids: Option<&[RunBinding]>,
         preserve_drawings: bool,
     ) {
         if let Some(bindings) = override_run_ids {
@@ -6514,6 +6587,16 @@ impl WordDocument {
     /// fallback). Text box paragraphs carry no node binding of their own, so
     /// paragraph-property edits reach the package through the host run.
     pub(crate) fn text_box_paragraph_element_ids(&self, index: usize) -> Vec<XmlNodeId> {
+        self.text_box_paragraph_element_slots(index)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// [`Self::text_box_paragraph_element_ids`] by copy: one entry per
+    /// `w:txbxContent` of the host run, `None` where that copy has no such
+    /// paragraph (a fallback saved with fewer paragraphs).
+    pub(crate) fn text_box_paragraph_element_slots(&self, index: usize) -> Vec<Option<XmlNodeId>> {
         let Some(ParagraphSurface::TextBox {
             host_path,
             run_index,
@@ -6541,7 +6624,7 @@ impl WordDocument {
         }
         content_ids
             .into_iter()
-            .filter_map(|content_id| {
+            .map(|content_id| {
                 let content = raw.element(content_id)?;
                 Self::locate_text_box_paragraph_element(content, block_path)
                     .map(|element| element.id)
@@ -6564,22 +6647,73 @@ impl WordDocument {
         }
     }
 
-    fn collect_text_box_run_bindings(
-        paragraph_element: &XmlElement,
-    ) -> Vec<(Option<XmlNodeId>, Option<XmlNodeId>)> {
-        let mut bindings = Vec::new();
-        for child in paragraph_element.children.iter() {
-            if let XmlNode::Element(run_element) = child {
-                if run_element.name == "w:r" {
-                    let text_id = run_element.children.iter().find_map(|node| match node {
-                        XmlNode::Element(child) if child.name == "w:t" => Some(child.id),
-                        _ => None,
-                    });
-                    bindings.push((Some(run_element.id), text_id));
+    /// The `w:r` children of a text box paragraph, the runs a copy's runs
+    /// are paired by.
+    fn text_box_runs(paragraph_element: &XmlElement) -> Vec<&XmlElement> {
+        paragraph_element
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(run) if run.name == "w:r" => Some(run),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `run` (a `w:r`) holds a box, group, picture or other object
+    /// rather than text.
+    fn is_object_run_element(run: &XmlElement) -> bool {
+        run.children.iter().any(|child| {
+            matches!(
+                child,
+                XmlNode::Element(element)
+                    if matches!(
+                        element.name.as_str(),
+                        "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"
+                    )
+            )
+        })
+    }
+
+    fn run_binding(run: &XmlElement) -> RunBinding {
+        let text_id = run.children.iter().find_map(|node| match node {
+            XmlNode::Element(child) if child.name == "w:t" => Some(child.id),
+            _ => None,
+        });
+        (Some(run.id), text_id)
+    }
+
+    /// For each `w:r` of `first`, a text box paragraph in the box's first
+    /// copy, its run in `copy`, the same paragraph in another copy.
+    ///
+    /// Both copies are written from the same runs, so they pair in order,
+    /// but a box, group or picture only one copy has is passed over: paired
+    /// by place alone, the runs after it each took the next one's XML.
+    fn pair_text_box_runs<'a>(
+        first: &XmlElement,
+        copy: &'a XmlElement,
+    ) -> Vec<Option<&'a XmlElement>> {
+        let is_object = Self::is_object_run_element;
+        let first = Self::text_box_runs(first);
+        let copy = Self::text_box_runs(copy);
+        let mut pairs = Vec::with_capacity(first.len());
+        let mut at = 0;
+        for run in first {
+            while copy
+                .get(at)
+                .is_some_and(|other| is_object(other) && !is_object(run))
+            {
+                at += 1;
+            }
+            match copy.get(at) {
+                Some(other) if is_object(other) == is_object(run) => {
+                    pairs.push(Some(*other));
+                    at += 1;
                 }
+                _ => pairs.push(None),
             }
         }
-        bindings
+        pairs
     }
 
     fn locate_text_box_paragraph_element<'a>(
@@ -35885,57 +36019,98 @@ impl WordDocument {
         Ok(())
     }
 
-    /// The inline XML (all but `w:pPr`) of each `w:p` backing paragraph
-    /// `index`: one per copy of a text box (the DrawingML box, then its VML
-    /// fallback), else the paragraph's own.
-    pub(crate) fn paragraph_inline_xml_copies(&self, index: usize) -> Vec<Vec<XmlNode>> {
-        let inline = |paragraph: &XmlElement| -> Vec<XmlNode> {
-            paragraph
-                .children
-                .iter()
-                .filter(|node| {
-                    !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
-                })
-                .cloned()
-                .collect()
-        };
-        if self.is_text_box_paragraph_surface(index) {
-            let Some(raw) = self.raw_document.as_ref() else {
-                return Vec::new();
-            };
-            return self
-                .text_box_paragraph_element_ids(index)
-                .into_iter()
-                .filter_map(|id| raw.element(id).map(inline))
-                .collect();
+    /// The `w:p` backing paragraph `index` in each copy of its text box (the
+    /// DrawingML box, then its VML fallback), `None` in a copy without it;
+    /// else the paragraph's own.
+    pub(crate) fn paragraph_xml_copies(&self, index: usize) -> Vec<Option<ParagraphXmlCopy>> {
+        if !self.is_text_box_paragraph_surface(index) {
+            return vec![self
+                .paragraph_xml_element(index)
+                .map(|paragraph| ParagraphXmlCopy {
+                    inline: Self::inline_children(&paragraph),
+                    runs: None,
+                })];
         }
-        self.paragraph_xml_element(index)
-            .map(|paragraph| vec![inline(&paragraph)])
-            .unwrap_or_default()
+        let Some(raw) = self.raw_document.as_ref() else {
+            return Vec::new();
+        };
+        let slots: Vec<Option<&XmlElement>> = self
+            .text_box_paragraph_element_slots(index)
+            .into_iter()
+            .map(|id| id.and_then(|id| raw.element(id)))
+            .collect();
+        let first = slots.first().copied().flatten();
+        slots
+            .iter()
+            .enumerate()
+            .map(|(slot, paragraph)| {
+                let paragraph = (*paragraph)?;
+                let runs = (slot > 0).then(|| {
+                    first
+                        .map(|first| {
+                            Self::text_box_runs(first)
+                                .into_iter()
+                                .zip(Self::pair_text_box_runs(first, paragraph))
+                                .filter_map(|(run, copy)| Some((run.id, copy?.id)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                Some(ParagraphXmlCopy {
+                    inline: Self::inline_children(paragraph),
+                    runs,
+                })
+            })
+            .collect()
     }
 
-    /// Appends [`Self::paragraph_inline_xml_copies`] of a paragraph joined
-    /// onto paragraph `index`, each copy to the matching copy of `index`.
+    /// A paragraph's children but its `w:pPr`.
+    fn inline_children(paragraph: &XmlElement) -> Vec<XmlNode> {
+        paragraph
+            .children
+            .iter()
+            .filter(|node| {
+                !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The inline XML (all but `w:pPr`) of each copy of paragraph `index`,
+    /// as [`Self::paragraph_xml_copies`] gives them.
+    pub(crate) fn paragraph_inline_xml_copies(&self, index: usize) -> Vec<Option<Vec<XmlNode>>> {
+        self.paragraph_xml_copies(index)
+            .into_iter()
+            .map(|copy| copy.map(|copy| copy.inline))
+            .collect()
+    }
+
+    /// Appends inline XML, one per copy as [`Self::paragraph_inline_xml_copies`]
+    /// gives it, to the matching copy of paragraph `index`.
     ///
     /// A text box's copies are joined each in its own. Carried through the
     /// paragraph's binding, which names one copy at most, the XML left the
     /// fallback's runs with none, and a box, group or picture among them was
     /// written again from the model: its own fallback and the changes the
-    /// model does not hold were dropped.
+    /// model does not hold were dropped. Copies pair by the `w:txbxContent`
+    /// they are in, not by order, so a fallback lacking one paragraph or the
+    /// other is left as it is.
     pub(crate) fn append_paragraph_inline_xml_copies(
         &mut self,
         index: usize,
-        copies: Vec<Vec<XmlNode>>,
+        copies: Vec<Option<Vec<XmlNode>>>,
     ) -> Result<(), String> {
         if !self.is_text_box_paragraph_surface(index) {
-            let inline = copies.into_iter().next().unwrap_or_default();
+            let inline = copies.into_iter().next().flatten().unwrap_or_default();
             return self.insert_paragraph_inline_xml(index, inline, false);
         }
-        let targets = self.text_box_paragraph_element_ids(index);
+        let targets = self.text_box_paragraph_element_slots(index);
         if let Some(raw) = self.raw_document.as_mut() {
             for (id, inline) in targets.into_iter().zip(copies) {
-                if let Some(paragraph) = raw.element_mut(id) {
-                    paragraph.children.extend(inline);
+                if let (Some(id), Some(inline)) = (id, inline) {
+                    if let Some(paragraph) = raw.element_mut(id) {
+                        paragraph.children.extend(inline);
+                    }
                 }
             }
         }
@@ -38820,8 +38995,10 @@ impl WordDocument {
                         .sum(),
                     "w:tab" | "w:ptab" | "w:br" | "w:cr" | "w:softHyphen" | "w:noBreakHyphen"
                     | "w:sym" => 1,
-                    // A ruby's guide text is drawn above its base, not in the body.
-                    "w:rt" => 0,
+                    // A ruby's guide text is drawn above its base, not in the body;
+                    // a text box's is its own story. Counted, a marker after a
+                    // box went to the side of a split past its place.
+                    "w:rt" | "w:txbxContent" => 0,
                     _ => element.children.iter().map(text_len).sum(),
                 },
                 XmlNode::Comment(_) => 0,
@@ -38836,12 +39013,24 @@ impl WordDocument {
                 .map(|attr| attr.value.as_str())
         }
 
+        // A box, group or picture has no text of its own in the model, which
+        // puts one at the split after it.
+        fn is_object_run(node: &XmlNode) -> bool {
+            matches!(node, XmlNode::Element(run) if run.name == "w:r" && WordDocument::is_object_run_element(run))
+        }
+
         let mut head = Vec::new();
         let mut tail = Vec::new();
         let mut position = 0usize;
         // Ranges whose start went to the tail, by kind and id.
         let mut tail_starts: Vec<(bool, Option<&str>)> = Vec::new();
+        // Whether an object at the split went to the tail: a marker after it
+        // follows it there rather than ending up in front of it.
+        let mut object_at_split = false;
         for child in children {
+            if position == offset && is_object_run(child) {
+                object_at_split = true;
+            }
             let anchor = match child {
                 XmlNode::Element(element) => match element.name.as_str() {
                     "w:bookmarkStart" => Some((false, false, element)),
@@ -38886,7 +39075,10 @@ impl WordDocument {
                 // `_GoBack`, an empty comment) at the split moves whole
                 // instead of ending a paragraph before it starts.
                 let to_head = position < offset
-                    || (position == offset && is_end_anchor && !tail_starts.contains(&key));
+                    || (position == offset
+                        && is_end_anchor
+                        && !object_at_split
+                        && !tail_starts.contains(&key));
                 if to_head {
                     head.push(child.clone());
                 } else {
