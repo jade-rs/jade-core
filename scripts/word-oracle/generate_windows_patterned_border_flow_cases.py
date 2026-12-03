@@ -8,6 +8,7 @@ from generate_windows_script_cases import write
 
 
 EXPLICIT_FLOWS = ('explicit-page', 'explicit-column')
+AUTOMATIC_FLOWS = ('automatic-page', 'automatic-column')
 
 
 def flow_variants(flows=EXPLICIT_FLOWS):
@@ -21,9 +22,12 @@ def generate_flow(output, fixtures=FIXTURES, *, flows=EXPLICIT_FLOWS):
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {part: archive.read(part) for part in archive.namelist()}
         xml = parts['word/document.xml'].decode()
-        kind = flow.removeprefix('explicit-')
-        text = '<w:t>Second paragraph</w:t>'
-        xml, count = re.subn(text, f'{text}<w:br w:type="{kind}"/><w:t>Continued across {kind}</w:t>', xml)
+        if flow in AUTOMATIC_FLOWS:
+            xml, count = re.subn(r'(<w:pgSz\b[^>]* w:h=)"15840"', lambda m: m[1] + '"3900"', xml)
+        else:
+            kind = flow.removeprefix('explicit-')
+            text = '<w:t>Second paragraph</w:t>'
+            xml, count = re.subn(text, f'{text}<w:br w:type="{kind}"/><w:t>Continued across {kind}</w:t>', xml)
         if count != 1:
             raise ValueError(f'Expected one flow boundary in {seed}')
         if flow.endswith('column'):
@@ -33,3 +37,8 @@ def generate_flow(output, fixtures=FIXTURES, *, flows=EXPLICIT_FLOWS):
         parts['word/document.xml'] = xml.encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+if __name__ == '__main__':
+    for name in generate_flow(FIXTURES, flows=EXPLICIT_FLOWS + AUTOMATIC_FLOWS):
+        print(name)
