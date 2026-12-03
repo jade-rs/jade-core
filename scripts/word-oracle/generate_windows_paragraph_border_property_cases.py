@@ -146,6 +146,23 @@ def generate_other_continuous_width(output, fixtures=FIXTURES):
     yield from generate_continuous_width(output, fixtures, other_continuous_width_variants)
 
 
+def continuous_separator_width_variants():
+    for style, width in product(('single', 'double'), (8, 16)):
+        seed = f'{PREFIX}pattern-group-dashed-full-size{width}'
+        yield seed, f'{seed}-{style}-between-width-default', style
+
+
+def generate_continuous_separator_width(output, fixtures=FIXTURES):
+    def replace_box(box, index, mode):
+        def widthless(edge):
+            edge = re.sub(r' w:sz="[0-9]+"', '', edge)
+            return re.sub(r'w:val="[^"]+"', f'w:val="{mode}"', edge)
+
+        return update_edge(box, 'between', widthless)
+
+    yield from generate_variants(output, fixtures, continuous_separator_width_variants, replace_box)
+
+
 if __name__ == '__main__':
     for fixture in generate_border_spacing(FIXTURES):
         print(fixture)
@@ -161,4 +178,6 @@ if __name__ == '__main__':
     for fixture in generate_right_continuous_width(FIXTURES):
         print(fixture)
     for fixture in generate_other_continuous_width(FIXTURES):
+        print(fixture)
+    for fixture in generate_continuous_separator_width(FIXTURES):
         print(fixture)

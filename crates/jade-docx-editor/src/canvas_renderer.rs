@@ -28000,6 +28000,10 @@ where
         use border_styles::BorderSide;
         let top_edge = borders.top.as_ref().filter(|_| is_first_line);
         let bottom_edge = borders.bottom.as_ref().filter(|_| is_last_line);
+        let solid_hairline_separator = incoming.is_some()
+            && top_edge.is_some_and(|edge| {
+                edge.width_px == 0.0 && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+            });
         let double_width = |edge: Option<&ResolvedBorderEdge>| {
             edge.filter(|edge| edge.kind == BorderKind::Double)
                 .map_or(0.0, |edge| edge.width_px)
@@ -28040,17 +28044,19 @@ where
                 if patterned {
                     let restart = top_edge.map_or(join.separator_text_top, |separator| {
                         // Word restarts a side's pattern at both edges of the separator band.
-                        let separator_bottom = join.separator_text_top - separator.space_px;
-                        let width = if separator.kind == BorderKind::Double {
+                        let separator_inner = join.separator_text_top - separator.space_px;
+                        let width = if solid_hairline_separator {
+                            windows_paragraph_solid_hairline_width_px(separator.kind)
+                        } else if separator.kind == BorderKind::Double {
                             3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
                         } else {
                             windows_paragraph_dash_width_px(separator.width_px)
                         };
                         self.paint_paragraph_border_edge(
-                            edge, side, separator_bottom - separator.width_px, width, outer,
-                            edge.width_px, None, true, commands_out,
+                            edge, side, separator_inner - separator.width_px, width, outer,
+                            edge.width_px, None, true, false, commands_out,
                         );
-                        separator_bottom
+                        separator_inner + if solid_hairline_separator { width } else { 0.0 }
                     });
                     top_gap = (top - restart).max(0.0);
                 } else {
@@ -28082,6 +28088,7 @@ where
                     }),
                 }),
                 windows_box,
+                solid_hairline_separator && is_last_line,
                 commands_out,
             );
         }
@@ -28133,6 +28140,7 @@ where
                     inner_gap: None,
                 }),
                 windows_box,
+                false,
                 commands_out,
             );
         }
@@ -28186,13 +28194,13 @@ where
             left
         };
         self.paint_paragraph_border_edge(
-            edge, side, start, right_corner - start, outer, edge.width_px, None, true, commands_out,
+            edge, side, start, right_corner - start, outer, edge.width_px, None, true, false, commands_out,
         );
         if right_matches {
             fill(self, right_corner, top, right_print_width, edge.width_px, &edge.color, commands_out);
         } else {
             self.paint_paragraph_border_edge(
-                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true,
+                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, false,
                 commands_out,
             );
         }
@@ -28213,6 +28221,7 @@ where
         thickness: f64,
         double_join: Option<DoubleParagraphBorderJoin>,
         windows_pattern: bool,
+        trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
@@ -28265,6 +28274,11 @@ where
                 let mark = pattern_start + offset * width;
                 let visible_start = start.max(mark);
                 let span = (mark + run * width).min(end) - visible_start;
+                // Word drops the tiny fragment where the last dash is clipped
+                // to less than half a printer dot after a solid hairline join.
+                if trim_subdot_end && end - visible_start < windows_word_dash_width_px(0.0) * 0.5 {
+                    continue;
+                }
                 let band = center - width * 0.5;
                 let (x, y, w, h) = if horizontal {
                     (visible_start, band, span, width)
@@ -42877,6 +42891,7 @@ where
                     outer,
                     thickness,
                     None,
+                    false,
                     false,
                     &mut commands_out,
                 );
