@@ -93,6 +93,24 @@ fn attr(name: &str, value: impl Into<String>) -> XmlAttribute {
     }
 }
 
+/// Moves the elements of `node`'s subtree whose ids are in `wanted` into
+/// `found`, each with its own subtree.
+fn take_elements(
+    node: XmlNode,
+    wanted: &HashSet<XmlNodeId>,
+    found: &mut HashMap<XmlNodeId, XmlNode>,
+) {
+    if let XmlNode::Element(element) = node {
+        if wanted.contains(&element.id) {
+            found.insert(element.id, XmlNode::Element(element));
+        } else {
+            for child in element.children {
+                take_elements(child, wanted, found);
+            }
+        }
+    }
+}
+
 fn paragraph_plain_text(paragraph: &Paragraph) -> String {
     paragraph.runs.iter().map(|run| run.text.as_str()).collect()
 }
@@ -712,24 +730,21 @@ impl WordDocument {
             let result = (|| -> Result<(), String> {
                 let parent = raw.parent_id(table_id).ok_or("the table has no parent")?;
                 let path = raw.path(table_id).ok_or("the table has no path")?;
-                let mut at = *path.as_slice().last().ok_or("the table has no index")?;
-                let mut moved = Vec::new();
-                for cells in &rows {
-                    for paragraphs in cells {
-                        for id in paragraphs.iter().flatten() {
-                            let path = raw.path(*id).ok_or("a cell paragraph has no path")?;
-                            moved.push(raw.remove_node(&path).map_err(|error| error.to_string())?);
-                            raw.rebuild_index();
-                        }
-                    }
+                let at = *path.as_slice().last().ok_or("the table has no index")?;
+                // The table goes whole and its paragraphs are taken out of the
+                // detached subtree: one removal and one insertion, where one
+                // per paragraph reindexed the whole document each time.
+                let table = raw.remove_node(&path).map_err(|error| error.to_string())?;
+                let wanted: HashSet<XmlNodeId> =
+                    rows.iter().flatten().flatten().flatten().copied().collect();
+                let mut found = HashMap::with_capacity(wanted.len());
+                take_elements(table, &wanted, &mut found);
+                let mut moved = Vec::with_capacity(wanted.len());
+                for id in rows.iter().flatten().flatten().flatten() {
+                    moved.push(found.remove(id).ok_or("a cell paragraph has no path")?);
                 }
-                let path = raw.path(table_id).ok_or("the table has no path")?;
-                raw.remove_node(&path).map_err(|error| error.to_string())?;
-                for node in moved {
-                    raw.insert_node_preserving_ids(parent, at, node)
-                        .map_err(|error| error.to_string())?;
-                    at += 1;
-                }
+                raw.insert_nodes_preserving_ids(parent, at, moved)
+                    .map_err(|error| error.to_string())?;
                 Ok(())
             })();
             raw.rebuild_index();
@@ -759,9 +774,7 @@ impl WordDocument {
                 }
                 counts.push(row_counts);
             }
-            for (offset, paragraph) in paragraphs.into_iter().enumerate() {
-                body.elements.insert(body_index + offset, paragraph);
-            }
+            body.elements.splice(body_index..body_index, paragraphs);
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
@@ -813,12 +826,25 @@ impl WordDocument {
         }
     }
 
-    /// The surface of the paragraph that is body element `element`.
+    /// The surface of the paragraph that is body element `element`. Body
+    /// surfaces run in body order, so the first entry of their paths never
+    /// goes down: a search, where a scan per row made converting a table to
+    /// text quadratic.
     fn surface_of_top_level_element(&self, element: usize) -> Option<usize> {
-        self.paragraph_surfaces.iter().position(|surface| {
-            matches!(surface, ParagraphSurface::Body { path }
-                if path.as_slice() == [PathEntry::Element(element)])
-        })
+        let first_entry = |surface: usize| match self.paragraph_surfaces.get(surface) {
+            Some(ParagraphSurface::Body { path }) => match path.first() {
+                Some(PathEntry::Element(index)) => Some(*index),
+                _ => None,
+            },
+            _ => None,
+        };
+        let at = self
+            .body_surface_indices
+            .partition_point(|&surface| first_entry(surface).is_some_and(|index| index < element));
+        let surface = *self.body_surface_indices.get(at)?;
+        matches!(self.paragraph_surfaces.get(surface), Some(ParagraphSurface::Body { path })
+            if path.as_slice() == [PathEntry::Element(element)])
+        .then_some(surface)
     }
 
     /// Gives the body paragraph at `body_index`, moved out of a table whose
@@ -2653,6 +2679,146 @@ mod tests {
             cell_texts(&document, 0),
             vec![vec!["1", "2"], vec!["3", ""]]
         );
+    }
+
+    /// `rows` rows of three cells, every seventh with its middle cell empty.
+    fn long_table_cells(rows: usize) -> Vec<[String; 3]> {
+        (0..rows)
+            .map(|row| {
+                let middle = if row % 7 == 0 {
+                    String::new()
+                } else {
+                    format!("r{row}b")
+                };
+                [format!("r{row}a"), middle, format!("r{row}c")]
+            })
+            .collect()
+    }
+
+    /// A title, a table of `cells` and `tail` paragraphs after it.
+    fn long_table_package(cells: &[[String; 3]], tail: &[String]) -> Vec<u8> {
+        let refs: Vec<[&str; 3]> = cells
+            .iter()
+            .map(|row| [row[0].as_str(), row[1].as_str(), row[2].as_str()])
+            .collect();
+        let rows: Vec<&[&str]> = refs.iter().map(|row| row.as_slice()).collect();
+        let body = format!(
+            "<w:p><w:r><w:t>title</w:t></w:r></w:p>{}{}",
+            table(&rows),
+            tail.iter()
+                .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+                .collect::<String>()
+        );
+        package(&body, None)
+    }
+
+    fn convert_first_table_with_tabs() -> HeadlessCommand {
+        HeadlessCommand::ConvertTableToText {
+            table_order_index: 0,
+            separator: "tab".to_string(),
+        }
+    }
+
+    fn track_changes(document: &mut WordDocument) {
+        document.set_revision_session(Some(RevisionSession {
+            author: Some("Reviewer".to_string()),
+            date: None,
+            date_utc: None,
+        }));
+    }
+
+    #[test]
+    fn a_long_table_becomes_text_saves_and_undoes() {
+        let cells = long_table_cells(100);
+        let tail: Vec<String> = (0..20).map(|index| format!("tail {index}")).collect();
+        let source = long_table_package(&cells, &tail);
+
+        // One paragraph per row, the cells joined by tabs, as saved and
+        // reopened; undo gives the table back as it was.
+        let mut document = load(&source);
+        let before = part(&document.export_docx().unwrap(), "word/document.xml");
+        let mut executor = CommandExecutor::new();
+        apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            None,
+            &HeadlessEditRequest {
+                commands: vec![convert_first_table_with_tabs()],
+            },
+        )
+        .expect("converts");
+        let expected: Vec<String> = std::iter::once("title".to_string())
+            .chain(cells.iter().map(|row| row.join("\t")))
+            .chain(tail.iter().cloned())
+            .collect();
+        assert_eq!(texts(&document), expected);
+        assert_eq!(texts(&load(&document.export_docx().unwrap())), expected);
+        let mut selection = None;
+        executor
+            .undo(&mut CommandContext::new(&mut document, &mut selection))
+            .expect("undo");
+        assert_eq!(
+            part(&document.export_docx().unwrap(), "word/document.xml"),
+            before
+        );
+
+        // Tracked, each cell keeps its paragraph and its mark is deleted.
+        let mut document = load(&source);
+        track_changes(&mut document);
+        apply(&mut document, convert_first_table_with_tabs());
+        let expected: Vec<String> = std::iter::once("title".to_string())
+            .chain(cells.iter().flat_map(|row| {
+                [
+                    format!("{}\t", row[0]),
+                    format!("{}\t", row[1]),
+                    row[2].clone(),
+                ]
+            }))
+            .chain(tail.iter().cloned())
+            .collect();
+        assert_eq!(texts(&document), expected);
+    }
+
+    /// The whole-document walks a tracked conversion makes do not grow with
+    /// the table. Moving the paragraphs out of it reindexed all of
+    /// document.xml once per cell, so 200 rows made four times the walks 50
+    /// did. Untracked, each join still rebuilds every paragraph surface
+    /// through the editor's delete (#1114), so that case is not counted here.
+    #[test]
+    fn converting_a_table_to_text_walks_the_document_a_fixed_number_of_times() {
+        let walks = |rows: usize| {
+            let tail: Vec<String> = (0..20).map(|index| format!("tail {index}")).collect();
+            let mut document = load(&long_table_package(&long_table_cells(rows), &tail));
+            track_changes(&mut document);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            apply(&mut document, convert_first_table_with_tabs());
+            (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            )
+        };
+        assert_eq!(walks(50), walks(200));
+    }
+
+    // No timing thresholds in CI: run this ignored probe with an optimized
+    // profile before and after a change to compare how the conversion scales.
+    #[test]
+    #[ignore]
+    fn benchmark_table_to_text_scaling() {
+        let tail: Vec<String> = (0..2000).map(|index| format!("tail {index}")).collect();
+        for rows in [200, 400, 800] {
+            let source = long_table_package(&long_table_cells(rows), &tail);
+            for tracked in [false, true] {
+                let mut document = load(&source);
+                if tracked {
+                    track_changes(&mut document);
+                }
+                let started = std::time::Instant::now();
+                apply(&mut document, convert_first_table_with_tabs());
+                eprintln!("rows={rows} tracked={tracked} {:?}", started.elapsed());
+            }
+        }
     }
 
     #[test]

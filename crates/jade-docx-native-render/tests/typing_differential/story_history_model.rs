@@ -347,6 +347,20 @@ fn interleaved_stories_and_grouped_body_commands_restore_their_own_state() {
     ]);
 }
 
+#[test]
+fn body_typing_after_wrapped_stories_grow_the_header_and_footer_repaints_like_a_fresh_render() {
+    use Operation::*;
+    let long = "折り返し 日本語 ab ".repeat(10);
+    check_sequence(&[
+        Insert(1, long.clone()),
+        Story(false, 0, long.clone()),
+        Insert(1, long.clone()),
+        Story(false, 1, long.clone()),
+        Story(true, 0, long),
+        Insert(1, "日".into()),
+    ]);
+}
+
 fn members(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     (0..zip.len())
