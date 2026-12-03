@@ -1859,3 +1859,119 @@ fn replacing_from_cell_to_cell_over_a_footnote_mark_deletes_the_note() {
 fn a_tracked_replacement_from_cell_to_cell_over_a_footnote_mark_marks_it_deleted() {
     a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(true);
 }
+
+/// Whether `needle` is written inside a `w:ins` of `xml`.
+fn inside_insertion(xml: &str, needle: &str) -> bool {
+    let at = xml
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} missing: {xml}"));
+    let before = &xml[..at];
+    before
+        .rfind("<w:ins ")
+        .is_some_and(|open| !before[open..].contains("</w:ins>"))
+}
+
+impl Note {
+    /// The note's own number, as its first run writes it.
+    fn own_number(self) -> &'static str {
+        match self {
+            Note::Foot => "<w:footnoteRef/>",
+            Note::End => "<w:endnoteRef/>",
+        }
+    }
+}
+
+/// The first paragraph of a note whose text holds `needle`.
+fn note_paragraph(document: &WordDocument, needle: &str) -> usize {
+    (0..document.paragraph_count())
+        .find(|&index| {
+            !document.is_body_paragraph_surface(index) && text(document, index).contains(needle)
+        })
+        .unwrap_or_else(|| panic!("no note paragraph holds {needle}"))
+}
+
+/// Typing at the start of a note with change tracking on: the typed text is
+/// an insertion of its own, the note's number stays outside it, and
+/// rejecting the typing leaves the number (#1132).
+fn typing_at_the_start_of_a_note_leaves_its_number_alone(kind: Note) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello();
+    let paragraph = body_paragraph(&document);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": kind.insert(), "paragraph": paragraph, "offset": 2, "text": "note" }]),
+    );
+    start_tracking(&mut document, &mut executor, "A");
+    let original_notes = part(&document, kind.part());
+    let note = note_paragraph(&document, "note");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_text", "paragraph": note, "offset": 0, "text": "Z" }]),
+    );
+    for document in [&document, &reload(&document)] {
+        let notes = part(document, kind.part());
+        assert!(!inside_insertion(&notes, kind.own_number()), "{notes}");
+        assert!(inside_insertion(&notes, "<w:t>Z</w:t>"), "{notes}");
+        // The number comes first, then the typed text.
+        assert!(
+            notes.find(kind.own_number()) < notes.find("<w:t>Z</w:t>"),
+            "{notes}"
+        );
+        assert_revision_ids_distinct(document, kind);
+    }
+
+    let typed = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), typed);
+
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions" }]),
+    );
+    for rejected in [&rejected, &reload(&rejected)] {
+        let notes = part(rejected, kind.part());
+        assert!(notes.contains(kind.own_number()), "{notes}");
+        assert!(!tracks_changes(&notes), "{notes}");
+        assert!(!notes.contains("<w:t>Z</w:t>"), "{notes}");
+        assert_eq!(kind.texts(rejected), kind.texts(&reload(&hello_with(kind))));
+    }
+
+    let mut accepted = reload(&document);
+    apply(
+        &mut accepted,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "accept_revisions" }]),
+    );
+    let notes = part(&accepted, kind.part());
+    assert!(notes.contains(kind.own_number()), "{notes}");
+    assert!(notes.contains("<w:t>Z</w:t>"), "{notes}");
+    assert!(!tracks_changes(&notes), "{notes}");
+}
+
+/// "Hello" with a note "note" after "He", change tracking off.
+fn hello_with(kind: Note) -> WordDocument {
+    let mut document = hello();
+    let paragraph = body_paragraph(&document);
+    apply(
+        &mut document,
+        &mut CommandExecutor::new(),
+        json!([{ "type": kind.insert(), "paragraph": paragraph, "offset": 2, "text": "note" }]),
+    );
+    document
+}
+
+#[test]
+fn typing_at_the_start_of_a_footnote_leaves_its_number_alone() {
+    typing_at_the_start_of_a_note_leaves_its_number_alone(Note::Foot);
+}
+
+#[test]
+fn typing_at_the_start_of_an_endnote_leaves_its_number_alone() {
+    typing_at_the_start_of_a_note_leaves_its_number_alone(Note::End);
+}

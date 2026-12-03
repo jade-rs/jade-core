@@ -34829,8 +34829,14 @@ impl WordDocument {
         };
 
         // A field's code is not written anew from the model, which cannot
-        // write it, so it stays out of the revision.
-        for run in middle.iter_mut().filter(|run| !zero_width.keeps(run)) {
+        // write it, so it stays out of the revision. Nor is a note's own
+        // number (`w:footnoteRef` / `w:endnoteRef`) part of text typed next
+        // to it: it takes no text offset, so typing at the start of a note
+        // splits there, and rejecting the typing would have taken the number.
+        for run in middle
+            .iter_mut()
+            .filter(|run| !zero_width.keeps(run) && !is_note_own_number(run))
+        {
             run.revision = Some(revision_mark.clone());
             run.node_id = None;
             run.text_node_id = None;
@@ -45704,6 +45710,15 @@ fn collect_paragraph_mark_revision_ids(
     }) {
         collect_paragraph_mark_revision_ids(child, decision, kind_filter, id_filter, join, ids);
     }
+}
+
+/// Whether `run` is a note's own number: the `w:footnoteRef` or
+/// `w:endnoteRef` that opens a footnote or endnote, with no text of its own.
+fn is_note_own_number(run: &Run) -> bool {
+    (run.has_footnote_ref || run.has_endnote_ref)
+        && run.text.is_empty()
+        && run.footnote_reference_ids.is_empty()
+        && run.endnote_reference_ids.is_empty()
 }
 
 /// `deletion` laid over a run that carried `previous`: deleted text that is
