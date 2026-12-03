@@ -15621,6 +15621,23 @@ impl WordDocument {
             note_para_style.as_deref(),
             note_char_style.as_deref(),
         )?;
+        // With change tracking on, Word records the mark and each run of the
+        // note (its number, the space, the text) as insertions by the same
+        // author and date, each `w:ins` with an id of its own. Rejecting the
+        // mark takes the note with it, as the note is then unreferenced.
+        let session = self.recording_revision_session();
+        let mut inserted = || {
+            session.as_ref().map(|session| RevisionMark {
+                kind: RevisionKind::Inserted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author.clone(),
+                date: session.date.clone(),
+                date_utc: session.date_utc.clone(),
+                insertion: None,
+            })
+        };
+        let [mark_revision, number_revision, space_revision, text_revision] =
+            std::array::from_fn(|_| inserted());
         // Recorded before the reference is written, so the sync below marks
         // it `w:customMarkFollows`.
         if custom_mark.is_some() {
@@ -15665,7 +15682,7 @@ impl WordDocument {
                 note_separator: None,
                 has_footnote_ref: false,
                 has_endnote_ref: false,
-                revision: None,
+                revision: mark_revision,
             });
             paragraph.runs.extend(tail);
         }
@@ -15703,7 +15720,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: custom_mark.is_none() && kind == NoteKind::Footnote,
                     has_endnote_ref: custom_mark.is_none() && kind == NoteKind::Endnote,
-                    revision: None,
+                    revision: number_revision,
                 },
                 Run {
                     // Word's space after the note's number, a run of its own.
@@ -15724,7 +15741,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: false,
                     has_endnote_ref: false,
-                    revision: None,
+                    revision: space_revision,
                 },
                 Run {
                     // The note's own text.
@@ -15745,7 +15762,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: false,
                     has_endnote_ref: false,
-                    revision: None,
+                    revision: text_revision,
                 },
             ],
             properties: note_paragraph_properties,
