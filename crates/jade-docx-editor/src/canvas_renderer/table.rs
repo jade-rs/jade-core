@@ -31006,7 +31006,7 @@ mod tests {
                         .insert(format!("border-{side}-style"), "nil".into());
                 }
                 if index == 0 {
-                    let side = if bidi { "left" } else { "right" };
+                    let side = if bidi && !windows { "left" } else { "right" };
                     cell.style
                         .insert(format!("border-{side}-style"), "single".into());
                     cell.style
