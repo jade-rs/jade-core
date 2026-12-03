@@ -19,23 +19,27 @@ def filled_marks(items):
             points = points[:-1]
         left, top = map(min, zip(*points))
         right, bottom = map(max, zip(*points))
+        # An endpoint exactly at the start of the next dash can leave a
+        # degenerate fill contour. It has no painted area.
+        if right == left or bottom == top:
+            return
         if (set(points) != {(left, top), (left, bottom), (right, top), (right, bottom)}
-                or len(points) != 4 or right <= left or bottom <= top
+                or len(points) != 4
                 or any((a[0] == b[0]) == (a[1] == b[1])
                        for a, b in zip(points, points[1:] + points[:1]))):
             raise ValueError('Expected a rectangular dash outline')
-        return left, top, right, bottom
+        yield left, top, right, bottom
 
     for item in items:
         if item[0] == 're':
             if outline:
-                yield closed_rectangle(outline)
+                yield from closed_rectangle(outline)
                 outline = []
             yield rect(item[1])
         elif item[0] == 'l':
             start, end = (tuple(point) for point in item[1:])
             if outline and outline[-1] != start:
-                yield closed_rectangle(outline)
+                yield from closed_rectangle(outline)
                 outline = []
             if not outline:
                 outline.append(start)
@@ -43,7 +47,7 @@ def filled_marks(items):
         else:
             raise ValueError('Unsupported dash outline')
     if outline:
-        yield closed_rectangle(outline)
+        yield from closed_rectangle(outline)
 
 
 def stroked_marks(drawing, vertical):

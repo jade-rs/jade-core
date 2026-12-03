@@ -11377,8 +11377,12 @@ fn compute_inline_body_table_x_inner(
                 && row.grid_after.unwrap_or_default() == 0
                 && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1);
             let spacing = resolve_cell_spacing_px(row, table);
-            // Word positions a single visible column by its opposite spacing slot.
-            let gap = if single_column { -spacing } else { spacing };
+            // Word includes both spacing slots when it aligns a single column.
+            let gap = if single_column {
+                spacing * 2.0
+            } else {
+                spacing
+            };
             let offset = gap + rule + margin - leading_text_inset;
             return if trailing {
                 x + indent - offset
