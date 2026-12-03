@@ -8856,6 +8856,8 @@ impl WordDocument {
         };
         // Word writes the original EMF into a WMF comment when importing an
         // EMZ image. Drawing the accompanying WMF preview loses its geometry.
+        // Off Windows the replay closure is just `None`.
+        #[cfg_attr(not(windows), allow(clippy::unnecessary_lazy_evaluations))]
         let svg = Self::embedded_emf_from_wmf(bytes)
             .and_then(|enhanced| convert(&enhanced))
             .or_else(|| {
