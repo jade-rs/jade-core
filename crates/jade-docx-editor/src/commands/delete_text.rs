@@ -474,6 +474,11 @@ impl Command for DeleteTextCommand {
         self.single_paragraph_edit = false;
         let result = self.apply_edit(ctx);
         self.raw_xml_undo.finish(ctx, result.is_ok());
+        if result.is_err() {
+            if let Some(snapshot) = self.previous_snapshot.take() {
+                ctx.document.restore_snapshot(snapshot);
+            }
+        }
         result?;
         self.single_paragraph_edit = self.previous_snapshot.is_none()
             && self.previous_paragraphs.is_none()
@@ -776,12 +781,7 @@ impl DeleteTextCommand {
             return Ok(());
         }
 
-        self.previous_paragraphs = Some(capture_paragraph_range(
-            ctx,
-            start.paragraph,
-            end.paragraph,
-        )?);
-        self.capture_structural_xml(ctx, start.paragraph)?;
+        self.capture_structural_edit(ctx, start.paragraph, end.paragraph)?;
         self.previous_runs = None;
 
         let start_offset = {
@@ -1153,28 +1153,27 @@ impl DeleteTextCommand {
             self.raw_xml_undo.discard(ctx);
             return Ok(());
         }
-        self.previous_paragraphs = Some(capture_paragraph_range(ctx, first, last)?);
-        self.capture_structural_xml(ctx, first)
+        self.capture_structural_edit(ctx, first, last)
     }
 
-    fn capture_structural_xml(
+    fn capture_structural_edit(
         &mut self,
         ctx: &mut CommandContext<'_>,
-        index: usize,
+        first: usize,
+        last: usize,
     ) -> CommandResult<()> {
-        if ctx.document.is_note_paragraph_surface(index) {
-            // Note paragraphs live in a separate OPC part. Re-splitting model
-            // backups cannot restore its paragraph attributes and raw anchors.
-            self.previous_snapshot = Some(
-                ctx.document
-                    .snapshot_including_package()
-                    .ok_or(CommandError::DocumentUnavailable)?,
-            );
-            self.previous_paragraphs = None;
-            self.raw_xml_undo.discard(ctx);
+        let snapshot = if ctx.document.is_note_paragraph_surface(first) {
+            ctx.document.snapshot_including_package()
+        } else if join_changes_following_section(ctx.document, first, last) {
+            ctx.document.snapshot()
         } else {
+            self.previous_paragraphs = Some(capture_paragraph_range(ctx, first, last)?);
             self.raw_xml_undo.begin(ctx);
-        }
+            return Ok(());
+        };
+        self.previous_snapshot = Some(snapshot.ok_or(CommandError::DocumentUnavailable)?);
+        self.previous_paragraphs = None;
+        self.raw_xml_undo.discard(ctx);
         Ok(())
     }
 
@@ -1336,6 +1335,22 @@ pub(crate) fn grapheme_delete_count(
 
 fn paragraph_len(paragraph: &Paragraph) -> usize {
     paragraph.runs.iter().map(|run| run.text.len()).sum()
+}
+
+/// Deleting a section mark can copy its story references into a section that
+/// ends outside the joined paragraphs, including the document's final sectPr.
+pub(super) fn join_changes_following_section(
+    document: &WordDocument,
+    first: usize,
+    last: usize,
+) -> bool {
+    let has_break = |index| {
+        document
+            .paragraph(index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .is_some_and(|properties| properties.section.is_some())
+    };
+    has_break(first) && !has_break(last)
 }
 
 pub(super) fn capture_paragraph_range(

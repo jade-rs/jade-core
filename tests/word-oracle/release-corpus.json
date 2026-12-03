@@ -46934,6 +46934,26 @@
     {
       "fixture": "word-windows-edge-row-transition-minimum-auto-minimum-border12-bottom-compat15",
       "docx_sha256": "2e7eb70134248de276f96a1cdaba5e1f239207882befbc9e1befcb69a215af06"
+    },
+    {
+      "fixture": "word-windows-edge-footer-unlink-before",
+      "docx_sha256": "f12bb3dfec473cdbdb127298e73af1f8c66bcfd029ea1e1f5a6e180408c84c0b"
+    },
+    {
+      "fixture": "word-windows-edge-footer-unlink-edited",
+      "docx_sha256": "91593259787b12d7d7cc688086ad83a915dfea0f170ab8fe01ab99a6aa26b291"
+    },
+    {
+      "fixture": "word-windows-edge-footer-unlink-replaced",
+      "docx_sha256": "84d43d637c63ebeb6d53cea741b3896fe82d833b90fae3ca6a866fd73d06689a"
+    },
+    {
+      "fixture": "word-windows-edge-footer-unlink-split",
+      "docx_sha256": "3722c7eb267f40378063de93034a3d8e433b55d6114442b4e52f31e38050cdb3"
+    },
+    {
+      "fixture": "word-windows-edge-footer-unlink-unlinked",
+      "docx_sha256": "e3742167e03e5e054ea79161e3b1301dc331f9da64fb1e3b3c64b15e1ca2cd80"
     }
   ]
 }
