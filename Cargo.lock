@@ -2027,6 +2027,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "uuid",
+ "web-sys",
  "wmf-core",
  "zip 9.0.5",
 ]
