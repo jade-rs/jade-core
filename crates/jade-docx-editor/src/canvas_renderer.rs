@@ -27902,7 +27902,9 @@ where
                 edge.width_px,
                 double.then_some(DoubleParagraphBorderJoin {
                     end_trim: [top_corner, bottom_corner],
-                    inner_gap: separator_gap,
+                    inner_gap: separator_gap.filter(|_| {
+                        top_edge.is_some_and(|separator| separator.color == edge.color)
+                    }),
                 }),
                 commands_out,
             );
@@ -27913,11 +27915,13 @@ where
                 // A group's separator follows the upper paragraph's space
                 // after. Any extra space before the lower text follows it.
                 let rule_top = incoming.map_or(top, |join| join.separator_text_top);
-                let trim = |edge: Option<&ResolvedBorderEdge>| edge.map_or(0.0, |edge| {
-                    if edge.kind == BorderKind::Double {
-                        edge.width_px * (2.0 / 3.0)
+                let trim = |side: Option<&ResolvedBorderEdge>| side.map_or(0.0, |side| {
+                    // A different-coloured side keeps both strokes at the
+                    // crossing, and the separator starts at its inner edge.
+                    if side.kind == BorderKind::Double && side.color == edge.color {
+                        side.width_px * (2.0 / 3.0)
                     } else {
-                        edge.width_px
+                        side.width_px
                     }
                 });
                 let (left_trim, right_trim, end_trim) = if incoming.is_some() {
