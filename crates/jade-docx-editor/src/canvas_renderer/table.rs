@@ -11085,7 +11085,7 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
             &format,
             side,
             true,
-            cell_spacing,
+            cell_spacing > f64::EPSILON,
             painted_width,
         )
     } else {
@@ -11275,10 +11275,9 @@ fn compute_inline_body_table_x_inner(
     {
         return x + leading_cell_border_half_px(table, true);
     }
-    if !ignored_indent
+    if unindented
         && !table.bidi_visual
         && separated
-        && !has_indent
         && compatibility_mode.is_some_and(|mode| mode >= 15)
     {
         let row = first_row.expect("spacing requires a row");
@@ -11286,12 +11285,15 @@ fn compute_inline_body_table_x_inner(
             Some(value)
                 if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centre") =>
             {
-                x
+                let left = spacing_frame_width(row, table, TableBorderSide::Left);
+                let right = spacing_frame_width(row, table, TableBorderSide::Right);
+                // Word centers the outside of the painted table frame.
+                x + (left - right) * 0.25
             }
             Some(value)
                 if value.eq_ignore_ascii_case("right") || value.eq_ignore_ascii_case("end") =>
             {
-                x - spacing_frame_width(row, table, TableBorderSide::Right)
+                x - spacing_frame_width(row, table, TableBorderSide::Right) * 0.5
             }
             _ => x + spacing_frame_width(row, table, TableBorderSide::Left) * 0.5,
         };
@@ -11308,17 +11310,17 @@ fn compute_inline_body_table_x_inner(
         // table indent. Trailing placement includes both outer spacing
         // slots, the separate frame edge and the leading cell margin.
         let indent = effective_indent.unwrap_or(0.0);
-        let padding = row
-            .cells
-            .first()
-            .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
         if centered {
             return x - indent;
         }
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
-            let frame = spacing_frame_width(row, table, TableBorderSide::Right);
-            // An explicit zero keeps separate cell edges.
+            let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+            let padding = row
+                .cells
+                .first()
+                .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
+            // Legacy right placement follows the leading cell's frame.
             let inset = 2.0 * spacing + frame + padding;
             return x - indent + inset;
         }
@@ -12479,7 +12481,7 @@ impl WindowsPositiveSpacingGrid {
                         &format,
                         TableBorderSide::Left,
                         physical_edges[2],
-                        spacing,
+                        spacing > f64::EPSILON,
                         left,
                     );
                     let right = spaced_content_border_width(
@@ -12489,7 +12491,7 @@ impl WindowsPositiveSpacingGrid {
                         &format,
                         TableBorderSide::Right,
                         physical_edges[3],
-                        spacing,
+                        spacing > f64::EPSILON,
                         right,
                     );
                     (padding.horizontal(), left, right)
@@ -14897,16 +14899,18 @@ fn windows_collapsed_cell_padding(mut padding: CellPadding, left: f64, right: f6
     padding
 }
 
-/// With explicit zero spacing, Windows Word places text inside the cell's
-/// separate rules. The leading margin can fill the inner half of that rule.
+/// With explicit zero spacing, Word reserves both full rules and the authored
+/// margins. The leading margin and the inner half-rule can share space, so
+/// any unused part of the total inset goes on the trailing side.
 fn windows_zero_spacing_cell_padding(
     mut padding: CellPadding,
     left: f64,
     right: f64,
 ) -> CellPadding {
+    let horizontal = padding.horizontal() + left + right;
     let leading_half = left * 0.5;
     padding.left = padding.left.max(leading_half) + leading_half;
-    padding.right += right;
+    padding.right = horizontal - padding.left;
     padding
 }
 
@@ -17603,10 +17607,10 @@ fn spaced_content_border_width(
     format: &TableStyleCellFormat,
     side: TableBorderSide,
     outside: bool,
-    spacing: f64,
+    separated: bool,
     painted_width: f64,
 ) -> f64 {
-    if !outside || spacing <= f64::EPSILON || !windows_ltr_spaced_slots(table) {
+    if !outside || !separated || !windows_ltr_spaced_slots(table) {
         return painted_width;
     }
     let name = if matches!(side, TableBorderSide::Left) {
@@ -17953,7 +17957,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 &style_format,
                 TableBorderSide::Left,
                 edges[2],
-                cell_spacing,
+                separated,
                 painted_border_widths[0],
             ),
             spaced_content_border_width(
@@ -17963,13 +17967,13 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 &style_format,
                 TableBorderSide::Right,
                 edges[3],
-                cell_spacing,
+                separated,
                 painted_border_widths[1],
             ),
         ];
         let spaced_border_overhang = std::array::from_fn(|index| {
             let painted = painted_border_widths[index];
-            if painted > f64::EPSILON {
+            if cell_spacing > f64::EPSILON && painted > f64::EPSILON {
                 painted - spacing_border_widths[index]
             } else {
                 0.0
@@ -18799,7 +18803,7 @@ pub(crate) fn windows_nested_resize_grid(
                     cell, row, table, &format, name, side, edges, spacing,
                 ));
                 spaced_content_border_width(
-                    cell, row, table, &format, side, outside, spacing, painted,
+                    cell, row, table, &format, side, outside, separated, painted,
                 )
             };
             [
