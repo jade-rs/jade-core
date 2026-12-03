@@ -1317,6 +1317,12 @@ impl Command for InsertTextCommand {
             if let Some(anchors) = &self.previous_anchors {
                 anchors.restore(paragraph);
             }
+            // Before the sync: writing a note's part reserves the ids it
+            // gives split revision pieces, and lowering the counter after
+            // that handed one of them out again.
+            if let Some(counter) = self.previous_revision_id.take() {
+                ctx.document.restore_revision_id_counter(counter);
+            }
             ctx.document
                 .sync_paragraph_text_preserving_drawings(self.paragraph_index);
             *ctx.selection = self.previous_selection;

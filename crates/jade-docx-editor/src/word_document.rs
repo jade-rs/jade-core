@@ -30797,6 +30797,25 @@ impl WordDocument {
             .filter_map(|xml| DocxXmlDocument::parse(&xml).ok())
             .map(|raw| collect_max_revision_id(raw.root()))
             .fold(max_id, u32::max);
+        // Headers and footers hold tracked changes too, under the same ids.
+        let mut header_footer_parts: Vec<String> = self
+            .parts
+            .keys()
+            .chain(self.package.iter().flat_map(|package| package.files.keys()))
+            .filter(|path| {
+                (path.starts_with("word/header") || path.starts_with("word/footer"))
+                    && path.ends_with(".xml")
+            })
+            .cloned()
+            .collect();
+        header_footer_parts.sort();
+        header_footer_parts.dedup();
+        let max_id = header_footer_parts
+            .iter()
+            .filter_map(|part| self.read_xml_part_content(part))
+            .filter_map(|xml| DocxXmlDocument::parse(&xml).ok())
+            .map(|raw| collect_max_revision_id(raw.root()))
+            .fold(max_id, u32::max);
         self.next_revision_id = max_id.saturating_add(1).max(1);
     }
 
@@ -33493,7 +33512,7 @@ impl WordDocument {
                 }
                 xml_doc.rebuild_index_for_subtree(paragraph_id);
             }
-            let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+            let serialized = self.serialize_story_part(&xml_doc)?;
             self.upsert_xml_part_content(part_path, serialized);
             return Ok(());
         }
@@ -33546,7 +33565,7 @@ impl WordDocument {
         }
         xml_doc.rebuild_index_for_subtree(paragraph_id);
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
         Ok(())
     }
@@ -34006,7 +34025,7 @@ impl WordDocument {
             .insert_node(parent_id, insert_at, XmlNode::Element(continuation))
             .map_err(|err| err.to_string())?;
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         let serialized = if split_at_end && self.styles_part.is_some() {
             let (mut parsed, raw) = DocumentParser::new()
                 .parse_document_xml_with_raw_tree(&serialized)
@@ -34124,7 +34143,7 @@ impl WordDocument {
             .remove_node(&current_path)
             .map_err(|err| err.to_string())?;
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
         Ok(())
     }
@@ -39693,8 +39712,8 @@ impl WordDocument {
         Ok(())
     }
 
-    /// A story part other than the main document, written now rather than at
-    /// export. The pieces of a split revision share its id in the model and
+    /// A story part other than the main document (a note or header/footer
+    /// part), written now rather than at export. The pieces of a split revision share its id in the model and
     /// are written with ids of their own; those come from the document's
     /// allocator, past every id handed out so far, and stay handed out, so no
     /// later edit or the main document's export gives one out again.

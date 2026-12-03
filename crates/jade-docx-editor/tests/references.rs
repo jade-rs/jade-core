@@ -2328,6 +2328,46 @@ fn replacing_from_cell_to_cell_inside_an_endnote() {
     a_range_from_cell_to_cell_inside_a_note(Note::End, false, false);
 }
 
+/// #1133 after undo: undoing typing in a note re-writes the note's part,
+/// which gives the split pieces of another author's insertion fresh ids;
+/// those stay handed out, so later typing in the body takes none of them.
+#[test]
+fn undoing_typing_in_a_note_keeps_its_ids_handed_out() {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with(Note::Foot);
+    start_tracking(&mut document, &mut executor, "A");
+    let note = note_paragraph(&document, "note");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_text", "paragraph": note, "offset": 1, "text": "AAAA" }]),
+    );
+
+    let mut document = reload(&document);
+    let mut executor = CommandExecutor::new();
+    start_tracking(&mut document, &mut executor, "B");
+    let note = note_paragraph(&document, "AAAA");
+    for (offset, text) in [(3, "B"), (6, "C")] {
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_text", "paragraph": note, "offset": offset, "text": text }]),
+        );
+    }
+    undo(&mut document, &mut executor);
+    let world = paragraph_of(&document, "World");
+    for (offset, text) in [(0, "X"), (2, "Y"), (4, "Z")] {
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_text", "paragraph": world, "offset": offset, "text": text }]),
+        );
+    }
+    for document in [&document, &reload(&document)] {
+        assert_revision_ids_distinct(document, Note::Foot);
+    }
+}
+
 /// Select All as both shells make it: from the start of the body to the end
 /// of the last paragraph listed, a note's when the last body paragraph
 /// references one. Deleting or typing over it acts on the body, as in Word:
