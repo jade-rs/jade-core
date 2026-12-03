@@ -15,6 +15,7 @@ from generate_windows_paragraph_border_boundary_cases import (
     changed_box_variants, invisible_bar_flow_variants, invisible_outer_variants,
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
+from generate_windows_paragraph_border_flow_boundary_cases import changed_style_variants
 from generate_windows_paragraph_border_property_cases import (
     border_spacing_variants, continuous_default_width_variants, continuous_separator_width_variants,
     default_width_variants,
@@ -97,6 +98,7 @@ CONTINUOUS_DEFAULT_WIDTH_CAPTURE_SHA256 = '468a9d357677dcfdd53f4db5960c4ea4a4f36
 RIGHT_CONTINUOUS_WIDTH_CAPTURE_SHA256 = 'cbad8e2453eb488dd27d62275b40e7909aabeaa54a5a8ddc2ded0a7d0a2113a9'
 OTHER_CONTINUOUS_WIDTH_CAPTURE_SHA256 = '8869862904cd78fa3c2756ef80254dea044d897f59f568758280d60370c54d53'
 CONTINUOUS_SEPARATOR_WIDTH_CAPTURE_SHA256 = 'e3e1ad887cac27c469db4dd488f0d07e8647e3d1c1e5fc543c33a15705948e04'
+CHANGED_EDGE_STYLE_CAPTURE_SHA256 = 'e674092d0d16eacbcede93b2fbc16d078047fa5749f4e3cd096ebae6eef7ee82'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -480,3 +482,9 @@ if __name__ == '__main__':
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_continuous_hairlines)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-changed-edge-style' / f'word-{WORD_VERSION}.zip',
+                  CHANGED_EDGE_STYLE_CAPTURE_SHA256, {name for _, name, _ in changed_style_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
