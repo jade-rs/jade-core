@@ -30056,13 +30056,15 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
-                let outgoing_width = paragraph_borders.as_ref()
+                let outgoing_extent = paragraph_borders.as_ref()
                     .filter(|_| line_index + 1 == lines_len
                         && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
                     .and_then(|borders| borders.outgoing)
                     .and_then(|outgoing| outgoing.separator)
-                    .map_or(0.0, |(width, _)| width);
-                let fit_height = fit_height + outgoing_width;
+                    // Word fits the last line, the divider's leading padding,
+                    // and the divider itself in the same column or page.
+                    .map_or(0.0, |(width, padding)| width + padding);
+                let fit_height = fit_height + outgoing_extent;
                 self.ensure_space(fit_height)?;
                 if line_index == 0 && leading_page_breaks == 0 {
                     let flow = (self.current_page_number, self.column_index);
