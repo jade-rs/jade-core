@@ -1091,6 +1091,8 @@ struct PreparedCell {
     right_border_shared: bool,
     /// Continued left/right rules at this cell's top and bottom row edges.
     vertical_border_joins: [[bool; 2]; 2],
+    /// Single/double horizontal junctions keep their shared vertical rule.
+    mixed_horizontal_joins: [[bool; 2]; 2],
     outer_vertical_edges: [bool; 2],
     closes_table: bool,
     separate_border_model: bool,
@@ -1163,6 +1165,7 @@ impl PreparedCell {
             border_left: self.border_left.clone(),
             spaced_border_overhang: self.spaced_border_overhang,
             vertical_border_joins: self.vertical_border_joins,
+            mixed_horizontal_joins: self.mixed_horizontal_joins,
             outer_vertical_edges: self.outer_vertical_edges,
             border_tl2br: self.border_tl2br.clone(),
             border_tr2bl: self.border_tr2bl.clone(),
@@ -10232,10 +10235,20 @@ where
         let vertical_range = |edge: usize, vertical: &CellBorderSpec| {
             let cap = |row_edge| {
                 let horizontal = cell.horizontal_border_at_corner(row_edge, edge);
-                (windows_collapsed
+                // At a row-to-row junction the outer border continues
+                // through a double rule's gap. Across the end of the table
+                // the double rule takes the corner.
+                let continuous_outer_rule = windows_collapsed
+                    && cell.outer_vertical_edges[edge]
+                    && cell.vertical_border_joins[row_edge][edge];
+                (windows
                     && vertical.kind == BorderKind::Single
-                    && horizontal.kind == BorderKind::Single
-                    && vertical.color != horizontal.color
+                    && ((horizontal.kind == BorderKind::Double
+                        && !continuous_outer_rule
+                        && !cell.mixed_horizontal_joins[row_edge][edge])
+                        || (windows_collapsed
+                            && horizontal.kind == BorderKind::Single
+                            && vertical.color != horizontal.color))
                     && !vertical_wins(row_edge, edge, vertical))
                 .then(|| visible_border_width(horizontal))
             };
@@ -10360,6 +10373,11 @@ where
         };
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let top_edge = if frame.draw_top {
+            edge(TableBorderSide::Top)
+        } else {
+            None
+        };
         let bottom_edge = if frame.draw_bottom {
             edge(TableBorderSide::Bottom)
         } else {
@@ -10389,46 +10407,48 @@ where
                 0.0
             };
         context.save();
-        if frame.draw_top {
-            if let Some(spec) = edge(TableBorderSide::Top) {
-                let y = top
-                    + if windows {
-                        visible_border_width(&spec) * 0.5
-                    } else {
-                        0.0
-                    };
-                self.draw_border_side(
-                    context,
-                    horizontal_left,
-                    y,
-                    horizontal_right,
-                    y,
-                    &spec,
-                    super::border_styles::BorderSide::Top,
-                )?;
+        use super::border_styles::BorderSide;
+        if let Some(spec) = &top_edge {
+            let y = top
+                + if windows {
+                    visible_border_width(spec) * 0.5
+                } else {
+                    0.0
+                };
+            self.draw_border_side(
+                context,
+                horizontal_left,
+                y,
+                horizontal_right,
+                y,
+                spec,
+                BorderSide::Top,
+            )?;
+        }
+        for (x, table_side, border_side) in [
+            (left, TableBorderSide::Left, BorderSide::Left),
+            (right, TableBorderSide::Right, BorderSide::Right),
+        ] {
+            if let Some(spec) = edge(table_side) {
+                let clips_double = windows && spec.kind == BorderKind::Single;
+                let start = top
+                    + top_edge
+                        .as_ref()
+                        .filter(|rule| clips_double && rule.kind == BorderKind::Double)
+                        .map_or(0.0, visible_border_width);
+                let end = if clips_double
+                    && bottom_edge
+                        .as_ref()
+                        .is_some_and(|rule| rule.kind == BorderKind::Double)
+                {
+                    bottom
+                } else {
+                    bottom + closing_width
+                };
+                if end > start {
+                    self.draw_border_side(context, x, start, x, end, &spec, border_side)?;
+                }
             }
-        }
-        if let Some(spec) = edge(TableBorderSide::Left) {
-            self.draw_border_side(
-                context,
-                left,
-                top,
-                left,
-                bottom + closing_width,
-                &spec,
-                super::border_styles::BorderSide::Left,
-            )?;
-        }
-        if let Some(spec) = edge(TableBorderSide::Right) {
-            self.draw_border_side(
-                context,
-                right,
-                top,
-                right,
-                bottom + closing_width,
-                &spec,
-                super::border_styles::BorderSide::Right,
-            )?;
         }
         if frame.draw_bottom {
             if let Some(spec) = bottom_edge {
@@ -15510,13 +15530,36 @@ fn add_row_border_extents(
                 && spacing > 0.0
                 && row.height_rule == Some(TableRowHeightRule::Exact)))
     {
-        let row_top = cells
-            .iter()
-            .filter(|cell| !cell.skip_render)
+        let visible_cells = cells.iter().filter(|cell| !cell.skip_render);
+        let row_top = visible_cells
+            .clone()
             .map(PreparedCell::top_border_extent)
             .fold(0.0_f64, f64::max);
+        let opening_budget = if platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && visible_cells.clone().all(|cell| {
+                matches!(
+                    cell.border_top.kind,
+                    BorderKind::Single | BorderKind::Double
+                )
+            })
+            && visible_cells
+                .clone()
+                .any(|cell| cell.border_top.kind == BorderKind::Double)
+        {
+            // Exact rows budget the ordinary top rule when a direct double
+            // rule shares the row with single rules. Text still aligns below the
+            // widest rule, and the double rule uses space inside that row.
+            visible_cells
+                .filter(|cell| cell.border_top.kind == BorderKind::Single)
+                .map(PreparedCell::top_border_extent)
+                .reduce(f64::max)
+                .unwrap_or(row_top)
+        } else {
+            row_top
+        };
         let outer_top = spacing_frame_width(row, table, TableBorderSide::Top);
-        *height += spacing + row_top;
+        *height += spacing + opening_budget;
         for cell in cells.iter_mut().filter(|_| write_insets) {
             let inset = cell.top_border_extent()
                 + if *first_visible {
@@ -17610,6 +17653,36 @@ fn resolve_windows_vertical_border_joins(
             .or_else(|| table_alignment(table))
             .unwrap_or("left")
     };
+    for cells in rows.iter_mut() {
+        let mut visible = cells.iter_mut().filter(|cell| !cell.skip_render);
+        let Some(mut previous) = visible.next() else {
+            continue;
+        };
+        let (previous_side, current_side) = if table.bidi_visual { (0, 1) } else { (1, 0) };
+        for current in visible {
+            if previous.column_index + previous.span == current.column_index
+                && !previous.has_separate_borders()
+                && !current.has_separate_borders()
+            {
+                for row_edge in 0..2 {
+                    let before = previous
+                        .horizontal_border_at_corner(row_edge, previous_side)
+                        .kind;
+                    let after = current
+                        .horizontal_border_at_corner(row_edge, current_side)
+                        .kind;
+                    let mixed = matches!(
+                        (before, after),
+                        (BorderKind::Single, BorderKind::Double)
+                            | (BorderKind::Double, BorderKind::Single)
+                    );
+                    previous.mixed_horizontal_joins[row_edge][previous_side] = mixed;
+                    current.mixed_horizontal_joins[row_edge][current_side] = mixed;
+                }
+            }
+            previous = current;
+        }
+    }
     for boundary in 0..rows.len().saturating_sub(1) {
         if hidden_rows.get(boundary).copied().unwrap_or(false)
             || hidden_rows.get(boundary + 1).copied().unwrap_or(false)
@@ -19046,6 +19119,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             border_left,
             spaced_border_overhang,
             vertical_border_joins: [[false; 2]; 2],
+            mixed_horizontal_joins: [[false; 2]; 2],
             outer_vertical_edges: [edges[2], edges[3]],
             border_tl2br,
             border_tr2bl,
@@ -28204,6 +28278,7 @@ mod tests {
             border_left: CellBorderSpec::single_default(),
             spaced_border_overhang: [0.0; 2],
             vertical_border_joins: [[false; 2]; 2],
+            mixed_horizontal_joins: [[false; 2]; 2],
             outer_vertical_edges: [false; 2],
             border_tl2br: None,
             border_tr2bl: None,

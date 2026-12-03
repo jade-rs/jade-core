@@ -1,6 +1,6 @@
 """Generate Windows Word controls for direct and double table rules."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 import re
 from zipfile import ZipFile
@@ -24,7 +24,8 @@ class Case:
     def name(self):
         gap = 'collapsed' if self.spacing < 0 else f'gap{self.spacing}'
         if self.kind == 'double':
-            return f'word-windows-edge-double-rule-{self.direction}-{self.scope}-{gap}-size{self.width}'
+            axis = 'horizontal-' if self.side == 'top' else ''
+            return f'word-windows-edge-{axis}double-rule-{self.direction}-{self.scope}-{gap}-size{self.width}'
         return f'word-windows-edge-direct-cell-rule-{self.direction}-{gap}-{self.side}{self.width}-compat{self.mode}'
 
 
@@ -40,6 +41,11 @@ def double_rule_cases():
         yield Case(direction, 15, spacing, 'left', width, 'double', scope)
 
 
+def horizontal_double_rule_cases():
+    for case in double_rule_cases():
+        yield replace(case, side='top')
+
+
 def generate(output, cases, fixtures=FIXTURES):
     for case in cases:
         spacing = max(case.spacing, 0)
@@ -50,9 +56,17 @@ def generate(output, cases, fixtures=FIXTURES):
         xml = parts['word/document.xml']
         if case.spacing < 0:
             xml = xml.replace(b'<w:tblCellSpacing w:w="0" w:type="dxa"/>', b'', 1)
+        horizontal_double = case.kind == 'double' and case.side == 'top'
+        if horizontal_double:
+            # Keep the glyphs above the closing rule on Word's print paths.
+            exact_height = b'<w:trHeight w:val="440" w:hRule="exact"/>'
+            if xml.count(exact_height) != 5:
+                raise ValueError(f'Expected five explicitly sized rows in {seed}')
+            xml = xml.replace(exact_height, exact_height.replace(b'440', b'600'))
         attrs = f'w:val="{case.kind}" w:sz="{case.width}" w:color="000000"'
         if case.scope == 'table':
-            for edge in ('left', 'right', 'insideV'):
+            edges = ('top', 'bottom', 'insideH') if horizontal_double else ('left', 'right', 'insideV')
+            for edge in edges:
                 before = f'<w:{edge} w:val="single" w:sz="12" w:color="000000"/>'.encode()
                 if xml.count(before) != 1:
                     raise ValueError(f'Expected one {edge} rule in {seed}')
@@ -72,5 +86,5 @@ def generate(output, cases, fixtures=FIXTURES):
 
 
 if __name__ == '__main__':
-    for fixture in generate(FIXTURES, (*direct_rule_cases(), *double_rule_cases())):
+    for fixture in generate(FIXTURES, (*direct_rule_cases(), *double_rule_cases(), *horizontal_double_rule_cases())):
         print(fixture)
