@@ -187,6 +187,37 @@ fn remap_relationship_ids(element: &mut XmlElement, ids: &HashMap<String, String
     }
 }
 
+/// Every `wp:docPr` under `element`, depth first.
+fn doc_pr_elements_mut<'a>(element: &'a mut XmlElement, found: &mut Vec<&'a mut XmlElement>) {
+    if element.name == "wp:docPr" {
+        found.push(element);
+        return;
+    }
+    for child in &mut element.children {
+        if let XmlNode::Element(child) = child {
+            doc_pr_elements_mut(child, found);
+        }
+    }
+}
+
+/// The `id`s of the `wp:docPr` (and, with `with_shape_ids`, `pic:cNvPr`)
+/// elements in a part's text, read without building its tree.
+fn drawing_ids_in_text(xml: &str, with_shape_ids: bool) -> impl Iterator<Item = u32> + '_ {
+    let tags: &[&str] = if with_shape_ids {
+        &["<wp:docPr ", "<pic:cNvPr "]
+    } else {
+        &["<wp:docPr "]
+    };
+    tags.iter().flat_map(move |tag| {
+        xml.match_indices(tag).filter_map(move |(start, _)| {
+            let element = &xml[start..];
+            let element = &element[..element.find('>').unwrap_or(element.len())];
+            let value = &element[element.find(" id=\"")? + 5..];
+            value[..value.find('"')?].parse().ok()
+        })
+    })
+}
+
 fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
     let mut files = HashMap::new();
@@ -220,6 +251,119 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
 }
 
 impl WordDocument {
+    /// The header, footer, note and comment parts the main part relates.
+    fn story_part_paths(&self) -> Vec<String> {
+        const STORY_TYPES: [&str; 5] = ["/header", "/footer", "/footnotes", "/endnotes", "/comments"];
+        let Some(part) = self.document_part.as_ref() else {
+            return Vec::new();
+        };
+        part.relationships
+            .iter()
+            .filter(|relationship| {
+                relationship.target_mode.as_deref() != Some("External")
+                    && STORY_TYPES
+                        .iter()
+                        .any(|kind| relationship.r#type.ends_with(kind))
+            })
+            .map(|relationship| Self::resolve_target_path(&part.path, &relationship.target))
+            .filter(|path| !self.removed_parts.contains(path))
+            .collect()
+    }
+
+    /// The highest drawing id (`wp:docPr`, `pic:cNvPr`) the story parts hold.
+    fn story_drawing_id_ceiling(&self) -> u32 {
+        self.story_part_paths()
+            .iter()
+            .filter_map(|path| match self.parts.get(path) {
+                Some(part) => drawing_ids_in_text(&part.content, true).max(),
+                None => self
+                    .package
+                    .as_ref()
+                    .and_then(|package| package.files.get(path))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|xml| drawing_ids_in_text(xml, true).max()),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Starts the main part's drawing ids above every id its tree and the
+    /// stories hold, once, before the first id is handed out. Edits that may
+    /// hand one out call this before they detach any drawing from the tree:
+    /// a first count taken during a paragraph's rebuild would miss the
+    /// drawings taken out of it. Word numbers drawings per part, so the
+    /// stories' ids need not be skipped; skipping them keeps every drawing
+    /// the editor adds unique in the whole document.
+    pub(crate) fn prime_drawing_object_ids(&mut self) {
+        if let Some(mut raw) = self.raw_document.take() {
+            self.prime_drawing_object_ids_in(&mut raw);
+            self.raw_document = Some(raw);
+        }
+    }
+
+    /// [`Self::prime_drawing_object_ids`] for `xml`, a copy of the main
+    /// part's tree an edit works on.
+    pub(crate) fn prime_drawing_object_ids_in(&self, xml: &mut DocxXmlDocument) {
+        if !xml.drawing_object_ids_primed() {
+            xml.reserve_drawing_object_ids_through(self.story_drawing_id_ceiling());
+        }
+    }
+
+    /// Gives the drawings the story editor added to a story ids no part of
+    /// the package holds. The story was numbered as a document of its own,
+    /// so its new drawings may repeat the body's or another story's ids.
+    /// Drawings the part already had keep theirs — Word numbers drawings per
+    /// part and repeats ids across parts — and an `mc:AlternateContent`'s
+    /// Choice and Fallback, which share an id, keep sharing one.
+    fn number_new_story_drawings(&mut self, root: &mut XmlElement, destination: Option<&str>) {
+        let existing: HashSet<u32> = destination
+            .and_then(|path| self.read_xml_part_content(path))
+            .map(|xml| drawing_ids_in_text(&xml, false).collect())
+            .unwrap_or_default();
+        let mut doc_prs = Vec::new();
+        doc_pr_elements_mut(root, &mut doc_prs);
+        let id_of = |doc_pr: &XmlElement| {
+            doc_pr
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "id")
+                .and_then(|attribute| attribute.value.parse::<u32>().ok())
+        };
+        doc_prs.retain(|doc_pr| id_of(doc_pr).is_none_or(|id| !existing.contains(&id)));
+        if doc_prs.is_empty() {
+            return;
+        }
+        self.prime_drawing_object_ids();
+        let ceiling = self.story_drawing_id_ceiling();
+        let Some(raw) = self.raw_document.as_mut() else {
+            return;
+        };
+        raw.reserve_drawing_object_ids_through(ceiling);
+        let mut renumbered = HashMap::new();
+        for doc_pr in doc_prs {
+            let fresh = match id_of(doc_pr) {
+                Some(id) => *renumbered
+                    .entry(id)
+                    .or_insert_with(|| raw.allocate_drawing_object_id()),
+                None => raw.allocate_drawing_object_id(),
+            };
+            match doc_pr
+                .attributes
+                .iter_mut()
+                .find(|attribute| attribute.name == "id")
+            {
+                Some(attribute) => attribute.value = fresh.to_string(),
+                None => doc_pr.attributes.insert(
+                    0,
+                    XmlAttribute {
+                        name: "id".to_string(),
+                        value: fresh.to_string(),
+                    },
+                ),
+            }
+        }
+    }
+
     fn validate_story_section_index(&self, section: usize) -> Result<(), String> {
         let document = self
             .document
@@ -797,21 +941,26 @@ impl WordDocument {
         let mut carried = Vec::new();
         let mut renamed = HashMap::new();
         let mut taken = HashSet::new();
-        for relationship in story_relationships
+        // The story's own relationships come back under their old ids
+        // first; ones the story editor added (`rId1`, …) may repeat an old
+        // id once it is unprefixed, and take a fresh one.
+        let mut incoming: Vec<_> = story_relationships
             .iter()
             .filter(|relationship| !is_infrastructure_relationship(&relationship.r#type))
             .cloned()
-        {
+            .collect();
+        incoming.sort_by_key(|relationship| !relationship.id.starts_with(STORY_ID_PREFIX));
+        for relationship in incoming {
             let plain = relationship
                 .id
                 .strip_prefix(STORY_ID_PREFIX)
                 .unwrap_or(&relationship.id)
                 .to_string();
-            let id = if taken.contains(&plain) {
-                relationship.id.clone()
-            } else {
-                plain
-            };
+            let id = [plain, relationship.id.clone()]
+                .into_iter()
+                .chain((1..).map(|n| format!("rIdStory{n}")))
+                .find(|candidate| !taken.contains(candidate))
+                .expect("an unbounded supply of ids");
             taken.insert(id.clone());
             renamed.insert(relationship.id.clone(), id.clone());
             carried.push(Relationship { id, ..relationship });
@@ -848,6 +997,11 @@ impl WordDocument {
             &files,
             &story_relationships,
         )?;
+        let destination = self.story_part_path(section, role, variant);
+        self.number_new_story_drawings(
+            story.element_mut(root_id).unwrap(),
+            destination.as_deref(),
+        );
         let content = story.to_string().map_err(|err| err.to_string())?;
 
         let previous_edit_section = self.hf_edit_section;
