@@ -1091,6 +1091,7 @@ struct PreparedCell {
     right_border_shared: bool,
     /// Continued left/right rules at this cell's top and bottom row edges.
     vertical_border_joins: [[bool; 2]; 2],
+    outer_vertical_edges: [bool; 2],
     closes_table: bool,
     separate_border_model: bool,
     legacy_inline_border_edges: bool,
@@ -1114,6 +1115,20 @@ impl PreparedCell {
 
     fn bottom_border_extent(&self) -> f64 {
         horizontal_border_extent(&self.border_bottom, &self.border_bottom_segments)
+    }
+
+    fn horizontal_border_at_corner(&self, row_edge: usize, edge: usize) -> &CellBorderSpec {
+        let (fallback, segments) = if row_edge == 0 {
+            (&self.border_top, &self.border_top_segments)
+        } else {
+            (&self.border_bottom, &self.border_bottom_segments)
+        };
+        let segment = if edge == 0 {
+            segments.first()
+        } else {
+            segments.last()
+        };
+        segment.map_or(fallback, |segment| &segment.border)
     }
 
     fn windows_spaced_row_clip(
@@ -1148,6 +1163,7 @@ impl PreparedCell {
             border_left: self.border_left.clone(),
             spaced_border_overhang: self.spaced_border_overhang,
             vertical_border_joins: self.vertical_border_joins,
+            outer_vertical_edges: self.outer_vertical_edges,
             border_tl2br: self.border_tl2br.clone(),
             border_tr2bl: self.border_tr2bl.clone(),
             padding: self.padding,
@@ -10171,89 +10187,112 @@ where
         } else {
             (x, width)
         };
-        let trim = |joins: [bool; 2], horizontal: &CellBorderSpec| {
-            let clear = |joined, vertical: &CellBorderSpec| {
-                if joined
-                    && horizontal.kind != BorderKind::None
-                    && (vertical.kind == BorderKind::Double
-                        && horizontal.kind != BorderKind::Double
-                        || vertical.color != horizontal.color
-                            && visible_border_width(vertical) > visible_border_width(horizontal))
-                {
+        let top_band = if collapsed_band || bands.top > 0.0 && cell.page_top_inset > 0.0 {
+            Some(y)
+        } else {
+            (bands.top > 0.0).then_some(y - bands.top)
+        };
+        let bottom_band = if closing_starts_at_boundary {
+            Some(y + height)
+        } else {
+            (bands.bottom > 0.0).then_some(y + height - bands.bottom)
+        };
+        let vertical_wins = |row_edge: usize, edge: usize, vertical: &CellBorderSpec| {
+            let horizontal = cell.horizontal_border_at_corner(row_edge, edge);
+            let across = visible_border_width(horizontal);
+            let along = visible_border_width(vertical);
+            // Differently sized inside rules end at the continuous outer border.
+            // At an interior crossing the wider rule takes the intersection.
+            cell.vertical_border_joins[row_edge][edge]
+                && horizontal.kind != BorderKind::None
+                && (vertical.kind == BorderKind::Double && horizontal.kind != BorderKind::Double
+                    || vertical.color != horizontal.color
+                        && (along > across || cell.outer_vertical_edges[edge] && along != across))
+        };
+        let trim = |row_edge: usize| {
+            let clear = |edge, vertical: &CellBorderSpec| {
+                if vertical_wins(row_edge, edge, vertical) {
                     visible_border_width(vertical)
                 } else {
                     0.0
                 }
             };
             [
-                clear(joins[0], &cell.border_left),
-                clear(joins[1] && !shared_right, &cell.border_right),
+                clear(0, &cell.border_left),
+                if shared_right {
+                    0.0
+                } else {
+                    clear(1, &cell.border_right)
+                },
             ]
+        };
+        let vertical_range = |edge: usize, vertical: &CellBorderSpec| {
+            let cap = |row_edge| {
+                let horizontal = cell.horizontal_border_at_corner(row_edge, edge);
+                (windows_collapsed
+                    && vertical.kind == BorderKind::Single
+                    && horizontal.kind == BorderKind::Single
+                    && vertical.color != horizontal.color
+                    && !vertical_wins(row_edge, edge, vertical))
+                .then(|| visible_border_width(horizontal))
+            };
+            let start = cap(0).map_or(y, |width| {
+                y.max(top_band.map_or(y + width * 0.5, |top| top + width))
+            });
+            let end = cap(1).map_or(vertical_bottom, |width| {
+                vertical_bottom.min(bottom_band.unwrap_or(y + height - width * 0.5))
+            });
+            (start, end)
         };
         context.save();
         self.draw_horizontal_cell_border(
             context,
             horizontal_x,
-            y + if collapsed_band {
-                cell.top_border_extent() * 0.5
-            } else {
-                0.0
-            },
+            y,
             horizontal_width,
             &cell.border_top,
             &cell.border_top_segments,
-            if collapsed_band {
-                Some(y)
-            } else {
-                (bands.top > 0.0).then_some(if cell.page_top_inset > 0.0 {
-                    y
-                } else {
-                    y - bands.top
-                })
-            },
+            top_band,
             super::border_styles::BorderSide::Top,
-            trim(cell.vertical_border_joins[0], &cell.border_top),
+            trim(0),
         )?;
         if !shared_right {
-            self.draw_border_side(
-                context,
-                x + width,
-                y,
-                x + width,
-                vertical_bottom,
-                &cell.border_right,
-                super::border_styles::BorderSide::Right,
-            )?;
+            let (start, end) = vertical_range(1, &cell.border_right);
+            if end > start {
+                self.draw_border_side(
+                    context,
+                    x + width,
+                    start,
+                    x + width,
+                    end,
+                    &cell.border_right,
+                    super::border_styles::BorderSide::Right,
+                )?;
+            }
         }
         self.draw_horizontal_cell_border(
             context,
             horizontal_x,
-            y + height
-                + if closing_starts_at_boundary {
-                    cell.bottom_border_extent() * 0.5
-                } else {
-                    0.0
-                },
+            y + height,
             horizontal_width,
             &cell.border_bottom,
             &cell.border_bottom_segments,
-            if closing_starts_at_boundary {
-                Some(y + height)
-            } else {
-                (bands.bottom > 0.0).then_some(y + height - bands.bottom)
-            },
+            bottom_band,
             super::border_styles::BorderSide::Bottom,
-            trim(cell.vertical_border_joins[1], &cell.border_bottom),
+            trim(1),
         )?;
-        self.draw_border_side(
-            context,
-            x,
-            y,
-            x,
-            vertical_bottom,
-            &cell.border_left,
-            super::border_styles::BorderSide::Left,
-        )?;
+        let (start, end) = vertical_range(0, &cell.border_left);
+        if end > start {
+            self.draw_border_side(
+                context,
+                x,
+                start,
+                x,
+                end,
+                &cell.border_left,
+                super::border_styles::BorderSide::Left,
+            )?;
+        }
         if let Some(border) = cell.border_tl2br.as_ref() {
             self.draw_cell_border_side(context, x, y, x + width, y + height, border)?;
         }
@@ -18878,6 +18917,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             border_left,
             spaced_border_overhang,
             vertical_border_joins: [[false; 2]; 2],
+            outer_vertical_edges: [edges[2], edges[3]],
             border_tl2br,
             border_tr2bl,
             padding,
@@ -28035,6 +28075,7 @@ mod tests {
             border_left: CellBorderSpec::single_default(),
             spaced_border_overhang: [0.0; 2],
             vertical_border_joins: [[false; 2]; 2],
+            outer_vertical_edges: [false; 2],
             border_tl2br: None,
             border_tr2bl: None,
             padding: CellPadding {
