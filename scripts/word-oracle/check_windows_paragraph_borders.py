@@ -15,7 +15,9 @@ from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
-from generate_windows_patterned_box_cases import box_variants, corner_variants, rtl_box_variants, separator_variants
+from generate_windows_patterned_box_cases import (
+    box_variants, corner_variants, one_sided_corner_variants, rtl_box_variants, separator_variants,
+)
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
 CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
@@ -38,6 +40,7 @@ PATTERNED_BOX_CAPTURE_SHA256 = '9073f515784fb6f34d2bd594de33a60106d95e41411e9e51
 PATTERNED_SEPARATOR_CAPTURE_SHA256 = 'abec87c782e08da95e208c36c519cd8996578ac367b592211c3e24fc216ccaa4'
 RTL_PATTERNED_BOX_CAPTURE_SHA256 = '59e1222325636fef442f654e4777faf0847e1483da1981f80b52c39eb08f63d0'
 PATTERNED_CORNERS_CAPTURE_SHA256 = 'ec741cf29e6bcac718f45c3686578456f904b40fe41cf0a20f77d8876f7fba24'
+ONE_SIDED_CORNERS_CAPTURE_SHA256 = 'f76e34c088e08ba119ee37c117a2a596bb326d0c16591d66f3438b940b9c0a9e'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -200,6 +203,13 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-patterned-corners' / f'word-{WORD_VERSION}.zip',
                   PATTERNED_CORNERS_CAPTURE_SHA256, {name for _, name, *_ in corner_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-one-sided-patterned-corners' / f'word-{WORD_VERSION}.zip',
+                  ONE_SIDED_CORNERS_CAPTURE_SHA256,
+                  {name for _, name, *_ in one_sided_corner_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
