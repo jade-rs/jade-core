@@ -3293,6 +3293,7 @@ struct ParagraphBorderContinuation {
     flow: (usize, usize),
     previous_line_bottom: f64,
     separator_text_top: f64,
+    preserve_subdot_end: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3346,6 +3347,7 @@ impl ResolvedParagraphBorders {
             flow,
             previous_line_bottom: text_top - separator.space_px - separator.width_px,
             separator_text_top: text_top,
+            preserve_subdot_end: true,
         })
     }
 }
@@ -23885,10 +23887,24 @@ where
                     after
                 };
                 let separator = points_to_px(word_paragraph_between_border_extent_pt(borders.between.as_ref()));
+                // An inline break can move the preceding paragraph before
+                // its trailing position is recorded in the current flow.
+                let preserve_subdot_end = borders.between.as_ref().is_some_and(|edge| {
+                    edge.size_eighths.is_none()
+                        && matches!(edge.val.as_deref(), Some("single" | "double"))
+                }) && previous_body_element
+                    .and_then(|previous| self.spacing_scan_body_elements().get(previous))
+                    .and_then(BodyElement::as_paragraph)
+                    .is_some_and(|paragraph| {
+                        paragraph.runs.iter().any(|run| {
+                            run.text.contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+                        })
+                    });
                 ParagraphBorderContinuation {
                     flow,
                     previous_line_bottom: end - after - separator,
                     separator_text_top: end,
+                    preserve_subdot_end,
                 }
             });
         let mut applied_spacing_before = 0.0;
@@ -28004,6 +28020,10 @@ where
             && top_edge.is_some_and(|edge| {
                 edge.width_px == 0.0 && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
             });
+        // Word keeps a clipped side mark where a box resumes in a new flow.
+        let trim_subdot_end = solid_hairline_separator
+            && is_last_line
+            && incoming.is_some_and(|join| !join.preserve_subdot_end);
         let double_width = |edge: Option<&ResolvedBorderEdge>| {
             edge.filter(|edge| edge.kind == BorderKind::Double)
                 .map_or(0.0, |edge| edge.width_px)
@@ -28088,7 +28108,7 @@ where
                     }),
                 }),
                 windows_box,
-                solid_hairline_separator && is_last_line,
+                trim_subdot_end,
                 commands_out,
             );
         }

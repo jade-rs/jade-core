@@ -6079,6 +6079,70 @@
     "fixture": "word-windows-edge-paragraph-hairline-divider-dotted-size8-page",
     "docx_sha256": "e768df1fbbba94a66b30e15ab5b083493193acf4f32c49b397dbc386eec5c8f3"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size16-column",
+    "docx_sha256": "ef2a8f1936242c250fdd0b8f48386314971f69d7fae6d5fa994c089682d38b6a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size16-page",
+    "docx_sha256": "3fdda2e940f483fc0b126a1450a5d81253953fd1b04f14b7c219c50c26444984"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size8-column",
+    "docx_sha256": "b33fbd0b7824e1573e43c9d46d56d7e5f5ae11c4c584cf0fa704a2946817d05c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size8-page",
+    "docx_sha256": "3c98291395e6c586eba5d93022662ad198f8ba8f26dc0830fcb39ab3de31d20d"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size16-column",
+    "docx_sha256": "e0616b25ca93c07d1fefa568a6b372fd28158a3f80a45c0f1fbf4519ed27c185"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size16-page",
+    "docx_sha256": "c1684ad90d1d3caa3107b1e6a042b080dad2771ad55bcac61528fd549b64ff60"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size8-column",
+    "docx_sha256": "8cbb42b89d9c386d8bc40c2369e834ec5cae885d7c277d6b9edc1e8374625ab8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size8-page",
+    "docx_sha256": "6254a8c24d33a9dab8252728aa25edf5249b0ed14d666d5201d040a6b9b36cab"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size16-explicit-column",
+    "docx_sha256": "5c7dfc6ec30ac7443dcc0dcc35b0f5f54b53c36a9bd022ccbf49a5e26e60fee7"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size16-explicit-page",
+    "docx_sha256": "2c2f7061675a980144c6893f5e9db295f418245a5c11c005c4762d2cc3261853"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size8-explicit-column",
+    "docx_sha256": "5dfbff3454efe25b31c7affec1e579685866af4e1ea8ceb98041c4e443ab4fcb"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-double-size8-explicit-page",
+    "docx_sha256": "39a270255990048d58106f4fe8c124a3712980e56ba848d487f382e90b2c0ac4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size16-explicit-column",
+    "docx_sha256": "5bd8be27b191bb79ee9b7cc17c13fdb2c72f2b8d438869dc9f085178bcc2a7ac"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size16-explicit-page",
+    "docx_sha256": "4321d9459ab0bf2c54bac651724c1cbff38c8c886ddebbde974250f0e31f4806"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size8-explicit-column",
+    "docx_sha256": "ba322a204712e4aaaa8f2bde9dfd016204eb732b10d13497cd47f14be0993c49"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-divider-single-size8-explicit-page",
+    "docx_sha256": "a13d6d701ef2db690018f7a480c62583ed685e60050377a4847202b17c2cf680"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

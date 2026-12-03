@@ -16,7 +16,8 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_paragraph_border_flow_boundary_cases import (
-    changed_style_variants, patterned_hairline_flow_variants, shared_colour_hairline_variants,
+    changed_style_variants, explicit_hairline_flow_variants, patterned_hairline_flow_variants,
+    shared_colour_hairline_variants, solid_hairline_flow_variants,
 )
 from generate_windows_paragraph_border_property_cases import (
     border_spacing_variants, continuous_default_width_variants, continuous_separator_width_variants,
@@ -103,6 +104,8 @@ CONTINUOUS_SEPARATOR_WIDTH_CAPTURE_SHA256 = 'e3e1ad887cac27c469db4dd488f0d07e864
 CHANGED_EDGE_STYLE_CAPTURE_SHA256 = 'e674092d0d16eacbcede93b2fbc16d078047fa5749f4e3cd096ebae6eef7ee82'
 PATTERNED_WIDTH_FLOW_CAPTURE_SHA256 = '3736fddd541e535d5e228f8e3694763f79badeda6bb0ec754b5061310019a401'
 SHARED_COLOUR_HAIRLINE_CAPTURE_SHA256 = 'bf3e2b01f0f822bdf9d5f991f2babd01230b6995f05afce6fc8503c6510f1614'
+SOLID_WIDTH_FLOW_CAPTURE_SHA256 = '5c0cd750623181e65071dd2fa5da8e509599813dd541110e0ab43e60495a03dc'
+EXPLICIT_WIDTH_FLOW_CAPTURE_SHA256 = 'ad027dbf063cc64696616bfe38eeea021a00f6fb38ecd2f2f40f129d468a2e18'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -513,3 +516,15 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_shared_colour_hairlines)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-solid-width-flow' / f'word-{WORD_VERSION}.zip',
+                  SOLID_WIDTH_FLOW_CAPTURE_SHA256, {name for _, name, _ in solid_hairline_flow_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-explicit-width-flow' / f'word-{WORD_VERSION}.zip',
+                  EXPLICIT_WIDTH_FLOW_CAPTURE_SHA256, {name for _, name, _ in explicit_hairline_flow_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
