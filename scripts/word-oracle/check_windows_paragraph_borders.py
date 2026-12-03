@@ -15,6 +15,7 @@ from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
+from generate_windows_patterned_border_flow_cases import flow_variants
 from generate_windows_patterned_box_cases import (
     box_variants, corner_variants, group_line_variants, patterned_group_spacing_variants,
     mixed_double_variants, one_sided_corner_variants,
@@ -48,6 +49,10 @@ PATTERNED_GROUPS_CAPTURE_SHA256 = 'd6f8709150c4ce3edf0b191f67dc8896674f73a5bb30f
 UNMARKED_PATTERNED_GROUPS_CAPTURE_SHA256 = '591b32efa2ae3d19affd09b57c3c813cc0dbfc06c10f771249ab31cddb010c28'
 UNEVEN_PATTERNED_GROUPS_CAPTURE_SHA256 = 'effc114c0f5c57d8328469a72fc3a9b0f27f8efc7ab8b8c90d10dc046d4962c4'
 PATTERNED_GROUP_LINES_CAPTURE_SHA256 = '897c7c8e8468c0c792216c8a7e02374a9445171fc1e1d1d4e0e4143080734a60'
+EXPLICIT_PATTERNED_FLOW_CAPTURE_SHA256 = {
+    'explicit-page': '6dab39f484a5c7a2331049d2096bae6754c1859881dbd18a2e6d594b0c240e10',
+    'explicit-column': 'f9207458e3f0a98419d2b0bd3476b6c09e3404209b8f1fd9d4609b1216e546f9',
+}
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -57,7 +62,7 @@ def compare_borders(word_pdf, native_pdf, fixture):
     require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
 
 
-def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None, between=False):
+def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None, between=False, paged=False):
     def visible_rectangles(pdf, ink):
         # Equivalent PDF clip and fill coordinates can round to different
         # floats and leave a sub-millipoint sliver after clipping.
@@ -68,12 +73,14 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=N
         ink = tuple(value / 255 for value in bytes.fromhex(hex_colour))
         word = visible_rectangles(word_pdf, ink)
         native = visible_rectangles(native_pdf, ink)
-        require(len(word) == len(native) == 1, f'{fixture}: expected one painted page')
+        require(len(word) == len(native) and (paged or len(word) == 1),
+                f'{fixture}: unexpected number of painted pages')
         if side != 'between' or between or '-colour-group-' in fixture:
-            require(word[0], f'{fixture}: Word has no {side} ink')
-        missing, extra = uncovered(word[0], native[0]), uncovered(native[0], word[0])
-        require(not missing and not extra,
-                f'{fixture}: {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
+            require(any(word), f'{fixture}: Word has no {side} ink')
+        for page, (expected, observed) in enumerate(zip(word, native), 1):
+            missing, extra = uncovered(expected, observed), uncovered(observed, expected)
+            require(not missing and not extra,
+                    f'{fixture}: page {page} {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
 
 
 def compare_patterned_borders(word_pdf, native_pdf, fixture):
@@ -87,6 +94,12 @@ def compare_patterned_boxes(word_pdf, native_pdf, fixture):
 def compare_patterned_separators(word_pdf, native_pdf, fixture):
     compare_coloured_borders(
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles, between=True,
+    )
+
+
+def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
+    compare_coloured_borders(
+        word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles, between=True, paged=True,
     )
 
 
@@ -248,3 +261,10 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_separators)
+
+    for flow, digest in EXPLICIT_PATTERNED_FLOW_CAPTURE_SHA256.items():
+        check_capture(CAPTURE_ROOT / f'paragraph-patterned-{flow}' / f'word-{WORD_VERSION}.zip',
+                      digest, {name for _, name, _ in flow_variants((flow,))},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
