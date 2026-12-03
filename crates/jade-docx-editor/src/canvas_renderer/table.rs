@@ -10707,8 +10707,18 @@ where
                 Self::stroke_parallel(context, start_x, start_y, end_x, end_y, -offset);
             }
             BorderKind::Dashed => {
-                context.set_line_width(base_width);
-                Self::apply_line_dash(context, &[base_width * 4.0, base_width * 2.0])
+                let windows_print = !self.dark_mode_text
+                    && spec.width_px > 0.0
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                let (width, mark, gap) = if windows_print {
+                    let width = windows_word_dash_width_px(spec.width_px);
+                    (width, width * 3.0, width)
+                } else {
+                    (base_width, base_width * 4.0, base_width * 2.0)
+                };
+                context.set_line_width(width);
+                Self::apply_line_dash(context, &[mark, gap])
                     .map_err(PainterError::into_js_value)?;
                 Self::stroke_segment(context, start_x, start_y, end_x, end_y);
             }
@@ -11314,6 +11324,17 @@ fn compute_inline_body_table_x_inner(
         x
     };
     let unindented = !ignored_indent && (!has_indent || ignores_numeric_indent);
+    let x = if centered
+        && !separated
+        && !automatic_indent
+        && !ignored_indent
+        && (unindented || effective_indent == Some(0.0))
+        && compatibility_mode.is_some_and(|mode| mode >= 15)
+    {
+        x + windows_centered_single_cell_dash_offset(table)
+    } else {
+        x
+    };
     if table.bidi_visual && separated && !ignored_indent && !automatic_indent {
         let row = first_row.expect("separate borders require a row");
         if (unindented || effective_indent == Some(0.0))
@@ -11355,11 +11376,9 @@ fn compute_inline_body_table_x_inner(
                 && row.grid_before.unwrap_or_default() == 0
                 && row.grid_after.unwrap_or_default() == 0
                 && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1);
-            let gap = if single_column {
-                0.0
-            } else {
-                resolve_cell_spacing_px(row, table)
-            };
+            let spacing = resolve_cell_spacing_px(row, table);
+            // Word positions a single visible column by its opposite spacing slot.
+            let gap = if single_column { -spacing } else { spacing };
             let offset = gap + rule + margin - leading_text_inset;
             return if trailing {
                 x + indent - offset
@@ -15016,6 +15035,49 @@ fn glyph_ink_intersects_vertical_clip(
         return true;
     }
     baseline - ascent < bottom && baseline + descent > top
+}
+
+fn windows_word_dash_width_px(width_px: f64) -> f64 {
+    // Windows Word rounds the width down to a whole dot in its 600 dpi
+    // print grid before multiplying it into the dash pattern.
+    let device_dot = 96.0 / 600.0;
+    (width_px / device_dot).floor().max(1.0) * device_dot
+}
+
+fn windows_centered_single_cell_dash_offset(table: &Table) -> f64 {
+    let [row] = table.rows.as_slice() else {
+        return 0.0;
+    };
+    let [cell] = row.cells.as_slice() else {
+        return 0.0;
+    };
+    if table.columns.len() != 1
+        || row.grid_before.unwrap_or_default() != 0
+        || row.grid_after.unwrap_or_default() != 0
+        || cell.span.unwrap_or(1) != 1
+    {
+        return 0.0;
+    }
+    let format = table.table_style_cell_format(table_style_cell_position(row, 0, 1, 0));
+    let resolve = |name, side| {
+        resolve_cell_border_side(cell, row, table, &format, name, side, [true; 4], 0.0)
+    };
+    let left = resolve("left", TableBorderSide::Left);
+    let right = resolve("right", TableBorderSide::Right);
+    if resolve("top", TableBorderSide::Top).kind != BorderKind::None
+        || resolve("bottom", TableBorderSide::Bottom).kind != BorderKind::None
+    {
+        return 0.0;
+    }
+    // With one painted side, Word moves the centered cell toward the
+    // inside edge of that rule by one quarter of its printed width.
+    match (left.kind, right.kind) {
+        (BorderKind::Dashed, BorderKind::None) => windows_word_dash_width_px(left.width_px) * 0.25,
+        (BorderKind::None, BorderKind::Dashed) => {
+            -windows_word_dash_width_px(right.width_px) * 0.25
+        }
+        _ => 0.0,
+    }
 }
 
 fn visible_border_width(border: &CellBorderSpec) -> f64 {

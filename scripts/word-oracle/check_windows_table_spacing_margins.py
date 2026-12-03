@@ -6,6 +6,8 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
+from compare_windows_dash_marks import compare_dash_marks
+from generate_windows_dashed_table_cases import variants as dashed_rule_variants
 from generate_windows_direct_table_rule_cases import direct_rule_cases, double_rule_cases
 from generate_windows_omitted_grid_cases import variants as omitted_grid_variants
 from generate_windows_rtl_logical_margin_cases import override_cases, table_cases
@@ -28,6 +30,7 @@ DOUBLE_RULE_SHA256 = 'dc4cb76f523b4882417428cc48dde68a97d90c5d723c46d0f760cbc35a
 COLOURED_JOIN_SHA256 = '60ab76493b1e4be3df01e288027f43090a8f736bedb4a87e82571d76d57e6555'
 COLOURED_PRIORITY_SHA256 = 'f4ed8600006ec1ab98b4ee7695f2af06d9d7fdf57c16915b9ddbffb8166b3027'
 UNOCCUPIED_GRID_SHA256 = '2f56606eb0b0dace21e1b1ff030ed67a0632ee8fb2294739b6d3f9fcfe0f167e'
+DASHED_RULE_SHA256 = '064fe9f219960b1cd15c51bbc0d668bb15a2f7b1b2dc8e0e05b57e598bbfb7f5'
 
 
 def compare_rules(word_pdf, native_pdf, fixture):
@@ -72,9 +75,15 @@ if __name__ == '__main__':
         ('table-coloured-joins', COLOURED_JOIN_SHA256, {name for name, *_ in coloured_join_variants()}),
         ('table-coloured-rule-priority', COLOURED_PRIORITY_SHA256, {name for name, *_ in priority_variants()}),
         ('table-unoccupied-grid', UNOCCUPIED_GRID_SHA256, {name for name, *_ in omitted_grid_variants()}),
+        ('table-dashed-rules', DASHED_RULE_SHA256, {name for name, *_ in dashed_rule_variants()}),
     )
     for group, digest, names in groups:
-        compare_paint = compare_coloured_rules if group.startswith('table-coloured-') else compare_rules
+        if group == 'table-dashed-rules':
+            compare_paint = compare_dash_marks
+        elif group.startswith('table-coloured-'):
+            compare_paint = compare_coloured_rules
+        else:
+            compare_paint = compare_rules
         check_capture(CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
                       names, args.output_directory.resolve() / group,
                       args.native_executable.resolve(), args.system_fonts,

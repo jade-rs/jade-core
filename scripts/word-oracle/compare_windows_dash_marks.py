@@ -1,0 +1,113 @@
+"""Compare the individual marks of an isolated Windows Word dashed rule."""
+import math
+import re
+
+import pymupdf
+
+from compare_windows_borders import TOLERANCE_PT, matches_ink, rect
+
+DASH_INK = tuple(component / 255 for component in (237, 125, 49))
+DASH_ARRAY = re.compile(r'\[\s*(\d*\.?\d+)\s+(\d*\.?\d+)\s*\]\s+0')
+
+
+def filled_marks(items):
+    """Recover the rectangular outlines used for buffered PDF dash marks."""
+    outline = []
+
+    def closed_rectangle(points):
+        if points[0] == points[-1]:
+            points = points[:-1]
+        left, top = map(min, zip(*points))
+        right, bottom = map(max, zip(*points))
+        if (set(points) != {(left, top), (left, bottom), (right, top), (right, bottom)}
+                or len(points) != 4 or right <= left or bottom <= top
+                or any((a[0] == b[0]) == (a[1] == b[1])
+                       for a, b in zip(points, points[1:] + points[:1]))):
+            raise ValueError('Expected a rectangular dash outline')
+        return left, top, right, bottom
+
+    for item in items:
+        if item[0] == 're':
+            if outline:
+                yield closed_rectangle(outline)
+                outline = []
+            yield rect(item[1])
+        elif item[0] == 'l':
+            start, end = (tuple(point) for point in item[1:])
+            if outline and outline[-1] != start:
+                yield closed_rectangle(outline)
+                outline = []
+            if not outline:
+                outline.append(start)
+            outline.append(end)
+        else:
+            raise ValueError('Unsupported dash outline')
+    if outline:
+        yield closed_rectangle(outline)
+
+
+def stroked_marks(drawing, vertical):
+    pattern = DASH_ARRAY.fullmatch(drawing['dashes'])
+    if not pattern or drawing['stroke_opacity'] != 1 or tuple(drawing['lineCap']) != (0, 0, 0):
+        raise ValueError('Expected a butt-capped stroke with two dash lengths and zero phase')
+    mark, gap = map(float, pattern.groups())
+    width = drawing['width']
+    if not all(math.isfinite(value) and value > 0 for value in (mark, gap, width)):
+        raise ValueError('Printed dash widths and periods must be positive')
+    for item in drawing['items']:
+        if item[0] != 'l':
+            raise ValueError('Expected a separate dashed line')
+        first, last = item[1:]
+        start, end = (first.y, last.y) if vertical else (first.x, last.x)
+        across, across_end = (first.x, last.x) if vertical else (first.y, last.y)
+        if abs(across_end - across) > 1e-6:
+            raise ValueError('Expected an axis-aligned dashed line')
+        period = mark + gap
+        direction = 1 if end > start else -1
+        distance = abs(end - start)
+        for offset in range(math.ceil(distance / period)):
+            edge = offset * period
+            if edge >= distance - 1e-7:
+                break
+            low, high = sorted((start + direction * edge,
+                                start + direction * min(edge + mark, distance)))
+            half = width * .5
+            yield (across-half, low, across+half, high) if vertical else (
+                low, across-half, high, across+half)
+
+
+def marks(pdf, *, vertical):
+    with pymupdf.open(pdf) as document:
+        if len(document) != 1 or document[0].get_images():
+            raise ValueError('Expected a one-page vector dash reference')
+        painted = []
+        for drawing in document[0].get_drawings():
+            if matches_ink(drawing.get('color'), DASH_INK):
+                painted.extend(stroked_marks(drawing, vertical))
+            if matches_ink(drawing.get('fill'), DASH_INK):
+                if drawing['fill_opacity'] != 1:
+                    raise ValueError('Expected opaque dash marks')
+                painted.extend(filled_marks(drawing['items']))
+    return sorted(painted, key=lambda mark: mark[1 if vertical else 0])
+
+
+def compare_dash_marks(word_pdf, native_pdf, fixture):
+    vertical = '-left-' in fixture
+    axis = 1 if vertical else 0
+
+    def comparable(pdf):
+        result = marks(pdf, vertical=vertical)
+        # Rounding the endpoint may add a partial mark shorter than the
+        # comparison tolerance. Only omit it at the ends of the stroke.
+        if len(result) > 1 and result[0][axis+2] - result[0][axis] <= TOLERANCE_PT:
+            result = result[1:]
+        if len(result) > 1 and result[-1][axis+2] - result[-1][axis] <= TOLERANCE_PT:
+            result = result[:-1]
+        return result
+
+    word, rendered = comparable(word_pdf), comparable(native_pdf)
+    if not word or len(word) != len(rendered):
+        raise ValueError(f'{fixture}: Word has {len(word)} dash marks and JADE-CORE has {len(rendered)}')
+    for index, (a, b) in enumerate(zip(word, rendered), 1):
+        if any(abs(x-y) > TOLERANCE_PT for x, y in zip(a, b)):
+            raise ValueError(f'{fixture}: dash mark {index} differs: Word {a}, JADE-CORE {b}')
