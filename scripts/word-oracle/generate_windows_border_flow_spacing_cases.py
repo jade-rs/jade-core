@@ -34,5 +34,5 @@ def generate_spacing_flow(output, fixtures=FIXTURES, *, gaps=(0,)):
 
 
 if __name__ == '__main__':
-    for name in generate_spacing_flow(FIXTURES):
+    for name in generate_spacing_flow(FIXTURES, gaps=(0, 8)):
         print(name)
