@@ -1809,45 +1809,115 @@ mod tests {
         .expect("reload")
     }
 
-    /// Enter in a paragraph with a simple field. A `w:fldSimple` belongs to
-    /// one paragraph, so it is never cut in two (ECMA-376 Part 1 §17.16.19
+    /// The `w:r` elements of `xml` that hold a field's code: its `fldChar`s
+    /// and instruction.
+    fn field_code_runs(xml: &str) -> Vec<&str> {
+        let mut runs = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = ["<w:r>", "<w:r "]
+            .iter()
+            .filter_map(|tag| rest.find(tag))
+            .min()
+        {
+            let from = &rest[start..];
+            let end = from
+                .find("</w:r>")
+                .map_or(from.len(), |end| end + "</w:r>".len());
+            let run = &from[..end];
+            if run.contains("<w:fldChar") || run.contains("<w:instrText") {
+                runs.push(run);
+            }
+            rest = &from[end..];
+        }
+        runs
+    }
+
+    /// `xml` without its tracked insertions and deletions, as accepting or
+    /// rejecting them all would leave a revision's own content out.
+    fn without_revisions(xml: &str) -> String {
+        let mut out = xml.to_string();
+        for tag in ["w:ins", "w:del"] {
+            let open = format!("<{tag} ");
+            let close = format!("</{tag}>");
+            while let Some(start) = out.find(&open) {
+                let end = out[start..].find(&close).expect("revision end") + start + close.len();
+                out.replace_range(start..end, "");
+            }
+        }
+        out
+    }
+
+    /// Enter in a paragraph with a field. A `w:fldSimple` belongs to one
+    /// paragraph, so it is never cut in two (ECMA-376 Part 1 §17.16.19
     /// places it in a paragraph's content). Before or after the field it
     /// moves whole with the text it is in; inside an editable result (a
-    /// MERGEFIELD's or HYPERLINK's text, where the caret can go) the field
-    /// becomes the complex field it stands for, with `begin` and `separate`
-    /// in the first paragraph and `end` in the second, the way Word writes a
-    /// field whose result holds a paragraph mark (its TOC in `toc.docx`).
+    /// MERGEFIELD's, HYPERLINK's, REF's or PAGEREF's text, where the caret
+    /// can go) the field becomes the complex field it stands for, with
+    /// `begin` and `separate` in the first paragraph and `end` in the second,
+    /// the way Word writes a field whose result holds a paragraph mark (its
+    /// TOC in `toc.docx`). A complex REF or PAGEREF is split the same way.
     ///
     /// The field moved to the new paragraph used to be rebuilt from the
     /// model: a QUOTE or MERGEFIELD lost its `w:fldSimple` and was saved as
     /// plain text, a HYPERLINK became a `w:hyperlink` with no target, and a
     /// PAGE or DATE was rewritten marked dirty. Cut inside its result, the
-    /// field kept the first half and the second half was plain text.
+    /// field kept the first half and the second half was plain text, or, for
+    /// a REF or PAGEREF, a second, dirty `w:fldSimple` nested in the open
+    /// field.
     #[test]
     fn enter_keeps_a_simple_field_whole_in_one_paragraph() {
-        for (instruction, result, editable) in [
-            (r#" QUOTE &quot;xyz uvw&quot; "#, "xyz uvw", false),
-            (" PAGE ", "12", false),
-            (" DATE ", "2026", false),
-            (" MERGEFIELD name ", "xyuv", true),
-            (r#" HYPERLINK &quot;http://x.test/&quot; "#, "xyuv", true),
+        let simple = |instruction: &str, result: &str| {
+            format!(
+                r#"<w:fldSimple w:instr="{instruction}"><w:r><w:rPr><w:b/></w:rPr><w:t>{result}</w:t></w:r></w:fldSimple>"#
+            )
+        };
+        let complex = |instruction: &str, result: &str| {
+            format!(
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{instruction}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>{result}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+            )
+        };
+        // The field, its saved result, and whether the caret can go in it.
+        for (field, result, editable) in [
+            (
+                simple(r#" QUOTE &quot;xyz uvw&quot; "#, "xyz uvw"),
+                "xyz uvw",
+                false,
+            ),
+            (simple(" PAGE ", "12"), "12", false),
+            (simple(" DATE ", "2026"), "2026", false),
+            (simple(" MERGEFIELD name ", "xyuv"), "xyuv", true),
+            (
+                simple(r#" HYPERLINK &quot;http://x.test/&quot; "#, "xyuv"),
+                "xyuv",
+                true,
+            ),
+            (simple(r" REF bm \h ", "xyuv"), "xyuv", true),
+            (simple(r" PAGEREF bm \h ", "12"), "12", true),
+            (complex(r" REF bm \h ", "xyuv"), "xyuv", true),
+            (complex(r" PAGEREF bm \h ", "12"), "12", true),
         ] {
+            let is_simple = field.starts_with("<w:fldSimple");
             let data = build_docx_with_body(&format!(
-                r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr="{instruction}"><w:r><w:rPr><w:b/></w:rPr><w:t>{result}</w:t></w:r></w:fldSimple><w:r><w:t>cd</w:t></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#
+                r#"<w:p><w:r><w:t>ab</w:t></w:r>{field}<w:r><w:t>cd</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="9" w:name="bm"/><w:r><w:t>next</w:t></w:r><w:bookmarkEnd w:id="9"/></w:p>"#
             ));
             let text = if editable {
                 format!("ab{result}cd")
             } else {
                 "abcd".to_string()
             };
-            let code = instruction.replace("&quot;", "\"");
             for offset in 0..=text.len() {
                 let doc = enter_with_undo_redo(&data, offset);
                 let xml = document_xml(&doc);
-                let at = format!("{instruction} at {offset}: {xml}");
+                let at = format!("{field} at {offset}: {xml}");
                 let cut = editable && offset > 2 && offset < 2 + result.len();
                 assert!(!xml.contains("<w:hyperlink"), "{at}");
                 assert!(!xml.contains("w:dirty"), "{at}");
+                // One field, with one code.
+                assert_eq!(
+                    xml.matches("w:instr=\"").count() + xml.matches("<w:instrText").count(),
+                    1,
+                    "{at}"
+                );
                 let whole_result = format!(">{result}<");
                 assert_eq!(
                     xml.matches(whole_result.as_str()).count(),
@@ -1865,15 +1935,19 @@ mod tests {
                         "{at}"
                     );
                     assert_eq!(field_char_kinds(paragraphs[1]), ["end"], "{at}");
-                    assert_eq!(xml.matches(code.as_str()).count(), 1, "{at}");
-                    // The code runs take the result's formatting.
-                    assert_eq!(paragraphs[0].matches("<w:b/>").count(), 4, "{at}");
+                    if is_simple {
+                        // The code runs take the result's formatting.
+                        assert_eq!(paragraphs[0].matches("<w:b/>").count(), 4, "{at}");
+                    }
                 } else {
-                    assert!(field_char_kinds(&xml).is_empty(), "{at}");
-                    assert_eq!(xml.matches("<w:fldSimple").count(), 1, "{at}");
-                    assert_eq!(xml.matches(instruction).count(), 1, "{at}");
                     let holder = if offset <= 2 { 1 } else { 0 };
-                    assert!(paragraphs[holder].contains("<w:fldSimple"), "{at}");
+                    let marker = if is_simple {
+                        "<w:fldSimple"
+                    } else {
+                        "w:fldCharType=\"begin\""
+                    };
+                    assert_eq!(xml.matches(marker).count(), 1, "{at}");
+                    assert!(paragraphs[holder].contains(marker), "{at}");
                 }
 
                 let reloaded = reload(&doc);
@@ -1896,6 +1970,102 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A simple field made complex for Enter: its code takes no part in the
+    /// result's revisions, and the field's attributes and private data go to
+    /// its `begin`.
+    ///
+    /// The code runs copied the first result run's tracked insertion or
+    /// deletion, so rejecting (or accepting) the revisions took the field
+    /// characters out with it, and a `w:fldData` became a paragraph child,
+    /// copied into both paragraphs.
+    #[test]
+    fn a_simple_field_made_complex_keeps_revisions_and_data_out_of_its_code() {
+        let revision = r#"w:author="a" w:date="2026-01-01T00:00:00Z""#;
+        for (inserted_first, offsets) in [(true, 3..5), (false, 4..6)] {
+            let deleted = format!(
+                r#"<w:del w:id="5" {revision}><w:r><w:rPr><w:i/></w:rPr><w:delText>q</w:delText></w:r></w:del>"#
+            );
+            let inserted = format!(
+                r#"<w:ins w:id="6" {revision}><w:r><w:rPr><w:i/><w:rPrChange w:id="7" {revision}><w:rPr/></w:rPrChange></w:rPr><w:t>xy</w:t></w:r></w:ins>"#
+            );
+            let result = if inserted_first {
+                format!("{inserted}{deleted}")
+            } else {
+                format!("{deleted}{inserted}")
+            };
+            let data = build_docx_with_body(&format!(
+                r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr=" HYPERLINK &quot;http://x.test/&quot; ">{result}<w:r><w:t>uv</w:t></w:r></w:fldSimple><w:r><w:t>cd</w:t></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#
+            ));
+            for offset in offsets {
+                let doc = enter_with_undo_redo(&data, offset);
+                let xml = document_xml(&doc);
+                let at = format!("at {offset}: {xml}");
+                assert_eq!(field_char_kinds(&xml), ["begin", "separate", "end"], "{at}");
+                // Accepting or rejecting every revision keeps the field whole.
+                let kept = without_revisions(&xml);
+                assert_eq!(
+                    field_char_kinds(&kept),
+                    ["begin", "separate", "end"],
+                    "{at}"
+                );
+                assert_eq!(kept.matches("<w:instrText").count(), 1, "{at}");
+                let code = field_code_runs(&xml);
+                assert_eq!(code.len(), 4, "{at}");
+                for run in code {
+                    assert!(run.contains("<w:i/>"), "{run} {at}");
+                    assert!(!run.contains("w:rPrChange"), "{run} {at}");
+                }
+                assert!(!xml.contains("<w:hyperlink"), "{at}");
+            }
+        }
+
+        // The field's lock, its dirty flag and its private data, with a
+        // result in two differently formatted runs, cut once and again.
+        let data = build_docx_with_body(
+            r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr=" MERGEFIELD name " w:fldLock="1" w:dirty="true"><w:fldData xml:space="preserve">AAAA</w:fldData><w:r><w:t>xy</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>uv</w:t></w:r></w:fldSimple><w:r><w:t>cd</w:t></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#,
+        );
+        for offset in 3..6 {
+            let mut doc = enter_with_undo_redo(&data, offset);
+            let xml = document_xml(&doc);
+            let at = format!("at {offset}: {xml}");
+            assert!(!xml.contains("<w:fldSimple"), "{at}");
+            assert_eq!(xml.matches("<w:fldData").count(), 1, "{at}");
+            assert!(
+                xml.contains(r#"<w:fldChar w:fldCharType="begin" w:fldLock="true" w:dirty="true"><w:fldData xml:space="preserve">AAAA</w:fldData></w:fldChar>"#),
+                "{at}"
+            );
+            let paragraphs = body_paragraphs(&xml);
+            assert_eq!(field_char_kinds(paragraphs[1]), ["end"], "{at}");
+            let reloaded = reload(&doc);
+            let joined: String = (0..reloaded.paragraph_count())
+                .map(|index| paragraph_text(reloaded.paragraph(index).expect("paragraph")))
+                .collect();
+            assert_eq!(joined, "abxyuvcdnext", "{at}");
+
+            // Enter again inside what is left of the result in the second
+            // paragraph: the field now spans three.
+            let second = paragraph_text(doc.paragraph(1).expect("second"));
+            let left = "abxyuv".len() - offset;
+            if left > 1 {
+                let range = SelectionRange::collapsed(TextPosition::new(1, 1));
+                let mut selection = Some(range);
+                let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                CommandExecutor::new()
+                    .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+                    .expect("second break");
+                let xml = document_xml(&doc);
+                let paragraphs = body_paragraphs(&xml);
+                let at = format!("again at {offset} in {second:?}: {xml}");
+                assert_eq!(paragraphs.len(), 4, "{at}");
+                assert_eq!(field_char_kinds(&xml), ["begin", "separate", "end"], "{at}");
+                assert!(field_char_kinds(paragraphs[1]).is_empty(), "{at}");
+                assert_eq!(field_char_kinds(paragraphs[2]), ["end"], "{at}");
+                assert!(!xml.contains("<w:fldSimple"), "{at}");
+                assert_eq!(xml.matches("<w:fldData").count(), 1, "{at}");
             }
         }
     }

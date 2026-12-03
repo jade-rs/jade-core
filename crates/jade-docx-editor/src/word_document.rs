@@ -36807,16 +36807,36 @@ impl WordDocument {
         if is_on("w:dirty") {
             begin_attributes.push(("w:dirty", "true"));
         }
-        // The code runs take the result's formatting, as Word gives them.
-        let properties = simple.children.iter().find_map(|child| match child {
-            XmlNode::Element(run) if run.name == "w:r" => {
+        // The code runs take the result's formatting, as Word gives them:
+        // its first run's, inside a revision or not, without the record of
+        // a tracked formatting change, which belongs to that run.
+        fn first_run(nodes: &[XmlNode]) -> Option<&XmlElement> {
+            nodes.iter().find_map(|node| match node {
+                XmlNode::Element(run) if run.name == "w:r" => Some(run),
+                XmlNode::Element(container) => first_run(&container.children),
+                _ => None,
+            })
+        }
+        let properties = first_run(&simple.children)
+            .and_then(|run| {
                 run.children.iter().find_map(|child| match child {
                     XmlNode::Element(rpr) if rpr.name == "w:rPr" => Some(rpr.clone()),
                     _ => None,
                 })
-            }
-            _ => None,
-        });
+            })
+            .map(|mut rpr| {
+                rpr.children.retain(
+                    |child| !matches!(child, XmlNode::Element(change) if change.name == "w:rPrChange"),
+                );
+                rpr
+            });
+        // A field's private data goes in its `begin`, where a complex field
+        // keeps it: as a paragraph child it is invalid, and the split put a
+        // copy in each paragraph.
+        let (field_data, result): (Vec<XmlNode>, Vec<XmlNode>) =
+            simple.children.iter().cloned().partition(
+                |child| matches!(child, XmlNode::Element(data) if data.name == "w:fldData"),
+            );
         let element =
             |name: &str, attributes: &[(&str, &str)], children: Vec<XmlNode>| XmlElement {
                 id: XmlNodeId::new(0),
@@ -36839,7 +36859,7 @@ impl WordDocument {
                 .collect();
             raw.create_element("w:r", Vec::new(), children)
         };
-        let begin = code_run(element("w:fldChar", &begin_attributes, Vec::new()));
+        let begin = code_run(element("w:fldChar", &begin_attributes, field_data));
         let code = code_run(element(
             "w:instrText",
             &[("xml:space", "preserve")],
@@ -36865,7 +36885,7 @@ impl WordDocument {
         let nodes = [begin, code, separate]
             .into_iter()
             .map(XmlNode::Element)
-            .chain(simple.children)
+            .chain(result)
             .chain([XmlNode::Element(end)]);
         for (inserted, node) in nodes.enumerate() {
             if raw
@@ -36886,8 +36906,20 @@ impl WordDocument {
                 }
             }
         }
-        let template = paragraph.runs[first].clone();
+        // The code runs take the result's formatting, without its tracked
+        // formatting change. The code is not part of a revision of the
+        // result either: written in the result's tracked insertion,
+        // rejecting it removed the field characters, and in a tracked
+        // deletion, accepting it did.
+        let properties = paragraph.runs[first]
+            .properties
+            .clone()
+            .map(|mut properties| {
+                properties.change = None;
+                properties
+            });
         let code_model_run = |id: XmlNodeId| Run {
+            revision: None,
             text: String::new(),
             text_controls: None,
             image: None,
@@ -36904,7 +36936,7 @@ impl WordDocument {
             note_separator: None,
             has_footnote_ref: false,
             has_endnote_ref: false,
-            ..template.clone()
+            properties: properties.clone(),
         };
         paragraph.runs.insert(last + 1, code_model_run(ids[3]));
         paragraph
@@ -43437,6 +43469,9 @@ impl WordDocument {
         let in_instructions = Self::runs_in_field_instructions(&old_children);
         let in_field_instruction =
             |run: &Run| run.node_id.is_some_and(|id| in_instructions.contains(&id));
+        // The runs before an `end` whose field began in an earlier paragraph
+        // (Enter inside its result left it open there) are its result.
+        let open_field_end = Self::runs_continuing_open_field(&old_children, runs);
         let mut tokens = VecDeque::new();
         for node in old_children {
             flatten_node(node, &mut tokens);
@@ -44061,7 +44096,20 @@ impl WordDocument {
             // canonical simple field whose result run carries the same id that
             // the logical Run stores. Subsequent paragraph edits can therefore
             // update the cached result without dropping the field wrapper.
-            if runs[run_index].node_id.is_none() && runs[run_index].field.is_some() {
+            //
+            // A run of an existing field that continues one an earlier
+            // paragraph opened is a piece of that field's result, cut off
+            // with its `end`: authored as a field of its own, a REF or
+            // PAGEREF was nested in the open field as a second, dirty one.
+            let continues_open_field = run_index < open_field_end
+                && runs[run_index]
+                    .field
+                    .as_ref()
+                    .is_some_and(|field| field.source_field_id.is_some());
+            if runs[run_index].node_id.is_none()
+                && runs[run_index].field.is_some()
+                && !continues_open_field
+            {
                 let run = &mut runs[run_index];
                 if let Some((field_element, run_id, text_id)) =
                     Self::create_authored_field_element(doc, run)
@@ -44084,11 +44132,15 @@ impl WordDocument {
             // a single logical link into unrelated XML elements.
             //
             // A HYPERLINK field's result is linked by the field around it,
-            // not by a wrapper: a piece of it cut off by an edit (Enter
-            // inside the link text, the field's `end` going with it to the
-            // next paragraph) is a plain run of the result. Wrapped, it was
-            // a second link nested in the field, with no target.
-            if runs[run_index].node_id.is_none() && !is_hyperlink_field_result(&runs[run_index]) {
+            // not by a wrapper, and so is a REF's or PAGEREF's with `\h`: a
+            // piece of it cut off by an edit (Enter inside the link text, the
+            // field's `end` going with it to the next paragraph) is a plain
+            // run of the result. Wrapped, it was a second link nested in the
+            // field.
+            if runs[run_index].node_id.is_none()
+                && !continues_open_field
+                && !is_hyperlink_field_result(&runs[run_index])
+            {
                 if let Some(hyperlink) = runs[run_index].hyperlink.clone() {
                     let mut hyperlink_children = Vec::new();
                     while run_index < runs.len()
@@ -44367,6 +44419,58 @@ impl WordDocument {
                 || Self::contains_modeled_equation(doc, element);
         }
         Self::is_source_of_zero_width_field(element, run)
+    }
+
+    /// How many of `runs` lead up to an `end` among `children` that no
+    /// `begin` before it in the paragraph opened: the result of a field an
+    /// earlier paragraph began, which this one continues. Zero when none.
+    fn runs_continuing_open_field(children: &[XmlNode], runs: &[Run]) -> usize {
+        fn field_chars(nodes: &[XmlNode], chars: &mut HashMap<XmlNodeId, Vec<String>>) {
+            for node in nodes {
+                let XmlNode::Element(element) = node else {
+                    continue;
+                };
+                if element.name == "w:r" {
+                    let kinds: Vec<String> = element
+                        .children
+                        .iter()
+                        .filter_map(|child| match child {
+                            XmlNode::Element(fld) if fld.name == "w:fldChar" => fld
+                                .attributes
+                                .iter()
+                                .find(|attr| attr.name == "w:fldCharType")
+                                .map(|attr| attr.value.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !kinds.is_empty() {
+                        chars.insert(element.id, kinds);
+                    }
+                } else {
+                    field_chars(&element.children, chars);
+                }
+            }
+        }
+        let mut chars = HashMap::new();
+        field_chars(children, &mut chars);
+        if chars.is_empty() {
+            return 0;
+        }
+        let mut depth = 0usize;
+        for (index, run) in runs.iter().enumerate() {
+            let Some(kinds) = run.node_id.and_then(|id| chars.get(&id)) else {
+                continue;
+            };
+            for kind in kinds {
+                match kind.as_str() {
+                    "begin" => depth += 1,
+                    "end" if depth == 0 => return index,
+                    "end" => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        0
     }
 
     fn create_hyperlink_element(
