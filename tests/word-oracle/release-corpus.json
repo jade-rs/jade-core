@@ -4215,6 +4215,102 @@
       "fixture": "word-windows-edge-cross-slot-calibri-arial-size24-left-balance0-compat15",
       "docx_sha256": "cdb5589baf8b8838057683f63300f2478e52803a1043afb246bac53b457d2d1e"
     },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-flush-size16-space0",
+    "docx_sha256": "cb76e9797d4d13816e3bcf599b13071a35de1b8b7f651d9b44a25b6d9670b8a8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-flush-size16-space4",
+    "docx_sha256": "6897b27d96be42d1b39f597bafb24fdd43de03563f354295e55024d250421bed"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-flush-size8-space0",
+    "docx_sha256": "f473420f155eecf586bb33dc9bc2ae08ac4e9f16dba43d0970dc6667af472b43"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-flush-size8-space4",
+    "docx_sha256": "1a41ebd40dd6ae37554c295fa235d691def966fc081900113af4055a88053a1e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-indent-size16-space0",
+    "docx_sha256": "564c901d5c738519cfcf182370b486a81cc989256f93f906631d0c85a8090a9a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-indent-size16-space4",
+    "docx_sha256": "f56af2d8d3f0ad67faafb71d15117fd05fa9d5495a06a555bee371826be9dbe4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-indent-size8-space0",
+    "docx_sha256": "19aac6bf01221bcdcc6b0d644e17a040e467a60839fe6e37800804c9d2f4ddba"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-horizontal-indent-size8-space4",
+    "docx_sha256": "e7a91edf642d62b48ff8af6d8e379f5fc8fc409ed6499ea7f6bbc3c7b79f24d7"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-flush-size16-space0",
+    "docx_sha256": "21df10cf7e3159aa8103cc247d408bc01560a8dad1ac233b1e44edc5fabc652d"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-flush-size16-space4",
+    "docx_sha256": "f79f53013512b1995d64f3334a429dd13391632db533051a53414c1d7e44a131"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-flush-size8-space0",
+    "docx_sha256": "1bf631f30dd5e4d9683e245e3f9a0e6b81de96d4ee0937ad25a7fff991aa7146"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-flush-size8-space4",
+    "docx_sha256": "f9176bf2c0ca3e66cc03ad0aca099f4ff3f03a29f426c51af9f90ff7196250f8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-indent-size16-space0",
+    "docx_sha256": "25484ff0f6266d97ecb9a62429b0a155df1c317af32d510cd9bbc25d7e6d64a6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-indent-size16-space4",
+    "docx_sha256": "8137bec2f88a4c41e30d89fe04469a54fbb3e83d4d4d9f645964f69feba2a423"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-indent-size8-space0",
+    "docx_sha256": "eec000c2063e297663f4c96180fd398ca18fceb5e3cae5032213c3679f9611a1"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-top-indent-size8-space4",
+    "docx_sha256": "9798ee3a5e1b07925944b1c9b481df063af441ca8df2d3d1673868e03ccfdf20"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-flush-size16-space0",
+    "docx_sha256": "218f3cd21ec845006b8b854cbf2d17a04a036fde87179ee43a9037796663901c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-flush-size16-space4",
+    "docx_sha256": "86100eac6debde1bb27bf19fb19d5fd1dacbb1d0eb6f08627915000a4051b728"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-flush-size8-space0",
+    "docx_sha256": "01c21a33470c1a532dfacd660ceed5d09dfc4de26748a1982633b8fd6438a026"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-flush-size8-space4",
+    "docx_sha256": "0406078becc36afca52cba882a3727cfdb99d36d8e721a97adab77598ac2b919"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-indent-size16-space0",
+    "docx_sha256": "e22c9691dfb86a0dd9bb030eeb04d262ea89adc62c3454dd0b9a2efcb55522bd"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-indent-size16-space4",
+    "docx_sha256": "e1ff0c45f1e3eda2b9a7d701a55dc463d25a8874f62f4e0f2aa7e3c6a8e2e1de"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-indent-size8-space0",
+    "docx_sha256": "fa533d82960024f65a6d9c6af8e72da7476379c5cd1b249140c47acbebaa81be"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mixed-box-vertical-indent-size8-space4",
+    "docx_sha256": "3453bd10debade00ad4a20546d2ac8ae0c711ab4b6a945394641cc5dfd88c789"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
