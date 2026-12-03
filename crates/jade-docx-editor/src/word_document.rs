@@ -13624,6 +13624,11 @@ impl WordDocument {
         Ok(())
     }
 
+    /// The body and cell paragraph marks a decision deletes: the paragraphs
+    /// it joins with the next one, by their mark's decided change, and the
+    /// changes on marks with no paragraph after them to join (the last of
+    /// the body or of a cell, one above a table), which only lose the
+    /// change, as in Word.
     fn revision_join_paragraphs(
         &self,
         decision: RevisionDecision,
@@ -13631,9 +13636,9 @@ impl WordDocument {
         id_filter: Option<RevisionIdFilter<'_>>,
         range: Option<(usize, usize)>,
         targets: Option<&RevisionTargets>,
-    ) -> Result<Vec<(usize, XmlNodeId)>, String> {
+    ) -> Result<MarkDeletions, String> {
         let Some(raw) = self.raw_document.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(MarkDeletions::default());
         };
         let mut all_ids = Vec::new();
         if range.is_none() {
@@ -13660,6 +13665,7 @@ impl WordDocument {
                 .collect::<Vec<_>>(),
         );
         let mut joins = Vec::new();
+        let mut unjoined = Vec::new();
         for index in start..=end {
             // A note paragraph's mark is in the note's part, and a text box
             // paragraph's in both copies of the box: they are decided by
@@ -13703,24 +13709,31 @@ impl WordDocument {
             if ids.is_empty() {
                 continue;
             }
-            if ids.len() != 1
-                || (!self.joins_next_paragraph(index)
-                    && (index + 1 >= self.paragraph_count()
-                        || self
-                            .paragraph_after_removed_tables(index, &removed_tables)
-                            .is_none()))
-            {
+            if ids.len() != 1 {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
-            joins.push((index, ids[0]));
+            let joinable = self.joins_next_paragraph(index)
+                || (index + 1 < self.paragraph_count()
+                    && self
+                        .paragraph_after_removed_tables(index, &removed_tables)
+                        .is_some());
+            if joinable {
+                joins.push((index, ids[0]));
+            } else {
+                unjoined.push(ids[0]);
+            }
         }
         if range.is_none()
-            && joins.iter().map(|(_, id)| *id).collect::<HashSet<_>>()
+            && joins
+                .iter()
+                .map(|(_, id)| *id)
+                .chain(unjoined.iter().copied())
+                .collect::<HashSet<_>>()
                 != all_ids.into_iter().collect::<HashSet<_>>()
         {
             return Err("Paragraph-mark revision has no editable paragraph surface".into());
         }
-        Ok(joins)
+        Ok(MarkDeletions { joins, unjoined })
     }
 
     fn ensure_revision_decision_supported_in_range(
@@ -14352,7 +14365,9 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(joins) if joins.is_empty() => EditScope::Paragraphs(Some((start, end))),
+            Ok(deletions) if deletions.joins.is_empty() => {
+                EditScope::Paragraphs(Some((start, end)))
+            }
             _ => EditScope::Document,
         }
     }
@@ -14459,7 +14474,7 @@ impl WordDocument {
             )?;
         }
 
-        let joins = self.revision_join_paragraphs(
+        let MarkDeletions { joins, unjoined } = self.revision_join_paragraphs(
             decision,
             kind_filter.as_ref(),
             id_filter,
@@ -14546,6 +14561,7 @@ impl WordDocument {
             ids
         };
         paragraph_mark_ids.extend(joins.iter().map(|(_, id)| *id));
+        paragraph_mark_ids.extend(unjoined);
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
@@ -46659,6 +46675,16 @@ fn normalize_background_hex(input: &str) -> Option<String> {
 /// file left unidentified.
 type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 
+/// What [`WordDocument::revision_join_paragraphs`] finds a decision
+/// deletes: the paragraphs it joins with the next one, each with its
+/// mark's decided change, and the decided changes of marks with no
+/// paragraph after them to join.
+#[derive(Debug, Default)]
+struct MarkDeletions {
+    joins: Vec<(usize, XmlNodeId)>,
+    unjoined: Vec<XmlNodeId>,
+}
+
 /// A tracked change on the mark of a note or text box paragraph that a
 /// review decision takes.
 #[derive(Debug)]
@@ -50013,7 +50039,7 @@ mod tests {
     }
 
     #[test]
-    fn paragraph_mark_at_container_edge_fails_without_partial_acceptance() {
+    fn paragraph_mark_at_container_edge_only_loses_its_change() {
         let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:tbl><w:tr><w:tc><w:p><w:pPr><w:rPr><w:del w:id="31"/></w:rPr></w:pPr><w:ins w:id="32"><w:r><w:t>Cell</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>
 <w:p><w:r><w:t>Body</w:t></w:r></w:p>
@@ -50021,9 +50047,16 @@ mod tests {
         let data = build_document_docx(document_xml);
         let mut word_doc =
             executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
-        let before = exported_document_xml(&word_doc);
-        assert!(word_doc.accept_revisions(None, None, None, None).is_err());
-        assert_eq!(exported_document_xml(&word_doc), before);
+        // The cell's last mark has no paragraph to join: accepting its
+        // deletion takes the change off it, as Word does.
+        assert_eq!(word_doc.accept_revisions(None, None, None, None), Ok(2));
+        let xml = exported_document_xml(&word_doc);
+        assert!(
+            !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+            "{xml}"
+        );
+        assert_eq!(word_doc.paragraph_count(), 2);
+        assert_eq!(word_doc.paragraph(0).map(paragraph_text_len), Some(4));
     }
 
     #[test]

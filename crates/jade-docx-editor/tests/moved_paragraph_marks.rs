@@ -520,3 +520,191 @@ fn deciding_a_moved_texts_takes_its_range_markers() {
         }
     }
 }
+
+/// Fable's review of #1171: a decided mark with no paragraph after it to
+/// join (one above a table, the last of a cell or of the body) only loses
+/// its change, as in Word, a move's as an insertion's or a deletion's.
+/// Accept All and Reject All failed whole on one.
+mod marks_with_nothing_to_join {
+    use super::*;
+
+    fn plain(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    /// "Src" moved, its mark and text carrying `change` ("moveFrom" or
+    /// "moveTo") with ids from `base`, between its range markers.
+    fn moved(change: &str, base: u32) -> String {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="{}" {CHANGE}/></w:rPr></w:pPr><w:{change}RangeStart w:id="{base}" {CHANGE} w:name="move1"/><w:{change} w:id="{}" {CHANGE}><w:r><w:t>Src</w:t></w:r></w:{change}><w:{change}RangeEnd w:id="{base}"/></w:p>"#,
+            base + 1,
+            base + 2
+        )
+    }
+
+    /// A paragraph whose mark carries `change` ("ins" or "del").
+    fn marked(change: &str, text: &str) -> String {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="90" {CHANGE}/></w:rPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    }
+
+    fn table(cell: &str) -> String {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+        )
+    }
+
+    fn texts(document: &WordDocument) -> Vec<String> {
+        (0..document.paragraph_count())
+            .map(|index| text(document, index))
+            .collect()
+    }
+
+    fn tracks_changes(xml: &str) -> bool {
+        ["<w:ins ", "<w:del ", "<w:delText", "moveFrom", "moveTo"]
+            .iter()
+            .any(|tag| xml.contains(tag))
+    }
+
+    /// Accept All (`accept`) or Reject All on `body`, live and in a fresh
+    /// session on the saved file: it leaves `expected` and no change, and
+    /// undo and redo give the XML back byte for byte.
+    fn decide_all(name: &str, body: &str, accept: bool, expected: &[&str]) {
+        let decision = if accept {
+            "accept_revisions"
+        } else {
+            "reject_revisions"
+        };
+        let label = format!("{name} {decision}");
+        let original = common::load(&common::package(body, &[]));
+        for fresh in [false, true] {
+            let mut document = if fresh {
+                reload(&original)
+            } else {
+                common::load(&common::package(body, &[]))
+            };
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(&mut document, &mut executor, json!([{ "type": decision }]))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let after = common::document_xml(&document);
+            for document in [&document, &reload(&document)] {
+                let xml = common::document_xml(document);
+                assert_eq!(texts(document), expected, "{label}: {xml}");
+                assert!(!tracks_changes(&xml), "{label}: {xml}");
+            }
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                before,
+                "undo of {label}"
+            );
+            assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_moved_away_from_above_a_table() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            table(&plain("Cell")),
+            plain("Middle"),
+            moved("moveTo", 20),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved from above a table";
+        decide_all(
+            name,
+            &body,
+            true,
+            &["Keep", "", "Cell", "Middle", "Src", "End"],
+        );
+        decide_all(
+            name,
+            &body,
+            false,
+            &["Keep", "Src", "Cell", "Middle", "End"],
+        );
+    }
+
+    #[test]
+    fn a_paragraph_moved_to_above_a_table() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            plain("Middle"),
+            moved("moveTo", 20),
+            table(&plain("Cell")),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved to above a table";
+        decide_all(name, &body, true, &["Keep", "Middle", "Src", "Cell", "End"]);
+        decide_all(
+            name,
+            &body,
+            false,
+            &["Keep", "Src", "Middle", "", "Cell", "End"],
+        );
+    }
+
+    #[test]
+    fn a_paragraph_moved_away_from_the_end_of_a_cell() {
+        let body = [
+            table(&[plain("A"), moved("moveFrom", 10)].concat()),
+            plain("Middle"),
+            moved("moveTo", 20),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved from a cell's end";
+        decide_all(name, &body, true, &["A", "", "Middle", "Src", "End"]);
+        decide_all(name, &body, false, &["A", "Src", "Middle", "End"]);
+    }
+
+    #[test]
+    fn a_paragraph_moved_to_the_end_of_the_body() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            plain("Middle"),
+            moved("moveTo", 20),
+        ]
+        .concat();
+        let name = "moved to the body's end";
+        decide_all(name, &body, true, &["Keep", "Middle", "Src"]);
+        decide_all(name, &body, false, &["Keep", "Src", "Middle", ""]);
+    }
+
+    #[test]
+    fn an_inserted_or_deleted_mark_above_a_table() {
+        for change in ["ins", "del"] {
+            let body = [marked(change, "Aaa"), table(&plain("Cell")), plain("End")].concat();
+            let name = format!("{change} above a table");
+            for accept in [true, false] {
+                decide_all(&name, &body, accept, &["Aaa", "Cell", "End"]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_inserted_or_deleted_mark_at_the_end_of_a_cell() {
+        for change in ["ins", "del"] {
+            let body = [
+                table(&[plain("A"), marked(change, "B")].concat()),
+                plain("After"),
+            ]
+            .concat();
+            let name = format!("{change} at a cell's end");
+            for accept in [true, false] {
+                decide_all(&name, &body, accept, &["A", "B", "After"]);
+            }
+        }
+    }
+}
