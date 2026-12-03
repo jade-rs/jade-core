@@ -82,6 +82,8 @@ mod header_footer_story {
 }
 #[path = "word_document/objects.rs"]
 pub mod objects;
+#[path = "word_document/unsurfaced_text_boxes.rs"]
+mod unsurfaced_text_boxes;
 
 /// Page setup for the section addressed by a ribbon command. Units are points.
 #[derive(Debug, Clone, Serialize)]
@@ -13431,7 +13433,6 @@ impl WordDocument {
         let Some(raw) = self.raw_document.as_ref() else {
             return Ok(Vec::new());
         };
-        let surfaced = self.text_box_surface_paragraph_ids();
         let mut all_ids = Vec::new();
         if range.is_none() {
             collect_join_paragraph_mark_revision_ids(
@@ -13439,7 +13440,6 @@ impl WordDocument {
                 decision,
                 kind_filter,
                 id_filter,
-                &surfaced,
                 &mut all_ids,
             );
         }
@@ -13493,7 +13493,6 @@ impl WordDocument {
                 decision,
                 kind_filter,
                 id_filter,
-                &surfaced,
                 &mut ids,
             );
             if let Some(targets) = targets {
@@ -13502,12 +13501,7 @@ impl WordDocument {
             if ids.is_empty() {
                 continue;
             }
-            // A change on a paragraph of a box with no surface (in a group,
-            // or inside another box) joins paragraphs the editor cannot
-            // reach: deciding it as this paragraph's own would join this one.
-            let own = own_paragraph_mark_ids(element);
             if ids.len() != 1
-                || !own.contains(&ids[0])
                 || (!self.joins_next_paragraph(index)
                     && (index + 1 >= self.paragraph_count()
                         || self
@@ -14201,7 +14195,6 @@ impl WordDocument {
                     decision,
                     kind_filter.as_ref(),
                     id_filter,
-                    &HashSet::new(),
                     &mut ids,
                 );
             }
@@ -14295,32 +14288,29 @@ impl WordDocument {
         let mut paragraph_mark_ids = {
             let mut ids = Vec::new();
             if let Some(raw) = self.raw_document.as_ref() {
-                let surfaced = self.text_box_surface_paragraph_ids();
                 if start_paragraph.is_none() && end_paragraph.is_none() {
                     collect_safe_paragraph_mark_revision_ids(
                         raw.root(),
                         decision,
                         kind_filter.as_ref(),
                         id_filter,
-                        &surfaced,
                         &mut ids,
                     );
                 } else {
-                    for index in start..=end {
-                        // Each copy of a text box paragraph: a box inside it
-                        // with no surface of its own is decided in both.
-                        let mut elements = self.text_box_paragraph_element_ids(index);
-                        if elements.is_empty() {
-                            elements.extend(self.paragraph(index).and_then(|p| p.node_id));
-                        }
-                        for element in elements.into_iter().filter_map(|id| raw.element(id)) {
+                    for index in
+                        (start..=end).filter(|&index| !self.is_text_box_paragraph_surface(index))
+                    {
+                        if let Some(element) = self
+                            .paragraph(index)
+                            .and_then(|paragraph| paragraph.node_id)
+                            .and_then(|id| raw.element(id))
+                        {
                             let mut paragraph_ids = Vec::new();
                             collect_safe_paragraph_mark_revision_ids(
                                 element,
                                 decision,
                                 kind_filter.as_ref(),
                                 id_filter,
-                                &surfaced,
                                 &mut paragraph_ids,
                             );
                             if let Some(targets) = targets {
@@ -14329,10 +14319,6 @@ impl WordDocument {
                             ids.extend(paragraph_ids);
                         }
                     }
-                    // A box with no surface is under the paragraph holding
-                    // it and under each paragraph of a box around it.
-                    let mut seen = HashSet::new();
-                    ids.retain(|id| seen.insert(*id));
                 }
             }
             ids
@@ -14576,6 +14562,21 @@ impl WordDocument {
             }
             return Err(error);
         }
+        let unsurfaced_count = match self.decide_unsurfaced_text_box_changes(
+            decision,
+            kind_filter.as_ref(),
+            id_filter,
+            (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end)),
+            targets,
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
+            }
+        };
         // Remove decided marks from the model before joins too. The shared
         // join transfers the surviving tail mark, which may itself have been
         // decided in this batch.
@@ -14664,11 +14665,13 @@ impl WordDocument {
         if !touched_paragraphs.is_empty()
             || !paragraph_mark_ids.is_empty()
             || !story_marks.is_empty()
+            || unsurfaced_count > 0
         {
             self.refresh_revision_counter();
         }
         Ok(changed_runs
             .saturating_add(paragraph_mark_ids.len())
+            .saturating_add(unsurfaced_count)
             .saturating_add(story_marks.len())
             .saturating_add(formatting_count)
             .saturating_add(decided_rows))
@@ -35494,15 +35497,6 @@ impl WordDocument {
         )
     }
 
-    /// The `w:p` elements, in every copy of their boxes, of the text box
-    /// paragraphs that are surfaces of their own.
-    fn text_box_surface_paragraph_ids(&self) -> HashSet<XmlNodeId> {
-        (0..self.paragraph_count())
-            .filter(|&index| self.is_text_box_paragraph_surface(index))
-            .flat_map(|index| self.text_box_paragraph_element_ids(index))
-            .collect()
-    }
-
     /// Whether surface `index` is a note's or a text box's paragraph, whose
     /// mark a review decision takes apart from the body's.
     fn is_story_paragraph_surface(&self, index: usize) -> bool {
@@ -46009,49 +46003,14 @@ fn has_unhandled_paragraph_mark_revision(
     })
 }
 
-/// The changes on `paragraph`'s own mark (`w:pPr/w:rPr`), not on a
-/// paragraph inside it.
-fn own_paragraph_mark_ids(paragraph: &XmlElement) -> HashSet<XmlNodeId> {
-    fn children<'a>(element: &'a XmlElement, name: &str) -> Vec<&'a XmlElement> {
-        element
-            .children
-            .iter()
-            .filter_map(|node| match node {
-                XmlNode::Element(child) if child.name.rsplit(':').next() == Some(name) => {
-                    Some(child)
-                }
-                _ => None,
-            })
-            .collect()
-    }
-    children(paragraph, "pPr")
-        .into_iter()
-        .flat_map(|p_pr| children(p_pr, "rPr"))
-        .flat_map(|r_pr| &r_pr.children)
-        .filter_map(|node| match node {
-            XmlNode::Element(mark) => Some(mark.id),
-            _ => None,
-        })
-        .collect()
-}
-
 fn collect_safe_paragraph_mark_revision_ids(
     element: &XmlElement,
     decision: RevisionDecision,
     kind_filter: Option<&RevisionKind>,
     id_filter: Option<RevisionIdFilter<'_>>,
-    surfaced: &HashSet<XmlNodeId>,
     ids: &mut Vec<XmlNodeId>,
 ) {
-    collect_paragraph_mark_revision_ids(
-        element,
-        decision,
-        kind_filter,
-        id_filter,
-        false,
-        surfaced,
-        ids,
-    );
+    collect_paragraph_mark_revision_ids(element, decision, kind_filter, id_filter, false, ids);
 }
 
 fn collect_join_paragraph_mark_revision_ids(
@@ -46059,37 +46018,20 @@ fn collect_join_paragraph_mark_revision_ids(
     decision: RevisionDecision,
     kind_filter: Option<&RevisionKind>,
     id_filter: Option<RevisionIdFilter<'_>>,
-    surfaced: &HashSet<XmlNodeId>,
     ids: &mut Vec<XmlNodeId>,
 ) {
-    collect_paragraph_mark_revision_ids(
-        element,
-        decision,
-        kind_filter,
-        id_filter,
-        true,
-        surfaced,
-        ids,
-    );
+    collect_paragraph_mark_revision_ids(element, decision, kind_filter, id_filter, true, ids);
 }
 
-/// The paragraph-mark changes under `element` a decision takes, but for
-/// those on the `surfaced` paragraphs: a text box paragraph that is a
-/// surface of its own is decided with both copies of its box by
-/// [`WordDocument::story_paragraph_marks_to_decide`]. Collected with the
-/// paragraph holding the box too, its mark was taken twice. A box the
-/// editor gives no surface (one in a group, or inside another box) is
-/// still collected here.
 fn collect_paragraph_mark_revision_ids(
     element: &XmlElement,
     decision: RevisionDecision,
     kind_filter: Option<&RevisionKind>,
     id_filter: Option<RevisionIdFilter<'_>>,
     join: bool,
-    surfaced: &HashSet<XmlNodeId>,
     ids: &mut Vec<XmlNodeId>,
 ) {
-    if element.name.rsplit(':').next() == Some("p") && !surfaced.contains(&element.id) {
+    if element.name.rsplit(':').next() == Some("p") {
         for p_pr in element.children.iter().filter_map(|node| match node {
             XmlNode::Element(child) if child.name.rsplit(':').next() == Some("pPr") => Some(child),
             _ => None,
@@ -46125,19 +46067,18 @@ fn collect_paragraph_mark_revision_ids(
             }
         }
     }
+    // A text box's paragraphs are surfaces of their own, decided with both
+    // copies of the box by [`WordDocument::story_paragraph_marks_to_decide`]:
+    // collected with the paragraph holding the box too, their marks were
+    // taken twice.
+    if element.name.rsplit(':').next() == Some("txbxContent") {
+        return;
+    }
     for child in element.children.iter().filter_map(|node| match node {
         XmlNode::Element(child) => Some(child),
         _ => None,
     }) {
-        collect_paragraph_mark_revision_ids(
-            child,
-            decision,
-            kind_filter,
-            id_filter,
-            join,
-            surfaced,
-            ids,
-        );
+        collect_paragraph_mark_revision_ids(child, decision, kind_filter, id_filter, join, ids);
     }
 }
 

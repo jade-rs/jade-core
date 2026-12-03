@@ -474,74 +474,360 @@ fn grouped_box_run(content: &str, fallback: &str) -> String {
     )
 }
 
-/// Two paragraphs "one" and "two", the first's mark carrying a tracked
-/// `kind` (`ins` or `del`) with id `id`.
-fn marked_paragraphs(kind: &str, id: u32) -> String {
+/// Three paragraphs as another author's review leaves them: "one" with its
+/// mark deleted and "+" inserted, "two" with its mark inserted and "-"
+/// deleted, then "three". The changes carry ids `base` to `base + 3`, in
+/// that order.
+fn reviewed_paragraphs(base: u32) -> String {
+    let attributes = |offset: u32| {
+        format!(
+            r#"w:id="{}" w:author="B" w:date="2026-01-01T00:00:00Z""#,
+            base + offset
+        )
+    };
     format!(
-        r#"<w:p><w:pPr><w:rPr><w:{kind} w:id="{id}" w:author="B" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p>"#
+        "<w:p><w:pPr><w:rPr><w:del {}/></w:rPr></w:pPr><w:r><w:t>one</w:t></w:r><w:ins {}><w:r><w:t>+</w:t></w:r></w:ins></w:p>\
+         <w:p><w:pPr><w:rPr><w:ins {}/></w:rPr></w:pPr><w:r><w:t>two</w:t></w:r><w:del {}><w:r><w:delText>-</w:delText></w:r></w:del></w:p>\
+         <w:p><w:r><w:t>three</w:t></w:r></w:p>",
+        attributes(0),
+        attributes(1),
+        attributes(2),
+        attributes(3),
     )
 }
 
-/// A paragraph mark change inside a text box the editor gives no surface
-/// (#1143 review): accepting an insertion or rejecting a deletion takes it
-/// from every copy, as the body's collection did before; a decision that
-/// would join the paragraphs fails and leaves the file as it was, rather
-/// than reporting success with the change still there.
-fn deciding_marks_in_a_box_without_surfaces(body: impl Fn(&str) -> String) {
-    for kind in ["ins", "del"] {
-        let document = common::load(&common::package(
-            &format!("{}<w:p><w:r><w:t>After</w:t></w:r></w:p>", body(kind)),
-            &[],
-        ));
-        let tag = format!("<w:{kind} ");
-        let original = xml(&document);
-        assert_eq!(original.matches(&tag).count(), 2, "{original}");
-        for decision in ["accept_revisions", "reject_revisions"] {
-            let joins = (kind == "del") == (decision == "accept_revisions");
-            let mut decided = reload(&document);
-            let result = try_apply(
-                &mut decided,
-                &mut CommandExecutor::new(),
-                json!([{ "type": decision }]),
-            );
-            if joins {
-                assert!(result.is_err(), "{kind} {decision}: {}", xml(&decided));
-                assert_eq!(xml(&decided), original, "{kind} {decision}");
-            } else {
-                result.unwrap();
+/// A text box the editor gives no surface of its own.
+#[derive(Clone, Copy, Debug)]
+enum Unsurfaced {
+    /// One of a `wpg:wgp` group, with a `v:group` fallback.
+    Grouped,
+    /// Inside a text box (with a VML fallback) of the paragraph.
+    Nested,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Container {
+    /// The body; the paragraph holding the box has its own mark deleted and
+    /// the next one an inserted "!".
+    Body,
+    /// The only cell of a table.
+    Cell,
+}
+
+/// A paragraph "Host" holding an `Unsurfaced` box of
+/// [`reviewed_paragraphs`], ids 80 on in its DrawingML copy and 90 on in
+/// its VML one, followed by a paragraph "After".
+fn unsurfaced_box_document(shape: Unsurfaced, container: Container) -> WordDocument {
+    let boxed = match shape {
+        Unsurfaced::Grouped => grouped_box_run(&reviewed_paragraphs(80), &reviewed_paragraphs(90)),
+        Unsurfaced::Nested => {
+            let outer = |base| {
+                format!(
+                    "<w:p><w:r><w:t>Outer</w:t></w:r>{}</w:p>",
+                    text_box_run(&reviewed_paragraphs(base), None)
+                )
+            };
+            text_box_run(&outer(80), Some(&outer(90)))
+        }
+    };
+    let changes = r#"w:author="C" w:date="2026-01-01T00:00:00Z""#;
+    let body = match container {
+        Container::Body => format!(
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="70" {changes}/></w:rPr></w:pPr><w:r><w:t>Host</w:t></w:r>{boxed}</w:p><w:p><w:r><w:t>After</w:t></w:r><w:ins w:id="71" {changes}><w:r><w:t>!</w:t></w:r></w:ins></w:p>"#
+        ),
+        Container::Cell => format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Host</w:t></w:r>{boxed}</w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p>"#
+        ),
+    };
+    common::load(&common::package(&body, &[]))
+}
+
+const SHAPES: [Unsurfaced; 2] = [Unsurfaced::Grouped, Unsurfaced::Nested];
+const CONTAINERS: [Container; 2] = [Container::Body, Container::Cell];
+
+/// The two copies of the box the editor gives no surface (the innermost
+/// `w:txbxContent`s), after checking they hold the same paragraphs and
+/// changes.
+fn unsurfaced_copies(document: &WordDocument) -> Vec<String> {
+    let xml = xml(document);
+    let copies: Vec<String> = xml
+        .split("<w:txbxContent>")
+        .skip(1)
+        .filter_map(|rest| {
+            rest.find("</w:txbxContent>")
+                .map(|end| rest[..end].to_owned())
+        })
+        .collect();
+    assert_eq!(copies.len(), 2, "{xml}");
+    assert_eq!(without_ids(&copies[0]), without_ids(&copies[1]), "{xml}");
+    copies
+}
+
+/// The text (`w:t`, so not deleted text) of each paragraph of `copy`.
+fn paragraph_texts(copy: &str) -> Vec<String> {
+    copy.replace("<w:p ", "<w:p>")
+        .split("<w:p>")
+        .skip(1)
+        .map(|paragraph| {
+            let mut text = String::new();
+            let mut rest = paragraph;
+            while let Some(at) = rest.find("<w:t") {
+                rest = &rest[at + 4..];
+                if !(rest.starts_with('>') || rest.starts_with(' ')) {
+                    continue;
+                }
+                rest = &rest[rest.find('>').unwrap() + 1..];
+                let end = rest.find("</w:t>").unwrap();
+                text.push_str(&rest[..end]);
+                rest = &rest[end..];
+            }
+            text
+        })
+        .collect()
+}
+
+/// The `w:id` of each tracked change of `copy`, in order.
+fn change_ids(copy: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = copy;
+    while let Some(at) = ["<w:ins ", "<w:del "]
+        .iter()
+        .filter_map(|tag| rest.find(tag))
+        .min()
+    {
+        rest = &rest[at + 7..];
+        let id = &rest[rest.find(r#"w:id=""#).unwrap() + 6..];
+        ids.push(id[..id.find('"').unwrap()].to_owned());
+    }
+    ids
+}
+
+/// The text of each paragraph of the box, as [`paragraph_texts`] reads it
+/// before any decision.
+const REVIEWED: [&str; 3] = ["one+", "two", "three"];
+
+/// What deciding the box's changes leaves: accepted, "one"'s deleted mark
+/// joins it with "two"; rejected, "two"'s inserted mark joins it with
+/// "three".
+fn all_decided(decision: &str) -> Vec<&'static str> {
+    if decision == "accept_revisions" {
+        vec!["one+two", "three"]
+    } else {
+        vec!["one", "two-three"]
+    }
+}
+
+/// #1144: Accept All and Reject All decide every change of a box the
+/// editor gives no surface, in both its copies, joining its paragraphs
+/// where Word does, and undo puts the file back byte for byte.
+#[test]
+fn deciding_all_changes_in_boxes_without_surfaces() {
+    for shape in SHAPES {
+        for container in CONTAINERS {
+            let original = unsurfaced_box_document(shape, container);
+            for copy in unsurfaced_copies(&original) {
+                assert_eq!(paragraph_texts(&copy), REVIEWED);
+                assert_eq!(change_ids(&copy).len(), 4);
+            }
+            assert_revision_ids_distinct(&reload(&original));
+            for decision in ["accept_revisions", "reject_revisions"] {
+                let case = format!("{shape:?} {container:?} {decision}");
+                let decided = decided(&original, decision, json!({}));
                 for decided in [&decided, &reload(&decided)] {
-                    let xml = xml(decided);
-                    assert!(!xml.contains(&tag), "{kind} {decision}: {xml}");
-                    assert_eq!(xml.matches("<w:t>one</w:t>").count(), 2, "{xml}");
-                    assert_eq!(xml.matches("<w:t>two</w:t>").count(), 2, "{xml}");
+                    for copy in unsurfaced_copies(decided) {
+                        assert_eq!(paragraph_texts(&copy), all_decided(decision), "{case}");
+                    }
+                    assert!(!tracks_changes(&xml(decided)), "{case}: {}", xml(decided));
+                    if let Container::Body = container {
+                        let body = if decision == "accept_revisions" {
+                            vec!["HostAfter!"]
+                        } else {
+                            vec!["Host", "After"]
+                        };
+                        assert_eq!(body_texts(decided), body, "{case}");
+                    }
+                }
+
+                let mut document = reload(&original);
+                let mut executor = CommandExecutor::new();
+                let before = xml(&document);
+                apply(&mut document, &mut executor, json!([{ "type": decision }]));
+                let after = xml(&document);
+                assert!(!tracks_changes(&after), "{case}: {after}");
+                undo(&mut document, &mut executor);
+                assert_eq!(xml(&document), before, "{case}");
+                redo(&mut document, &mut executor);
+                assert_eq!(xml(&document), after, "{case}");
+            }
+        }
+    }
+}
+
+/// #1144: a change decided by its id, the one of either copy, is decided
+/// in both copies and alone, on the file as loaded and as saved again
+/// (where the copies carry ids of their own).
+#[test]
+fn deciding_one_change_in_a_box_without_a_surface_decides_both_copies() {
+    for shape in SHAPES {
+        for container in CONTAINERS {
+            for reloaded in [false, true] {
+                let load = || {
+                    let document = unsurfaced_box_document(shape, container);
+                    if reloaded {
+                        reload(&document)
+                    } else {
+                        document
+                    }
+                };
+                for slot in 0..4 {
+                    for copy in 0..2 {
+                        for decision in ["accept_revisions", "reject_revisions"] {
+                            let case = format!(
+                                "{shape:?} {container:?} reloaded {reloaded} change {slot} copy {copy} {decision}"
+                            );
+                            let mut document = load();
+                            let id = change_ids(&unsurfaced_copies(&document)[copy])[slot].clone();
+                            let accept = decision == "accept_revisions";
+                            let expected: Vec<&str> = match (slot, accept) {
+                                (0, true) => vec!["one+two", "three"],
+                                (1, false) => vec!["one", "two", "three"],
+                                (2, false) => vec!["one+", "twothree"],
+                                (3, false) => vec!["one+", "two-", "three"],
+                                _ => REVIEWED.to_vec(),
+                            };
+                            apply(
+                                &mut document,
+                                &mut CommandExecutor::new(),
+                                json!([{ "type": decision, "revision_id": id }]),
+                            );
+                            for document in [&document, &reload(&document)] {
+                                for copy in unsurfaced_copies(document) {
+                                    assert_eq!(paragraph_texts(&copy), expected, "{case}");
+                                    assert_eq!(change_ids(&copy).len(), 3, "{case}: {copy}");
+                                }
+                                assert_revision_ids_distinct(document);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-#[test]
-fn marks_in_a_grouped_text_box_are_decided_in_both_copies() {
-    deciding_marks_in_a_box_without_surfaces(|kind| {
-        format!(
-            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
-            grouped_box_run(&marked_paragraphs(kind, 80), &marked_paragraphs(kind, 81))
-        )
-    });
+/// The first paragraph whose text starts with `text`.
+fn paragraph_with_text(document: &WordDocument, text: &str) -> usize {
+    (0..document.paragraph_count())
+        .find(|&index| {
+            document
+                .paragraph(index)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+                .starts_with(text)
+        })
+        .unwrap()
 }
 
+/// #1144: a decision over the paragraph holding the box (for a box in a
+/// box, the outer box's paragraph) decides the box's changes as deciding
+/// everything does; one over another paragraph leaves them.
 #[test]
-fn marks_in_a_text_box_inside_a_text_box_are_decided_in_both_copies() {
-    deciding_marks_in_a_box_without_surfaces(|kind| {
-        let outer = |id| {
-            format!(
-                "<w:p><w:r><w:t>Outer</w:t></w:r>{}</w:p>",
-                text_box_run(&marked_paragraphs(kind, id), None)
-            )
-        };
+fn deciding_a_range_decides_the_boxes_without_surfaces_in_it() {
+    for shape in SHAPES {
+        for container in CONTAINERS {
+            for decision in ["accept_revisions", "reject_revisions"] {
+                let case = format!("{shape:?} {container:?} {decision}");
+                let mut document = reload(&unsurfaced_box_document(shape, container));
+                let holder = paragraph_with_text(
+                    &document,
+                    match shape {
+                        Unsurfaced::Grouped => "Host",
+                        Unsurfaced::Nested => "Outer",
+                    },
+                );
+                let mut elsewhere = reload(&document);
+                let after = paragraph_with_text(&elsewhere, "After");
+                let mut executor = CommandExecutor::new();
+                let before = xml(&document);
+                apply(
+                    &mut document,
+                    &mut executor,
+                    json!([{ "type": decision, "start_paragraph": holder, "end_paragraph": holder }]),
+                );
+                for document in [&document, &reload(&document)] {
+                    for copy in unsurfaced_copies(document) {
+                        assert_eq!(paragraph_texts(&copy), all_decided(decision), "{case}");
+                        assert!(change_ids(&copy).is_empty(), "{case}: {copy}");
+                    }
+                }
+                let decided = xml(&document);
+                undo(&mut document, &mut executor);
+                assert_eq!(xml(&document), before, "{case}");
+                redo(&mut document, &mut executor);
+                assert_eq!(xml(&document), decided, "{case}");
+
+                apply(
+                    &mut elsewhere,
+                    &mut CommandExecutor::new(),
+                    json!([{ "type": decision, "start_paragraph": after, "end_paragraph": after }]),
+                );
+                for copy in unsurfaced_copies(&elsewhere) {
+                    assert_eq!(paragraph_texts(&copy), REVIEWED, "{case}");
+                    assert_eq!(change_ids(&copy).len(), 4, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// #1144: the outer box's paragraph holding the inner box has its mark
+/// deleted too. Deciding everything joins it with the outer box's next
+/// paragraph, taking the inner box along, decided.
+#[test]
+fn a_box_in_a_box_moves_with_its_joined_paragraph() {
+    let outer = |base: u32| {
         format!(
-            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
-            text_box_run(&outer(80), Some(&outer(81)))
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="{}" w:author="C" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>Outer</w:t></w:r>{}</w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p>"#,
+            base + 9,
+            text_box_run(&reviewed_paragraphs(base), None)
         )
-    });
+    };
+    let document = common::load(&common::package(
+        &format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>",
+            text_box_run(&outer(80), Some(&outer(90)))
+        ),
+        &[],
+    ));
+    for decision in ["accept_revisions", "reject_revisions"] {
+        let decided = decided(&document, decision, json!({}));
+        for decided in [&decided, &reload(&decided)] {
+            let xml = xml(decided);
+            assert!(!tracks_changes(&xml), "{decision}: {xml}");
+            for copy in unsurfaced_copies(decided) {
+                assert_eq!(paragraph_texts(&copy), all_decided(decision), "{decision}");
+            }
+            let outer: Vec<String> = (0..decided.paragraph_count())
+                .filter(|&index| decided.is_text_box_paragraph_surface(index))
+                .map(|index| {
+                    decided
+                        .paragraph(index)
+                        .unwrap()
+                        .runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect()
+                })
+                .collect();
+            let expected = if decision == "accept_revisions" {
+                vec!["OuterSecond"]
+            } else {
+                vec!["Outer", "Second"]
+            };
+            assert_eq!(outer, expected, "{decision}: {xml}");
+        }
+    }
 }
