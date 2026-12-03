@@ -27365,8 +27365,11 @@ mod tests {
             };
             let nested =
                 layout_nested_table(&context, &table, 100.0, &config, &|_| None, None).unwrap();
+            // Windows Word opens an exact row with the shared rule above it,
+            // so the growing row above ends at its content. The growing row
+            // below opens with its own rule (table-row-transitions captures).
             let expected = if exact_middle {
-                [22.0, 20.0, 21.0]
+                [21.0, 20.0, 22.0]
             } else {
                 [22.0, 21.0, 21.0]
             };
@@ -27378,8 +27381,19 @@ mod tests {
                 );
             }
             assert!((nested.height - expected.iter().sum::<f64>()).abs() < 1e-9);
-            assert_eq!(nested.rows[0].cells[0].page_top_inset, 1.0);
-            assert_eq!(nested.rows[1].cells[0].page_top_inset, 0.0);
+            let insets: Vec<_> = nested
+                .rows
+                .iter()
+                .map(|row| row.cells[0].page_top_inset)
+                .collect();
+            assert_eq!(
+                insets,
+                if exact_middle {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                }
+            );
         }
     }
 
@@ -33895,7 +33909,10 @@ mod tests {
 
     #[test]
     fn horizontal_at_least_floor_retains_cell_insets_in_original_word_rows() {
-        for (minimum, top_border, bottom_border, observed_word_height) in
+        // Word's rule centre-to-centre pitch of yokohama_table and table2x2
+        // rows. The minimum budgets the closing rule; the opening rule is
+        // the row above's closing rule, so half of each moves the pitch.
+        for (minimum, top_border, bottom_border, observed_word_pitch) in
             [(47.4, 1.5, 0.25, 56.28), (16.25, 0.25, 0.75, 24.72)]
         {
             let row = TableRow {
@@ -33909,9 +33926,16 @@ mod tests {
             cell.border_top.width_px = points_to_px(top_border);
             cell.border_bottom.width_px = points_to_px(bottom_border);
             let resolved_pt = resolve_row_height(points_to_px(10.0), 20.0, &row, &[cell]) * 0.75;
+            let (minimum, top_border, bottom_border) = (
+                f64::from(minimum),
+                f64::from(top_border),
+                f64::from(bottom_border),
+            );
+            assert!((resolved_pt - (minimum + 8.0 + bottom_border)).abs() < 1e-4);
+            let pitch = resolved_pt + (top_border - bottom_border) * 0.5;
             assert!(
-                (resolved_pt - observed_word_height).abs() <= 0.375,
-                "minimum={minimum}, resolved={resolved_pt}, Word={observed_word_height}"
+                (pitch - observed_word_pitch).abs() <= 0.375,
+                "minimum={minimum}, pitch={pitch}, Word={observed_word_pitch}"
             );
         }
     }
