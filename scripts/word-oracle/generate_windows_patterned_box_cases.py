@@ -139,8 +139,42 @@ def generate_separators(output, fixtures=FIXTURES):
         yield name
 
 
+def patterned_group_variants():
+    for pattern, mode, width in product(PATTERNS, ('sides', 'full', 'double'), (8, 16)):
+        name = f'{PREFIX}pattern-group-{pattern.lower()}-{mode}-size{width}'
+        yield name, pattern, mode, width
+
+
+def generate_patterned_groups(output, fixtures=FIXTURES):
+    for name, pattern, mode, width in patterned_group_variants():
+        with ZipFile(fixtures / f'{PREFIX}colour-group-size{width}-space4.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+
+        def replace(match):
+            side = match[2]
+            if mode == 'double':
+                style = pattern if side == 'between' else 'double'
+            elif side == 'between':
+                style = 'single'
+            elif mode == 'full' or side in ('left', 'right'):
+                style = pattern
+            else:
+                style = 'single'
+            return match[1] + f'"{style}"'
+
+        xml, count = re.subn(
+            r'(<w:(top|bottom|left|right|between) w:val=)"double"',
+            replace, parts['word/document.xml'].decode(),
+        )
+        if count != 15:
+            raise ValueError(f'Expected three paragraph boxes in {name}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
-    for generate in (generate_boxes, generate_separators, generate_corners):
+    for generate in (generate_boxes, generate_separators, generate_corners, generate_patterned_groups):
         for name in generate(FIXTURES):
             print(name)
     for name in generate_boxes(FIXTURES, variants=rtl_box_variants):
