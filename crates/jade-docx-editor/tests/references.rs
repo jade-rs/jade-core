@@ -8,6 +8,7 @@ use jade_docx_editor::commands::CommandExecutor;
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessEditRequest;
+use jade_docx_layout::selection::TextPosition;
 use serde_json::{json, Value};
 
 mod common;
@@ -2495,4 +2496,299 @@ fn select_all_ending_in_an_endnote_tracked_deletes_the_body() {
 #[test]
 fn select_all_ending_in_an_endnote_tracked_replaces_the_body() {
     select_all_and_replace(Note::End, true, "X");
+}
+
+/// "Hello" with a note whose paragraphs read "one", "two" and so on up to
+/// `count` of them, change tracking off.
+fn hello_with_note_paragraphs(kind: Note, count: usize) -> WordDocument {
+    let words = ["one", "two", "three"];
+    with_part_xml(&hello_with(kind), kind.part(), |xml| {
+        let mut paragraphs = String::from("<w:t>one</w:t></w:r></w:p>");
+        for word in &words[1..count] {
+            paragraphs.push_str(&format!("<w:p><w:r><w:t>{word}</w:t></w:r></w:p>"));
+        }
+        xml.replacen("<w:t>note</w:t></w:r></w:p>", &paragraphs, 1)
+    })
+}
+
+/// The text of each note paragraph, in order.
+fn note_texts(document: &WordDocument) -> Vec<String> {
+    (0..document.paragraph_count())
+        .filter(|&index| document.is_note_paragraph_surface(index))
+        .map(|index| text(document, index))
+        .collect()
+}
+
+/// How many paragraph marks of `xml` are tracked deletions.
+fn deleted_paragraph_marks(xml: &str) -> usize {
+    xml.split("<w:pPr>")
+        .skip(1)
+        .filter(|rest| rest[..rest.find("</w:pPr>").unwrap()].contains("<w:del "))
+        .count()
+}
+
+/// #1136: a range from the second letter of a note's first paragraph to the
+/// third letter of its last, replaced by `typed`. Tracked, Word marks the
+/// selected text and the marks between the paragraphs deleted and the typed
+/// text inserted; accepting joins the paragraphs and rejecting restores
+/// them. Untracked, the paragraphs are joined at once.
+fn replacing_across_note_paragraphs(kind: Note, count: usize, tracked: bool, typed: &str) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with_note_paragraphs(kind, count);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_texts = note_texts(&document);
+    assert_eq!(original_texts.len(), count, "{original_texts:?}");
+    let original_body = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    let first = note_paragraph(&document, "one");
+    let last = first + count - 1;
+    let prefix = &original_texts[0][..original_texts[0].find("one").unwrap()];
+    let joined = vec![format!(
+        "{prefix}o{typed}{}",
+        &["one", "two", "three"][count - 1][2..]
+    )];
+    // The note's number before "one" is drawn but not in the paragraph text.
+    let start = document
+        .model_to_rendered_text_position(TextPosition::new(first, prefix.len() + 1))
+        .offset;
+    replace_range(
+        &mut document,
+        &mut executor,
+        (first, start),
+        (last, 2),
+        typed,
+    );
+
+    for document in [&document, &reload(&document)] {
+        assert_eq!(body_xml(document), original_body);
+        let notes = part(document, kind.part());
+        if tracked {
+            assert_eq!(note_texts(document).len(), count, "{notes}");
+            assert_eq!(deleted_paragraph_marks(&notes), count - 1, "{notes}");
+            assert!(
+                inside_deletion(&notes, "<w:delText>ne</w:delText>"),
+                "{notes}"
+            );
+            if count == 3 {
+                assert!(
+                    inside_deletion(&notes, "<w:delText>two</w:delText>"),
+                    "{notes}"
+                );
+            }
+            if !typed.is_empty() {
+                assert!(
+                    inside_insertion(&notes, &format!("<w:t>{typed}</w:t>")),
+                    "{notes}"
+                );
+            }
+            assert_revision_ids_distinct(document, kind);
+        } else {
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(document), joined, "{notes}");
+        }
+    }
+
+    if tracked {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        for accepted in [&accepted, &reload(&accepted)] {
+            let notes = part(accepted, kind.part());
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(accepted), joined, "{notes}");
+        }
+        let mut rejected = reload(&document);
+        apply(
+            &mut rejected,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "reject_revisions" }]),
+        );
+        for rejected in [&rejected, &reload(&rejected)] {
+            let notes = part(rejected, kind.part());
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(note_texts(rejected), original_texts, "{notes}");
+        }
+    }
+
+    let replaced = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    assert_eq!(note_texts(&document), original_texts);
+    assert_eq!(body_xml(&document), original_body);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), replaced);
+
+    if tracked {
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "accept_revisions" }]),
+        );
+        assert_eq!(note_texts(&document), joined);
+        assert!(!tracks_changes(&part(&document, kind.part())));
+        undo(&mut document, &mut executor);
+        assert_eq!(part(&document, kind.part()), replaced);
+    }
+}
+
+/// Enter in a note with change tracking on records an inserted paragraph
+/// mark; Backspace by another author at the start of a note paragraph
+/// records a deleted one, which accepting joins.
+fn tracked_enter_and_backspace_in_a_note(kind: Note) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with_note_paragraphs(kind, 2);
+    start_tracking(&mut document, &mut executor, "A");
+    let original_texts = note_texts(&document);
+    let second = note_paragraph(&document, "two");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_paragraph_break", "paragraph": second, "offset": 1 }]),
+    );
+    for document in [&document, &reload(&document)] {
+        let notes = part(document, kind.part());
+        assert_eq!(note_texts(document).len(), 3, "{notes}");
+        assert_eq!(notes.matches("<w:rPr><w:ins ").count(), 1, "{notes}");
+        assert_revision_ids_distinct(document, kind);
+    }
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions" }]),
+    );
+    assert_eq!(note_texts(&rejected), original_texts);
+
+    // Another author deletes the mark between "one" and "t".
+    let mut document = reload(&document);
+    let mut executor = CommandExecutor::new();
+    start_tracking(&mut document, &mut executor, "B");
+    let second = (0..document.paragraph_count())
+        .find(|&index| document.is_note_paragraph_surface(index) && text(&document, index) == "t")
+        .unwrap();
+    let original_notes = part(&document, kind.part());
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "delete_text", "paragraph": second, "offset": 0,
+                 "direction": "backward", "count": 1 }]),
+    );
+    for document in [&document, &reload(&document)] {
+        let notes = part(document, kind.part());
+        assert_eq!(deleted_paragraph_marks(&notes), 1, "{notes}");
+        assert_revision_ids_distinct(document, kind);
+    }
+    let marked = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), marked);
+
+    let mut accepted = reload(&document);
+    apply(
+        &mut accepted,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "accept_revisions" }]),
+    );
+    let prefix = &original_texts[0][..original_texts[0].find("one").unwrap()];
+    assert_eq!(
+        note_texts(&accepted),
+        [format!("{prefix}onet"), "wo".to_owned()]
+    );
+    assert!(!tracks_changes(&part(&accepted, kind.part())));
+}
+
+#[test]
+fn tracked_enter_and_backspace_in_a_footnote() {
+    tracked_enter_and_backspace_in_a_note(Note::Foot);
+}
+
+#[test]
+fn tracked_enter_and_backspace_in_an_endnote() {
+    tracked_enter_and_backspace_in_a_note(Note::End);
+}
+
+#[test]
+fn tracked_deleting_across_two_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 2, true, "");
+}
+
+#[test]
+fn tracked_replacing_across_two_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 2, true, "X");
+}
+
+#[test]
+fn deleting_across_two_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 2, false, "");
+}
+
+#[test]
+fn replacing_across_two_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 2, false, "X");
+}
+
+#[test]
+fn tracked_deleting_across_three_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 3, true, "");
+}
+
+#[test]
+fn tracked_replacing_across_three_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 3, true, "X");
+}
+
+#[test]
+fn deleting_across_three_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 3, false, "");
+}
+
+#[test]
+fn replacing_across_three_paragraphs_of_a_footnote() {
+    replacing_across_note_paragraphs(Note::Foot, 3, false, "X");
+}
+
+#[test]
+fn tracked_deleting_across_two_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 2, true, "");
+}
+
+#[test]
+fn tracked_replacing_across_two_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 2, true, "X");
+}
+
+#[test]
+fn deleting_across_two_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 2, false, "");
+}
+
+#[test]
+fn replacing_across_two_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 2, false, "X");
+}
+
+#[test]
+fn tracked_deleting_across_three_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 3, true, "");
+}
+
+#[test]
+fn tracked_replacing_across_three_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 3, true, "X");
+}
+
+#[test]
+fn deleting_across_three_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 3, false, "");
+}
+
+#[test]
+fn replacing_across_three_paragraphs_of_an_endnote() {
+    replacing_across_note_paragraphs(Note::End, 3, false, "X");
 }

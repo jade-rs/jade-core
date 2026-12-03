@@ -13457,6 +13457,11 @@ impl WordDocument {
         );
         let mut joins = Vec::new();
         for index in start..=end {
+            // A note paragraph's mark is in the note's part, decided by
+            // [`Self::note_paragraph_marks_to_decide`].
+            if self.is_note_paragraph_surface(index) {
+                continue;
+            }
             let Some(element) = self
                 .paragraph(index)
                 .and_then(|paragraph| paragraph.node_id)
@@ -13613,23 +13618,7 @@ impl WordDocument {
                 .map_err(|e| e.to_string())?;
             Ok(())
         };
-        if self.is_note_paragraph_surface(to) {
-            let (part, mut raw, id) = self
-                .note_paragraph_xml(to)
-                .ok_or("note paragraph XML is missing")?;
-            replace(&mut raw, id)?;
-            self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
-        } else {
-            let id = self
-                .paragraph(to)
-                .and_then(|p| p.node_id)
-                .ok_or("joined paragraph has no XML node")?;
-            let raw = self
-                .raw_document
-                .as_mut()
-                .ok_or("joined paragraph XML is missing")?;
-            replace(raw, id)?;
-        }
+        self.edit_paragraph_xml(to, replace)?;
         self.paragraph_mut(to)
             .ok_or("joined paragraph is missing")?
             .properties
@@ -13638,22 +13627,40 @@ impl WordDocument {
         Ok(())
     }
 
-    fn append_paragraph_mark_revisions_raw(
+    /// Runs `edit` on the XML of paragraph `index` where it is kept: the
+    /// document part, or the part of the note the paragraph belongs to, which
+    /// is written back after the edit.
+    fn edit_paragraph_xml<T>(
         &mut self,
-        paragraph_index: usize,
-        marks: &[XmlElement],
-    ) -> Result<(), String> {
-        if marks.is_empty() {
-            return Ok(());
+        index: usize,
+        edit: impl FnOnce(&mut DocxXmlDocument, XmlNodeId) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.is_note_paragraph_surface(index) {
+            let (part, mut raw, id) = self
+                .note_paragraph_xml(index)
+                .ok_or("note paragraph XML is missing")?;
+            let edited = edit(&mut raw, id)?;
+            self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
+            return Ok(edited);
         }
-        let paragraph_id = self
-            .paragraph(paragraph_index)
+        let id = self
+            .paragraph(index)
             .and_then(|paragraph| paragraph.node_id)
-            .ok_or("joined paragraph has no raw XML surface")?;
+            .ok_or("paragraph has no raw XML surface")?;
         let raw = self
             .raw_document
             .as_mut()
-            .ok_or("joined paragraph has no raw XML document")?;
+            .ok_or("paragraph has no raw XML document")?;
+        edit(raw, id)
+    }
+
+    /// Adds the tracked changes `marks` to the mark of paragraph
+    /// `paragraph_id` (`w:pPr/w:rPr`), creating the properties it lacks.
+    fn append_paragraph_mark_revisions_xml(
+        raw: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        marks: &[XmlElement],
+    ) -> Result<(), String> {
         let paragraph = raw
             .element(paragraph_id)
             .ok_or("joined paragraph XML node was lost")?;
@@ -13706,7 +13713,6 @@ impl WordDocument {
             raw.insert_node(r_pr_id, insert_at, XmlNode::Element(mark.clone()))
                 .map_err(|error| error.to_string())?;
         }
-        self.refresh_paragraph_mark_revision(paragraph_index);
         Ok(())
     }
 
@@ -13715,17 +13721,16 @@ impl WordDocument {
     /// into the model, which the final view joins paragraphs by. Edits that
     /// add or decide a mark revision change only the XML.
     pub(crate) fn refresh_paragraph_mark_revision(&mut self, paragraph_index: usize) {
-        let Some(paragraph_id) = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
-        else {
-            return;
+        let note_paragraph;
+        let element = if self.is_note_paragraph_surface(paragraph_index) {
+            note_paragraph = self.paragraph_xml_element(paragraph_index);
+            note_paragraph.as_ref()
+        } else {
+            self.paragraph(paragraph_index)
+                .and_then(|paragraph| paragraph.node_id)
+                .and_then(|id| self.raw_document.as_ref()?.element(id))
         };
-        let Some(element) = self
-            .raw_document
-            .as_ref()
-            .and_then(|raw| raw.element(paragraph_id))
-        else {
+        let Some(element) = element else {
             return;
         };
         fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
@@ -13789,44 +13794,47 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
     ) -> Result<(), String> {
+        let attributes = self.paragraph_mark_revision_attributes()?;
+        self.edit_paragraph_xml(paragraph_index, |raw, paragraph_id| {
+            let paragraph = raw
+                .element(paragraph_id)
+                .ok_or("paragraph break XML node was lost")?;
+            let r_pr_id = paragraph.children.iter().find_map(|child| match child {
+                XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
+                    p_pr.children.iter().find_map(|child| match child {
+                        XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
+                            Some(r_pr.id)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+            if let Some(r_pr_id) = r_pr_id {
+                let r_pr = raw
+                    .element_mut(r_pr_id)
+                    .ok_or("paragraph mark properties were lost")?;
+                r_pr.children.retain(|child| {
+                    !matches!(child, XmlNode::Element(element) if matches!(element.name.rsplit(':').next(), Some("ins" | "del")))
+                });
+                raw.rebuild_index_for_subtree(r_pr_id);
+            }
+            let mark = raw.create_element("w:ins", attributes, Vec::new());
+            Self::append_paragraph_mark_revisions_xml(raw, paragraph_id, &[mark])
+        })?;
+        self.refresh_paragraph_mark_revision(paragraph_index);
+        Ok(())
+    }
+
+    /// The `w:id`, author and dates of a tracked change to a paragraph mark
+    /// recorded now, with a fresh id.
+    fn paragraph_mark_revision_attributes(&mut self) -> Result<Vec<XmlAttribute>, String> {
         let session = self
             .recording_revision_session()
             .ok_or("paragraph break has no revision session")?;
-        let paragraph_id = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
-            .ok_or("paragraph break has no raw XML surface")?;
-        let raw = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?;
-        let paragraph = raw
-            .element(paragraph_id)
-            .ok_or("paragraph break XML node was lost")?;
-        let r_pr_id = paragraph.children.iter().find_map(|child| match child {
-            XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
-                p_pr.children.iter().find_map(|child| match child {
-                    XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
-                        Some(r_pr.id)
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
-        if let Some(r_pr_id) = r_pr_id {
-            let r_pr = raw
-                .element_mut(r_pr_id)
-                .ok_or("paragraph mark properties were lost")?;
-            r_pr.children.retain(|child| {
-                !matches!(child, XmlNode::Element(element) if matches!(element.name.rsplit(':').next(), Some("ins" | "del")))
-            });
-            raw.rebuild_index_for_subtree(r_pr_id);
-        }
-        let revision_id = self.allocate_revision_id().to_string();
         let mut attributes = vec![XmlAttribute {
             name: "w:id".into(),
-            value: revision_id,
+            value: self.allocate_revision_id().to_string(),
         }];
         for (name, value) in [
             ("w:author", session.author),
@@ -13840,12 +13848,7 @@ impl WordDocument {
                 });
             }
         }
-        let mark = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?
-            .create_element("w:ins", attributes, Vec::new());
-        self.append_paragraph_mark_revisions_raw(paragraph_index, &[mark])
+        Ok(attributes)
     }
 
     pub(crate) fn is_own_inserted_paragraph_break(&self, paragraph_index: usize) -> bool {
@@ -13918,20 +13921,12 @@ impl WordDocument {
     }
 
     fn mark_deleted_paragraph_break_raw(&mut self, paragraph_index: usize) -> Result<(), String> {
-        let session = self
-            .recording_revision_session()
-            .ok_or("paragraph break has no revision session")?;
-        let paragraph_id = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
+        if self.recording_revision_session().is_none() {
+            return Err("paragraph break has no revision session".into());
+        }
+        let paragraph = self
+            .paragraph_xml_element(paragraph_index)
             .ok_or("paragraph break has no raw XML surface")?;
-        let raw = self
-            .raw_document
-            .as_ref()
-            .ok_or("paragraph break has no raw XML document")?;
-        let paragraph = raw
-            .element(paragraph_id)
-            .ok_or("paragraph break XML node was lost")?;
         let has_existing_mark = paragraph.children.iter().any(|child| match child {
             XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
                 p_pr.children.iter().any(|child| match child {
@@ -13948,29 +13943,13 @@ impl WordDocument {
         if has_existing_mark {
             return Err("paragraph break already has a review marker".into());
         }
-        let revision_id = self.allocate_revision_id().to_string();
-        let mut attributes = vec![XmlAttribute {
-            name: "w:id".into(),
-            value: revision_id,
-        }];
-        for (name, value) in [
-            ("w:author", session.author),
-            ("w:date", session.date),
-            ("w16du:dateUtc", session.date_utc),
-        ] {
-            if let Some(value) = value {
-                attributes.push(XmlAttribute {
-                    name: name.into(),
-                    value,
-                });
-            }
-        }
-        let mark = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?
-            .create_element("w:del", attributes, Vec::new());
-        self.append_paragraph_mark_revisions_raw(paragraph_index, &[mark])
+        let attributes = self.paragraph_mark_revision_attributes()?;
+        self.edit_paragraph_xml(paragraph_index, |raw, paragraph_id| {
+            let mark = raw.create_element("w:del", attributes, Vec::new());
+            Self::append_paragraph_mark_revisions_xml(raw, paragraph_id, &[mark])
+        })?;
+        self.refresh_paragraph_mark_revision(paragraph_index);
+        Ok(())
     }
 
     /// Accepts tracked changes. `id_filter` narrows to the single revision
@@ -14117,6 +14096,20 @@ impl WordDocument {
         if decides_note_marks {
             return EditScope::Document;
         }
+        // So does joining note paragraphs.
+        let joins_note_paragraphs = self
+            .note_paragraph_marks_to_decide(
+                RevisionDecision::from_accept(accept),
+                kind_filter,
+                id_filter,
+                start,
+                end,
+                targets,
+            )
+            .map_or(true, |marks| marks.iter().any(|(_, _, joins)| *joins));
+        if joins_note_paragraphs {
+            return EditScope::Document;
+        }
         let range = (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end));
         match self.revision_join_paragraphs(
             RevisionDecision::from_accept(accept),
@@ -14254,6 +14247,14 @@ impl WordDocument {
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
             .collect();
+        let note_marks = self.note_paragraph_marks_to_decide(
+            decision,
+            kind_filter.as_ref(),
+            id_filter,
+            start,
+            end,
+            targets,
+        )?;
         let snapshot = if snapshot_on_failure {
             self.snapshot_including_package()
         } else {
@@ -14555,6 +14556,14 @@ impl WordDocument {
                 self.refresh_paragraph_mark_revision(index);
             }
         }
+        // Last first, so the note paragraphs before a join keep their
+        // indices; rows and body joins find theirs by XML id.
+        if let Err(error) = self.decide_note_paragraph_marks(&note_marks) {
+            if let Some(snapshot) = snapshot {
+                self.restore_snapshot(snapshot);
+            }
+            return Err(error);
+        }
         let decided_rows = match self.decide_rows(rows) {
             Ok(count) => count,
             Err(error) => {
@@ -14575,38 +14584,13 @@ impl WordDocument {
             else {
                 continue;
             };
-            let Some(model_offset) = self
-                .paragraph(index)
-                .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
-            else {
+            if let Err(error) = self.join_reviewed_paragraph(index) {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);
                 } else {
                     self.revision_session = session;
                 }
-                return Err("paragraph selected for revision join was lost".into());
-            };
-            // After the note numbers that end the paragraph: Delete in front
-            // of one deletes the note, not the paragraph mark.
-            let position = TextPosition::new(
-                index,
-                self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
-                    .offset
-                    .max(self.rendered_paragraph_len(index)),
-            );
-            let range = SelectionRange::collapsed(position);
-            let mut selection = Some(range);
-            let mut context = CommandContext::new(self, &mut selection);
-            if let Err(error) = CommandExecutor::new().execute(
-                Box::new(DeleteTextCommand::new(range, DeleteDirection::Forward)),
-                &mut context,
-            ) {
-                if let Some(snapshot) = snapshot {
-                    self.restore_snapshot(snapshot);
-                } else {
-                    self.revision_session = session;
-                }
-                return Err(format!("failed to join reviewed paragraph mark: {error}"));
+                return Err(error);
             }
         }
         self.revision_session = session;
@@ -14641,13 +14625,141 @@ impl WordDocument {
                 return Err(error);
             }
         }
-        if !touched_paragraphs.is_empty() || !paragraph_mark_ids.is_empty() {
+        if !touched_paragraphs.is_empty()
+            || !paragraph_mark_ids.is_empty()
+            || !note_marks.is_empty()
+        {
             self.refresh_revision_counter();
         }
         Ok(changed_runs
             .saturating_add(paragraph_mark_ids.len())
+            .saturating_add(note_marks.len())
             .saturating_add(formatting_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Joins paragraph `index` with the next one by deleting its mark, as
+    /// accepting a deleted mark or rejecting an inserted one does. The caller
+    /// takes the revision session away first, so the join is not tracked.
+    fn join_reviewed_paragraph(&mut self, index: usize) -> Result<(), String> {
+        let model_offset = self
+            .paragraph(index)
+            .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
+            .ok_or("paragraph selected for revision join was lost")?;
+        // After the note numbers that end the paragraph: Delete in front
+        // of one deletes the note, not the paragraph mark.
+        let position = TextPosition::new(
+            index,
+            self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
+                .offset
+                .max(self.rendered_paragraph_len(index)),
+        );
+        let range = SelectionRange::collapsed(position);
+        let mut selection = Some(range);
+        let mut context = CommandContext::new(self, &mut selection);
+        CommandExecutor::new()
+            .execute(
+                Box::new(DeleteTextCommand::new(range, DeleteDirection::Forward)),
+                &mut context,
+            )
+            .map(|_| ())
+            .map_err(|error| format!("failed to join reviewed paragraph mark: {error}"))
+    }
+
+    /// The tracked insertions and deletions of note paragraph marks in
+    /// `start..=end` a decision takes, read from the model, with whether
+    /// deciding each joins its paragraph with the next.
+    fn note_paragraph_marks_to_decide(
+        &self,
+        decision: RevisionDecision,
+        kind_filter: Option<&RevisionKind>,
+        id_filter: Option<RevisionIdFilter<'_>>,
+        start: usize,
+        end: usize,
+        targets: Option<&RevisionTargets>,
+    ) -> Result<Vec<(usize, RevisionKind, bool)>, String> {
+        let mut marks = Vec::new();
+        for index in start..=end {
+            if !self.is_note_paragraph_surface(index) {
+                continue;
+            }
+            let Some(mark) = self
+                .paragraph(index)
+                .and_then(|paragraph| paragraph.properties.as_ref())
+                .and_then(|properties| properties.mark_revision.as_deref())
+            else {
+                continue;
+            };
+            if !matches!(mark.kind, RevisionKind::Inserted | RevisionKind::Deleted)
+                || kind_filter.is_some_and(|filter| filter != &mark.kind)
+                || id_filter.is_some_and(|filter| !filter.matches(mark.id.as_deref()))
+                || targets
+                    .is_some_and(|targets| !targets.names_paragraph_mark(index, mark.id.as_deref()))
+            {
+                continue;
+            }
+            let joins = matches!(
+                (decision, &mark.kind),
+                (RevisionDecision::Accept, RevisionKind::Deleted)
+                    | (RevisionDecision::Reject, RevisionKind::Inserted)
+            );
+            if joins && !self.joins_next_paragraph(index) {
+                return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
+            }
+            marks.push((index, mark.kind.clone(), joins));
+        }
+        Ok(marks)
+    }
+
+    /// Takes the tracked changes `marks` off their note paragraphs' marks,
+    /// then joins the paragraphs whose decision deletes the mark, last
+    /// first.
+    fn decide_note_paragraph_marks(
+        &mut self,
+        marks: &[(usize, RevisionKind, bool)],
+    ) -> Result<(), String> {
+        for (index, kind, _) in marks {
+            let name = if *kind == RevisionKind::Inserted {
+                "ins"
+            } else {
+                "del"
+            };
+            self.edit_paragraph_xml(*index, |raw, paragraph_id| {
+                let local = |element: &XmlElement, local: &str| {
+                    element.name.rsplit(':').next() == Some(local)
+                };
+                let r_pr_id = raw
+                    .element(paragraph_id)
+                    .ok_or("note paragraph XML node was lost")?
+                    .children
+                    .iter()
+                    .find_map(|child| match child {
+                        XmlNode::Element(p_pr) if local(p_pr, "pPr") => {
+                            p_pr.children.iter().find_map(|child| match child {
+                                XmlNode::Element(r_pr) if local(r_pr, "rPr") => Some(r_pr.id),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .ok_or("note paragraph mark revision XML was lost")?;
+                raw.element_mut(r_pr_id)
+                    .ok_or("note paragraph mark properties were lost")?
+                    .children
+                    .retain(|child| !matches!(child, XmlNode::Element(mark) if local(mark, name)));
+                raw.rebuild_index_for_subtree(r_pr_id);
+                Ok(())
+            })?;
+            self.refresh_paragraph_mark_revision(*index);
+        }
+        let session = self.revision_session.take();
+        let joined = marks
+            .iter()
+            .rev()
+            .filter(|(_, _, joins)| *joins)
+            .try_for_each(|(index, _, _)| self.join_reviewed_paragraph(*index));
+        self.revision_session = session;
+        joined
     }
 
     /// Inserts `text` at model offset `offset` of the paragraph at surface
@@ -45561,6 +45673,14 @@ impl RevisionTargets {
 
     fn has_paragraph_mark(&self, paragraph: usize) -> bool {
         self.marks.contains_key(&paragraph)
+    }
+
+    /// Whether a target names the paragraph-mark revision `id` of
+    /// `paragraph`.
+    fn names_paragraph_mark(&self, paragraph: usize, id: Option<&str>) -> bool {
+        self.marks
+            .get(&paragraph)
+            .is_some_and(|ids| ids.iter().any(|wanted| wanted.as_deref() == id))
     }
 
     fn contains_run(&self, paragraph: usize, start: usize, end: usize, id: Option<&str>) -> bool {

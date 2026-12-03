@@ -290,11 +290,15 @@ impl DeleteTextCommand {
         ctx: &mut CommandContext<'_>,
         paragraph_index: usize,
     ) -> CommandResult<()> {
-        if ctx
-            .document
-            .is_own_inserted_paragraph_break(paragraph_index)
+        // A note keeps its paragraphs' XML in its own part, which the
+        // journal does not cover.
+        let note = ctx.document.is_note_paragraph_surface(paragraph_index);
+        if note
+            || ctx
+                .document
+                .is_own_inserted_paragraph_break(paragraph_index)
         {
-            let snapshot = if ctx.document.is_note_paragraph_surface(paragraph_index) {
+            let snapshot = if note {
                 ctx.document.snapshot_including_package()
             } else {
                 ctx.document.snapshot()
