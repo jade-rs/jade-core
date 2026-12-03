@@ -1,9 +1,11 @@
 //! Tracked paragraph marks inside a text box (#1139).
 
+use jade_docx_editor::commands::insert_paragraph_break::InsertParagraphBreakCommand;
 use jade_docx_editor::commands::CommandExecutor;
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessEditRequest;
+use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use serde_json::{json, Value};
 
 mod common;
@@ -1000,25 +1002,28 @@ fn nested_object_document(nested: Nested) -> WordDocument {
     boxed_object_document(nested, &paragraphs, &paragraphs)
 }
 
+/// A `w:p` of `text`, `*` standing for a `Nested` object.
+fn object_paragraph(nested: Nested, text: &str) -> String {
+    let runs: Vec<String> = text
+        .split('*')
+        .map(|text| {
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!("<w:r><w:t>{text}</w:t></w:r>")
+            }
+        })
+        .collect();
+    format!("<w:p>{}</w:p>", runs.join(&object_run(nested)))
+}
+
 /// An editable box whose paragraphs are `paragraphs`, with a VML fallback
 /// whose paragraphs are `fallback`: `*` stands for a `Nested` object.
 fn boxed_object_document(nested: Nested, paragraphs: &[&str], fallback: &[&str]) -> WordDocument {
     let content = |paragraphs: &[&str]| -> String {
         paragraphs
             .iter()
-            .map(|text| {
-                let runs: Vec<String> = text
-                    .split('*')
-                    .map(|text| {
-                        if text.is_empty() {
-                            String::new()
-                        } else {
-                            format!("<w:r><w:t>{text}</w:t></w:r>")
-                        }
-                    })
-                    .collect();
-                format!("<w:p>{}</w:p>", runs.join(&object_run(nested)))
-            })
+            .map(|text| object_paragraph(nested, text))
             .collect()
     };
     common::load(&common::package(
@@ -1508,8 +1513,11 @@ fn enter_after_a_box_puts_the_markers_after_it_on_their_side() {
     );
     // Where Enter goes, then the paragraph each marker ends up in:
     // bookmark start and end, comment range start and end.
-    let cases: [(&str, [usize; 4]); 3] = [
+    let cases: [(&str, [usize; 4]); 4] = [
         ("AB", [0, 1, 1, 1]),
+        // #1150: right after the box, its bookmark end stays with it; the
+        // comment range starting there goes with "C".
+        ("AB*", [0, 0, 1, 1]),
         ("AB*C", [0, 0, 0, 0]),
         ("AB*CD", [0, 0, 0, 0]),
     ];
@@ -1561,5 +1569,205 @@ fn enter_after_a_box_puts_the_markers_after_it_on_their_side() {
             redo(&mut document, &mut executor);
             assert_eq!(xml(&document), edited, "{case}: redo");
         }
+    }
+}
+
+/// Where the paragraph an Enter test splits is.
+#[derive(Clone, Copy, Debug)]
+enum Story {
+    Body,
+    Cell,
+    /// An editable text box's paragraph, in both of its copies.
+    Box,
+}
+
+/// A document whose paragraph `text` (`*` standing for a `Nested`
+/// object) is in `story`, with a body paragraph "After" after it.
+fn story_document(story: Story, nested: Nested, text: &str) -> WordDocument {
+    let paragraph = object_paragraph(nested, text);
+    let story = match story {
+        Story::Body => paragraph,
+        Story::Cell => format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{paragraph}</w:tc></w:tr></w:tbl>"#
+        ),
+        Story::Box => format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
+            text_box_run(&paragraph, Some(&paragraph))
+        ),
+    };
+    common::load(&common::package(
+        &format!("{story}<w:p><w:r><w:t>After</w:t></w:r></w:p>"),
+        &[("image1.png", common::png())],
+    ))
+}
+
+/// The `w:p`s of `story` in `xml`, for each copy of it (a box has two).
+fn story_paragraphs(story: Story, xml: &str) -> Vec<Vec<&str>> {
+    match story {
+        Story::Body => {
+            let body = &xml[xml.find("<w:body>").unwrap() + "<w:body>".len()..];
+            vec![children(body, "w:p")]
+        }
+        Story::Cell => {
+            let cell = &xml[xml.find("<w:tc>").unwrap() + "<w:tc>".len()..];
+            vec![children(cell, "w:p")]
+        }
+        Story::Box => outer_copies(xml)
+            .into_iter()
+            .map(|copy| children(copy, "w:p"))
+            .collect(),
+    }
+}
+
+/// Each paragraph of `paragraphs` as its text with `*` for each object,
+/// and the objects' runs.
+fn shapes(paragraphs: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut objects = Vec::new();
+    let texts = paragraphs
+        .iter()
+        .map(|paragraph| {
+            let inner = &paragraph[paragraph.find('>').unwrap() + 1..];
+            let mut text = String::new();
+            for run in children(inner, "w:r") {
+                if run.contains("<w:drawing") || run.contains("<w:pict") {
+                    objects.push(run.to_owned());
+                    text.push('*');
+                } else {
+                    text.push_str(&paragraph_texts(&format!("<w:p>{run}")).concat());
+                }
+            }
+            text
+        })
+        .collect();
+    (texts, objects)
+}
+
+/// The `w:pPr` of `paragraph` itself (empty without one).
+fn own_mark(paragraph: &str) -> &str {
+    let inner = &paragraph[paragraph.find('>').unwrap() + 1..];
+    if inner.starts_with("<w:pPr>") || inner.starts_with("<w:pPr ") {
+        &inner[..element_end(inner, 0, "w:pPr")]
+    } else {
+        ""
+    }
+}
+
+/// #1150: Enter right after an inline object (a picture or a text box)
+/// leaves it before the break, as Word does: "AB*|C" gives "AB*" and "C".
+/// Enter before one still moves it after the break. The object's XML is
+/// kept as it was, in a body paragraph, a table cell and both copies of a
+/// text box; with and without tracking changes; and the caret goes to the
+/// start of the new paragraph. Undo and redo give the markup back exactly.
+#[test]
+fn enter_right_after_an_object_keeps_it_before_the_break() {
+    // The paragraph, where Enter goes, then the two paragraphs it leaves.
+    let cases: [(&str, &str, [&str; 2]); 7] = [
+        ("AB*C", "AB*", ["AB*", "C"]),
+        ("AB*C", "AB", ["AB", "*C"]),
+        ("AB**C", "AB*", ["AB*", "*C"]),
+        ("AB**C", "AB**", ["AB**", "C"]),
+        ("AB*", "AB*", ["AB*", ""]),
+        ("*C", "*", ["*", "C"]),
+        ("*C", "", ["", "*C"]),
+    ];
+    for story in [Story::Body, Story::Cell, Story::Box] {
+        for nested in [Nested::Picture, Nested::Box] {
+            for tracked in [false, true] {
+                for (text, prefix, halves) in cases {
+                    let case = format!("{story:?} {nested:?} tracked={tracked} {text} at {prefix}");
+                    let mut session =
+                        common::Session::new(reload(&story_document(story, nested, text)));
+                    if tracked {
+                        start_tracking(&mut session.document, &mut session.executor, "A");
+                    }
+                    let loaded = xml(&session.document);
+                    let objects: Vec<Vec<String>> = story_paragraphs(story, &loaded)
+                        .iter()
+                        .map(|paragraphs| shapes(paragraphs).1)
+                        .collect();
+                    let paragraph = paragraph_with_text(&session.document, &text.replace('*', ""));
+                    let at =
+                        SelectionRange::collapsed(TextPosition::new(paragraph, rendered(prefix)));
+                    session.selection = Some(at);
+                    session.run(Box::new(InsertParagraphBreakCommand::new(at)));
+
+                    let caret = session.selection.unwrap();
+                    assert!(caret.is_collapsed(), "{case}");
+                    assert_eq!(caret.focus.offset, 0, "{case}");
+                    assert_eq!(
+                        session
+                            .document
+                            .rendered_paragraph_text(caret.focus.paragraph)
+                            .replace('\u{fffc}', "*"),
+                        halves[1],
+                        "{case}: the caret is in the new paragraph"
+                    );
+                    let edited = xml(&session.document);
+                    for saved in [edited.clone(), xml(&reload(&session.document))] {
+                        let copies = story_paragraphs(story, &saved);
+                        assert_eq!(
+                            copies.len(),
+                            if matches!(story, Story::Box) { 2 } else { 1 },
+                            "{case}"
+                        );
+                        for (paragraphs, objects) in copies.into_iter().zip(&objects) {
+                            let split = paragraphs
+                                .iter()
+                                .position(|paragraph| shapes(&[paragraph]).0[0] == halves[0])
+                                .unwrap_or_else(|| panic!("{case}: {saved}"));
+                            let (texts, after) = shapes(&paragraphs[split..split + 2]);
+                            assert_eq!(texts, halves, "{case}: {saved}");
+                            assert_eq!(&after, objects, "{case}: the objects' XML is kept");
+                            assert_eq!(
+                                own_mark(paragraphs[split]).contains("<w:ins "),
+                                tracked,
+                                "{case}: the new mark is tracked: {saved}"
+                            );
+                        }
+                    }
+                    session.undo();
+                    assert_eq!(xml(&session.document), loaded, "{case}: undo");
+                    session.redo();
+                    assert_eq!(xml(&session.document), edited, "{case}: redo");
+                }
+            }
+        }
+    }
+}
+
+/// #1150: Enter twice right after an object leaves it in the first
+/// paragraph and an empty one between.
+#[test]
+fn enter_twice_right_after_an_object_keeps_it_in_the_first_paragraph() {
+    for story in [Story::Body, Story::Box] {
+        let case = format!("{story:?}");
+        let mut document = reload(&story_document(story, Nested::Picture, "AB*C"));
+        let mut executor = CommandExecutor::new();
+        let loaded = xml(&document);
+        let paragraph = paragraph_with_text(&document, "ABC");
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_paragraph_break", "paragraph": paragraph,
+                     "offset": rendered("AB*"), "count": 2 }]),
+        );
+        let edited = xml(&document);
+        for saved in [edited.clone(), xml(&reload(&document))] {
+            for paragraphs in story_paragraphs(story, &saved) {
+                let split = paragraphs
+                    .iter()
+                    .position(|paragraph| shapes(&[paragraph]).0[0] == "AB*")
+                    .unwrap_or_else(|| panic!("{case}: {saved}"));
+                assert_eq!(
+                    shapes(&paragraphs[split..split + 3]).0,
+                    ["AB*", "", "C"],
+                    "{case}: {saved}"
+                );
+            }
+        }
+        undo(&mut document, &mut executor);
+        assert_eq!(xml(&document), loaded, "{case}: undo");
+        redo(&mut document, &mut executor);
+        assert_eq!(xml(&document), edited, "{case}: redo");
     }
 }

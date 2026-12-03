@@ -3309,3 +3309,92 @@ fn delete_at_the_start_of_an_endnote_keeps_its_number() {
 fn tracked_delete_at_the_start_of_an_endnote_keeps_its_number() {
     delete_key_at_the_start_of_a_note(Note::End, true, true);
 }
+
+/// #1150: Enter right after an inline text box in a footnote leaves the box
+/// in the first paragraph, as Word does ("AB▭|C" gives "AB▭" and "C"); Enter
+/// before it still moves it to the second. Undo and redo give the notes and
+/// the body back exactly.
+#[test]
+fn enter_right_after_an_object_in_a_footnote_keeps_it_before_the_break() {
+    let mut document = hello();
+    let paragraph = body_paragraph(&document);
+    apply(
+        &mut document,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "insert_footnote", "paragraph": paragraph, "offset": 2, "text": "ABC" }]),
+    );
+    let object = r#"<w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Box1" style="width:72pt;height:36pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>"#;
+    let base = with_part_xml(&document, "word/footnotes.xml", |xml| {
+        assert!(xml.contains("ABC</w:t></w:r>"), "{xml}");
+        xml.replacen(
+            "ABC</w:t></w:r>",
+            &format!("AB</w:t></w:r>{object}<w:r><w:t>C</w:t></w:r>"),
+            1,
+        )
+    });
+    let note_paragraph = |document: &WordDocument| {
+        (0..document.paragraph_count())
+            .find(|&index| {
+                document.is_note_paragraph_surface(index) && text(document, index).contains("AB")
+            })
+            .unwrap()
+    };
+    let shown = |document: &WordDocument, paragraph: usize| {
+        document
+            .rendered_paragraph_text(paragraph)
+            .replace('\u{fffc}', "*")
+    };
+    for (after, halves) in [(true, ["AB*", "C"]), (false, ["AB", "*C"])] {
+        let case = format!("Enter {}", if after { "after" } else { "before" });
+        let mut document = reload(&base);
+        let mut executor = CommandExecutor::new();
+        let note = note_paragraph(&document);
+        let loaded = shown(&document, note);
+        assert!(loaded.ends_with("AB*C"), "{loaded}");
+        let offset = document.rendered_paragraph_text(note).len()
+            - if after { "C" } else { "\u{fffc}C" }.len();
+        let notes = part(&document, "word/footnotes.xml");
+        let body = part(&document, "word/document.xml");
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_paragraph_break", "paragraph": note, "offset": offset }]),
+        );
+        for document in [&document, &reload(&document)] {
+            let note = note_paragraph(document);
+            assert!(shown(document, note).ends_with(halves[0]), "{case}");
+            assert_eq!(shown(document, note + 1), halves[1], "{case}");
+            let saved = part(document, "word/footnotes.xml");
+            // Any edit of a note paragraph writes its objects from the
+            // model, as DrawingML.
+            let objects: Vec<usize> = ["<w:pict", "<w:drawing"]
+                .iter()
+                .flat_map(|tag| saved.match_indices(tag).map(|(at, _)| at))
+                .collect();
+            assert_eq!(objects.len(), 1, "{case}: {saved}");
+            let first = saved.find(">AB</w:t>").unwrap();
+            let object = objects[0];
+            assert_eq!(
+                saved[first..object].contains("</w:p>"),
+                !after,
+                "{case}: {saved}"
+            );
+        }
+        let edited = (
+            part(&document, "word/footnotes.xml"),
+            part(&document, "word/document.xml"),
+        );
+        undo(&mut document, &mut executor);
+        assert_eq!(part(&document, "word/footnotes.xml"), notes, "{case}: undo");
+        assert_eq!(part(&document, "word/document.xml"), body, "{case}: undo");
+        redo(&mut document, &mut executor);
+        assert_eq!(
+            (
+                part(&document, "word/footnotes.xml"),
+                part(&document, "word/document.xml"),
+            ),
+            edited,
+            "{case}: redo"
+        );
+    }
+}

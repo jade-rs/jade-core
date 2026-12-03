@@ -228,10 +228,12 @@ impl Command for InsertParagraphBreakCommand {
             .rendered_to_model_text_position(position)
             .offset
             .min(paragraph_len);
-        // After a reference mark ("Hello¹|") the mark stays in this paragraph.
+        // After a reference mark ("Hello¹|") the mark stays in this paragraph,
+        // and so does an inline object right before the caret ("AB🖼|C").
         let behind_mark = ctx
             .document
             .rendered_position_follows_reference_mark(position);
+        let after_objects = ctx.document.rendered_objects_before_caret(position);
 
         let split_at_end = caret_offset >= paragraph_len;
 
@@ -245,10 +247,12 @@ impl Command for InsertParagraphBreakCommand {
             self.split_undo = Some(SplitUndo::begin(ctx, position.paragraph)?);
         }
 
-        if !ctx
-            .document
-            .split_paragraph_at_keeping(position.paragraph, caret_offset, behind_mark)
-        {
+        if !ctx.document.split_paragraph_at_keeping(
+            position.paragraph,
+            caret_offset,
+            behind_mark,
+            after_objects,
+        ) {
             if let Some(snapshot) = self.previous_snapshot.take() {
                 ctx.document.restore_snapshot(snapshot);
             }
@@ -513,12 +517,14 @@ impl Command for InsertParagraphBreaksCommand {
             let behind_mark = ctx
                 .document
                 .rendered_position_follows_reference_mark(position);
+            let after_objects = ctx.document.rendered_objects_before_caret(position);
             let split_at_end = caret_offset >= paragraph_len;
 
             if !ctx.document.split_paragraph_at_keeping(
                 position.paragraph,
                 caret_offset,
                 behind_mark,
+                after_objects,
             ) {
                 if let Some(snapshot) = self.previous_snapshot.take() {
                     ctx.document.restore_snapshot(snapshot);

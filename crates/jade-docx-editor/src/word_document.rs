@@ -14,7 +14,7 @@ use crate::chart::{
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
     rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    FieldChars, ZeroWidthRuns,
+    FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -7967,6 +7967,7 @@ impl WordDocument {
         path: &[PathEntry],
         offset: usize,
         zero_width: Option<&ZeroWidthRuns>,
+        objects_before: ObjectsBeforeSplit,
     ) -> bool {
         let (container, index) = match Self::locate_paragraph_container_mut(elements, path) {
             Some(value) => value,
@@ -7990,6 +7991,7 @@ impl WordDocument {
                 } else {
                     split_runs_at_preserving_source(&mut paragraph.runs, clamped_offset, zero_width)
                 };
+                objects_before.keep(&mut paragraph.runs, &mut tail_runs);
                 let head_run_ids: HashSet<XmlNodeId> = paragraph
                     .runs
                     .iter()
@@ -8004,15 +8006,19 @@ impl WordDocument {
                 }
                 tail_runs
             }
-            None if clamped_offset == 0 => {
-                let mut taken = std::mem::take(&mut paragraph.runs);
+            None => {
+                let mut taken = if clamped_offset == 0 {
+                    std::mem::take(&mut paragraph.runs)
+                } else {
+                    Self::split_runs_keeping_ids(&mut paragraph.runs, clamped_offset)
+                };
+                objects_before.keep(&mut paragraph.runs, &mut taken);
                 for run in &mut taken {
                     run.node_id = None;
                     run.text_node_id = None;
                 }
                 taken
             }
-            None => Self::split_runs(&mut paragraph.runs, clamped_offset),
         };
         Self::ensure_formatting_carrier_run(&mut paragraph.runs, formatting_carrier.as_ref());
 
@@ -37556,7 +37562,7 @@ impl WordDocument {
     /// starting at the provided byte `offset`. Returns `false` when the index
     /// is out of range or the document is missing.
     pub fn split_paragraph_at(&mut self, index: usize, offset: usize) -> bool {
-        self.split_paragraph_at_keeping(index, offset, false)
+        self.split_paragraph_at_keeping(index, offset, false, 0)
     }
 
     /// Rewrites the `w:fldSimple` whose result `offset` falls inside, in the
@@ -37785,16 +37791,24 @@ impl WordDocument {
 
     /// [`Self::split_paragraph_at`], with the note references at `offset`
     /// kept before the split when `references_before`: Enter with the caret
-    /// after a reference mark ("Hello¹|") leaves the mark where it is.
+    /// after a reference mark ("Hello¹|") leaves the mark where it is. So
+    /// are the first `objects_before` inline objects at `offset`, those the
+    /// caret is after ("AB🖼|C", see
+    /// [`Self::rendered_objects_before_caret`]).
     pub fn split_paragraph_at_keeping(
         &mut self,
         index: usize,
         offset: usize,
         references_before: bool,
+        objects_before: usize,
     ) -> bool {
         let surface = match self.paragraph_surfaces.get(index).cloned() {
             Some(surface) => surface,
             None => return false,
+        };
+        let kept_objects = ObjectsBeforeSplit {
+            count: objects_before,
+            equations: self.equations_are_objects(index).0,
         };
 
         match surface {
@@ -37835,6 +37849,7 @@ impl WordDocument {
                         offset,
                         true,
                         &zero_width,
+                        kept_objects,
                     );
 
                     let Some(result) = split_result else {
@@ -37851,7 +37866,12 @@ impl WordDocument {
                 let (new_node_id_created, tail_run_copies) =
                     match (self.raw_document.as_mut(), source_node_id) {
                         (Some(raw), Some(source_node_id)) => {
-                            match Self::split_paragraph_element(raw, source_node_id, offset) {
+                            match Self::split_paragraph_element(
+                                raw,
+                                source_node_id,
+                                offset,
+                                objects_before,
+                            ) {
                                 Some((new_node_id, copies)) => (Some(new_node_id), copies),
                                 None => (None, SplitTailCopies::default()),
                             }
@@ -37926,7 +37946,12 @@ impl WordDocument {
                         else {
                             continue;
                         };
-                        let split = Self::split_paragraph_element(raw, paragraph_id, offset);
+                        let split = Self::split_paragraph_element(
+                            raw,
+                            paragraph_id,
+                            offset,
+                            objects_before,
+                        );
                         // The model binds to the first box; syncing gives the
                         // fallback the same runs by position.
                         if content_index == 0 {
@@ -37950,6 +37975,7 @@ impl WordDocument {
                     &block_path,
                     offset,
                     Some(&zero_width),
+                    kept_objects,
                 ) {
                     return false;
                 }
@@ -38009,9 +38035,12 @@ impl WordDocument {
                 else {
                     return false;
                 };
-                let Ok((part, xml)) =
-                    self.edit_note_paragraph_structure_xml(kind, &note_id, ordinal, Some(offset))
-                else {
+                let Ok((part, xml)) = self.edit_note_paragraph_structure_xml(
+                    kind,
+                    &note_id,
+                    ordinal,
+                    Some((offset, objects_before)),
+                ) else {
                     return false;
                 };
                 let Some(doc) = self.document_mut() else {
@@ -38039,7 +38068,8 @@ impl WordDocument {
                         marker.has_endnote_ref = kind == NoteKind::Endnote;
                         marker
                     });
-                if !Self::split_paragraph_by_path(&mut note.body, &path, offset, None) {
+                if !Self::split_paragraph_by_path(&mut note.body, &path, offset, None, kept_objects)
+                {
                     return false;
                 }
                 if let Some(marker) = marker {
@@ -38340,6 +38370,7 @@ impl WordDocument {
         offset: usize,
         track_body_index: bool,
         zero_width: &ZeroWidthRuns,
+        objects_before: ObjectsBeforeSplit,
     ) -> Option<SplitInfo> {
         let mut index = 0usize;
         while index < elements.len() {
@@ -38362,6 +38393,7 @@ impl WordDocument {
                                 zero_width,
                             )
                         };
+                        objects_before.keep(&mut paragraph.runs, &mut tail_runs);
 
                         // Whole runs keep the id of their XML run, for
                         // `split_paragraph_at` to bind them to its copy in
@@ -38466,6 +38498,7 @@ impl WordDocument {
                         remaining,
                         offset,
                         zero_width,
+                        objects_before,
                     ) {
                         return Some(info);
                     }
@@ -38486,6 +38519,7 @@ impl WordDocument {
         remaining: &mut usize,
         offset: usize,
         zero_width: &ZeroWidthRuns,
+        objects_before: ObjectsBeforeSplit,
     ) -> Option<SplitInfo> {
         for row in &mut table.rows {
             for cell in &mut row.cells {
@@ -38495,6 +38529,7 @@ impl WordDocument {
                     offset,
                     false,
                     zero_width,
+                    objects_before,
                 ) {
                     return Some(info);
                 }
@@ -38629,17 +38664,7 @@ impl WordDocument {
     }
 
     /// Splits the run sequence at `offset`, returning the trailing runs while
-    /// leaving the head portion in place and clearing XML identifiers.
-    fn split_runs(runs: &mut Vec<Run>, offset: usize) -> Vec<Run> {
-        let mut right = Self::split_runs_keeping_ids(runs, offset);
-        for run in &mut right {
-            run.node_id = None;
-            run.text_node_id = None;
-        }
-        right
-    }
-
-    /// [`Self::split_runs`], except that the trailing runs that were not cut
+    /// leaving the head portion in place. The trailing runs that were not cut
     /// keep their XML identifiers; the right half of a run cut in two has
     /// none.
     fn split_runs_keeping_ids(runs: &mut Vec<Run>, offset: usize) -> Vec<Run> {
@@ -38809,12 +38834,13 @@ impl WordDocument {
         raw: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
         offset: usize,
+        objects_before: usize,
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
         let mut original = raw.element(paragraph_id).cloned()?;
         let (mut head_children, tail_children) =
-            Self::split_paragraph_anchor_children(&original.children, offset);
+            Self::split_paragraph_anchor_children(&original.children, offset, objects_before);
         // The tail keeps the original paragraph mark: its section break (see
         // the model split) and its revision.
         Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
@@ -38977,9 +39003,13 @@ impl WordDocument {
         }
     }
 
+    /// The children of a `w:p` split at text `offset`, the first
+    /// `objects_before` objects there (see [`ObjectsBeforeSplit`]) and
+    /// whatever comes before them on the head's side.
     fn split_paragraph_anchor_children(
         children: &[XmlNode],
         offset: usize,
+        objects_before: usize,
     ) -> (Vec<XmlNode>, Vec<XmlNode>) {
         fn text_len(node: &XmlNode) -> usize {
             match node {
@@ -39027,9 +39057,17 @@ impl WordDocument {
         // Whether an object at the split went to the tail: a marker after it
         // follows it there rather than ending up in front of it.
         let mut object_at_split = false;
+        // The objects at the split still to go before it, and whether this
+        // child does: everything at the split up to the last of them.
+        let mut objects_kept = objects_before;
         for child in children {
+            let before_split = position < offset || (position == offset && objects_kept > 0);
             if position == offset && is_object_run(child) {
-                object_at_split = true;
+                if objects_kept > 0 {
+                    objects_kept -= 1;
+                } else {
+                    object_at_split = true;
+                }
             }
             let anchor = match child {
                 XmlNode::Element(element) => match element.name.as_str() {
@@ -39063,7 +39101,7 @@ impl WordDocument {
                 _ => None,
             };
             if let Some(modeled) = zero_width_field {
-                if position < offset || (position == offset && !modeled) {
+                if before_split || (position == offset && !modeled) {
                     head.push(child.clone());
                 } else {
                     tail.push(child.clone());
@@ -39074,7 +39112,7 @@ impl WordDocument {
                 // its start went to the tail: a collapsed range (Word's
                 // `_GoBack`, an empty comment) at the split moves whole
                 // instead of ending a paragraph before it starts.
-                let to_head = position < offset
+                let to_head = before_split
                     || (position == offset
                         && is_end_anchor
                         && !object_at_split
@@ -40331,7 +40369,7 @@ impl WordDocument {
         kind: NoteKind,
         note_id: &str,
         ordinal: usize,
-        split_offset: Option<usize>,
+        split_at: Option<(usize, usize)>,
     ) -> Result<(String, String), String> {
         let part = self.ensure_notes_part(kind)?;
         let existing = self
@@ -40358,7 +40396,7 @@ impl WordDocument {
         let paragraphs = self.note_paragraph_element_ids(kind, note_id, note, &raw);
         let id = *paragraphs.get(ordinal).ok_or("note paragraph is missing")?;
         let path = raw.path(id).ok_or("note paragraph path is missing")?;
-        if let Some(offset) = split_offset {
+        if let Some((offset, objects_before)) = split_at {
             let parent = raw
                 .parent_id(id)
                 .ok_or("note paragraph parent is missing")?;
@@ -40367,7 +40405,7 @@ impl WordDocument {
                 .cloned()
                 .ok_or("note paragraph is missing")?;
             let (head_children, tail_children) =
-                Self::split_paragraph_anchor_children(&tail.children, offset);
+                Self::split_paragraph_anchor_children(&tail.children, offset, objects_before);
             raw.element_mut(id)
                 .ok_or("note paragraph is missing")?
                 .children = head_children;

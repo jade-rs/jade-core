@@ -12028,8 +12028,10 @@ impl OffscreenDocumentView {
             if let Some(word_doc) = state_ref.word_doc.as_ref() {
                 let in_table = word_doc.paragraph_is_in_table(edited_paragraph_index);
                 if let Some(paragraph) = word_doc.paragraph(edited_paragraph_index) {
-                    let paragraph_len: usize =
-                        paragraph.runs.iter().map(|run| run.text.len()).sum();
+                    // The caret is a rendered offset: its objects and marks
+                    // count. Against the model text alone, Enter right after
+                    // a picture ("AB🖼|C") looked like Enter at the end.
+                    let paragraph_len = word_doc.rendered_paragraph_len(edited_paragraph_index);
                     let numbered = paragraph
                         .properties
                         .as_ref()

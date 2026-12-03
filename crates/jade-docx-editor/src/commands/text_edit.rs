@@ -1131,6 +1131,47 @@ impl ZeroWidthRuns {
     }
 }
 
+/// The inline objects a paragraph split keeps before it: the caret Word
+/// shows right after a picture or text box ("AB🖼|C") is at the object's
+/// model offset, as the caret in front of it is, and Enter there leaves the
+/// object in the first paragraph. The split by offset alone sent it to the
+/// second (#1150).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ObjectsBeforeSplit {
+    /// How many object characters at the split the caret is after
+    /// (`WordDocument::rendered_objects_before_caret`).
+    pub count: usize,
+    /// Whether the paragraph's inline equations are object characters too
+    /// (`WordDocument::equations_are_objects`).
+    pub equations: bool,
+}
+
+impl ObjectsBeforeSplit {
+    /// Moves the runs at the front of `tail`, up to and with the
+    /// `count`th object, to the end of `head`. A split at the objects'
+    /// offset puts them, and the empty runs between them, in `tail`.
+    pub(crate) fn keep(self, head: &mut Vec<Run>, tail: &mut Vec<Run>) {
+        if self.count == 0 {
+            return;
+        }
+        let mut seen = 0;
+        for (index, run) in tail.iter().enumerate() {
+            if !run.text.is_empty() {
+                return;
+            }
+            if crate::word_document::WordDocument::is_inline_object_run(run)
+                || (self.equations && crate::word_document::WordDocument::is_inline_math_run(run))
+            {
+                seen += 1;
+                if seen == self.count {
+                    head.extend(tail.drain(..=index));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Splits a run sequence at the specified byte offset, returning the tail
 /// portion while leaving the head in-place. Unsplit source runs keep their
 /// XML identifiers, so unrelated run attributes survive the text edit, and so
