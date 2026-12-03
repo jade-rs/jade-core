@@ -17973,10 +17973,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         ];
         let spaced_border_overhang = std::array::from_fn(|index| {
             let painted = painted_border_widths[index];
-            if cell_spacing > f64::EPSILON && painted > f64::EPSILON {
-                painted - spacing_border_widths[index]
-            } else {
+            let overhang = painted - spacing_border_widths[index];
+            if painted <= f64::EPSILON {
                 0.0
+            } else if cell_spacing <= f64::EPSILON {
+                // A narrower cell rule fits inside a wider outer frame.
+                overhang.min(0.0)
+            } else {
+                overhang
             }
         });
         let border_inset =
