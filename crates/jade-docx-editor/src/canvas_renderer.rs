@@ -5168,6 +5168,11 @@ where
     /// layout path for editing. Keys are (physical page, is_header); auxiliary
     /// paragraph indices are rebased to the story's own paragraph indices.
     hf_story_layouts: HashMap<(usize, bool), RefCell<SelectionManager>>,
+    /// The page-local vertical span of the header (`[0]`) and footer (`[1]`)
+    /// story painted on each page (0-based) since that page was last cleared
+    /// whole: what its retained pixels hold. A band clear over either would
+    /// erase story ink the band's culled walk does not paint back.
+    painted_story_spans: Vec<[Option<(f64, f64)>; 2]>,
     /// Prevents auxiliary stories from paginating the main document when an
     /// unusually tall header/footer exceeds the body boundary.
     rendering_header_footer_story: bool,
@@ -11437,6 +11442,7 @@ where
             footer_content_heights: Vec::new(),
             header_footer_height_baseline: None,
             hf_story_layouts: HashMap::new(),
+            painted_story_spans: Vec::new(),
             rendering_header_footer_story: false,
             auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode::Disabled,
             capture_painted_table_headers: false,
@@ -13748,6 +13754,9 @@ where
         // 1-based page number; the host uses 0-based indices (0 == base canvas).
         self.host.mark_page_rendered(page.saturating_sub(1));
         self.current_page_cleared_whole = true;
+        if let Some(spans) = self.painted_story_spans.get_mut(page.saturating_sub(1)) {
+            *spans = [None, None];
+        }
         // Clear only pages we will draw to preserve pixels on clean pages.
         // Whole device pixels: a page box that ends inside a pixel (A4 is
         // 1122.5 CSS px tall) otherwise leaves part of the last row and
@@ -16000,6 +16009,23 @@ where
         }) {
             self.band_redraw_fallback_ink_overflow
                 .set(self.band_redraw_fallback_ink_overflow.get() + 1);
+            return None;
+        }
+        // Gate 4d: a header or footer story painted into the band. A story
+        // taller than its margin reaches the body (a wrapped footer rises
+        // over the last body lines), and the walk culls story lines below
+        // the band like any other, so the clear would erase story ink this
+        // pass never paints back.
+        if self
+            .painted_story_spans
+            .get(page - 1)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|&(top, bottom)| top < clip_bottom && bottom > clip_top)
+        {
+            self.band_redraw_fallback_neighbor_ink
+                .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
         }
         if self.band_clip_cuts_revision_marks(
@@ -46383,10 +46409,13 @@ where
 
         if result.is_ok() && draw {
             if let Some(story @ ("header" | "footer")) = capture_story {
-                let key = (
-                    self.current_page_number.saturating_sub(1),
-                    story == "header",
-                );
+                let page = self.current_page_number.saturating_sub(1);
+                if self.painted_story_spans.len() <= page {
+                    self.painted_story_spans.resize(page + 1, [None, None]);
+                }
+                self.painted_story_spans[page][usize::from(story == "footer")] =
+                    Some((start_y, start_y + consumed_height));
+                let key = (page, story == "header");
                 self.hf_story_layouts.remove(&key);
                 // HeaderLine editing has one logical line per top-level
                 // paragraph. Tables and nested text-box surfaces cannot be
