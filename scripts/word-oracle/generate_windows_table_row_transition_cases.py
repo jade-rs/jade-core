@@ -9,16 +9,25 @@ from generate_windows_script_cases import write
 FIXTURES = Path(__file__).resolve().parents[2] / 'public/fixtures'
 ROW_ORDERS = ('exact-minimum-auto', 'exact-auto-minimum',
               'minimum-exact-auto', 'auto-exact-minimum')
+GROWING_ROW_ORDERS = ('minimum-auto-minimum', 'auto-minimum-auto')
 HEIGHT = {'exact': b'<w:trHeight w:hRule="exact" w:val="600"/>',
           'minimum': b'<w:trHeight w:val="500"/>', 'auto': b''}
 
 
-def cases():
+def cases(orders=ROW_ORDERS):
     for mode in (12, 14, 15):
-        for order in ROW_ORDERS:
+        for order in orders:
             for border in (0, 4, 12):
                 name = f'word-windows-edge-row-transition-{order}-border{border}-compat{mode}'
                 yield name, mode, order.split('-'), border
+
+
+def aligned_cases():
+    for source, mode, _, border in cases(ROW_ORDERS + GROWING_ROW_ORDERS):
+        if border == 12:
+            for alignment in ('center', 'bottom'):
+                name = source.replace(f'-compat{mode}', f'-{alignment}-compat{mode}')
+                yield name, source, alignment
 
 
 def main():
@@ -28,7 +37,7 @@ def main():
         with ZipFile(source) as archive:
             sources[mode] = {name: archive.read(name) for name in archive.namelist()}
 
-    for name, mode, rules, border in cases():
+    for name, mode, rules, border in cases(ROW_ORDERS + GROWING_ROW_ORDERS):
         parts = sources[mode].copy()
         border_tag = (f'<w:insideH w:val="single" w:sz="{border}" w:space="0" w:color="auto"/>'
                       if border else '<w:insideH w:val="nil"/>')
@@ -50,6 +59,14 @@ def main():
         if border_count != 1 or row_count != 3:
             raise ValueError(f'Unexpected table structure in compatibility mode {mode}')
         parts['word/document.xml'] = document
+        write(FIXTURES / f'{name}.docx', parts)
+
+    for name, source, alignment in aligned_cases():
+        with ZipFile(FIXTURES / f'{source}.docx') as archive:
+            parts = {name: archive.read(name) for name in archive.namelist()}
+        parts['word/document.xml'] = parts['word/document.xml'].replace(
+            b'</w:tcPr>', f'<w:vAlign w:val="{alignment}"/></w:tcPr>'.encode(),
+        )
         write(FIXTURES / f'{name}.docx', parts)
 
 
