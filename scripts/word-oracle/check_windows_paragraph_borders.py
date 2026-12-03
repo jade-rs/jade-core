@@ -6,7 +6,7 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare, rectangles, uncovered
-from compare_windows_dash_marks import compare_dash_marks, compare_tiled_dash_marks
+from compare_windows_dash_marks import axis_aligned_dash_rectangles, compare_dash_marks, compare_tiled_dash_marks
 from generate_windows_mixed_paragraph_border_cases import (
     COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
     mixed_box_variants, rtl_mixed_box_variants,
@@ -15,6 +15,7 @@ from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
+from generate_windows_patterned_box_cases import box_variants
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
 CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
@@ -33,6 +34,7 @@ COLOURED_JOIN_CAPTURE_SHA256 = 'f18ef88be3cadffffdac4f787449fd84de6f6af9735710da
 PATTERNED_RULE_CAPTURE_SHA256 = 'b1efa0e9060953cdc57a30333759a61b95a757b1ca99f7cccb69a55d6c5e81cc'
 SMALL_GAP_CAPTURE_SHA256 = 'b6147312f6ffffea87846c040e7480d40177a41c4ccc21ded1997d252b2445c5'
 THIN_PATTERN_CAPTURE_SHA256 = 'b9538288ceb358697f3ed5ed38ba5336bcfb2d441350dd8ab3bfab686fd96988'
+PATTERNED_BOX_CAPTURE_SHA256 = '9073f515784fb6f34d2bd594de33a60106d95e41411e9e512b2e36abcba92541'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -42,19 +44,19 @@ def compare_borders(word_pdf, native_pdf, fixture):
     require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
 
 
-def compare_coloured_borders(word_pdf, native_pdf, fixture):
+def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None, between=False):
     def visible_rectangles(pdf, ink):
         # Equivalent PDF clip and fill coordinates can round to different
         # floats and leave a sub-millipoint sliver after clipping.
         return [[r for r in page if r[2] - r[0] >= .001 and r[3] - r[1] >= .001]
-                for page in rectangles(pdf, ink=ink, visible_ink_only=True)]
+                for page in rectangles(pdf, ink=ink, visible_ink_only=True, dash_rectangles=dash_rectangles)]
 
     for side, hex_colour in COLOURS.items():
         ink = tuple(value / 255 for value in bytes.fromhex(hex_colour))
         word = visible_rectangles(word_pdf, ink)
         native = visible_rectangles(native_pdf, ink)
         require(len(word) == len(native) == 1, f'{fixture}: expected one painted page')
-        if side != 'between' or '-colour-group-' in fixture:
+        if side != 'between' or between or '-colour-group-' in fixture:
             require(word[0], f'{fixture}: Word has no {side} ink')
         missing, extra = uncovered(word[0], native[0]), uncovered(native[0], word[0])
         require(not missing and not extra,
@@ -63,6 +65,10 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture):
 
 def compare_patterned_borders(word_pdf, native_pdf, fixture):
     compare_dash_marks(word_pdf, native_pdf, fixture, ink=BORDER_INK)
+
+
+def compare_patterned_boxes(word_pdf, native_pdf, fixture):
+    compare_coloured_borders(word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles)
 
 
 def compare_small_gap_borders(word_pdf, native_pdf, fixture):
@@ -164,3 +170,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-boxes' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_BOX_CAPTURE_SHA256, {name for _, name, *_ in box_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)

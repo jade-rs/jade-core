@@ -85,6 +85,14 @@ def stroked_marks(drawing, vertical):
                 edge += mark + gap
 
 
+def axis_aligned_dash_rectangles(drawing):
+    for item in drawing['items']:
+        if item[0] != 'l':
+            raise ValueError('Expected a separate dashed line')
+        a, b = item[1:]
+        yield from stroked_marks(dict(drawing, items=[item]), vertical=abs(a.x - b.x) < 1e-6)
+
+
 def marks(pdf, *, vertical, ink=DASH_INK):
     with pymupdf.open(pdf) as document:
         if len(document) != 1 or document[0].get_images():
