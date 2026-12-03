@@ -5447,6 +5447,38 @@
     "fixture": "word-windows-edge-paragraph-pattern-group-dotted-full-size8-automatic-page-keep-next",
     "docx_sha256": "0c207c7c5ee85d16e6e695ea3488391a979fff4f1952f489d812b6058e8ae2c9"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-column-keep-next-no-after",
+    "docx_sha256": "285722918364928fa4a26f9c720545d83bee963329a2ef3ef9a48d4c27938143"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-column-keep-next-unmarked",
+    "docx_sha256": "c111d59110abcc50da10b1b8e89245c619b69b94e923363417e3727da0c489e4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-page-keep-next-no-after",
+    "docx_sha256": "6c350e9ad63418af377fa4b7541b72eb7f9accf3e3e2ce3725b3e01fcdc0e9e0"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size16-automatic-page-keep-next-unmarked",
+    "docx_sha256": "9401d1b3b3273b8dadf1c2c07c085af261dd339ef9955805abb34acc1eca0579"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-column-keep-next-no-after",
+    "docx_sha256": "f2aa68f53da45e39298c2e259286e8f15ff92b9b54fa5a1dc1ddfc90db8dbba3"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-column-keep-next-unmarked",
+    "docx_sha256": "2a77a9ae649f8b57942428181f45d79fe504d7e5cfb621363609bba09f1bec0f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-page-keep-next-no-after",
+    "docx_sha256": "c598af450601d8f02e90b80d501061191f8b88dca5c53cbfb2ece37198ecebb3"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-pattern-group-dashed-full-size8-automatic-page-keep-next-unmarked",
+    "docx_sha256": "c30ad2f255cd12a56eaafffd2067675bb7bf764a588cc3d1c85a593a54dcacb5"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

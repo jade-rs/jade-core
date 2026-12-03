@@ -18,7 +18,7 @@ from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS
 from generate_windows_border_flow_spacing_cases import (
     break_before_value_variants, break_before_variants, spacing_flow_variants,
 )
-from generate_windows_keep_border_flow_cases import keep_flow_variants
+from generate_windows_keep_border_flow_cases import keep_flow_variants, related_keep_variants
 from generate_windows_patterned_border_flow_cases import AUTOMATIC_FLOWS, flow_variants, related_flow_variants
 from generate_windows_patterned_box_cases import (
     box_variants, corner_variants, group_line_variants, patterned_group_spacing_variants,
@@ -73,6 +73,7 @@ KEEP_BORDER_FLOW_CAPTURES = {
     'lines': '2e3e05831250ab24ad0ac22f70e462d7e8f8277c43196aa2361d34b0bdc81427',
     'next': 'fa3953e5861c7aa91680001c3d049f63033ae10c6245a3c6e008b0f46f21273b',
 }
+RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -120,7 +121,7 @@ def compare_patterned_separators(word_pdf, native_pdf, fixture):
 def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
     compare_coloured_borders(
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles,
-        between='-unmarked-' not in fixture, paged=True,
+        between='unmarked' not in fixture.split('-'), paged=True,
     )
 
 
@@ -329,3 +330,9 @@ if __name__ == '__main__':
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-border-keep-next-related' / f'word-{WORD_VERSION}.zip',
+                  RELATED_KEEP_FLOW_CAPTURE_SHA256, {name for _, name, _ in related_keep_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)

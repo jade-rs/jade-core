@@ -35,7 +35,33 @@ def generate_keep_flow(output, fixtures=FIXTURES, *, kind):
         yield name
 
 
+def related_keep_variants():
+    for width, flow, mode in product((8, 16), ('page', 'column'), ('no-after', 'unmarked')):
+        seed = f'{PREFIX}pattern-group-dashed-full-size{width}-automatic-{flow}-keep-next'
+        yield seed, f'{seed}-{mode}', mode
+
+
+def generate_related_keeps(output, fixtures=FIXTURES):
+    for seed, name, mode in related_keep_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        if mode == 'no-after':
+            xml, count = re.subn(r'(<w:spacing w:before="160") w:after="200"/>', r'\1/>', xml, count=1)
+            expected = 1
+        else:
+            xml, count = re.subn(r'<w:between [^>]+/>', '', xml)
+            expected = 3
+        if count != expected:
+            raise ValueError(f'Unexpected paragraph properties in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for kind in ('lines', 'next'):
         for name in generate_keep_flow(FIXTURES, kind=kind):
             print(name)
+    for name in generate_related_keeps(FIXTURES):
+        print(name)
