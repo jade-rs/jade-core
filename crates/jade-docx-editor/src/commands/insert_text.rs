@@ -93,7 +93,11 @@ impl InsertTextCommand {
     fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
-        refuse_range_across_stories(ctx.document, start.paragraph, end.paragraph)?;
+        let end = range_end_in_its_story(ctx.document, start, end)?;
+        if end != self.range.normalized().1 {
+            // Redo sees the range as applied.
+            self.range = SelectionRange::new(start, end);
+        }
         if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
             return self.apply_across_hosted_stories(ctx, start, end, joins);
         }
@@ -1079,7 +1083,7 @@ fn sibling_story_paragraphs(
 /// after their host.
 ///
 /// A range with an end in a note has both there
-/// ([`refuse_range_across_stories`]). Within a hosted story whose paragraphs
+/// ([`range_end_in_its_story`]). Within a hosted story whose paragraphs
 /// [`WordDocument::story_neighbor`] does not walk — from cell to cell of a
 /// table inside a footnote — the range keeps only the paragraphs of that
 /// story listed from `start` to `end`, never those of another story listed
@@ -1109,24 +1113,40 @@ fn range_story_paragraphs(
     paragraphs
 }
 
-/// A range with an end in a note has both ends in that note, as Word
-/// selects: one from the body into a note, from one note into another or
-/// from a note into a table cell is refused, rather than clearing (or marking
-/// deleted) the text of every story listed in between and tracking it under
-/// ids another story holds. (A range into a text box is left to the paths
-/// that handle it.)
-fn refuse_range_across_stories(
+/// Where a range from `start` to `end` ends within `start`'s story, as Word
+/// selects.
+///
+/// Select All runs from the start of the body to the end of the last
+/// paragraph listed, which is a note's when the last body paragraph
+/// references one (or the document has endnotes): it ends at the end of the
+/// last body paragraph instead, and the notes whose marks it holds go with
+/// it. A range that leaves a note — into the body, another note or a table
+/// cell — is refused, rather than clearing (or marking deleted) the text of
+/// every story listed in between under ids another story holds. A range
+/// into a text box is left to the paths that handle it.
+fn range_end_in_its_story(
     document: &crate::word_document::WordDocument,
-    start: usize,
-    end: usize,
-) -> CommandResult<()> {
-    let in_a_note =
-        document.is_note_paragraph_surface(start) || document.is_note_paragraph_surface(end);
-    if !in_a_note || document.paragraphs_share_a_story(start, end) {
-        return Ok(());
+    start: TextPosition,
+    end: TextPosition,
+) -> CommandResult<TextPosition> {
+    let in_a_note = |index| document.is_note_paragraph_surface(index);
+    if !(in_a_note(start.paragraph) || in_a_note(end.paragraph))
+        || document.paragraphs_share_a_story(start.paragraph, end.paragraph)
+    {
+        return Ok(end);
+    }
+    if document.is_body_paragraph_surface(start.paragraph) {
+        let last = (start.paragraph..end.paragraph)
+            .rev()
+            .find(|&index| document.is_body_paragraph_surface(index))
+            .unwrap_or(start.paragraph);
+        return Ok(TextPosition::new(
+            last,
+            document.rendered_paragraph_len(last),
+        ));
     }
     Err(CommandError::Custom(
-        "a range cannot run from one story into another".into(),
+        "a range cannot run from a note into another story".into(),
     ))
 }
 

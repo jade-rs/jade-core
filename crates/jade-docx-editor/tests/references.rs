@@ -2101,9 +2101,8 @@ fn a_trimmed_tracked_replacement_after_reopening_gives_each_change_its_own_id() 
     assert!(inside_deletion(&xml, "<w:delText>1</w:delText>"), "{xml}");
 }
 
-/// A range from one story into another — the body into a note, one note
-/// into another, a note into a table cell of the body — is refused, as Word
-/// cannot select it: nothing changes, tracked or not.
+/// A range out of a note — into another note or a table cell of the body —
+/// is refused, as Word cannot select it: nothing changes, tracked or not.
 fn a_range_across_stories_is_refused(
     tracked: bool,
     kind: Note,
@@ -2160,13 +2159,6 @@ fn notes_and_a_table(kind: Note, executor: &mut CommandExecutor) -> (WordDocumen
     (document, first, second)
 }
 
-fn body_to_note(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
-    (
-        (body_paragraph(document), 1),
-        (note_paragraph(document, "first"), 3),
-    )
-}
-
 fn note_to_note(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
     (
         (note_paragraph(document, "first"), 3),
@@ -2179,16 +2171,6 @@ fn note_to_cell(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
         (note_paragraph(document, "second"), 3),
         (paragraph_of(document, "aaaa"), 2),
     )
-}
-
-#[test]
-fn replacing_from_the_body_into_a_footnote_is_refused() {
-    a_range_across_stories_is_refused(false, Note::Foot, body_to_note);
-}
-
-#[test]
-fn a_tracked_replacement_from_the_body_into_a_footnote_is_refused() {
-    a_range_across_stories_is_refused(true, Note::Foot, body_to_note);
 }
 
 #[test]
@@ -2209,11 +2191,6 @@ fn replacing_from_a_footnote_into_a_cell_is_refused() {
 #[test]
 fn a_tracked_replacement_from_a_footnote_into_a_cell_is_refused() {
     a_range_across_stories_is_refused(true, Note::Foot, note_to_cell);
-}
-
-#[test]
-fn replacing_from_the_body_into_an_endnote_is_refused() {
-    a_range_across_stories_is_refused(false, Note::End, body_to_note);
 }
 
 #[test]
@@ -2349,4 +2326,133 @@ fn a_tracked_replacement_from_cell_to_cell_inside_an_endnote_rejected() {
 #[test]
 fn replacing_from_cell_to_cell_inside_an_endnote() {
     a_range_from_cell_to_cell_inside_a_note(Note::End, false, false);
+}
+
+/// Select All as both shells make it: from the start of the body to the end
+/// of the last paragraph listed, a note's when the last body paragraph
+/// references one. Deleting or typing over it acts on the body, as in Word:
+/// untracked, the body is replaced and the notes go with their marks;
+/// tracked, the body text and marks are marked deleted and the notes stay
+/// until the deletion is accepted.
+fn select_all_and_replace(kind: Note, tracked: bool, text_typed: &str) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello();
+    let world = paragraph_of(&document, "World");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": kind.insert(), "paragraph": world, "offset": 3, "text": "note" }]),
+    );
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let last = document.paragraph_count() - 1;
+    assert!(!document.is_body_paragraph_surface(last));
+    let original_body = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    let end = text(&document, last).len();
+    replace_range(
+        &mut document,
+        &mut executor,
+        (0, 0),
+        (last, end),
+        text_typed,
+    );
+    let body = |document: &WordDocument| body_texts(document).concat();
+    for document in [&document, &reload(&document)] {
+        if tracked {
+            assert_revision_ids_distinct(document, kind);
+            assert_eq!(kind.texts(document), ["note"]);
+            let xml = body_xml(document);
+            let notes = part(document, kind.part());
+            assert!(!tracks_changes(&notes), "{notes}");
+            let id = marks(document, paragraph_of(document, "World"))[0]
+                .0
+                .clone();
+            let reference = format!(r#"<{} w:id="{id}"/>"#, kind.reference());
+            assert!(inside_deletion(&xml, &reference), "{xml}");
+            assert!(
+                inside_deletion(&xml, "<w:delText>Hello</w:delText>"),
+                "{xml}"
+            );
+            if !text_typed.is_empty() {
+                assert!(
+                    inside_insertion(&xml, &format!("<w:t>{text_typed}</w:t>")),
+                    "{xml}"
+                );
+            }
+        } else {
+            assert!(kind.texts(document).is_empty());
+            assert_eq!(body(document), text_typed);
+            assert!(!part(document, kind.part()).contains("<w:t>note</w:t>"));
+        }
+    }
+    if tracked {
+        let mut accepted = reload(&document);
+        apply(
+            &mut accepted,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions" }]),
+        );
+        assert!(kind.texts(&accepted).is_empty());
+        assert_eq!(body(&accepted), text_typed);
+        let mut rejected = reload(&document);
+        apply(
+            &mut rejected,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "reject_revisions" }]),
+        );
+        assert_eq!(kind.texts(&rejected), ["note"]);
+        assert!(body(&rejected).starts_with("Hello"), "{}", body(&rejected));
+        assert!(body(&rejected).contains("World"), "{}", body(&rejected));
+    }
+
+    let replaced = body_xml(&document);
+    let replaced_notes = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), original_body);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    redo(&mut document, &mut executor);
+    assert_eq!(body_xml(&document), replaced);
+    assert_eq!(part(&document, kind.part()), replaced_notes);
+}
+
+#[test]
+fn select_all_ending_in_a_footnote_deletes_the_body() {
+    select_all_and_replace(Note::Foot, false, "");
+}
+
+#[test]
+fn select_all_ending_in_a_footnote_replaces_the_body() {
+    select_all_and_replace(Note::Foot, false, "X");
+}
+
+#[test]
+fn select_all_ending_in_a_footnote_tracked_deletes_the_body() {
+    select_all_and_replace(Note::Foot, true, "");
+}
+
+#[test]
+fn select_all_ending_in_a_footnote_tracked_replaces_the_body() {
+    select_all_and_replace(Note::Foot, true, "X");
+}
+
+#[test]
+fn select_all_ending_in_an_endnote_deletes_the_body() {
+    select_all_and_replace(Note::End, false, "");
+}
+
+#[test]
+fn select_all_ending_in_an_endnote_replaces_the_body() {
+    select_all_and_replace(Note::End, false, "X");
+}
+
+#[test]
+fn select_all_ending_in_an_endnote_tracked_deletes_the_body() {
+    select_all_and_replace(Note::End, true, "");
+}
+
+#[test]
+fn select_all_ending_in_an_endnote_tracked_replaces_the_body() {
+    select_all_and_replace(Note::End, true, "X");
 }
