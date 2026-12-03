@@ -18,6 +18,7 @@ from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS
 from generate_windows_border_flow_spacing_cases import (
     break_before_value_variants, break_before_variants, spacing_flow_variants,
 )
+from generate_windows_keep_border_flow_cases import keep_flow_variants
 from generate_windows_patterned_border_flow_cases import AUTOMATIC_FLOWS, flow_variants, related_flow_variants
 from generate_windows_patterned_box_cases import (
     box_variants, corner_variants, group_line_variants, patterned_group_spacing_variants,
@@ -68,6 +69,9 @@ SEPARATOR_FLOW_SPACING_CAPTURES = {
 }
 PAGE_BREAK_BEFORE_BORDER_CAPTURE_SHA256 = '7789bd5fe1b4b2d18336c115dd181e3277661bfdf8922a89c3e7c524e7168864'
 PAGE_BREAK_BEFORE_VALUE_CAPTURE_SHA256 = 'cb8ac203af6bac6344ecc3b29117111a3e3451b6fa56f8538e5368dadd138b3d'
+KEEP_BORDER_FLOW_CAPTURES = {
+    'lines': '2e3e05831250ab24ad0ac22f70e462d7e8f8277c43196aa2361d34b0bdc81427',
+}
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -317,3 +321,10 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    for kind, digest in KEEP_BORDER_FLOW_CAPTURES.items():
+        check_capture(CAPTURE_ROOT / f'paragraph-border-keep-{kind}' / f'word-{WORD_VERSION}.zip',
+                      digest, {name for _, name in keep_flow_variants(kind)},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
