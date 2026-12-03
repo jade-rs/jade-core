@@ -642,3 +642,89 @@ fn a_tracked_deletion_of_moved_text_stays_inside_the_move() {
         "{xml}"
     );
 }
+
+/// A decision, the texts after it and the changes left on the first mark.
+type Decided = (
+    Value,
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
+/// #1165: a deletion stacked on a moved paragraph mark is decided with
+/// its move. Accepting both, or rejecting the deletion, keeps what the
+/// move put there; rejecting the move takes the mark out, and the
+/// deletion with it, as rejecting an insertion does. Accepting the move
+/// alone leaves the deletion pending.
+#[test]
+fn a_deletion_stacked_on_a_moved_mark_is_decided_with_the_move() {
+    for backward in [true, false] {
+        let make = || {
+            let mut document = moved_by_a();
+            let mut executor = CommandExecutor::new();
+            start_tracking(&mut document, &mut executor, "B");
+            let at = if backward { (1, 0) } else { (0, 3) };
+            delete_key(&mut document, &mut executor, at, backward);
+            (document, executor)
+        };
+        let cases: [Decided; 5] = [
+            (json!({ "type": "accept_revisions" }), &["AaaBbb"], &[]),
+            (json!({ "type": "reject_revisions" }), &["Bbb"], &[]),
+            (
+                json!({ "type": "accept_revisions", "revision_id": "1" }),
+                &["Aaa", "Bbb"],
+                &[("del", "B")],
+            ),
+            // The mark's move alone: the moved text stays, joined.
+            (
+                json!({ "type": "reject_revisions", "revision_id": "1" }),
+                &["AaaBbb"],
+                &[],
+            ),
+            (
+                json!({ "type": "reject_revisions", "revision_ids": ["1", "2"] }),
+                &["Bbb"],
+                &[],
+            ),
+        ];
+        for (command, expected, left) in cases {
+            let label = format!("backward={backward} {command}");
+            for fresh in [false, true] {
+                let (mut document, mut executor) = make();
+                if fresh {
+                    document = reload(&document);
+                    executor = CommandExecutor::new();
+                }
+                let before = common::document_xml(&document);
+                try_apply(&mut document, &mut executor, json!([command.clone()]))
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                let after = common::document_xml(&document);
+                for document in [&document, &reload(&document)] {
+                    let xml = common::document_xml(document);
+                    assert_eq!(texts(document), expected, "{label}: {xml}");
+                    let marks: Vec<(String, String)> = mark_changes(&xml)
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, author, _)| (name, author))
+                        .collect();
+                    let left: Vec<(String, String)> = left
+                        .iter()
+                        .map(|(name, author)| (name.to_string(), author.to_string()))
+                        .collect();
+                    assert_eq!(marks, left, "{label}: {xml}");
+                    assert!(!xml.contains(r#"<w:moveTo w:id="1""#), "{label}: {xml}");
+                    assert_revision_ids_distinct(&xml);
+                }
+                let mut selection = None;
+                let mut ctx = CommandContext::new(&mut document, &mut selection);
+                assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+                assert_eq!(
+                    common::document_xml(ctx.document),
+                    before,
+                    "undo of {label}"
+                );
+                assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+                assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+            }
+        }
+    }
+}

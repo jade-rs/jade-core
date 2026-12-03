@@ -3515,3 +3515,109 @@ fn without_ids(xml: &str) -> String {
     out.push_str(rest);
     out
 }
+
+/// A note whose paragraphs read "one", "two", "three", "four" but with
+/// "two" moved after "three" with change tracking on, as Word saves a
+/// move of a whole paragraph: its text and mark carry `w:moveFrom` at the
+/// source and `w:moveTo` at the destination, each between its range
+/// markers.
+fn note_with_moved_paragraph(kind: Note) -> WordDocument {
+    const CHANGE: &str = r#"w:author="A" w:date="2026-01-01T00:00:00Z""#;
+    let moved = |change: &str, ids: [u32; 3]| {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="{}" {CHANGE}/></w:rPr></w:pPr><w:{change}RangeStart w:id="{}" {CHANGE} w:name="move1"/><w:{change} w:id="{}" {CHANGE}><w:r><w:t>two</w:t></w:r></w:{change}><w:{change}RangeEnd w:id="{}"/></w:p>"#,
+            ids[0], ids[1], ids[2], ids[1]
+        )
+    };
+    let document = hello_with_note_paragraphs(kind, 3);
+    with_part_xml(&document, kind.part(), |xml| {
+        let plain = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+        let original = [plain("two"), plain("three")].concat();
+        assert!(xml.contains(&original), "{xml}");
+        xml.replacen(
+            &original,
+            &[
+                moved("moveFrom", [71, 70, 72]),
+                plain("three"),
+                moved("moveTo", [74, 73, 75]),
+                plain("four"),
+            ]
+            .concat(),
+            1,
+        )
+    })
+}
+
+/// #1165: accepting a move of a note paragraph takes its source out,
+/// joining as for a deletion, and keeps its destination; rejecting does
+/// the opposite. Neither leaves move markup in the note, and one half's
+/// ids decide that half.
+fn deciding_a_moved_note_paragraph(kind: Note) {
+    let original = note_with_moved_paragraph(kind);
+    let texts = note_texts(&original);
+    let first = texts[0].clone();
+    let expect = |rest: &[&str]| {
+        let mut texts = vec![first.clone()];
+        texts.extend(rest.iter().map(|text| text.to_string()));
+        texts
+    };
+    assert_eq!(texts, expect(&["two", "three", "two", "four"]));
+    let move_markup = |xml: &str| {
+        let count = |change: &str| xml.matches(&format!("<w:{change}")).count();
+        (count("moveFrom"), count("moveTo"))
+    };
+    assert_eq!(move_markup(&part(&original, kind.part())), (4, 4));
+    for (command, rest, left) in [
+        (
+            json!({ "type": "accept_revisions" }),
+            &["three", "two", "four"][..],
+            (0, 0),
+        ),
+        (
+            json!({ "type": "reject_revisions" }),
+            &["two", "three", "four"][..],
+            (0, 0),
+        ),
+        (
+            json!({ "type": "accept_revisions", "revision_ids": ["71", "72"] }),
+            &["three", "two", "four"][..],
+            (0, 4),
+        ),
+        (
+            json!({ "type": "reject_revisions", "revision_ids": ["74", "75"] }),
+            &["two", "three", "four"][..],
+            (4, 0),
+        ),
+    ] {
+        for fresh in [false, true] {
+            let mut document = note_with_moved_paragraph(kind);
+            if fresh {
+                document = reload(&document);
+            }
+            let mut executor = CommandExecutor::new();
+            let before = part(&document, kind.part());
+            apply(&mut document, &mut executor, json!([command.clone()]));
+            let after = part(&document, kind.part());
+            for document in [&document, &reload(&document)] {
+                let notes = part(document, kind.part());
+                assert_eq!(note_texts(document), expect(rest), "{command}: {notes}");
+                assert_eq!(move_markup(&notes), left, "{command}: {notes}");
+                assert_revision_ids_distinct(document, kind);
+            }
+            undo(&mut document, &mut executor);
+            assert_eq!(part(&document, kind.part()), before, "undo of {command}");
+            redo(&mut document, &mut executor);
+            assert_eq!(part(&document, kind.part()), after, "redo of {command}");
+        }
+    }
+}
+
+#[test]
+fn deciding_a_moved_footnote_paragraph() {
+    deciding_a_moved_note_paragraph(Note::Foot);
+}
+
+#[test]
+fn deciding_a_moved_endnote_paragraph() {
+    deciding_a_moved_note_paragraph(Note::End);
+}

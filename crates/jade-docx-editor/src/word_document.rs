@@ -2342,6 +2342,47 @@ impl RevisionDecision {
             Self::Reject
         }
     }
+
+    /// Whether this decision on a change of `kind` takes away what the
+    /// change marks: an accepted deletion or move away, a rejected
+    /// insertion or move here. On a paragraph mark that deletes the mark,
+    /// joining its paragraph with the next one.
+    fn removes(self, kind: &RevisionKind) -> bool {
+        matches!(
+            (self, kind),
+            (
+                RevisionDecision::Accept,
+                RevisionKind::Deleted | RevisionKind::MovedFrom
+            ) | (
+                RevisionDecision::Reject,
+                RevisionKind::Inserted | RevisionKind::MovedTo
+            )
+        )
+    }
+}
+
+/// The tracked change a child of a paragraph mark's `w:rPr` (or any
+/// element) named `name` records, by its local name: Word records a move
+/// of a whole paragraph on its mark as it records an insertion or a
+/// deletion of it.
+fn tracked_change_kind(name: &str) -> Option<RevisionKind> {
+    match name.rsplit(':').next()? {
+        "ins" => Some(RevisionKind::Inserted),
+        "del" => Some(RevisionKind::Deleted),
+        "moveFrom" => Some(RevisionKind::MovedFrom),
+        "moveTo" => Some(RevisionKind::MovedTo),
+        _ => None,
+    }
+}
+
+/// The element name of a tracked change of `kind`, as Word writes it.
+fn tracked_change_name(kind: &RevisionKind) -> &'static str {
+    match kind {
+        RevisionKind::Inserted => "ins",
+        RevisionKind::Deleted => "del",
+        RevisionKind::MovedFrom => "moveFrom",
+        RevisionKind::MovedTo => "moveTo",
+    }
 }
 
 #[cfg(test)]
@@ -14848,6 +14889,12 @@ impl WordDocument {
             || !story_marks.is_empty()
             || unsurfaced_count > 0
         {
+            if let Err(error) = self.remove_decided_move_ranges() {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
+            }
             self.refresh_revision_counter();
         }
         Ok(changed_runs
@@ -14856,6 +14903,31 @@ impl WordDocument {
             .saturating_add(story_marks.len())
             .saturating_add(formatting_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Takes out the move range markers a decision left around no move, in
+    /// the document and in the notes parts.
+    fn remove_decided_move_ranges(&mut self) -> Result<(), String> {
+        if let Some(raw) = self.raw_document.as_mut() {
+            remove_decided_move_ranges(raw)?;
+        }
+        for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+            let Ok(part) = self.resolve_existing_notes_part_path(kind) else {
+                continue;
+            };
+            // Most notes parts hold no move: they are not parsed for it.
+            let Some(content) = self
+                .read_xml_part_content(&part)
+                .filter(|content| content.contains("RangeStart"))
+            else {
+                continue;
+            };
+            let mut raw = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
+            if remove_decided_move_ranges(&mut raw)? {
+                self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(())
     }
 
     /// Joins paragraph `index` with the next one by deleting its mark, as
@@ -14886,10 +14958,10 @@ impl WordDocument {
             .map_err(|error| format!("failed to join reviewed paragraph mark: {error}"))
     }
 
-    /// The tracked insertions and deletions on note and text box paragraph
-    /// marks in `start..=end` a decision takes, read from the paragraph's
-    /// XML (a note's part, a box's DrawingML copy), so a deletion stacked on
-    /// an insertion is decided too. A decision that deletes the mark joins
+    /// The tracked insertions, deletions and moves on note and text box
+    /// paragraph marks in `start..=end` a decision takes, read from the
+    /// paragraph's XML (a note's part, a box's DrawingML copy), so a
+    /// deletion stacked on an insertion or a move is decided too. A decision that deletes the mark joins
     /// its paragraph with the next one; a note's or box's last paragraph has
     /// none, and its mark only loses the change, as in Word.
     fn story_paragraph_marks_to_decide(
@@ -14934,10 +15006,8 @@ impl WordDocument {
                 XmlNode::Element(mark) => Some(mark),
                 _ => None,
             }) {
-                let kind = match mark.name.rsplit(':').next() {
-                    Some("ins") => RevisionKind::Inserted,
-                    Some("del") => RevisionKind::Deleted,
-                    _ => continue,
+                let Some(kind) = tracked_change_kind(&mark.name) else {
+                    continue;
                 };
                 let id = mark
                     .attributes
@@ -14951,12 +15021,7 @@ impl WordDocument {
                 {
                     continue;
                 }
-                let joins = joins_next
-                    && matches!(
-                        (decision, &kind),
-                        (RevisionDecision::Accept, RevisionKind::Deleted)
-                            | (RevisionDecision::Reject, RevisionKind::Inserted)
-                    );
+                let joins = joins_next && decision.removes(&kind);
                 marks.push(StoryParagraphMark {
                     index,
                     kind,
@@ -14973,11 +15038,7 @@ impl WordDocument {
     /// the mark, last first.
     fn decide_story_paragraph_marks(&mut self, marks: &[StoryParagraphMark]) -> Result<(), String> {
         for mark in marks {
-            let name = if mark.kind == RevisionKind::Inserted {
-                "ins"
-            } else {
-                "del"
-            };
+            let name = tracked_change_name(&mark.kind);
             self.edit_paragraph_xml(mark.index, |raw, paragraph_id| {
                 let local = |element: &XmlElement, local: &str| {
                     element.name.rsplit(':').next() == Some(local)
@@ -46806,18 +46867,10 @@ fn has_unhandled_paragraph_mark_revision(
                     XmlNode::Element(child) => Some(child),
                     _ => None,
                 }) {
-                    let kind = match mark.name.rsplit(':').next() {
-                        Some("ins") => RevisionKind::Inserted,
-                        Some("del") => RevisionKind::Deleted,
-                        _ => continue,
+                    let Some(kind) = tracked_change_kind(&mark.name) else {
+                        continue;
                     };
-                    if decision.is_some_and(|decision| {
-                        matches!(
-                            (decision, &kind),
-                            (RevisionDecision::Accept, RevisionKind::Inserted)
-                                | (RevisionDecision::Reject, RevisionKind::Deleted)
-                        )
-                    }) {
+                    if decision.is_some_and(|decision| !decision.removes(&kind)) {
                         continue;
                     }
                     if kind_filter.is_some_and(|filter| filter != &kind) {
@@ -46882,17 +46935,10 @@ fn collect_paragraph_mark_revision_ids(
                     XmlNode::Element(child) => Some(child),
                     _ => None,
                 }) {
-                    let kind = match mark.name.rsplit(':').next() {
-                        Some("ins") => RevisionKind::Inserted,
-                        Some("del") => RevisionKind::Deleted,
-                        _ => continue,
+                    let Some(kind) = tracked_change_kind(&mark.name) else {
+                        continue;
                     };
-                    let needs_join = matches!(
-                        (decision, &kind),
-                        (RevisionDecision::Accept, RevisionKind::Deleted)
-                            | (RevisionDecision::Reject, RevisionKind::Inserted)
-                    );
-                    if needs_join != join
+                    if decision.removes(&kind) != join
                         || kind_filter.is_some_and(|filter| filter != &kind)
                         || id_filter.is_some_and(|filter| !filter.matches_mark(mark))
                     {
@@ -46939,6 +46985,100 @@ fn deleted_over(previous: Option<RevisionMark>, deletion: &RevisionMark) -> Revi
         }
     });
     mark
+}
+
+/// Takes out of `raw` the move range markers (`w:moveFromRangeStart` and
+/// `End`, `w:moveToRangeStart` and `End`) that no longer bracket any of
+/// their move: a decision taking a move's source or destination takes its
+/// range with it, as Word does. Returns whether it took any.
+fn remove_decided_move_ranges(raw: &mut DocxXmlDocument) -> Result<bool, String> {
+    enum Item {
+        Start(bool, String, XmlNodeId),
+        End(bool, String, XmlNodeId),
+        /// A part of a move: its text, or a paragraph mark it carries.
+        Moved(bool),
+    }
+    fn walk(element: &XmlElement, items: &mut Vec<Item>) {
+        let id = || {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name.rsplit(':').next() == Some("id"))
+                .map(|attribute| attribute.value.clone())
+                .unwrap_or_default()
+        };
+        let local = element.name.rsplit(':').next().unwrap_or_default();
+        match local {
+            "moveFromRangeStart" | "moveToRangeStart" => {
+                items.push(Item::Start(local.starts_with("moveFrom"), id(), element.id));
+                return;
+            }
+            "moveFromRangeEnd" | "moveToRangeEnd" => {
+                items.push(Item::End(local.starts_with("moveFrom"), id(), element.id));
+                return;
+            }
+            "moveFrom" | "moveTo" => items.push(Item::Moved(local == "moveFrom")),
+            _ => {}
+        }
+        let children = element.children.iter().filter_map(|node| match node {
+            XmlNode::Element(child) => Some(child),
+            _ => None,
+        });
+        if local == "p" {
+            // A paragraph's mark ends it: a move it carries is read there,
+            // after the range markers inside the paragraph.
+            let is_properties = |child: &&XmlElement| child.name.rsplit(':').next() == Some("pPr");
+            let (properties, content): (Vec<_>, Vec<_>) = children.partition(is_properties);
+            for child in content.into_iter().chain(properties) {
+                walk(child, items);
+            }
+        } else {
+            for child in children {
+                walk(child, items);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    walk(raw.root(), &mut items);
+    let mut removed = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let Item::Start(from, id, start) = item else {
+            continue;
+        };
+        // A join can carry the start past an end between paragraphs: the
+        // markers then bracket nothing, the wrong way round.
+        let Some((end_at, end)) = items
+            .iter()
+            .enumerate()
+            .find_map(|(end_at, item)| match item {
+                Item::End(end_from, end_id, end) if end_from == from && end_id == id => {
+                    Some((end_at, *end))
+                }
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if end_at > at
+            && items[at + 1..end_at]
+                .iter()
+                .any(|item| matches!(item, Item::Moved(moved_from) if moved_from == from))
+        {
+            continue;
+        }
+        removed.extend([*start, end]);
+    }
+    // Last first, so the paths of those before stay put.
+    let mut paths = removed
+        .into_iter()
+        .filter_map(|id| raw.path(id))
+        .collect::<Vec<_>>();
+    paths.sort_by(|a, b| b.as_slice().cmp(a.as_slice()));
+    paths.dedup();
+    for path in &paths {
+        raw.remove_node(path).map_err(|error| error.to_string())?;
+    }
+    Ok(!paths.is_empty())
 }
 
 fn collect_max_revision_id(element: &XmlElement) -> u32 {

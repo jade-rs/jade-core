@@ -267,14 +267,13 @@ fn mark_properties(paragraph: &XmlElement) -> Option<&XmlElement> {
         .and_then(|p_pr| child_elements(p_pr).find(|child| local(child) == "rPr"))
 }
 
-/// The tracked insertion and deletion on `paragraph`'s mark: Word records
-/// a move of a whole paragraph on its mark too, which is left alone, as
-/// for the body's paragraphs.
+/// The tracked changes on `paragraph`'s mark: an insertion, a deletion,
+/// and the move Word records on the mark of a whole paragraph it moves.
 fn mark_changes(paragraph: &XmlElement) -> Vec<&XmlElement> {
     mark_properties(paragraph)
         .map(|r_pr| {
             child_elements(r_pr)
-                .filter(|mark| matches!(local(mark), "ins" | "del"))
+                .filter(|mark| CHANGES.contains(&local(mark)))
                 .collect()
         })
         .unwrap_or_default()
@@ -766,7 +765,7 @@ fn decide_box_copy(
                     let XmlNode::Element(mark) = node else {
                         return true;
                     };
-                    if !matches!(local(mark), "ins" | "del") {
+                    if !CHANGES.contains(&local(mark)) {
                         return true;
                     }
                     place += 1;
@@ -791,10 +790,7 @@ fn decide_box_copy(
 /// Whether deciding a change of a paragraph's mark named `change` deletes
 /// the mark, joining the paragraph with the next one.
 fn deletes_mark(decision: RevisionDecision, change: &str) -> bool {
-    matches!(
-        (decision, change),
-        (RevisionDecision::Accept, "del") | (RevisionDecision::Reject, "ins")
-    )
+    kind(change).is_some_and(|kind| decision.removes(&kind))
 }
 
 /// `nodes` with the run changes at `selected` places (counted from
