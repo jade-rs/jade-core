@@ -16,7 +16,8 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_hairline_keep_cases import (
-    explicit_keep_hairline_variants, unmarked_dotted_keep_variants,
+    explicit_keep_hairline_variants, keep_lines_hairline_variants,
+    keep_next_hairline_variants, unmarked_dotted_keep_variants,
 )
 from generate_windows_paragraph_border_flow_boundary_cases import (
     changed_style_variants, explicit_hairline_flow_variants, patterned_hairline_flow_variants,
@@ -111,6 +112,8 @@ SOLID_WIDTH_FLOW_CAPTURE_SHA256 = '5c0cd750623181e65071dd2fa5da8e509599813dd5411
 EXPLICIT_WIDTH_FLOW_CAPTURE_SHA256 = 'ad027dbf063cc64696616bfe38eeea021a00f6fb38ecd2f2f40f129d468a2e18'
 DOTTED_KEEP_UNMARKED_CAPTURE_SHA256 = '79809c0d29d6924c7dab93f508482542650bde01614adcc5493aff6a9bcbb5d0'
 KEEP_EXPLICIT_WIDTH_CAPTURE_SHA256 = '031d7f0613a0ff8bd773eb9a2badf56b231592ec7d0bd7bafb4b0e6b5b5e1088'
+KEEP_NEXT_WIDTH_CAPTURE_SHA256 = '644fd054db1b2a7573ed3d3cc5e8076fc0da81a8c1174f458d4dbb8689ca80a5'
+KEEP_LINES_WIDTH_CAPTURE_SHA256 = '6528d648fd7968cf8c6dd244f857e25446a645a9bf91c6bf21007770cf74b9cd'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -545,3 +548,13 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    for mode, digest, variants in (
+        ('keep-next-width', KEEP_NEXT_WIDTH_CAPTURE_SHA256, keep_next_hairline_variants),
+        ('keep-lines-width', KEEP_LINES_WIDTH_CAPTURE_SHA256, keep_lines_hairline_variants),
+    ):
+        check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
+                      digest, {name for _, name, _ in variants()},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)

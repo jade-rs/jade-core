@@ -4,6 +4,7 @@ import re
 from zipfile import ZipFile
 
 from generate_windows_patterned_box_cases import FIXTURES, PREFIX
+from generate_windows_paragraph_border_flow_boundary_cases import generate_hairline_flow
 from generate_windows_paragraph_border_property_cases import generate_variants, update_edge
 from generate_windows_script_cases import write
 
@@ -43,9 +44,35 @@ def generate_explicit_keep_hairlines(output, fixtures=FIXTURES):
         yield name
 
 
+def keep_hairline_variants(kind):
+    for style, width, flow in product(('single', 'double'), (8, 16), ('page', 'column')):
+        seed = f'{PREFIX}pattern-group-dashed-full-size{width}-automatic-{flow}-keep-{kind}'
+        yield seed, f'{PREFIX}hairline-{style}-size{width}-keep-{kind}-{flow}', style
+
+
+def keep_next_hairline_variants():
+    yield from keep_hairline_variants('next')
+
+
+def keep_lines_hairline_variants():
+    yield from keep_hairline_variants('lines')
+
+
+def generate_keep_next_hairlines(output, fixtures=FIXTURES):
+    yield from generate_hairline_flow(output, fixtures, variants=keep_next_hairline_variants)
+
+
+def generate_keep_lines_hairlines(output, fixtures=FIXTURES):
+    yield from generate_hairline_flow(output, fixtures, variants=keep_lines_hairline_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_unmarked_dotted_keeps(FIXTURES):
         print(fixture)
 
     for fixture in generate_explicit_keep_hairlines(FIXTURES):
+        print(fixture)
+    for fixture in generate_keep_next_hairlines(FIXTURES):
+        print(fixture)
+    for fixture in generate_keep_lines_hairlines(FIXTURES):
         print(fixture)
