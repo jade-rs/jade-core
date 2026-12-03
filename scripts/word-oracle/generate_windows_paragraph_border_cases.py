@@ -9,6 +9,14 @@ from generate_windows_script_cases import write
 ROOT = Path(__file__).resolve().parents[2]
 SEED = ROOT / 'tests/word-oracle/mac-elsa-synthetic/table-bidi-visual-mac/source.docx'
 PREFIX = 'word-windows-edge-paragraph-border-'
+CONTINUATION_SEEDS = (
+    'word-windows-edge-paragraph-border-box-flush-size4-space0',
+    'word-windows-edge-paragraph-border-box-indent-size4-space4',
+    'word-windows-edge-paragraph-border-box-flush-size16-space4',
+    'word-windows-edge-paragraph-border-box-indent-size8-space4',
+    'word-windows-edge-rtl-paragraph-outline-left-legacy-compat15',
+    'word-windows-edge-rtl-paragraph-outline-end-logical-compat15',
+)
 
 def variants():
     for side, indent, width, space in product(('top', 'bottom', 'box'), ('flush', 'indent'), (4, 8, 16), (0, 4)):
@@ -41,6 +49,25 @@ def generate(output, source=SEED):
         write(output / f'{name}.docx', output_parts)
         yield name
 
+
+def continuation_names():
+    return [f'{name}-continuation' for name in CONTINUATION_SEEDS]
+
+
+def generate_continuations(output, sources=ROOT / 'public/fixtures'):
+    for seed, name in zip(CONTINUATION_SEEDS, continuation_names(), strict=True):
+        with ZipFile(sources / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml']
+        text = b'<w:t>Bordered paragraph</w:t>'
+        if xml.count(text) != 1:
+            raise ValueError(f'Expected one bordered paragraph in {seed}')
+        parts['word/document.xml'] = xml.replace(text, text + b'<w:br/><w:t>Continued paragraph</w:t>')
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
-    for name in generate(ROOT / 'public/fixtures'):
+    output = ROOT / 'public/fixtures'
+    for name in (*generate(output), *generate_continuations(output)):
         print(name)
