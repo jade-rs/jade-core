@@ -6,6 +6,7 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
+from generate_windows_mixed_paragraph_border_cases import mixed_box_variants
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
@@ -19,6 +20,7 @@ DOUBLE_CAPTURE_SHA256 = '78ee29128ff4c8b4ce0cc7c3d644d6e145af2a5a07a1b9a0af92bc1
 GROUP_CAPTURE_SHA256 = '7f28e93ee6264424115a1e59ae1560e85b99d5a5a58a57d9924689496e6e80c5'
 GROUP_SPACING_CAPTURE_SHA256 = '9e4077af324f478ed7e6a11d0f18b91bfcfcbd5bc797df9ac04dadb46e519584'
 THIN_DOUBLE_CAPTURE_SHA256 = '294d5f530e5516dfcb6687c982e3bb45700cb4829c2419a157a3c9f78e9beed0'
+MIXED_BOX_CAPTURE_SHA256 = '6eab2964da05db64a98e2abef7214c2dfd7d75d279ee47788e8d7e85f207de5f'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -72,6 +74,12 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-thin-double-borders' / f'word-{WORD_VERSION}.zip',
                   THIN_DOUBLE_CAPTURE_SHA256, {name for _, name in double_variants((4,), ('indent',))},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-mixed-boxes' / f'word-{WORD_VERSION}.zip',
+                  MIXED_BOX_CAPTURE_SHA256, {name for _, name, _ in mixed_box_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)
