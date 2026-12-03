@@ -37,7 +37,8 @@ fn text_box_document(paragraphs: &[&str], host_mark: &str) -> WordDocument {
         format!("<w:pPr><w:rPr>{host_mark}</w:rPr></w:pPr>")
     };
     let body = format!(
-        r#"<w:p>{host_properties}<w:r><w:t>Host</w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Box1" style="width:72pt;height:36pt"><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>"#
+        r#"<w:p>{host_properties}<w:r><w:t>Host</w:t></w:r>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>"#,
+        text_box_run(&content, Some(&content))
     );
     common::load(&common::package(&body, &[]))
 }
@@ -449,4 +450,98 @@ fn tracked_enter_and_backspace_in_a_text_box() {
         assert_eq!(box_texts(rejected), ["one", "two"]);
         assert!(!tracks_changes(&text_box_xml(rejected)));
     }
+}
+
+/// A DrawingML text box around `content`, with a VML fallback around
+/// `fallback` when there is one.
+fn text_box_run(content: &str, fallback: Option<&str>) -> String {
+    let drawing = format!(
+        r#"<w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    );
+    match fallback {
+        Some(fallback) => format!(
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps">{drawing}</mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Box1" style="width:72pt;height:36pt"><v:textbox><w:txbxContent>{fallback}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#
+        ),
+        None => format!("<w:r>{drawing}</w:r>"),
+    }
+}
+
+/// A group of one text box around `content`, with a VML group around
+/// `fallback`: the editor gives its paragraphs no surface of their own.
+fn grouped_box_run(content: &str, fallback: &str) -> String {
+    format!(
+        r#"<w:r><mc:AlternateContent><mc:Choice Requires="wpg"><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="2" name="Group 2"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr/><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:group id="Group2" style="width:72pt;height:36pt"><v:shape id="Box3" style="width:72pt;height:36pt"><v:textbox><w:txbxContent>{fallback}</w:txbxContent></v:textbox></v:shape></v:group></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#
+    )
+}
+
+/// Two paragraphs "one" and "two", the first's mark carrying a tracked
+/// `kind` (`ins` or `del`) with id `id`.
+fn marked_paragraphs(kind: &str, id: u32) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:rPr><w:{kind} w:id="{id}" w:author="B" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p>"#
+    )
+}
+
+/// A paragraph mark change inside a text box the editor gives no surface
+/// (#1143 review): accepting an insertion or rejecting a deletion takes it
+/// from every copy, as the body's collection did before; a decision that
+/// would join the paragraphs fails and leaves the file as it was, rather
+/// than reporting success with the change still there.
+fn deciding_marks_in_a_box_without_surfaces(body: impl Fn(&str) -> String) {
+    for kind in ["ins", "del"] {
+        let document = common::load(&common::package(
+            &format!("{}<w:p><w:r><w:t>After</w:t></w:r></w:p>", body(kind)),
+            &[],
+        ));
+        let tag = format!("<w:{kind} ");
+        let original = xml(&document);
+        assert_eq!(original.matches(&tag).count(), 2, "{original}");
+        for decision in ["accept_revisions", "reject_revisions"] {
+            let joins = (kind == "del") == (decision == "accept_revisions");
+            let mut decided = reload(&document);
+            let result = try_apply(
+                &mut decided,
+                &mut CommandExecutor::new(),
+                json!([{ "type": decision }]),
+            );
+            if joins {
+                assert!(result.is_err(), "{kind} {decision}: {}", xml(&decided));
+                assert_eq!(xml(&decided), original, "{kind} {decision}");
+            } else {
+                result.unwrap();
+                for decided in [&decided, &reload(&decided)] {
+                    let xml = xml(decided);
+                    assert!(!xml.contains(&tag), "{kind} {decision}: {xml}");
+                    assert_eq!(xml.matches("<w:t>one</w:t>").count(), 2, "{xml}");
+                    assert_eq!(xml.matches("<w:t>two</w:t>").count(), 2, "{xml}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn marks_in_a_grouped_text_box_are_decided_in_both_copies() {
+    deciding_marks_in_a_box_without_surfaces(|kind| {
+        format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
+            grouped_box_run(&marked_paragraphs(kind, 80), &marked_paragraphs(kind, 81))
+        )
+    });
+}
+
+#[test]
+fn marks_in_a_text_box_inside_a_text_box_are_decided_in_both_copies() {
+    deciding_marks_in_a_box_without_surfaces(|kind| {
+        let outer = |id| {
+            format!(
+                "<w:p><w:r><w:t>Outer</w:t></w:r>{}</w:p>",
+                text_box_run(&marked_paragraphs(kind, id), None)
+            )
+        };
+        format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
+            text_box_run(&outer(80), Some(&outer(81)))
+        )
+    });
 }
