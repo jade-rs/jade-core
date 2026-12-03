@@ -2644,6 +2644,7 @@ fn tracked_enter_and_backspace_in_a_note(kind: Note) {
     let mut document = hello_with_note_paragraphs(kind, 2);
     start_tracking(&mut document, &mut executor, "A");
     let original_texts = note_texts(&document);
+    let original_notes = part(&document, kind.part());
     let second = note_paragraph(&document, "two");
     apply(
         &mut document,
@@ -2656,6 +2657,12 @@ fn tracked_enter_and_backspace_in_a_note(kind: Note) {
         assert_eq!(notes.matches("<w:rPr><w:ins ").count(), 1, "{notes}");
         assert_revision_ids_distinct(document, kind);
     }
+    let split = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    assert_eq!(note_texts(&document), original_texts);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), split);
     let mut rejected = reload(&document);
     apply(
         &mut rejected,
@@ -2791,4 +2798,204 @@ fn deleting_across_three_paragraphs_of_an_endnote() {
 #[test]
 fn replacing_across_three_paragraphs_of_an_endnote() {
     replacing_across_note_paragraphs(Note::End, 3, false, "X");
+}
+
+/// `xml` with every note paragraph mark carrying `marks` (`w:ins`/`w:del`
+/// elements), the way Word writes a note inserted or deleted with change
+/// tracking on.
+fn with_note_paragraph_marks(xml: &str, kind: Note, marks: &str) -> String {
+    let tag = kind.reference().strip_suffix("Reference").unwrap();
+    let start = xml
+        .find(&format!(r#"<{tag} w:id="2">"#))
+        .unwrap_or_else(|| panic!("{tag}: {xml}"));
+    let close = start + xml[start..].find(&format!("</{tag}>")).unwrap();
+    let note = &xml[start..close];
+    let mut marked = String::new();
+    for (index, paragraph) in note.split("<w:p>").enumerate() {
+        if index > 0 {
+            marked.push_str("<w:p>");
+            if let Some(rest) = paragraph.strip_prefix("<w:pPr>") {
+                let at = rest.find("</w:pPr>").unwrap();
+                marked.push_str(&format!(
+                    "<w:pPr>{}<w:rPr>{marks}</w:rPr>{}",
+                    &rest[..at],
+                    &rest[at..]
+                ));
+            } else {
+                marked.push_str(&format!("<w:pPr><w:rPr>{marks}</w:rPr></w:pPr>{paragraph}"));
+            }
+        } else {
+            marked.push_str(paragraph);
+        }
+    }
+    format!("{}{marked}{}", &xml[..start], &xml[close..])
+}
+
+/// `xml` (the main document) with the run holding the reference mark of
+/// note 2 wrapped in the tracked change `tag` ("w:ins" or "w:del").
+fn with_tracked_reference(xml: &str, kind: Note, tag: &str) -> String {
+    let reference = format!(r#"<{} w:id="2"/>"#, kind.reference());
+    let at = xml
+        .find(&reference)
+        .unwrap_or_else(|| panic!("{reference}: {xml}"));
+    let start = xml[..at].rfind("<w:r>").unwrap();
+    let end = at + xml[at..].find("</w:r>").unwrap() + "</w:r>".len();
+    format!(
+        r#"{}<{tag} w:id="91" w:author="A">{}</{tag}>{}"#,
+        &xml[..start],
+        &xml[start..end],
+        &xml[end..]
+    )
+}
+
+/// A note of `count` paragraphs inserted (`inserted`) or deleted with
+/// change tracking on, as Word writes it: its reference and every one of
+/// its paragraph marks, the last included, carry the change. Rejecting the
+/// insertion or accepting the deletion takes the note out; the other
+/// decision keeps it as it is, without the changes. Neither fails on the
+/// last mark, which has no paragraph after it to join (#1138 review).
+fn deciding_a_tracked_note(kind: Note, count: usize, inserted: bool) {
+    let (tag, mark) = if inserted {
+        ("w:ins", r#"<w:ins w:id="90" w:author="A"/>"#)
+    } else {
+        ("w:del", r#"<w:del w:id="90" w:author="A"/>"#)
+    };
+    let document = hello_with_note_paragraphs(kind, count);
+    let document = with_part_xml(&document, kind.part(), |xml| {
+        with_note_paragraph_marks(&xml, kind, mark)
+    });
+    let document = with_document_xml(&document, |xml| with_tracked_reference(&xml, kind, tag));
+    let notes = part(&document, kind.part());
+    assert_eq!(notes.matches(mark).count(), count, "{notes}");
+    let texts = note_texts(&document);
+    assert_eq!(texts.len(), count, "{texts:?}");
+
+    for removes in [true, false] {
+        let decision = if removes == inserted {
+            "reject_revisions"
+        } else {
+            "accept_revisions"
+        };
+        let mut decided = reload(&document);
+        apply(
+            &mut decided,
+            &mut CommandExecutor::new(),
+            json!([{ "type": decision }]),
+        );
+        for decided in [&decided, &reload(&decided)] {
+            let notes = part(decided, kind.part());
+            assert!(!tracks_changes(&notes), "{decision}: {notes}");
+            assert!(!tracks_changes(&body_xml(decided)), "{decision}");
+            if removes {
+                assert!(kind.texts(decided).is_empty(), "{decision}: {notes}");
+                assert!(note_texts(decided).is_empty(), "{decision}: {notes}");
+            } else {
+                assert_eq!(note_texts(decided), texts, "{decision}: {notes}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_footnote_insertion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::Foot, 1, true);
+}
+
+#[test]
+fn rejecting_a_tracked_two_paragraph_footnote_insertion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::Foot, 2, true);
+}
+
+#[test]
+fn rejecting_a_tracked_endnote_insertion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::End, 1, true);
+}
+
+#[test]
+fn rejecting_a_tracked_two_paragraph_endnote_insertion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::End, 2, true);
+}
+
+#[test]
+fn accepting_a_tracked_footnote_deletion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::Foot, 1, false);
+}
+
+#[test]
+fn accepting_a_tracked_two_paragraph_footnote_deletion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::Foot, 2, false);
+}
+
+#[test]
+fn accepting_a_tracked_endnote_deletion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::End, 1, false);
+}
+
+#[test]
+fn accepting_a_tracked_two_paragraph_endnote_deletion_takes_the_note_out() {
+    deciding_a_tracked_note(Note::End, 2, false);
+}
+
+/// Author B deleted the mark between a note's two paragraphs that author A
+/// inserted: the mark carries both changes. Each decision takes the change
+/// it names; rejecting or accepting them all joins the paragraphs, as the
+/// mark goes either way.
+fn deciding_a_deletion_stacked_on_an_inserted_note_mark(kind: Note) {
+    let document = with_part_xml(&hello_with_note_paragraphs(kind, 2), kind.part(), |xml| {
+        let marks =
+            r#"<w:rPr><w:ins w:id="90" w:author="A"/><w:del w:id="91" w:author="B"/></w:rPr>"#;
+        let at = xml.find("<w:t>one</w:t>").unwrap();
+        let p_pr_end = xml[..at].rfind("</w:pPr>").unwrap();
+        format!("{}{marks}{}", &xml[..p_pr_end], &xml[p_pr_end..])
+    });
+    let texts = note_texts(&document);
+    let prefix = texts[0][..texts[0].find("one").unwrap()].to_owned();
+    let joined = vec![format!("{prefix}onetwo")];
+    for (decision, expected) in [("reject_revisions", &joined), ("accept_revisions", &joined)] {
+        let mut decided = reload(&document);
+        apply(
+            &mut decided,
+            &mut CommandExecutor::new(),
+            json!([{ "type": decision }]),
+        );
+        for decided in [&decided, &reload(&decided)] {
+            let notes = part(decided, kind.part());
+            assert!(!tracks_changes(&notes), "{decision}: {notes}");
+            assert_eq!(&note_texts(decided), expected, "{decision}: {notes}");
+        }
+    }
+    // Rejecting B's deletion alone leaves A's insertion and both paragraphs.
+    let mut decided = reload(&document);
+    apply(
+        &mut decided,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions", "revision_id": "91" }]),
+    );
+    for decided in [&decided, &reload(&decided)] {
+        let notes = part(decided, kind.part());
+        assert!(
+            notes.contains(r#"<w:ins w:id="90" w:author="A"/>"#),
+            "{notes}"
+        );
+        assert!(!notes.contains("<w:del "), "{notes}");
+        assert_eq!(note_texts(decided), texts, "{notes}");
+    }
+    // Rejecting A's insertion alone takes the mark out.
+    let mut decided = reload(&document);
+    apply(
+        &mut decided,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions", "revision_id": "90" }]),
+    );
+    assert_eq!(note_texts(&decided), joined);
+}
+
+#[test]
+fn deciding_a_deletion_stacked_on_an_inserted_footnote_mark() {
+    deciding_a_deletion_stacked_on_an_inserted_note_mark(Note::Foot);
+}
+
+#[test]
+fn deciding_a_deletion_stacked_on_an_inserted_endnote_mark() {
+    deciding_a_deletion_stacked_on_an_inserted_note_mark(Note::End);
 }

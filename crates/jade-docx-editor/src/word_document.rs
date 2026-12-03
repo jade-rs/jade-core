@@ -14106,7 +14106,8 @@ impl WordDocument {
                 end,
                 targets,
             )
-            .map_or(true, |marks| marks.iter().any(|(_, _, joins)| *joins));
+            .iter()
+            .any(|mark| mark.joins);
         if joins_note_paragraphs {
             return EditScope::Document;
         }
@@ -14254,7 +14255,7 @@ impl WordDocument {
             start,
             end,
             targets,
-        )?;
+        );
         let snapshot = if snapshot_on_failure {
             self.snapshot_including_package()
         } else {
@@ -14552,8 +14553,12 @@ impl WordDocument {
         // join transfers the surviving tail mark, which may itself have been
         // decided in this batch.
         if !paragraph_mark_ids.is_empty() {
+            // A note paragraph's mark is read by parsing its whole part:
+            // those the decision took are refreshed where it takes them.
             for index in 0..self.paragraph_count() {
-                self.refresh_paragraph_mark_revision(index);
+                if !self.is_note_paragraph_surface(index) {
+                    self.refresh_paragraph_mark_revision(index);
+                }
             }
         }
         // Last first, so the note paragraphs before a join keep their
@@ -14595,8 +14600,12 @@ impl WordDocument {
         }
         self.revision_session = session;
         if !paragraph_mark_ids.is_empty() {
+            // A note paragraph's mark is read by parsing its whole part:
+            // those the decision took are refreshed where it takes them.
             for index in 0..self.paragraph_count() {
-                self.refresh_paragraph_mark_revision(index);
+                if !self.is_note_paragraph_surface(index) {
+                    self.refresh_paragraph_mark_revision(index);
+                }
             }
         }
         let mut decided_notes: Vec<(NoteKind, String)> = Vec::new();
@@ -14666,9 +14675,11 @@ impl WordDocument {
             .map_err(|error| format!("failed to join reviewed paragraph mark: {error}"))
     }
 
-    /// The tracked insertions and deletions of note paragraph marks in
-    /// `start..=end` a decision takes, read from the model, with whether
-    /// deciding each joins its paragraph with the next.
+    /// The tracked insertions and deletions on note paragraph marks in
+    /// `start..=end` a decision takes, read from the note's part, so a
+    /// deletion stacked on an insertion is decided too. A decision that
+    /// deletes the mark joins its paragraph with the next one; a note's last
+    /// paragraph has none, and its mark only loses the change, as in Word.
     fn note_paragraph_marks_to_decide(
         &self,
         decision: RevisionDecision,
@@ -14677,54 +14688,85 @@ impl WordDocument {
         start: usize,
         end: usize,
         targets: Option<&RevisionTargets>,
-    ) -> Result<Vec<(usize, RevisionKind, bool)>, String> {
+    ) -> Vec<NoteParagraphMark> {
+        let local =
+            |element: &XmlElement, name: &str| element.name.rsplit(':').next() == Some(name);
+        let child = |element: &XmlElement, name: &str| {
+            element.children.iter().find_map(|node| match node {
+                XmlNode::Element(child) if local(child, name) => Some(child.clone()),
+                _ => None,
+            })
+        };
         let mut marks = Vec::new();
         for index in start..=end {
-            if !self.is_note_paragraph_surface(index) {
-                continue;
-            }
-            let Some(mark) = self
-                .paragraph(index)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|properties| properties.mark_revision.as_deref())
-            else {
-                continue;
-            };
-            if !matches!(mark.kind, RevisionKind::Inserted | RevisionKind::Deleted)
-                || kind_filter.is_some_and(|filter| filter != &mark.kind)
-                || id_filter.is_some_and(|filter| !filter.matches(mark.id.as_deref()))
-                || targets
-                    .is_some_and(|targets| !targets.names_paragraph_mark(index, mark.id.as_deref()))
+            // The model holds a mark's first change: a paragraph without one
+            // has none to read from the part.
+            if !self.is_note_paragraph_surface(index)
+                || self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_ref())
+                    .is_none()
             {
                 continue;
             }
-            let joins = matches!(
-                (decision, &mark.kind),
-                (RevisionDecision::Accept, RevisionKind::Deleted)
-                    | (RevisionDecision::Reject, RevisionKind::Inserted)
-            );
-            if joins && !self.joins_next_paragraph(index) {
-                return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
+            let Some(r_pr) = self
+                .paragraph_xml_element(index)
+                .and_then(|paragraph| child(&paragraph, "pPr"))
+                .and_then(|p_pr| child(&p_pr, "rPr"))
+            else {
+                continue;
+            };
+            let joins_next = self.joins_next_paragraph(index);
+            for mark in r_pr.children.iter().filter_map(|node| match node {
+                XmlNode::Element(mark) => Some(mark),
+                _ => None,
+            }) {
+                let kind = match mark.name.rsplit(':').next() {
+                    Some("ins") => RevisionKind::Inserted,
+                    Some("del") => RevisionKind::Deleted,
+                    _ => continue,
+                };
+                let id = mark
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == "w:id")
+                    .map(|attribute| attribute.value.clone());
+                if kind_filter.is_some_and(|filter| filter != &kind)
+                    || id_filter.is_some_and(|filter| !filter.matches(id.as_deref()))
+                    || targets
+                        .is_some_and(|targets| !targets.names_paragraph_mark(index, id.as_deref()))
+                {
+                    continue;
+                }
+                let joins = joins_next
+                    && matches!(
+                        (decision, &kind),
+                        (RevisionDecision::Accept, RevisionKind::Deleted)
+                            | (RevisionDecision::Reject, RevisionKind::Inserted)
+                    );
+                marks.push(NoteParagraphMark {
+                    index,
+                    kind,
+                    id,
+                    joins,
+                });
             }
-            marks.push((index, mark.kind.clone(), joins));
         }
-        Ok(marks)
+        marks
     }
 
     /// Takes the tracked changes `marks` off their note paragraphs' marks,
     /// then joins the paragraphs whose decision deletes the mark, last
     /// first.
-    fn decide_note_paragraph_marks(
-        &mut self,
-        marks: &[(usize, RevisionKind, bool)],
-    ) -> Result<(), String> {
-        for (index, kind, _) in marks {
-            let name = if *kind == RevisionKind::Inserted {
+    fn decide_note_paragraph_marks(&mut self, marks: &[NoteParagraphMark]) -> Result<(), String> {
+        for mark in marks {
+            let name = if mark.kind == RevisionKind::Inserted {
                 "ins"
             } else {
                 "del"
             };
-            self.edit_paragraph_xml(*index, |raw, paragraph_id| {
+            self.edit_paragraph_xml(mark.index, |raw, paragraph_id| {
                 let local = |element: &XmlElement, local: &str| {
                     element.name.rsplit(':').next() == Some(local)
                 };
@@ -14746,18 +14788,33 @@ impl WordDocument {
                 raw.element_mut(r_pr_id)
                     .ok_or("note paragraph mark properties were lost")?
                     .children
-                    .retain(|child| !matches!(child, XmlNode::Element(mark) if local(mark, name)));
+                    .retain(|child| {
+                        !matches!(child, XmlNode::Element(element)
+                            if local(element, name)
+                                && element
+                                    .attributes
+                                    .iter()
+                                    .find(|attribute| attribute.name == "w:id")
+                                    .map(|attribute| attribute.value.as_str())
+                                    == mark.id.as_deref())
+                    });
                 raw.rebuild_index_for_subtree(r_pr_id);
                 Ok(())
             })?;
-            self.refresh_paragraph_mark_revision(*index);
+            self.refresh_paragraph_mark_revision(mark.index);
         }
-        let session = self.revision_session.take();
-        let joined = marks
+        let mut joins: Vec<usize> = marks
             .iter()
+            .filter(|mark| mark.joins)
+            .map(|mark| mark.index)
+            .collect();
+        joins.sort_unstable();
+        joins.dedup();
+        let session = self.revision_session.take();
+        let joined = joins
+            .into_iter()
             .rev()
-            .filter(|(_, _, joins)| *joins)
-            .try_for_each(|(index, _, _)| self.join_reviewed_paragraph(*index));
+            .try_for_each(|index| self.join_reviewed_paragraph(index));
         self.revision_session = session;
         joined
     }
@@ -35648,6 +35705,8 @@ impl WordDocument {
         let note = kind.notes(self.document.as_ref()?).get(note_id)?;
         let ordinal = Self::paragraph_ordinal_for_path(&note.body, path)?;
         let part = self.resolve_existing_notes_part_path(*kind).ok()?;
+        #[cfg(test)]
+        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
         let raw = DocxXmlDocument::parse(&self.read_xml_part_content(&part)?).ok()?;
         let note = raw.root().children.iter().find_map(|node| match node {
             XmlNode::Element(element)
@@ -45606,6 +45665,16 @@ fn normalize_background_hex(input: &str) -> Option<String> {
 /// file left unidentified.
 type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 
+/// A tracked change on a note paragraph's mark that a review decision takes.
+#[derive(Debug)]
+struct NoteParagraphMark {
+    index: usize,
+    kind: RevisionKind,
+    id: Option<String>,
+    /// Whether deciding it deletes the mark, joining the next paragraph.
+    joins: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RevisionTargets {
     runs: HashMap<usize, Vec<(usize, usize, Option<String>)>>,
@@ -46821,7 +46890,17 @@ fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many times a note paragraph's part was parsed on this thread.
+    static NOTE_PART_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
+    mod note_mark_refresh {
+        include!("word_document_note_mark_refresh_tests.rs");
+    }
+
     mod body_index {
         include!("word_document_body_index_tests.rs");
     }
