@@ -22440,9 +22440,6 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.borders.as_ref());
-        let patterned_group_separator = paragraph_box_borders
-            .and_then(|borders| borders.between.as_ref())
-            .filter(|edge| edge.is_visible());
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
@@ -22457,8 +22454,7 @@ where
                         .filter(|edge| edge.is_visible())
                         .all(|edge| {
                             let kind = parse_border_kind(edge.val.as_ref());
-                            matches!(kind, BorderKind::Single | BorderKind::Double)
-                                || patterned_group_separator.is_some() && vector_pattern(kind)
+                            matches!(kind, BorderKind::Single | BorderKind::Double) || vector_pattern(kind)
                         })
                     && borders.between.as_ref().is_none_or(|edge| {
                         let kind = parse_border_kind(edge.val.as_ref());
@@ -23772,14 +23768,14 @@ where
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
-        let outgoing_patterned_side_extension = patterned_group_separator
+        let outgoing_patterned_side_extension = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues)
-            .filter(|_| paragraph_box_borders.is_some_and(|borders| {
+            .filter(|borders| {
                 [&borders.left, &borders.right].into_iter().flatten().any(|edge| {
                     edge.is_visible() && vector_pattern(parse_border_kind(edge.val.as_ref()))
                 })
-            }))
-            .map_or(0.0, |separator| {
+            })
+            .map_or(0.0, |borders| {
                 let space_after = if self.contextual_suppresses_spacing_after(body_element_index) {
                     0.0
                 } else {
@@ -23787,7 +23783,11 @@ where
                         paragraph, line_height_points, self.paragraph_spacing_grid_pitch_pt(paragraph),
                     )
                 };
-                space_after + points_to_px(separator.space.unwrap_or_default() as f32)
+                let separator_space = borders.between.as_ref()
+                    .filter(|separator| separator.is_visible())
+                    .and_then(|separator| separator.space)
+                    .unwrap_or_default();
+                space_after + points_to_px(separator_space as f32)
             });
         let incoming_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
@@ -27946,19 +27946,22 @@ where
             let (mut bottom_gap, bottom_corner) = extension(bottom_edge);
             let patterned = windows_box && windows_paragraph_dash_pattern(edge.kind).is_some();
             if let Some(join) = incoming {
-                if let Some(separator) = top_edge.filter(|_| patterned) {
-                    // Word restarts a side's pattern at both edges of the separator band.
-                    let separator_bottom = join.separator_text_top - separator.space_px;
-                    let width = if separator.kind == BorderKind::Double {
-                        3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
-                    } else {
-                        windows_word_dash_width_px(separator.width_px)
-                    };
-                    self.paint_paragraph_border_edge(
-                        edge, side, separator_bottom - separator.width_px, width, outer,
-                        edge.width_px, None, true, commands_out,
-                    );
-                    top_gap = (top - separator_bottom).max(0.0);
+                if patterned {
+                    let restart = top_edge.map_or(join.separator_text_top, |separator| {
+                        // Word restarts a side's pattern at both edges of the separator band.
+                        let separator_bottom = join.separator_text_top - separator.space_px;
+                        let width = if separator.kind == BorderKind::Double {
+                            3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
+                        } else {
+                            windows_word_dash_width_px(separator.width_px)
+                        };
+                        self.paint_paragraph_border_edge(
+                            edge, side, separator_bottom - separator.width_px, width, outer,
+                            edge.width_px, None, true, commands_out,
+                        );
+                        separator_bottom
+                    });
+                    top_gap = (top - restart).max(0.0);
                 } else {
                     top_gap = top_gap.max(top - join.previous_line_bottom);
                 }
