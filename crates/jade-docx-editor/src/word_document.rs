@@ -15600,6 +15600,18 @@ impl WordDocument {
             note_para_style.as_deref(),
             note_char_style.as_deref(),
         )?;
+        // With change tracking on, Word records the mark and the note's
+        // content as one insertion: rejecting it takes both out.
+        let revision = self
+            .recording_revision_session()
+            .map(|session| RevisionMark {
+                kind: RevisionKind::Inserted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author,
+                date: session.date,
+                date_utc: session.date_utc,
+                insertion: None,
+            });
         // Recorded before the reference is written, so the sync below marks
         // it `w:customMarkFollows`.
         if custom_mark.is_some() {
@@ -15644,7 +15656,7 @@ impl WordDocument {
                 note_separator: None,
                 has_footnote_ref: false,
                 has_endnote_ref: false,
-                revision: None,
+                revision: revision.clone(),
             });
             paragraph.runs.extend(tail);
         }
@@ -15682,7 +15694,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: custom_mark.is_none() && kind == NoteKind::Footnote,
                     has_endnote_ref: custom_mark.is_none() && kind == NoteKind::Endnote,
-                    revision: None,
+                    revision: revision.clone(),
                 },
                 Run {
                     // Word's space after the note's number, a run of its own.
@@ -15703,7 +15715,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: false,
                     has_endnote_ref: false,
-                    revision: None,
+                    revision: revision.clone(),
                 },
                 Run {
                     // The note's own text.
@@ -15724,7 +15736,7 @@ impl WordDocument {
                     note_separator: None,
                     has_footnote_ref: false,
                     has_endnote_ref: false,
-                    revision: None,
+                    revision: revision.clone(),
                 },
             ],
             properties: note_paragraph_properties,
