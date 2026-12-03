@@ -925,6 +925,13 @@ mod table_options;
 #[path = "word_document/table_tools.rs"]
 mod table_tools;
 
+// How many full paragraph-surface rebuilds this thread has made, for tests
+// that bound an edit's work by counting them rather than timing it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SURFACE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[path = "word_document/references.rs"]
 mod references;
 
@@ -5733,6 +5740,8 @@ impl WordDocument {
 
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
     pub(crate) fn rebuild_paragraph_surfaces(&mut self) {
+        #[cfg(test)]
+        SURFACE_REBUILDS.with(|count| count.set(count.get() + 1));
         self.text_metrics_cache.get_mut().invalidate_all();
         let Some(doc) = self.document.as_ref() else {
             self.set_paragraph_surfaces(Vec::new());
