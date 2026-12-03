@@ -18,6 +18,7 @@ BORDER_INK = tuple(component / 255 for component in (79, 129, 189))
 DOUBLE_CAPTURE_SHA256 = '78ee29128ff4c8b4ce0cc7c3d644d6e145af2a5a07a1b9a0af92bc14cba5aacf'
 GROUP_CAPTURE_SHA256 = '7f28e93ee6264424115a1e59ae1560e85b99d5a5a58a57d9924689496e6e80c5'
 GROUP_SPACING_CAPTURE_SHA256 = '9e4077af324f478ed7e6a11d0f18b91bfcfcbd5bc797df9ac04dadb46e519584'
+THIN_DOUBLE_CAPTURE_SHA256 = '294d5f530e5516dfcb6687c982e3bb45700cb4829c2419a157a3c9f78e9beed0'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -65,6 +66,12 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-border-group-spacing' / f'word-{WORD_VERSION}.zip',
                   GROUP_SPACING_CAPTURE_SHA256, {name for _, name, *_ in group_spacing_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-thin-double-borders' / f'word-{WORD_VERSION}.zip',
+                  THIN_DOUBLE_CAPTURE_SHA256, {name for _, name in double_variants((4,), ('indent',))},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)

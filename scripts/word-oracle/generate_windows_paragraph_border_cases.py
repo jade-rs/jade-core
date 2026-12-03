@@ -67,14 +67,14 @@ def generate_continuations(output, sources=ROOT / 'public/fixtures'):
         yield name
 
 
-def double_variants():
-    for side, indent, width, space in product(('top', 'bottom', 'box'), ('flush', 'indent'), (8, 16), (0, 4)):
+def double_variants(widths=(8, 16), indents=('flush', 'indent')):
+    for side, indent, width, space in product(('top', 'bottom', 'box'), indents, widths, (0, 4)):
         name = f'{PREFIX}{side}-{indent}-size{width}-space{space}'
         yield name, name.replace(PREFIX, 'word-windows-edge-paragraph-double-borders-', 1)
 
 
-def generate_double_borders(output, sources=ROOT / 'public/fixtures'):
-    for seed, name in double_variants():
+def generate_double_borders(output, sources=ROOT / 'public/fixtures', *, widths=(8, 16), indents=('flush', 'indent')):
+    for seed, name in double_variants(widths, indents):
         with ZipFile(sources / f'{seed}.docx') as archive:
             parts = {part: archive.read(part) for part in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -143,3 +143,5 @@ if __name__ == '__main__':
     for group in (generate, generate_continuations, generate_double_borders, generate_border_groups, generate_group_spacing):
         for name in group(output):
             print(name)
+    for name in generate_double_borders(output, widths=(4,), indents=('indent',)):
+        print(name)
