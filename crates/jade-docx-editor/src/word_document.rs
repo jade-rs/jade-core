@@ -33,8 +33,7 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
-    PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -924,6 +923,13 @@ mod page_fill;
 mod table_options;
 #[path = "word_document/table_tools.rs"]
 mod table_tools;
+
+// How many full paragraph-surface rebuilds this thread has made, for tests
+// that bound an edit's work by counting them rather than timing it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SURFACE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[path = "word_document/references.rs"]
 mod references;
@@ -5733,6 +5739,8 @@ impl WordDocument {
 
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
     pub(crate) fn rebuild_paragraph_surfaces(&mut self) {
+        #[cfg(test)]
+        SURFACE_REBUILDS.with(|count| count.set(count.get() + 1));
         self.text_metrics_cache.get_mut().invalidate_all();
         let Some(doc) = self.document.as_ref() else {
             self.set_paragraph_surfaces(Vec::new());
@@ -16517,10 +16525,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -16683,10 +16700,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -39269,6 +39295,15 @@ impl WordDocument {
     }
 
     fn sync_paragraph_xml(&mut self, paragraph_index: usize, preserve_drawings: bool) {
+        if self.paragraph(paragraph_index).is_some_and(|paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .any(|run| run.image.is_some() || run.text_box.is_some())
+        }) {
+            // Its drawings are detached while it is rebuilt.
+            self.prime_drawing_object_ids();
+        }
         self.mark_paragraph_text_metrics_dirty(paragraph_index);
         let edited_paragraph_id = self
             .paragraph(paragraph_index)
@@ -40544,17 +40579,10 @@ impl WordDocument {
         }
 
         fn wrap_polygon(doc: &mut DocxXmlDocument, polygon: Option<&WrapPolygon>) -> XmlElement {
-            const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                WrapPolygonPoint { x: 0, y: 0 },
-                WrapPolygonPoint { x: 0, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 0 },
-                WrapPolygonPoint { x: 0, y: 0 },
-            ];
             let (edited, points) = polygon
                 .filter(|polygon| polygon.points.len() >= 3)
                 .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                .unwrap_or((false, DEFAULT_POINTS));
+                .unwrap_or((false, WrapPolygon::FRAME_POINTS));
             let mut children = Vec::new();
             let first = points[0];
             children.push(XmlNode::Element(doc.create_element(
@@ -41651,7 +41679,14 @@ impl WordDocument {
                                 _ => false,
                             }
                     }
-                    (Some(element), None) => element.name == "a:noFill",
+                    // A visible outline without a colour of its own keeps
+                    // the one the line has: the black a new shape is written
+                    // with, or what the file gave it. Only no outline at all
+                    // takes the line's fill away.
+                    (Some(element), None) => {
+                        text_box.border.style != TextBoxBorderStyle::None
+                            || element.name == "a:noFill"
+                    }
                     (None, None) => text_box.border.style != TextBoxBorderStyle::None,
                     (None, Some(_)) => false,
                 };
@@ -41753,19 +41788,12 @@ impl WordDocument {
                 } else {
                     "wp:wrapThrough"
                 };
-                const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                    WrapPolygonPoint { x: 0, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 0 },
-                ];
                 let (edited, points) = layout
                     .wrap_polygon
                     .as_ref()
                     .filter(|polygon| polygon.points.len() >= 3)
                     .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                    .unwrap_or((false, DEFAULT_POINTS));
+                    .unwrap_or((false, WrapPolygon::FRAME_POINTS));
                 let mut children = Vec::new();
                 let first = points[0];
                 children.push(XmlNode::Element(doc.create_element(

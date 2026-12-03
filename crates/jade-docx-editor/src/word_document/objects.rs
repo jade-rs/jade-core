@@ -400,6 +400,7 @@ impl WordDocument {
                 }
             }
         }
+        self.prime_drawing_object_ids();
         detach(
             &mut drawing,
             self.raw_document
@@ -1073,6 +1074,7 @@ impl WordDocument {
     /// A fresh `wp:docPr` / `cNvPr` id, unique in the document.
     pub fn new_drawing_object_id(&mut self) -> u32 {
         let _ = self.ensure_roundtrip_xml();
+        self.prime_drawing_object_ids();
         self.raw_document
             .as_mut()
             .map(DocxXmlDocument::allocate_drawing_object_id)

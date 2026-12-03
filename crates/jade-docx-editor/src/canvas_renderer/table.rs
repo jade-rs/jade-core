@@ -11022,6 +11022,25 @@ fn first_cell_padding(table: &Table, row: &TableRow, cell: &TableCell) -> CellPa
     )
 }
 
+/// The leading cell margin that places a legacy-mode RTL table on Windows.
+/// Word reads a mirrored table's margins logically: `w:start` leads, and a
+/// legacy `w:left` stands in for it, as it does for the table's outer rules.
+/// The physical left padding is `w:end` when the margins are named logically,
+/// so it must not stand in for the leading margin.
+fn windows_rtl_leading_cell_margin(table: &Table, row: &TableRow) -> f64 {
+    let Some(cell) = row.cells.first() else {
+        return 0.0;
+    };
+    resolve_cell_margin_edge_points(
+        cell.margins.as_ref(),
+        row.cell_margins.as_ref(),
+        table.effective_cell_margins(),
+        |margins| margins.start.or(margins.left),
+    )
+    .map(points_to_px)
+    .unwrap_or_else(|| first_cell_padding(table, row, cell).left)
+}
+
 /// Word for Mac in compatibility mode 15 measures `w:tblInd` to the outer
 /// edge of the table's leading border, so the cell edge (the border's centre
 /// line) and its text sit half that stroke further in. Default-style tables
@@ -11242,12 +11261,9 @@ fn compute_inline_body_table_x_inner(
             if !trailing && !has_indent && (!row_justified || table_is_leading) {
                 return x - leading_text_inset;
             }
-            // Legacy RTL placement follows the physical left cell margin.
+            // Legacy RTL placement follows the leading cell margin.
             // The nominal edge already includes the legacy text inset.
-            let margin = row
-                .cells
-                .first()
-                .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
+            let margin = windows_rtl_leading_cell_margin(table, row);
             let rule = if trailing {
                 2.0 * trailing_cell_border_half_px(table)
             } else {
@@ -11298,10 +11314,7 @@ fn compute_inline_body_table_x_inner(
                     };
             }
             if compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14)) {
-                let margin = row
-                    .cells
-                    .first()
-                    .map_or(0.0, |cell| first_cell_padding(table, row, cell).left);
+                let margin = windows_rtl_leading_cell_margin(table, row);
                 return if centered {
                     grid + indent
                 } else if trailing {
@@ -34937,6 +34950,80 @@ mod tests {
         }
         set_word_layout_platform(previous);
     }
+    #[test]
+    fn windows_legacy_rtl_table_hangs_its_logical_start_cell_margin() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // A compatibility-mode 14 `w:bidiVisual` table names its cell margins
+        // logically (start 360, end 72 DXA). Windows Word 16.0.19127.20936
+        // hangs it past the right margin by the start margin, so each cell
+        // paragraph's first "L" sits at these EMF origins (pt).
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/word-oracle/mac-elsa-synthetic/table-bidi-visual-mac/source.docx"
+        ));
+        let word = [212.4, 212.4, 392.4, 392.4, 518.4];
+        let model = futures::executor::block_on(
+            crate::word_document::WordDocument::load_for_initial_render(
+                bytes,
+                &crate::Options::default(),
+            ),
+        )
+        .unwrap();
+        let painter = RecordingPainter::with_width_per_char(7.0);
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(super::super::recording_host::RecordingHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .unwrap();
+        renderer.set_style_context(model.styles_part.clone().map(std::rc::Rc::new), None);
+        renderer
+            .render(
+                model.document.as_deref().unwrap(),
+                &crate::Options::default(),
+            )
+            .unwrap();
+        // The recording painter draws one glyph per call.
+        let glyphs = painter
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, x, _) => Some((text, x * 0.75)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut origins = glyphs
+            .windows(9)
+            .filter(|run| {
+                let text = run
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<String>();
+                ["Logical 1", "Logical 2", "Logical 3"].contains(&text.as_str())
+            })
+            .map(|run| run[0].1)
+            .collect::<Vec<_>>();
+        origins.sort_by(f64::total_cmp);
+        assert_eq!(origins.len(), word.len(), "{origins:?}");
+        for (actual, expected) in origins.into_iter().zip(word) {
+            assert!(
+                (actual - expected).abs() <= 0.375,
+                "RTL cell text origin {actual}, Word {expected}"
+            );
+        }
+    }
+
     #[test]
     fn windows_legacy_aligned_spaced_tables_keep_the_leading_cell_margin() {
         use jade_docx_layout::line_metrics::{
