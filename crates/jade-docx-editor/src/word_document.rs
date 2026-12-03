@@ -38469,22 +38469,18 @@ impl WordDocument {
             matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
         }
 
-        /// The range markers anywhere in `nodes`, in document order.
-        fn collect_range_markers(nodes: &[XmlNode], out: &mut Vec<XmlNode>) {
+        /// Records every range start anywhere in `nodes` as gone to the tail.
+        fn note_tail_starts<'a>(
+            nodes: &'a [XmlNode],
+            tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+        ) {
             for node in nodes {
-                match node {
-                    node if is_range_marker(node) => out.push(node.clone()),
-                    XmlNode::Element(element) => collect_range_markers(&element.children, out),
-                    _ => {}
-                }
-            }
-        }
-
-        fn strip_range_markers(element: &mut XmlElement) {
-            element.children.retain(|node| !is_range_marker(node));
-            for node in &mut element.children {
-                if let XmlNode::Element(child) = node {
-                    strip_range_markers(child);
+                if let XmlNode::Element(element) = node {
+                    match range_marker(element) {
+                        Some((kind, false)) => tail_starts.push((kind, anchor_id(element))),
+                        Some(_) => {}
+                        None => note_tail_starts(&element.children, tail_starts),
+                    }
                 }
             }
         }
@@ -38635,31 +38631,23 @@ impl WordDocument {
                         tail.push(child.clone());
                     }
                 } else if let Some(field) = element.filter(|element| {
-                    element.name == "w:fldSimple"
-                        && *position + text_len(child) > offset
-                        && contains_range_marker(element)
+                    element.name == "w:fldSimple" && contains_range_marker(element)
                 }) {
-                    // The sync rebuilds a simple field the split reaches from
-                    // the model, dropping the markers in it: they go just
-                    // outside the field instead, starts before it and ends
-                    // after it, on the side of the split each falls on.
-                    let (head_children, tail_children) =
-                        split(&field.children, offset, position, tail_starts);
-                    let mut field = field.clone();
-                    strip_range_markers(&mut field);
-                    for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
-                    {
-                        let mut markers = Vec::new();
-                        collect_range_markers(&children, &mut markers);
-                        let (ends, starts): (Vec<_>, Vec<_>) =
-                            markers.into_iter().partition(|node| {
-                                matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
-                            });
-                        side.extend(starts);
-                        side.push(XmlNode::Element(field.clone()));
-                        side.extend(ends);
+                    // A simple field keeps the range markers in it and goes
+                    // whole to one side: the split binds each half's runs to
+                    // its XML copy, so the sync keeps the field as written.
+                    // One at or after the split moves with the text after it.
+                    // The split never falls inside an editable result (that
+                    // field was made complex first); it falls inside a result
+                    // the model holds as one unit, such as a QUOTE's, only
+                    // because this count includes that result's text, and
+                    // the field stays before the split as its run does.
+                    if *position >= offset {
+                        note_tail_starts(&field.children, tail_starts);
+                        tail.push(child.clone());
+                    } else {
+                        head.push(child.clone());
                     }
-                    continue;
                 } else if let Some(container) = element.filter(|element| {
                     !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
                         && !element.children.is_empty()
