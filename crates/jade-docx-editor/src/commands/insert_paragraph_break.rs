@@ -1708,4 +1708,372 @@ mod tests {
         );
         assert_eq!(paragraph_text(second), "World");
     }
+
+    /// The body paragraphs of an exported `word/document.xml`, as written.
+    fn body_paragraphs(xml: &str) -> Vec<&str> {
+        let body = &xml[xml.find("<w:body>").expect("body")..];
+        let mut paragraphs = Vec::new();
+        let mut rest = body;
+        while let Some(start) = ["<w:p>", "<w:p ", "<w:p/>"]
+            .iter()
+            .filter_map(|tag| rest.find(tag))
+            .min()
+        {
+            let from = &rest[start..];
+            let end = if from.starts_with("<w:p/>") {
+                "<w:p/>".len()
+            } else {
+                from.find("</w:p>").expect("paragraph end") + "</w:p>".len()
+            };
+            paragraphs.push(&from[..end]);
+            rest = &from[end..];
+        }
+        paragraphs
+    }
+
+    fn field_char_kinds(xml: &str) -> Vec<&str> {
+        xml.match_indices("w:fldCharType=\"")
+            .map(|(at, found)| {
+                let rest = &xml[at + found.len()..];
+                &rest[..rest.find('"').expect("closing quote")]
+            })
+            .collect()
+    }
+
+    /// `comment.docx`, saved by Word with comments 0 and 1, with `body` in
+    /// place of its paragraph.
+    fn commented_docx_with_body(body: &str) -> Vec<u8> {
+        use std::io::Read;
+        let bytes = std::fs::read(fixture_path("comment.docx")).expect("read fixture");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+        let mut files = std::collections::HashMap::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("entry");
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).expect("read part");
+            files.insert(entry.name().expect("entry name").into_owned(), contents);
+        }
+        let mut xml =
+            String::from_utf8(files["word/document.xml"].clone()).expect("UTF-8 document");
+        let start = xml.find("<w:body>").expect("body") + "<w:body>".len();
+        let end = xml.find("<w:sectPr").expect("section");
+        xml.replace_range(start..end, body);
+        jade_docx_writer::write_docx(
+            &files,
+            &std::collections::HashMap::from([("word/document.xml".to_string(), xml.into_bytes())]),
+        )
+        .expect("build package")
+    }
+
+    fn part_xml(package: &[u8], name: &str) -> String {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package)).expect("zip");
+        let mut xml = String::new();
+        archive
+            .by_name(name)
+            .expect("part")
+            .read_to_string(&mut xml)
+            .expect("read part");
+        xml
+    }
+
+    /// Presses Enter at model `offset` of the first paragraph, checks that
+    /// undo gives back the document as loaded and redo the split, and returns
+    /// the document after the split.
+    fn enter_with_undo_redo(data: &[u8], offset: usize) -> WordDocument {
+        let mut doc =
+            executor::block_on(WordDocument::load(data, &Options::default())).expect("load");
+        let original = document_xml(&doc);
+        let range = SelectionRange::collapsed(
+            doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
+        );
+        let mut selection = Some(range);
+        let mut executor = CommandExecutor::new();
+        let mut ctx = CommandContext::new(&mut doc, &mut selection);
+        executor
+            .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+            .expect("break");
+        let split = document_xml(ctx.document);
+        assert!(executor.undo(&mut ctx).expect("undo"), "at {offset}");
+        assert_eq!(document_xml(ctx.document), original, "undo at {offset}");
+        assert!(executor.redo(&mut ctx).expect("redo"), "at {offset}");
+        assert_eq!(document_xml(ctx.document), split, "redo at {offset}");
+        doc
+    }
+
+    fn reload(doc: &WordDocument) -> WordDocument {
+        executor::block_on(WordDocument::load(
+            &doc.export_docx().expect("export"),
+            &Options::default(),
+        ))
+        .expect("reload")
+    }
+
+    /// Enter in a paragraph with a simple field. A `w:fldSimple` belongs to
+    /// one paragraph, so it is never cut in two (ECMA-376 Part 1 §17.16.19
+    /// places it in a paragraph's content). Before or after the field it
+    /// moves whole with the text it is in; inside an editable result (a
+    /// MERGEFIELD's or HYPERLINK's text, where the caret can go) the field
+    /// becomes the complex field it stands for, with `begin` and `separate`
+    /// in the first paragraph and `end` in the second, the way Word writes a
+    /// field whose result holds a paragraph mark (its TOC in `toc.docx`).
+    ///
+    /// The field moved to the new paragraph used to be rebuilt from the
+    /// model: a QUOTE or MERGEFIELD lost its `w:fldSimple` and was saved as
+    /// plain text, a HYPERLINK became a `w:hyperlink` with no target, and a
+    /// PAGE or DATE was rewritten marked dirty. Cut inside its result, the
+    /// field kept the first half and the second half was plain text.
+    #[test]
+    fn enter_keeps_a_simple_field_whole_in_one_paragraph() {
+        for (instruction, result, editable) in [
+            (r#" QUOTE &quot;xyz uvw&quot; "#, "xyz uvw", false),
+            (" PAGE ", "12", false),
+            (" DATE ", "2026", false),
+            (" MERGEFIELD name ", "xyuv", true),
+            (r#" HYPERLINK &quot;http://x.test/&quot; "#, "xyuv", true),
+        ] {
+            let data = build_docx_with_body(&format!(
+                r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr="{instruction}"><w:r><w:rPr><w:b/></w:rPr><w:t>{result}</w:t></w:r></w:fldSimple><w:r><w:t>cd</w:t></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#
+            ));
+            let text = if editable {
+                format!("ab{result}cd")
+            } else {
+                "abcd".to_string()
+            };
+            let code = instruction.replace("&quot;", "\"");
+            for offset in 0..=text.len() {
+                let doc = enter_with_undo_redo(&data, offset);
+                let xml = document_xml(&doc);
+                let at = format!("{instruction} at {offset}: {xml}");
+                let cut = editable && offset > 2 && offset < 2 + result.len();
+                assert!(!xml.contains("<w:hyperlink"), "{at}");
+                assert!(!xml.contains("w:dirty"), "{at}");
+                let whole_result = format!(">{result}<");
+                assert_eq!(
+                    xml.matches(whole_result.as_str()).count(),
+                    usize::from(!cut),
+                    "{at}"
+                );
+                let paragraphs = body_paragraphs(&xml);
+                assert_eq!(paragraphs.len(), 3, "{at}");
+                if cut {
+                    assert!(!xml.contains("<w:fldSimple"), "{at}");
+                    assert_eq!(field_char_kinds(&xml), ["begin", "separate", "end"], "{at}");
+                    assert_eq!(
+                        field_char_kinds(paragraphs[0]),
+                        ["begin", "separate"],
+                        "{at}"
+                    );
+                    assert_eq!(field_char_kinds(paragraphs[1]), ["end"], "{at}");
+                    assert_eq!(xml.matches(code.as_str()).count(), 1, "{at}");
+                    // The code runs take the result's formatting.
+                    assert_eq!(paragraphs[0].matches("<w:b/>").count(), 4, "{at}");
+                } else {
+                    assert!(field_char_kinds(&xml).is_empty(), "{at}");
+                    assert_eq!(xml.matches("<w:fldSimple").count(), 1, "{at}");
+                    assert_eq!(xml.matches(instruction).count(), 1, "{at}");
+                    let holder = if offset <= 2 { 1 } else { 0 };
+                    assert!(paragraphs[holder].contains("<w:fldSimple"), "{at}");
+                }
+
+                let reloaded = reload(&doc);
+                assert_eq!(reloaded.paragraph_count(), 3, "{at}");
+                assert_eq!(
+                    paragraph_text(reloaded.paragraph(0).expect("first"))
+                        + &paragraph_text(reloaded.paragraph(1).expect("second")),
+                    text,
+                    "{at}"
+                );
+                assert_eq!(
+                    paragraph_text(reloaded.paragraph(2).expect("last")),
+                    "next",
+                    "{at}"
+                );
+                for index in 0..2 {
+                    for run in &reloaded.paragraph(index).expect("half").runs {
+                        if !run.text.is_empty() && result.contains(run.text.as_str()) {
+                            assert!(run.field.is_some(), "{at}: {:?} left the field", run.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enter in a HYPERLINK field's result around a comment on part of the
+    /// link text, at each place, before the comment's start among them. The
+    /// field spans the two paragraphs as Word writes it, `begin` and
+    /// `separate` in the first and `end` in the second, and the comment's
+    /// start, end and reference stay paired, in order, each once.
+    ///
+    /// The part of the result cut off with the `end` used to be wrapped in a
+    /// `w:hyperlink` of its own with no target, nested in the open field, and
+    /// the comment markers moved around it: the reference before the range,
+    /// or the range collapsed after the link.
+    #[test]
+    fn enter_in_a_hyperlink_field_keeps_a_comment_in_it_paired() {
+        let body = r#"<w:p><w:r><w:t>ab</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> HYPERLINK "http://x.test/" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>link</w:t></w:r><w:commentRangeStart w:id="0"/><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>text</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>more</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>cd</w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>ef</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#;
+        let data = commented_docx_with_body(body);
+        let text = "ablinktextmorecdef";
+        // The link's text, "linktextmore": a break inside cuts the field.
+        let link = "ab".len() + 1.."ablinktextmore".len();
+        for offset in 0..=text.len() {
+            let doc = enter_with_undo_redo(&data, offset);
+            let exported = doc.export_docx().expect("export");
+            let xml = part_xml(&exported, "word/document.xml");
+            let at = format!("at {offset}: {xml}");
+            assert!(!xml.contains("<w:hyperlink"), "{at}");
+            assert_eq!(field_char_kinds(&xml), ["begin", "separate", "end"], "{at}");
+            for id in ["0", "1"] {
+                let marker = |name: &str| {
+                    let tag = format!("<w:{name} w:id=\"{id}\"/>");
+                    assert_eq!(xml.matches(&tag).count(), 1, "{tag} {at}");
+                    xml.find(&tag).expect("marker")
+                };
+                let (start, end, reference) = (
+                    marker("commentRangeStart"),
+                    marker("commentRangeEnd"),
+                    marker("commentReference"),
+                );
+                assert!(start < end && end < reference, "comment {id} {at}");
+            }
+            let paragraphs = body_paragraphs(&xml);
+            assert_eq!(paragraphs.len(), 3, "{at}");
+            if link.contains(&offset) {
+                // The field opens in the first paragraph and closes in the
+                // second.
+                assert_eq!(
+                    field_char_kinds(paragraphs[0]),
+                    ["begin", "separate"],
+                    "{at}"
+                );
+                assert_eq!(field_char_kinds(paragraphs[1]), ["end"], "{at}");
+            }
+            if offset == "ablink".len() {
+                // Right before the comment: its range starts the new
+                // paragraph.
+                assert!(!paragraphs[0].contains("w:comment"), "{at}");
+                let second = paragraphs[1];
+                let first_content = second.find("<w:r>").expect("a run");
+                assert!(
+                    second
+                        .find("<w:commentRangeStart w:id=\"0\"/>")
+                        .expect("start")
+                        < first_content,
+                    "{at}"
+                );
+            }
+            let comments = part_xml(&exported, "word/comments.xml");
+            for id in ["0", "1"] {
+                assert!(comments.contains(&format!("w:id=\"{id}\"")), "{comments}");
+            }
+
+            let reloaded = reload(&doc);
+            assert_eq!(reloaded.paragraph_count(), 3, "{at}");
+            let first = reloaded.paragraph(0).expect("first");
+            let second = reloaded.paragraph(1).expect("second");
+            assert_eq!(
+                paragraph_text(first) + &paragraph_text(second),
+                text,
+                "{at}"
+            );
+            assert_eq!(
+                paragraph_text(reloaded.paragraph(2).expect("last")),
+                "next",
+                "{at}"
+            );
+        }
+    }
+
+    /// A comment whose range and reference sit inside a simple field's
+    /// result: Enter at each place before, at and after the field, Delete
+    /// next to it, and Enter undone with Backspace keep the field once and
+    /// the comment's start, end and reference once each, in order, with the
+    /// comment still in `comments.xml`. Moved by Enter, the field used to be
+    /// rebuilt from the model: written as plain runs, it lost the comment's
+    /// range markers and kept only its reference.
+    #[test]
+    fn a_comment_inside_a_simple_field_survives_enter_and_delete() {
+        let body = r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr=" QUOTE &quot;xyzuvw&quot; "><w:commentRangeStart w:id="0"/><w:r><w:t>xyz</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r><w:r><w:t>uvw</w:t></w:r></w:fldSimple><w:r><w:t>cd</w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>ef</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p><w:p><w:r><w:t>next</w:t></w:r></w:p>"#;
+        let data = commented_docx_with_body(body);
+        let check = |doc: &WordDocument, at: &str| {
+            let exported = doc.export_docx().expect("export");
+            let xml = part_xml(&exported, "word/document.xml");
+            assert_eq!(xml.matches("<w:fldSimple").count(), 1, "{at}: {xml}");
+            let field = &xml[xml.find("<w:fldSimple").expect("field")..];
+            let field = &field[..field.find("</w:fldSimple>").expect("field end")];
+            for tag in [
+                r#"<w:commentRangeStart w:id="0"/>"#,
+                r#"<w:commentRangeEnd w:id="0"/>"#,
+                r#"<w:commentReference w:id="0"/>"#,
+            ] {
+                assert_eq!(xml.matches(tag).count(), 1, "{tag} {at}: {xml}");
+                assert!(field.contains(tag), "{tag} left the field {at}: {xml}");
+            }
+            for id in ["0", "1"] {
+                let position = |name: &str| {
+                    let tag = format!("<w:{name} w:id=\"{id}\"/>");
+                    assert_eq!(xml.matches(&tag).count(), 1, "{tag} {at}: {xml}");
+                    xml.find(&tag).expect("marker")
+                };
+                assert!(
+                    position("commentRangeStart") < position("commentRangeEnd")
+                        && position("commentRangeEnd") < position("commentReference"),
+                    "comment {id} {at}: {xml}"
+                );
+            }
+            let comments = part_xml(&exported, "word/comments.xml");
+            for id in ["0", "1"] {
+                assert!(comments.contains(&format!("w:id=\"{id}\"")), "{comments}");
+            }
+        };
+        // The QUOTE's result is not editable text: "abcdef" in the model.
+        for offset in 0.."abcdef".len() {
+            let mut doc = enter_with_undo_redo(&data, offset);
+            check(&doc, &format!("Enter at {offset}"));
+            check(&reload(&doc), &format!("Enter at {offset}, reloaded"));
+
+            // Backspace at the start of the new paragraph joins them again.
+            let range = SelectionRange::collapsed(TextPosition::new(1, 0));
+            let mut selection = Some(range);
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(crate::commands::delete_text::DeleteTextCommand::new(
+                        range,
+                        crate::commands::delete_text::DeleteDirection::Backward,
+                    )),
+                    &mut ctx,
+                )
+                .expect("backspace");
+            check(&doc, &format!("Enter at {offset} and Backspace"));
+            check(
+                &reload(&doc),
+                &format!("Enter at {offset} and Backspace, reloaded"),
+            );
+        }
+        // Backspace and Delete on each side of the field.
+        for (offset, direction) in [
+            (2, crate::commands::delete_text::DeleteDirection::Backward),
+            (2, crate::commands::delete_text::DeleteDirection::Forward),
+        ] {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+            let range = SelectionRange::collapsed(
+                doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
+            );
+            let mut selection = Some(range);
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(crate::commands::delete_text::DeleteTextCommand::new(
+                        range, direction,
+                    )),
+                    &mut ctx,
+                )
+                .expect("delete");
+            check(&doc, &format!("delete at {offset}"));
+            check(&reload(&doc), &format!("delete at {offset}, reloaded"));
+        }
+    }
 }
