@@ -2974,6 +2974,8 @@ where
         if table.rows.is_empty() {
             return Ok(());
         }
+        let visual_table = windows_word_grid_for_single_visible_column(table);
+        let table = visual_table.as_ref().unwrap_or(table);
 
         // Tables do not participate in the paragraph render cache, so the normal
         // cache-miss path that promotes pages to dirty never fires for them.
@@ -3612,7 +3614,8 @@ where
             node_id: table.node_id.map(|id| id.raw()),
             column_widths: column_widths.clone(),
             resize_geometry: None,
-            save_resolved_grid: body_element_index != usize::MAX
+            save_resolved_grid: visual_table.is_none()
+                && body_element_index != usize::MAX
                 && !self.pageless_mode
                 && !self.rendering_header_footer_story
                 && !self.rendering_note_story
@@ -11343,8 +11346,21 @@ fn compute_inline_body_table_x_inner(
             let margin = windows_rtl_leading_cell_margin(table, row);
             // Word hangs the table by the text edge of the first cell.
             // In an RTL grid that edge can face the next cell.
-            let rule = 2.0 * first_cell_border_half_px(table, true, true);
-            let offset = resolve_cell_spacing_px(row, table) + rule + margin - leading_text_inset;
+            let rule = if trailing && row.grid_before.unwrap_or_default() > 0 {
+                2.0 * trailing_cell_border_half_px(table)
+            } else {
+                2.0 * first_cell_border_half_px(table, true, true)
+            };
+            let single_column = table.columns.len() == 1
+                && row.grid_before.unwrap_or_default() == 0
+                && row.grid_after.unwrap_or_default() == 0
+                && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1);
+            let gap = if single_column {
+                0.0
+            } else {
+                resolve_cell_spacing_px(row, table)
+            };
+            let offset = gap + rule + margin - leading_text_inset;
             return if trailing {
                 x + indent - offset
             } else {
@@ -11475,9 +11491,13 @@ fn compute_inline_body_table_x_inner(
         if centered {
             return x - indent;
         }
+        let frame = if row.grid_before.unwrap_or_default() > 0 || row.cells.is_empty() {
+            spacing_frame_width(row, table, TableBorderSide::Left)
+        } else {
+            2.0 * leading_cell_border_half_px(table, true)
+        };
         if trailing {
             let spacing = resolve_cell_spacing_px(row, table);
-            let frame = 2.0 * leading_cell_border_half_px(table, true);
             let padding = row
                 .cells
                 .first()
@@ -11487,7 +11507,7 @@ fn compute_inline_body_table_x_inner(
             return x - indent + inset;
         }
         if row_justified && !positive_spacing {
-            return x - 2.0 * leading_cell_border_half_px(table, true);
+            return x - frame;
         }
     }
     if !compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
@@ -12796,6 +12816,49 @@ fn word_windows_percentage_cell_grid(
             .map(|value| available_width * fraction * value)
             .collect(),
     )
+}
+
+/// Windows Word opens a fixed grid with a single occupied column in every
+/// row as one full-width column. Preserve the authored grid for editing.
+fn windows_word_grid_for_single_visible_column(table: &Table) -> Option<Table> {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    if table.columns.len() <= 1
+        || word_layout_platform() != WordLayoutPlatform::Windows
+        || resolve_table_layout_mode(table) != TableLayoutMode::Fixed
+        || table_floats(table)
+    {
+        return None;
+    }
+    let first = table.rows.first()?;
+    let before = first.grid_before.unwrap_or_default() as usize;
+    let after = first.grid_after.unwrap_or_default() as usize;
+    if before.saturating_add(after).saturating_add(1) != table.columns.len()
+        || !table.rows.iter().all(|row| {
+            row.grid_before.unwrap_or_default() as usize == before
+                && row.grid_after.unwrap_or_default() as usize == after
+                && matches!(row.cells.as_slice(), [cell] if cell.span.unwrap_or(1) == 1)
+        })
+    {
+        return None;
+    }
+    let width = table.columns.iter().try_fold(0.0, |total, column| {
+        column
+            .width
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .map(|width| total + width)
+    })?;
+    if !width.is_finite() {
+        return None;
+    }
+    let mut visual = table.clone();
+    visual.columns = vec![crate::document::TableColumn { width: Some(width) }];
+    for row in &mut visual.rows {
+        row.grid_before = None;
+        row.grid_after = None;
+        row.width_before = None;
+        row.width_after = None;
+    }
+    Some(visual)
 }
 
 fn compute_column_widths(table: &Table, column_count: usize, available_width: f64) -> Vec<f64> {

@@ -7,6 +7,7 @@ from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
 from generate_windows_direct_table_rule_cases import direct_rule_cases, double_rule_cases
+from generate_windows_omitted_grid_cases import variants as omitted_grid_variants
 from generate_windows_rtl_logical_margin_cases import override_cases, table_cases
 from generate_windows_rtl_spaced_table_cases import border_cases, fixture_name, placement_cases
 from generate_windows_table_asymmetric_border_cases import variants as asymmetric_variants
@@ -26,6 +27,7 @@ DIRECT_RULE_SHA256 = '56e862989117433287df6a6addc04c716413ca8f03b748d21acdd60c2c
 DOUBLE_RULE_SHA256 = 'dc4cb76f523b4882417428cc48dde68a97d90c5d723c46d0f760cbc35ae0616d'
 COLOURED_JOIN_SHA256 = '60ab76493b1e4be3df01e288027f43090a8f736bedb4a87e82571d76d57e6555'
 COLOURED_PRIORITY_SHA256 = 'f4ed8600006ec1ab98b4ee7695f2af06d9d7fdf57c16915b9ddbffb8166b3027'
+UNOCCUPIED_GRID_SHA256 = '2f56606eb0b0dace21e1b1ff030ed67a0632ee8fb2294739b6d3f9fcfe0f167e'
 
 
 def compare_rules(word_pdf, native_pdf, fixture):
@@ -69,6 +71,7 @@ if __name__ == '__main__':
         ('table-double-rules', DOUBLE_RULE_SHA256, {case.name for case in double_rule_cases()}),
         ('table-coloured-joins', COLOURED_JOIN_SHA256, {name for name, *_ in coloured_join_variants()}),
         ('table-coloured-rule-priority', COLOURED_PRIORITY_SHA256, {name for name, *_ in priority_variants()}),
+        ('table-unoccupied-grid', UNOCCUPIED_GRID_SHA256, {name for name, *_ in omitted_grid_variants()}),
     )
     for group, digest, names in groups:
         compare_paint = compare_coloured_rules if group.startswith('table-coloured-') else compare_rules
