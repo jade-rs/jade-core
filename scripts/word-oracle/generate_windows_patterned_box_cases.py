@@ -173,7 +173,7 @@ def generate_patterned_groups(output, fixtures=FIXTURES):
         yield name
 
 
-def group_spacing_variants():
+def patterned_group_spacing_variants():
     for pattern, width in product(PATTERNS, (8, 16)):
         base = f'{PREFIX}pattern-group-{pattern.lower()}'
         seed = f'{base}-full-size{width}'
@@ -182,7 +182,7 @@ def group_spacing_variants():
 
 
 def generate_group_spacing(output, fixtures=FIXTURES, *, mode=None):
-    for seed, name, case in group_spacing_variants():
+    for seed, name, case in patterned_group_spacing_variants():
         if mode is not None and case != mode:
             continue
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -202,9 +202,37 @@ def generate_group_spacing(output, fixtures=FIXTURES, *, mode=None):
         yield name
 
 
+def group_line_variants():
+    for pattern, width in product(PATTERNS, (8, 16)):
+        seed = f'{PREFIX}pattern-group-{pattern.lower()}-full-size{width}'
+        yield seed, f'{seed}-two-lines', None
+        yield seed, f'{seed}-matching-divider', pattern
+
+
+def generate_group_lines(output, fixtures=FIXTURES):
+    for seed, name, divider_pattern in group_line_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        if divider_pattern:
+            xml, count = re.subn(
+                r'(<w:between w:val=)"single"', lambda m: f'{m[1]}"{divider_pattern}"', xml,
+            )
+        else:
+            xml, count = re.subn(
+                r'<w:t>(?:Bordered|Second|Third) paragraph</w:t>',
+                lambda m: m[0] + '<w:br/><w:t>Continuation line</w:t>', xml,
+            )
+        if count != 3:
+            raise ValueError(f'Expected three paragraphs in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for generate in (generate_boxes, generate_separators, generate_corners,
-                     generate_patterned_groups, generate_group_spacing):
+                     generate_patterned_groups, generate_group_spacing, generate_group_lines):
         for name in generate(FIXTURES):
             print(name)
     for name in generate_boxes(FIXTURES, variants=rtl_box_variants):

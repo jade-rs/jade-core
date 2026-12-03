@@ -16,7 +16,8 @@ from generate_windows_paragraph_border_cases import (
 )
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
 from generate_windows_patterned_box_cases import (
-    box_variants, corner_variants, group_spacing_variants, mixed_double_variants, one_sided_corner_variants,
+    box_variants, corner_variants, group_line_variants, patterned_group_spacing_variants,
+    mixed_double_variants, one_sided_corner_variants,
     patterned_group_variants, rtl_box_variants, separator_variants,
 )
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
@@ -46,6 +47,7 @@ MIXED_DOUBLE_CAPTURE_SHA256 = '7541d190d54381a7eb2b331fe6c7a57519dd24323fd3ad79a
 PATTERNED_GROUPS_CAPTURE_SHA256 = 'd6f8709150c4ce3edf0b191f67dc8896674f73a5bb30f869751f3541cf65ebfe'
 UNMARKED_PATTERNED_GROUPS_CAPTURE_SHA256 = '591b32efa2ae3d19affd09b57c3c813cc0dbfc06c10f771249ab31cddb010c28'
 UNEVEN_PATTERNED_GROUPS_CAPTURE_SHA256 = 'effc114c0f5c57d8328469a72fc3a9b0f27f8efc7ab8b8c90d10dc046d4962c4'
+PATTERNED_GROUP_LINES_CAPTURE_SHA256 = '897c7c8e8468c0c792216c8a7e02374a9445171fc1e1d1d4e0e4143080734a60'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -236,7 +238,13 @@ if __name__ == '__main__':
         ('uneven-group-spacing', UNEVEN_PATTERNED_GROUPS_CAPTURE_SHA256, compare_patterned_separators),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-patterned-{mode}' / f'word-{WORD_VERSION}.zip',
-                      digest, {name for _, name, case in group_spacing_variants() if case == mode},
+                      digest, {name for _, name, case in patterned_group_spacing_variants() if case == mode},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_shapes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-group-lines' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_GROUP_LINES_CAPTURE_SHA256, {name for _, name, _ in group_line_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_separators)
