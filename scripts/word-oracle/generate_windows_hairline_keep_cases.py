@@ -1,8 +1,11 @@
 """Generate Windows Word border boxes with paragraph keep options."""
 from itertools import product
+import re
+from zipfile import ZipFile
 
 from generate_windows_patterned_box_cases import FIXTURES, PREFIX
 from generate_windows_paragraph_border_property_cases import generate_variants, update_edge
+from generate_windows_script_cases import write
 
 
 def unmarked_dotted_keep_variants():
@@ -18,7 +21,31 @@ def generate_unmarked_dotted_keeps(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, unmarked_dotted_keep_variants, change)
 
 
+def explicit_keep_hairline_variants():
+    for style, width, flow in product(('single', 'double'), (8, 16), ('page', 'column')):
+        seed = f'{PREFIX}hairline-divider-{style}-size{width}-explicit-{flow}'
+        yield seed, f'{PREFIX}hairline-{style}-size{width}-keep-explicit-{flow}', None
+
+
+def generate_explicit_keep_hairlines(output, fixtures=FIXTURES):
+    for seed, name, _ in explicit_keep_hairline_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(
+            r'<w:p><w:pPr>(?=<w:pBdr>(?:(?!</w:p>).)*<w:t>Second paragraph</w:t>)',
+            '<w:p><w:pPr><w:keepNext/>', xml,
+        )
+        if count != 1:
+            raise ValueError(f'Expected the second paragraph in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_unmarked_dotted_keeps(FIXTURES):
         print(fixture)
 
+    for fixture in generate_explicit_keep_hairlines(FIXTURES):
+        print(fixture)
