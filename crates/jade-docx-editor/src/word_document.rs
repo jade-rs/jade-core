@@ -35885,6 +35885,63 @@ impl WordDocument {
         Ok(())
     }
 
+    /// The inline XML (all but `w:pPr`) of each `w:p` backing paragraph
+    /// `index`: one per copy of a text box (the DrawingML box, then its VML
+    /// fallback), else the paragraph's own.
+    pub(crate) fn paragraph_inline_xml_copies(&self, index: usize) -> Vec<Vec<XmlNode>> {
+        let inline = |paragraph: &XmlElement| -> Vec<XmlNode> {
+            paragraph
+                .children
+                .iter()
+                .filter(|node| {
+                    !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
+                })
+                .cloned()
+                .collect()
+        };
+        if self.is_text_box_paragraph_surface(index) {
+            let Some(raw) = self.raw_document.as_ref() else {
+                return Vec::new();
+            };
+            return self
+                .text_box_paragraph_element_ids(index)
+                .into_iter()
+                .filter_map(|id| raw.element(id).map(inline))
+                .collect();
+        }
+        self.paragraph_xml_element(index)
+            .map(|paragraph| vec![inline(&paragraph)])
+            .unwrap_or_default()
+    }
+
+    /// Appends [`Self::paragraph_inline_xml_copies`] of a paragraph joined
+    /// onto paragraph `index`, each copy to the matching copy of `index`.
+    ///
+    /// A text box's copies are joined each in its own. Carried through the
+    /// paragraph's binding, which names one copy at most, the XML left the
+    /// fallback's runs with none, and a box, group or picture among them was
+    /// written again from the model: its own fallback and the changes the
+    /// model does not hold were dropped.
+    pub(crate) fn append_paragraph_inline_xml_copies(
+        &mut self,
+        index: usize,
+        copies: Vec<Vec<XmlNode>>,
+    ) -> Result<(), String> {
+        if !self.is_text_box_paragraph_surface(index) {
+            let inline = copies.into_iter().next().unwrap_or_default();
+            return self.insert_paragraph_inline_xml(index, inline, false);
+        }
+        let targets = self.text_box_paragraph_element_ids(index);
+        if let Some(raw) = self.raw_document.as_mut() {
+            for (id, inline) in targets.into_iter().zip(copies) {
+                if let Some(paragraph) = raw.element_mut(id) {
+                    paragraph.children.extend(inline);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn insert_paragraph_inline_xml(
         &mut self,
         index: usize,
@@ -37754,7 +37811,11 @@ impl WordDocument {
                                     );
                                 }
                             }
-                            self.sync_paragraph_text(surface);
+                            // As in the body: the split moved a box, group
+                            // or picture of the paragraph whole. Writing it
+                            // from the model dropped a box's own fallback and
+                            // the changes the model does not hold.
+                            self.sync_paragraph_text_preserving_drawings(surface);
                         }
                     }
                 }

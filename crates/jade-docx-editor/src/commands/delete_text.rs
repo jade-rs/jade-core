@@ -161,7 +161,7 @@ impl DeleteTextCommand {
             .paragraph(paragraph_index)
             .cloned()
             .ok_or(CommandError::ParagraphUnavailable)?;
-        let tail_inline_xml = paragraph_inline_xml(ctx, paragraph_index);
+        let tail_inline_xml = ctx.document.paragraph_inline_xml_copies(paragraph_index);
 
         // Backspace deletes the previous paragraph's mark and keeps this one
         // (Word stores a section's properties on the mark that ends it): a
@@ -183,7 +183,9 @@ impl DeleteTextCommand {
         };
 
         remove_paragraph_at_checked(ctx, paragraph_index)?;
-        append_inline_xml(ctx, prev_index, tail_inline_xml)?;
+        ctx.document
+            .append_paragraph_inline_xml_copies(prev_index, tail_inline_xml)
+            .map_err(CommandError::Custom)?;
 
         if let Some(prev) = ctx.document.paragraph_mut(prev_index) {
             // All of this paragraph's XML moved, so its runs stay bound to it:
@@ -240,7 +242,7 @@ impl DeleteTextCommand {
             .paragraph(next_index)
             .cloned()
             .ok_or(CommandError::ParagraphUnavailable)?;
-        let tail_inline_xml = paragraph_inline_xml(ctx, next_index);
+        let tail_inline_xml = ctx.document.paragraph_inline_xml_copies(next_index);
 
         // Delete at the end of a paragraph deletes its mark and keeps the next
         // one, as Backspace from the other side does, section breaks included.
@@ -260,7 +262,9 @@ impl DeleteTextCommand {
         };
 
         remove_paragraph_at_checked(ctx, next_index)?;
-        append_inline_xml(ctx, paragraph_index, tail_inline_xml)?;
+        ctx.document
+            .append_paragraph_inline_xml_copies(paragraph_index, tail_inline_xml)
+            .map_err(CommandError::Custom)?;
 
         if let Some(current) = ctx.document.paragraph_mut(paragraph_index) {
             // As for Backspace: the runs stay bound to the XML that moved.

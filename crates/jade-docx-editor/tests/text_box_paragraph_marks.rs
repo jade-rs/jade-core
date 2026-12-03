@@ -892,9 +892,9 @@ fn boxes_without_surfaces_are_drawn_as_decided() {
     }
 }
 
-/// #1144 review: Enter and Backspace in the paragraph of an editable box
-/// holding a decided box write that box again from what the editor holds:
-/// it is written as decided, in both copies, not with its changes back.
+/// #1144 review, #1146: Enter and Backspace in the paragraph of an editable
+/// box holding a decided box keep that box as decided, in both copies, not
+/// with its changes back, and redo writes it byte for byte.
 #[test]
 fn editing_around_a_decided_box_inside_a_box_keeps_it_decided() {
     for decision in ["accept_revisions", "reject_revisions"] {
@@ -923,17 +923,9 @@ fn editing_around_a_decided_box_inside_a_box_keeps_it_decided() {
         for document in [&document, &reload(&document)] {
             let xml = xml(document);
             assert!(!tracks_changes(&xml), "{decision}: {xml}");
-            // The edit writes the outer box's VML copy of the inner box
-            // again from the editor's blocks, with paragraph properties of
-            // its own (as before #1144), so only the text is compared.
-            let copies: Vec<&str> = xml
-                .split("<w:txbxContent>")
-                .skip(1)
-                .filter_map(|rest| rest.find("</w:txbxContent>").map(|end| &rest[..end]))
-                .collect();
-            assert_eq!(copies.len(), 2, "{xml}");
-            for copy in copies {
-                assert_eq!(paragraph_texts(copy), all_decided(decision), "{decision}");
+            // Both copies of the inner box stay as the decision left them.
+            for copy in unsurfaced_copies(document) {
+                assert_eq!(paragraph_texts(&copy), all_decided(decision), "{decision}");
             }
             assert!(
                 drawn_box_texts(document).contains(&all_decided(decision).join("\n")),
@@ -945,10 +937,10 @@ fn editing_around_a_decided_box_inside_a_box_keeps_it_decided() {
             undo(&mut document, &mut executor);
             assert_eq!(xml(&document), steps[step], "{decision}: undo to {step}");
         }
-        // Redoing the edits writes the inner box again with a new drawing
-        // id (as before #1144): only the decision is redone byte for byte.
-        redo(&mut document, &mut executor);
-        assert_eq!(xml(&document), steps[1], "{decision}: redo");
+        for (step, expected) in steps.iter().enumerate().skip(1) {
+            redo(&mut document, &mut executor);
+            assert_eq!(&xml(&document), expected, "{decision}: redo to {step}");
+        }
     }
 }
 
@@ -972,5 +964,222 @@ fn rejecting_a_hyperlink_insertion_in_a_box_without_a_surface() {
     for copy in unsurfaced_copies(&rejected) {
         assert_eq!(paragraph_texts(&copy), ["see "]);
         assert!(!copy.contains("hyperlink"), "{copy}");
+    }
+}
+
+/// What an editable box's paragraph can hold besides text.
+#[derive(Clone, Copy, Debug)]
+enum Nested {
+    /// A text box with a VML fallback of its own, reviewed in both.
+    Box,
+    /// A `wpg:wgp` group of one text box, with a `v:group` fallback.
+    Group,
+    /// An inline picture.
+    Picture,
+}
+
+const NESTED: [Nested; 3] = [Nested::Box, Nested::Group, Nested::Picture];
+
+/// An editable box (with a VML fallback) whose first paragraph is "Outer",
+/// a `Nested` object, then "Tail", and whose second is "Second".
+fn nested_object_document(nested: Nested) -> WordDocument {
+    let object = match nested {
+        Nested::Box => format!(
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="457200" cy="228600"/><wp:docPr id="5" name="Inner 5"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Inner5" style="width:36pt;height:18pt"><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
+            reviewed_paragraphs(80),
+            reviewed_paragraphs(90)
+        ),
+        Nested::Group => grouped_box_run(&reviewed_paragraphs(80), &reviewed_paragraphs(90)),
+        Nested::Picture => r#"<w:r><w:drawing><wp:inline><wp:extent cx="190500" cy="95250"/><wp:docPr id="7" name="Picture 7"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="7" name="Picture 7"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId10"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="190500" cy="95250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#.to_owned(),
+    };
+    let content = format!(
+        "<w:p><w:r><w:t>Outer</w:t></w:r>{object}<w:r><w:t>Tail</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p>"
+    );
+    common::load(&common::package(
+        &format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>",
+            text_box_run(&content, Some(&content))
+        ),
+        &[("image1.png", common::png())],
+    ))
+}
+
+/// The end of the element of `xml` that starts at `start` with `<{name}`.
+fn element_end(xml: &str, start: usize, name: &str) -> usize {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut depth = 0usize;
+    let mut at = start;
+    loop {
+        let next_open = xml[at..]
+            .match_indices(&open)
+            .map(|(offset, _)| at + offset)
+            .find(|&found| matches!(xml.as_bytes()[found + open.len()], b'>' | b' ' | b'/'));
+        let next_close = xml[at..].find(&close).map(|offset| at + offset).unwrap();
+        match next_open {
+            Some(found) if found < next_close => {
+                let tag_end = found + xml[found..].find('>').unwrap();
+                if xml.as_bytes()[tag_end - 1] != b'/' {
+                    depth += 1;
+                }
+                at = tag_end + 1;
+            }
+            _ => {
+                depth -= 1;
+                at = next_close + close.len();
+                if depth == 0 {
+                    return at;
+                }
+            }
+        }
+    }
+}
+
+/// The elements named `name` among the elements at the start of `xml`, up
+/// to the end tag of the element holding them.
+fn children<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let open = format!("<{name}");
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = xml[at..].find('<') {
+        let start = at + offset;
+        let rest = &xml[start..];
+        if rest.starts_with("</") {
+            break;
+        }
+        let tag_name_end = rest[1..].find(['>', ' ', '/']).unwrap() + 1;
+        let tag = &rest[1..tag_name_end];
+        let end = if rest[..rest.find('>').unwrap()].ends_with('/') {
+            start + rest.find('>').unwrap() + 1
+        } else {
+            element_end(xml, start, tag)
+        };
+        if rest.starts_with(&open) && tag == name {
+            out.push(&xml[start..end]);
+        }
+        at = end;
+    }
+    out
+}
+
+/// The content of each copy of the editable box (the outermost
+/// `w:txbxContent`s), DrawingML first.
+fn outer_copies(xml: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = xml[at..].find("<w:txbxContent>") {
+        let start = at + offset;
+        let end = element_end(xml, start, "w:txbxContent");
+        out.push(&xml[start + "<w:txbxContent>".len()..end - "</w:txbxContent>".len()]);
+        at = end;
+    }
+    out
+}
+
+/// The nested object's run in each copy of the editable box, as saved,
+/// and the text of each of the box's paragraphs in each copy.
+fn nested_objects(xml: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut objects = Vec::new();
+    let mut texts = Vec::new();
+    for copy in outer_copies(xml) {
+        let mut copy_texts = Vec::new();
+        for paragraph in children(copy, "w:p") {
+            let inner = &paragraph[paragraph.find('>').unwrap() + 1..];
+            let mut text = String::new();
+            for run in children(inner, "w:r") {
+                if run.contains("<w:drawing") || run.contains("<w:pict") {
+                    objects.push(run.to_owned());
+                    text.push('*');
+                } else {
+                    text.push_str(&paragraph_texts(&format!("<w:p>{run}")).concat());
+                }
+            }
+            copy_texts.push(text);
+        }
+        texts.push(copy_texts);
+    }
+    (objects, texts)
+}
+
+/// #1146: Enter, Backspace, Delete and typing in the paragraph of an
+/// editable box that holds a box, a group of boxes or a picture move that
+/// object between paragraphs, in both copies of the editable box, without
+/// writing it again: Word keeps its XML, both of its copies included.
+#[test]
+fn editing_around_an_object_in_a_box_keeps_its_xml() {
+    for nested in NESTED {
+        let mut document = reload(&nested_object_document(nested));
+        let loaded = xml(&document);
+        let (objects, texts) = nested_objects(&loaded);
+        assert_eq!(objects.len(), 2, "{nested:?}: {loaded}");
+        assert_eq!(
+            texts,
+            vec![vec!["Outer*Tail".to_owned(), "Second".to_owned()]; 2],
+            "{nested:?}"
+        );
+        let txbx_count = loaded.matches("<w:txbxContent>").count();
+        let mut executor = CommandExecutor::new();
+        let outer = paragraph_with_text(&document, "Outer");
+        // After "T", once "x" is typed, as rendered ("Outer" and "Tail"
+        // around the object's placeholder).
+        let after_t = document.rendered_paragraph_len(outer) - "ail".len() + "x".len();
+        let mut steps = vec![loaded];
+        let edits = [
+            // Enter before the object, then Backspace joining back.
+            (
+                json!({ "type": "insert_paragraph_break", "paragraph": outer, "offset": 2 }),
+                ["Ou", "ter*Tail", "Second"].as_slice(),
+            ),
+            (
+                json!({ "type": "delete_text", "paragraph": outer + 1, "offset": 0,
+                        "direction": "backward", "count": 1 }),
+                ["Outer*Tail", "Second"].as_slice(),
+            ),
+            // Typing beside it.
+            (
+                json!({ "type": "insert_text", "paragraph": outer, "offset": 1, "text": "x" }),
+                ["Oxuter*Tail", "Second"].as_slice(),
+            ),
+            // Enter after it, then Delete at the end of its paragraph.
+            (
+                json!({ "type": "insert_paragraph_break", "paragraph": outer, "offset": after_t }),
+                ["Oxuter*T", "ail", "Second"].as_slice(),
+            ),
+            (
+                json!({ "type": "delete_text", "paragraph": outer, "offset": after_t,
+                        "direction": "forward", "count": 1 }),
+                ["Oxuter*Tail", "Second"].as_slice(),
+            ),
+            // Backspace joining the next paragraph onto it.
+            (
+                json!({ "type": "delete_text", "paragraph": outer + 1, "offset": 0,
+                        "direction": "backward", "count": 1 }),
+                ["Oxuter*TailSecond"].as_slice(),
+            ),
+        ];
+        for (command, expected) in &edits {
+            let case = format!("{nested:?} {command}");
+            apply(&mut document, &mut executor, json!([command]));
+            let edited = xml(&document);
+            for saved in [edited.clone(), xml(&reload(&document))] {
+                let (after, texts) = nested_objects(&saved);
+                assert_eq!(after, objects, "{case}: {saved}");
+                assert_eq!(texts, vec![expected.to_vec(); 2], "{case}");
+                assert_eq!(
+                    saved.matches("<w:txbxContent>").count(),
+                    txbx_count,
+                    "{case}"
+                );
+            }
+            steps.push(edited);
+        }
+        for step in (0..edits.len()).rev() {
+            undo(&mut document, &mut executor);
+            assert_eq!(xml(&document), steps[step], "{nested:?}: undo to {step}");
+        }
+        for (step, expected) in steps.iter().enumerate().skip(1) {
+            redo(&mut document, &mut executor);
+            assert_eq!(&xml(&document), expected, "{nested:?}: redo to {step}");
+        }
     }
 }
