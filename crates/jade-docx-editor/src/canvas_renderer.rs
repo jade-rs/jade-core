@@ -3221,6 +3221,16 @@ fn windows_word_dash_width_px(width_px: f64) -> f64 {
     (width_px / device_dot).floor().max(1.0) * device_dot
 }
 
+fn windows_paragraph_dash_width_px(width_px: f64) -> f64 {
+    // Without w:sz, Windows Word paints a centered 0.14pt hairline in its
+    // PDF export. The edge still occupies zero width in paragraph layout.
+    if width_px == 0.0 {
+        0.14 * 96.0 / 72.0
+    } else {
+        windows_word_dash_width_px(width_px)
+    }
+}
+
 fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
     match kind {
         BorderKind::Dashed => Some(&[3.0, 1.0]),
@@ -3350,8 +3360,11 @@ fn resolve_paragraph_borders(
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
-            (true, kind)
-                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() => {
+            (true, kind) if windows_paragraph_dash_pattern(kind).is_some() => {
+                edge.size_eighths
+                    .map_or(0.0, |size| points_to_px(size.max(2) as f32 / 8.0))
+            }
+            (true, BorderKind::Single) => {
                 points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
             (true, BorderKind::Double) => {
@@ -28023,7 +28036,7 @@ where
                         let width = if separator.kind == BorderKind::Double {
                             3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
                         } else {
-                            windows_word_dash_width_px(separator.width_px)
+                            windows_paragraph_dash_width_px(separator.width_px)
                         };
                         self.paint_paragraph_border_edge(
                             edge, side, separator_bottom - separator.width_px, width, outer,
@@ -28137,7 +28150,7 @@ where
                 if side.kind == BorderKind::Double {
                     side.width_px
                 } else {
-                    windows_word_dash_width_px(side.width_px)
+                    windows_paragraph_dash_width_px(side.width_px)
                 }
             })
         });
@@ -28193,7 +28206,7 @@ where
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
-        if length <= 0.0 || thickness <= 0.0 {
+        if length <= 0.0 {
             return;
         }
         // Position across the band, measured inwards from its outer edge.
@@ -28205,7 +28218,7 @@ where
         if let Some(pattern) = windows_paragraph_dash_pattern(edge.kind)
             .filter(|_| windows_pattern)
         {
-            let width = windows_word_dash_width_px(thickness);
+            let width = windows_paragraph_dash_width_px(thickness);
             let end = start + length;
             // Word tiles the close-dash design relative to the page, then
             // clips the tiles to the paragraph rule's span.
@@ -28234,6 +28247,9 @@ where
                 };
                 fill(self, x, y, w, h, &edge.color, commands_out);
             }
+            return;
+        }
+        if thickness <= 0.0 {
             return;
         }
         let fill = if self.page_export_mode

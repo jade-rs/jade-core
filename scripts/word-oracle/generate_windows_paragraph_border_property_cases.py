@@ -19,6 +19,12 @@ def themed_border_variants():
         yield seed, f'{seed}-theme-{mode}', mode
 
 
+def default_width_variants():
+    for pattern, width, mode in product(PATTERNS, (8, 16), ('middle', 'all')):
+        seed = f'{PREFIX}pattern-group-{pattern.lower()}-size{width}-unmarked-groups'
+        yield seed, f'{seed}-top-width-default-{mode}', mode
+
+
 def generate_variants(output, fixtures, variants, replace_box):
     for seed, name, mode in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
@@ -65,9 +71,44 @@ def generate_themed_borders(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, themed_border_variants, replace_box)
 
 
+def generate_default_width(output, fixtures=FIXTURES):
+    def replace_box(box, index, mode):
+        width = '' if mode == 'all' or index == 1 else ' w:sz="4"'
+        return update_edge(box, 'top', lambda edge: re.sub(r' w:sz="(?:8|16)"', width, edge))
+
+    yield from generate_variants(output, fixtures, default_width_variants, replace_box)
+
+
+def extra_default_width_variants():
+    for pattern, width, side in product(PATTERNS, (8, 16), ('right', 'between')):
+        if side == 'between':
+            seed = f'{PREFIX}pattern-group-{pattern.lower()}-full-size{width}'
+        else:
+            seed = f'{PREFIX}pattern-group-{pattern.lower()}-size{width}-unmarked-groups'
+        yield seed, f'{seed}-{side}-width-default', (side, pattern)
+
+
+def generate_extra_default_width(output, fixtures=FIXTURES):
+    def replace_box(box, index, mode):
+        side, pattern = mode
+        def widthless(edge):
+            edge = re.sub(r' w:sz="\d+"', '', edge)
+            if side == 'between':
+                edge = re.sub(r'w:val="[^"]+"', f'w:val="{pattern}"', edge)
+            return edge
+
+        return update_edge(box, side, widthless)
+
+    yield from generate_variants(output, fixtures, extra_default_width_variants, replace_box)
+
+
 if __name__ == '__main__':
     for fixture in generate_border_spacing(FIXTURES):
         print(fixture)
 
     for fixture in generate_themed_borders(FIXTURES):
+        print(fixture)
+    for fixture in generate_default_width(FIXTURES):
+        print(fixture)
+    for fixture in generate_extra_default_width(FIXTURES):
         print(fixture)
