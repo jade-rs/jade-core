@@ -3215,6 +3215,21 @@ fn border_edge_width_px(size_eighths: Option<u32>) -> f64 {
     points_to_px(points as f32).max(1.0)
 }
 
+fn windows_word_dash_width_px(width_px: f64) -> f64 {
+    // Windows Word rounds down to whole dots on its 600 dpi print grid.
+    let device_dot = 96.0 / 600.0;
+    (width_px / device_dot).floor().max(1.0) * device_dot
+}
+
+fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
+    match kind {
+        BorderKind::Dashed => Some(&[3.0, 1.0]),
+        BorderKind::Dotted => Some(&[1.0, 1.0]),
+        BorderKind::DotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
+        _ => None,
+    }
+}
+
 /// Renderer-ready single paragraph border edge: a stroke thickness in px, a
 /// CSS color, and the line style ([`BorderKind`]). Built from a
 /// [`jade_docx_reader::document::BorderEdge`]. The kind lets the draw seam render
@@ -3305,7 +3320,8 @@ fn resolve_paragraph_borders(
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
-            (true, BorderKind::Single) => {
+            (true, kind)
+                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() => {
                 points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
             (true, BorderKind::Double) => points_to_px(
@@ -27906,6 +27922,7 @@ where
                         top_edge.is_some_and(|separator| separator.color == edge.color)
                     }),
                 }),
+                false,
                 commands_out,
             );
         }
@@ -27940,6 +27957,7 @@ where
                         end_trim,
                         inner_gap: None,
                     }),
+                    windows_box,
                     commands_out,
                 );
             }
@@ -27957,6 +27975,7 @@ where
                         end_trim: horizontal_corners,
                         inner_gap: None,
                     }),
+                    windows_box,
                     commands_out,
                 );
             }
@@ -27977,6 +27996,7 @@ where
         outer: f64,
         thickness: f64,
         double_join: Option<DoubleParagraphBorderJoin>,
+        windows_horizontal_pattern: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
@@ -27989,6 +28009,30 @@ where
             BorderSide::Bottom | BorderSide::Right => outer - from_outer,
         };
         let horizontal = matches!(side, BorderSide::Top | BorderSide::Bottom);
+        if let Some(pattern) = windows_paragraph_dash_pattern(edge.kind)
+            .filter(|_| windows_horizontal_pattern && horizontal)
+        {
+            let width = windows_word_dash_width_px(thickness);
+            let pattern = border_styles::Pattern::Dash(pattern);
+            let center = across(thickness * 0.5);
+            let fill = if self.page_export_mode {
+                Self::fill_vector_rect
+            } else {
+                Self::fill_border_rect
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, length / width, 1.0) {
+                fill(
+                    self,
+                    start + offset * width,
+                    center - width * 0.5,
+                    run * width,
+                    width,
+                    &edge.color,
+                    commands_out,
+                );
+            }
+            return;
+        }
         let fill = if self.page_export_mode
             && (edge.kind == BorderKind::Single || double_join.is_some())
             && jade_docx_layout::line_metrics::word_layout_platform()
@@ -30151,13 +30195,17 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
+                let horizontal_only = borders.left.is_none() && borders.right.is_none();
                 let windows_box = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && borders.bar.is_none()
                     && [&borders.top, &borders.bottom, &borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .all(|edge| matches!(edge.kind, BorderKind::Single | BorderKind::Double));
+                        .all(|edge| {
+                            matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                                || horizontal_only && windows_paragraph_dash_pattern(edge.kind).is_some()
+                        });
                 let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);
@@ -42553,6 +42601,7 @@ where
                     outer,
                     thickness,
                     None,
+                    false,
                     &mut commands_out,
                 );
             }
