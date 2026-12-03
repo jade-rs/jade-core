@@ -66,6 +66,25 @@ def generate_keep_lines_hairlines(output, fixtures=FIXTURES):
     yield from generate_hairline_flow(output, fixtures, variants=keep_lines_hairline_variants)
 
 
+def wrapping_hairline_variants():
+    for width, flow in product((8, 16), ('page', 'column')):
+        seed = f'{PREFIX}hairline-double-size{width}-keep-lines-{flow}'
+        yield seed, f'{PREFIX}hairline-double-size{width}-wrap-{flow}', None
+
+
+def generate_wrapping_hairlines(output, fixtures=FIXTURES):
+    for seed, name, _ in wrapping_hairline_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'<w:keepLines/>', '', xml)
+        if count != 1:
+            raise ValueError(f'Expected one keep-lines setting in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_unmarked_dotted_keeps(FIXTURES):
         print(fixture)
@@ -75,4 +94,6 @@ if __name__ == '__main__':
     for fixture in generate_keep_next_hairlines(FIXTURES):
         print(fixture)
     for fixture in generate_keep_lines_hairlines(FIXTURES):
+        print(fixture)
+    for fixture in generate_wrapping_hairlines(FIXTURES):
         print(fixture)

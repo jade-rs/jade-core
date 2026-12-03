@@ -6239,6 +6239,22 @@
     "fixture": "word-windows-edge-paragraph-hairline-single-size8-keep-lines-page",
     "docx_sha256": "f8a85a54fd626975943c54bc00353c62fde494de0add170e36ad2e7d798b7a41"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-wrap-column",
+    "docx_sha256": "d11969f233a191746b0bc22a5d026690fcc397bddeb1dfdd62823da4ccb340f6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-wrap-page",
+    "docx_sha256": "e82a1a93420a0232075b7092ccdb89fe8ca16c2632d4386414178a15b9fb7d2e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-wrap-column",
+    "docx_sha256": "70e75037ee564d8629b89d60441d2e62d35de137f9dce3fa042e2e893da64722"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-wrap-page",
+    "docx_sha256": "968edf6b6e9728b1f11c9f3452c24f22479a107065b5441a9f1374ca55dbca70"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
