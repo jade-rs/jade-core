@@ -13913,35 +13913,40 @@ impl WordDocument {
                 _ => None,
             })
         }
+        // A deletion stacked on another author's insertion keeps it as its
+        // insertion layer, as the reader gives it.
         let mark = child(element, "pPr")
             .and_then(|p_pr| child(p_pr, "rPr"))
             .and_then(|r_pr| {
-                r_pr.children.iter().find_map(|child| {
-                    let XmlNode::Element(mark) = child else {
-                        return None;
-                    };
-                    let kind = match mark.name.rsplit(':').next()? {
-                        "ins" => RevisionKind::Inserted,
-                        "del" => RevisionKind::Deleted,
-                        "moveFrom" => RevisionKind::MovedFrom,
-                        "moveTo" => RevisionKind::MovedTo,
-                        _ => return None,
-                    };
-                    let attribute = |name: &str| {
-                        mark.attributes
-                            .iter()
-                            .find(|attribute| attribute.name == name)
-                            .map(|attribute| attribute.value.clone())
-                    };
-                    Some(RevisionMark {
-                        kind,
-                        id: attribute("w:id"),
-                        author: attribute("w:author"),
-                        date: attribute("w:date"),
-                        date_utc: attribute("w16du:dateUtc"),
-                        insertion: None,
+                r_pr.children
+                    .iter()
+                    .filter_map(|child| {
+                        let XmlNode::Element(mark) = child else {
+                            return None;
+                        };
+                        let kind = match mark.name.rsplit(':').next()? {
+                            "ins" => RevisionKind::Inserted,
+                            "del" => RevisionKind::Deleted,
+                            "moveFrom" => RevisionKind::MovedFrom,
+                            "moveTo" => RevisionKind::MovedTo,
+                            _ => return None,
+                        };
+                        let attribute = |name: &str| {
+                            mark.attributes
+                                .iter()
+                                .find(|attribute| attribute.name == name)
+                                .map(|attribute| attribute.value.clone())
+                        };
+                        Some(RevisionMark {
+                            kind,
+                            id: attribute("w:id"),
+                            author: attribute("w:author"),
+                            date: attribute("w:date"),
+                            date_utc: attribute("w16du:dateUtc"),
+                            insertion: None,
+                        })
                     })
-                })
+                    .fold(None, |previous, mark| Some(mark.stacked_on(previous)))
             });
         let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
             return;
@@ -14099,20 +14104,32 @@ impl WordDocument {
         let paragraph = self
             .paragraph_xml_element(paragraph_index)
             .ok_or("paragraph break has no raw XML surface")?;
-        let has_existing_mark = paragraph.children.iter().any(|child| match child {
-            XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
-                p_pr.children.iter().any(|child| match child {
-                    XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
-                        r_pr.children.iter().any(|child| {
-                            matches!(child, XmlNode::Element(mark) if matches!(mark.name.rsplit(':').next(), Some("ins" | "del" | "moveFrom" | "moveTo")))
-                        })
-                    }
-                    _ => false,
-                })
-            }
-            _ => false,
-        });
-        if has_existing_mark {
+        let existing_marks: Vec<&str> = paragraph
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => Some(p_pr),
+                _ => None,
+            })
+            .flat_map(|p_pr| &p_pr.children)
+            .filter_map(|child| match child {
+                XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => Some(r_pr),
+                _ => None,
+            })
+            .flat_map(|r_pr| &r_pr.children)
+            .filter_map(|child| match child {
+                XmlNode::Element(mark) => mark
+                    .name
+                    .rsplit(':')
+                    .next()
+                    .filter(|name| matches!(*name, "ins" | "del" | "moveFrom" | "moveTo")),
+                _ => None,
+            })
+            .collect();
+        // A mark another author inserted takes the deletion after the
+        // insertion, as Word stacks them; a mark already deleted or moved
+        // has no room for another change.
+        if !matches!(existing_marks[..], [] | ["ins"]) {
             return Err("paragraph break already has a review marker".into());
         }
         let attributes = self.paragraph_mark_revision_attributes()?;

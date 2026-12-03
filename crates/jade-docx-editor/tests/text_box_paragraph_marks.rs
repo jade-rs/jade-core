@@ -1846,3 +1846,129 @@ fn repeated_tracked_backspace_and_delete_in_a_text_box() {
         assert!(!tracks_changes(&text_box_xml(&rejected)));
     }
 }
+
+/// #1155: B's Backspace at the start of a box paragraph A created, or
+/// Delete at the end of the one before, stacks B's deletion on A's
+/// insertion in both copies of the box. Accepting the deletion or
+/// rejecting the insertion joins the paragraphs; rejecting the deletion
+/// leaves A's inserted mark, accepting the insertion B's deletion.
+#[test]
+fn tracked_backspace_and_delete_stack_on_another_authors_inserted_box_mark() {
+    let by_a = {
+        let mut executor = CommandExecutor::new();
+        let mut document = text_box_document(&WORDS[..2], "");
+        start_tracking(&mut document, &mut executor, "A");
+        let first = first_box_paragraph(&document);
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_paragraph_break", "paragraph": first, "offset": 1 }]),
+        );
+        reload(&document)
+    };
+    let first = first_box_paragraph(&by_a);
+    // The kind and author of each change on the box's paragraph marks.
+    let changes = |xml: &str| -> Vec<(String, String)> {
+        xml.split("<w:pPr>")
+            .skip(1)
+            .map(|rest| &rest[..rest.find("</w:pPr>").unwrap()])
+            .flat_map(|p_pr| p_pr.split('<'))
+            .filter(|tag| tag.starts_with("w:ins ") || tag.starts_with("w:del "))
+            .map(|tag| {
+                let author = &tag[tag.find(r#"w:author=""#).unwrap() + 10..];
+                (
+                    tag[2..5].to_owned(),
+                    author[..author.find('"').unwrap()].to_owned(),
+                )
+            })
+            .collect()
+    };
+    let id_of = |xml: &str, kind: &str| {
+        let tag = &xml[xml.find(&format!("<w:{kind} ")).unwrap()..];
+        let id = &tag[tag.find(r#"w:id=""#).unwrap() + 6..];
+        id[..id.find('"').unwrap()].to_owned()
+    };
+    let stacked = vec![
+        ("ins".to_owned(), "A".to_owned()),
+        ("del".to_owned(), "B".to_owned()),
+    ];
+    for backward in [true, false] {
+        let mut document = reload(&by_a);
+        let mut executor = CommandExecutor::new();
+        start_tracking(&mut document, &mut executor, "B");
+        let before = text_box_xml(&document);
+        let at = if backward { (first + 1, 0) } else { (first, 1) };
+        let caret = common::delete_key(&mut document, &mut executor, at, backward, &xml);
+        assert_eq!(caret, (first, 1));
+        for document in [&document, &reload(&document)] {
+            let xml = text_box_xml(document);
+            assert_eq!(box_texts(document), ["o", "ne", "two"], "{xml}");
+            assert_eq!(changes(&xml), stacked, "{xml}");
+            assert_revision_ids_distinct(document);
+        }
+        let marked = text_box_xml(&document);
+        assert_ne!(marked, before);
+        let (ins_id, del_id) = (id_of(&marked, "ins"), id_of(&marked, "del"));
+        let target = |id: &str| {
+            json!({ "revision_targets": [{ "paragraph": first, "start_offset": 1,
+                                           "end_offset": 1, "paragraph_mark": true,
+                                           "id": id }] })
+        };
+        for (decision, extra, left) in [
+            ("accept_revisions", json!({}), None),
+            ("reject_revisions", json!({}), None),
+            ("accept_revisions", json!({ "revision_id": del_id }), None),
+            ("reject_revisions", json!({ "revision_id": ins_id }), None),
+            (
+                "reject_revisions",
+                json!({ "revision_id": del_id }),
+                Some(("ins", "A")),
+            ),
+            (
+                "accept_revisions",
+                json!({ "revision_id": ins_id }),
+                Some(("del", "B")),
+            ),
+            ("accept_revisions", target(&del_id), None),
+            ("reject_revisions", target(&del_id), Some(("ins", "A"))),
+            ("accept_revisions", json!({ "kind": "deleted" }), None),
+            (
+                "accept_revisions",
+                json!({ "kind": "inserted" }),
+                Some(("del", "B")),
+            ),
+            (
+                "accept_revisions",
+                json!({ "start_paragraph": first, "end_paragraph": first }),
+                None,
+            ),
+        ] {
+            let label = format!("{decision} {extra}");
+            let mut decided_live = reload(&document);
+            let mut live_executor = CommandExecutor::new();
+            start_tracking(&mut decided_live, &mut live_executor, "B");
+            let mut command = json!({ "type": decision });
+            command
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            apply(&mut decided_live, &mut live_executor, json!([command]));
+            for result in [decided(&document, decision, extra.clone()), decided_live] {
+                for result in [&result, &reload(&result)] {
+                    let xml = text_box_xml(result);
+                    let expected_texts: &[&str] = if left.is_some() {
+                        &["o", "ne", "two"]
+                    } else {
+                        &["one", "two"]
+                    };
+                    assert_eq!(box_texts(result), expected_texts, "{label}: {xml}");
+                    let expected: Vec<_> = left
+                        .iter()
+                        .map(|(kind, author)| (kind.to_string(), author.to_string()))
+                        .collect();
+                    assert_eq!(changes(&xml), expected, "{label}: {xml}");
+                }
+            }
+        }
+    }
+}

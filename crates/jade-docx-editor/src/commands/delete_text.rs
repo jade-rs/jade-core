@@ -4311,46 +4311,66 @@ mod tests {
         }
     }
 
+    /// The selection crosses the mark of paragraph 1, which its author
+    /// inserted with changes tracked. Another author's deletion stacks on
+    /// that insertion, as Word does; the author's own is removed outright.
     #[test]
-    fn tracked_range_deletion_refuses_an_existing_paragraph_mark() {
+    fn tracked_range_deletion_stacks_on_another_authors_inserted_paragraph_mark() {
         let data =
             std::fs::read(fixture_path("numbering-with-review.docx")).expect("read review fixture");
         let range = SelectionRange::new(TextPosition::new(1, 1), TextPosition::new(2, 3));
-        for direction in [DeleteDirection::Backward, DeleteDirection::Forward] {
-            let mut word_doc =
-                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
-            word_doc.set_revision_session(Some(crate::word_document::RevisionSession {
-                author: Some("reviewer".into()),
-                date: None,
-                date_utc: None,
-            }));
-            let before_count = word_doc.paragraph_count();
-            let before_xml = word_doc
-                .raw_document
-                .as_ref()
-                .expect("raw XML")
-                .to_string()
-                .expect("serialize XML");
-            let mut selection = Some(range);
-            let mut executor = CommandExecutor::new();
-            let error = executor
-                .execute(
-                    Box::new(DeleteTextCommand::new(range, direction)),
-                    &mut CommandContext::new(&mut word_doc, &mut selection),
-                )
-                .expect_err("an existing paragraph mark must not be overwritten");
-            assert!(error.to_string().contains("already has a review marker"));
-            assert_eq!(word_doc.paragraph_count(), before_count);
-            assert_eq!(selection, Some(range));
-            assert_eq!(
-                word_doc
-                    .raw_document
-                    .as_ref()
-                    .expect("raw XML")
-                    .to_string()
-                    .expect("serialize XML"),
-                before_xml
-            );
+        let inserter = "植木 智之";
+        for (author, stacks) in [("reviewer", true), (inserter, false)] {
+            for direction in [DeleteDirection::Backward, DeleteDirection::Forward] {
+                let mut word_doc =
+                    executor::block_on(WordDocument::load(&data, &Options::default()))
+                        .expect("load");
+                word_doc.set_revision_session(Some(crate::word_document::RevisionSession {
+                    author: Some(author.into()),
+                    date: None,
+                    date_utc: None,
+                }));
+                let before_count = word_doc.paragraph_count();
+                let raw_xml = |word_doc: &WordDocument| {
+                    word_doc
+                        .raw_document
+                        .as_ref()
+                        .expect("raw XML")
+                        .to_string()
+                        .expect("serialize XML")
+                };
+                let before_xml = raw_xml(&word_doc);
+                let mut selection = Some(range);
+                let mut executor = CommandExecutor::new();
+                executor
+                    .execute(
+                        Box::new(DeleteTextCommand::new(range, direction)),
+                        &mut CommandContext::new(&mut word_doc, &mut selection),
+                    )
+                    .expect("tracked range deletion");
+                let mark = word_doc
+                    .paragraph(1)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_deref())
+                    .cloned();
+                if stacks {
+                    assert_eq!(word_doc.paragraph_count(), before_count);
+                    let mark = mark.expect("a stacked mark");
+                    assert_eq!(mark.kind, crate::document::RevisionKind::Deleted);
+                    assert_eq!(mark.author.as_deref(), Some(author));
+                    let insertion = mark.insertion.expect("the insertion under it");
+                    assert_eq!(insertion.kind, crate::document::RevisionKind::Inserted);
+                    assert_eq!(insertion.author.as_deref(), Some(inserter));
+                } else {
+                    assert_eq!(word_doc.paragraph_count(), before_count - 1);
+                }
+                let after_xml = raw_xml(&word_doc);
+                let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
+                executor.undo(&mut ctx).expect("undo");
+                assert_eq!(raw_xml(ctx.document), before_xml);
+                executor.redo(&mut ctx).expect("redo");
+                assert_eq!(raw_xml(ctx.document), after_xml);
+            }
         }
     }
 

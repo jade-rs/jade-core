@@ -66,15 +66,20 @@ fn paragraph_mark_hidden(paragraph: &Paragraph, options: &Options) -> bool {
             .and_then(|props| props.mark_revision.as_ref())
             .is_some_and(|mark| options.revision_view().drops(mark));
     }
-    match paragraph
+    let Some(mark) = paragraph
         .properties
         .as_ref()
         .and_then(|props| props.mark_revision.as_ref())
-        .map(|mark| &mark.kind)
-    {
-        Some(RevisionKind::Deleted | RevisionKind::MovedFrom) => !options.render_original,
-        Some(RevisionKind::Inserted | RevisionKind::MovedTo) => options.render_original,
-        None => false,
+    else {
+        return false;
+    };
+    match mark.kind {
+        // A deletion stacked on an insertion: the mark is in neither the
+        // final view nor the original.
+        RevisionKind::Deleted | RevisionKind::MovedFrom => {
+            !options.render_original || mark.insertion.is_some()
+        }
+        RevisionKind::Inserted | RevisionKind::MovedTo => options.render_original,
     }
 }
 
