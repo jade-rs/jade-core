@@ -598,9 +598,8 @@ mod valign_justified_tests;
 #[cfg(test)]
 mod watermark_section_tests;
 
-// Word for Mac treats left and right as leading and trailing in bidi paragraphs.
-fn word_bidi_alignment(alignment: &str, bidi: bool, mac: bool) -> &str {
-    match (bidi && mac, alignment) {
+fn word_bidi_alignment(alignment: &str, bidi: bool, logical_legacy_sides: bool) -> &str {
+    match (bidi && logical_legacy_sides, alignment) {
         (true, "left") => "start",
         (true, "right") => "end",
         _ => alignment,
@@ -23536,15 +23535,28 @@ where
         if let Some(props) = &paragraph.properties {
             paragraph_style.bidi = props.bidi.unwrap_or(false);
             if let Some(alignment) = &props.alignment {
-                paragraph_style.alignment = word_bidi_alignment(
-                    alignment,
-                    paragraph_style.bidi,
-                    jade_docx_layout::line_metrics::word_layout_platform()
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
-                )
-                .to_owned();
+                paragraph_style.alignment =
+                    word_bidi_alignment(alignment, paragraph_style.bidi, true).to_owned();
             }
             if let Some(indent) = &props.indent {
+                // Windows Word also treats legacy left and right as logical
+                // indents for an RTL body paragraph. Resolve them before mirroring.
+                let bidi_indent;
+                let indent = if paragraph_style.bidi
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    bidi_indent = Indent {
+                        left: indent.right,
+                        right: indent.left,
+                        left_chars: indent.right_chars,
+                        right_chars: indent.left_chars,
+                        ..indent.clone()
+                    };
+                    &bidi_indent
+                } else {
+                    indent
+                };
                 // `w:numId="0"` switches numbering off: no list, ordinary indents.
                 let has_numbering = props
                     .numbering
@@ -29920,9 +29932,20 @@ where
             let default_base_width = (default_right_limit - paragraph_base_x).max(0.0);
             let base_x = paragraph_style.line_base_x(paragraph_base_x, line_index);
 
-            let first_line_offset = paragraph_style.line_indent(line_index);
-            let right_limit =
-                base_x + paragraph_style.line_base_width(default_base_width, line_index);
+            let windows_rtl = paragraph_style.bidi
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            let right_first_line_indent =
+                if windows_rtl && line_index == paragraph_style.leading_page_breaks {
+                    paragraph_style.first_line_indent
+                } else {
+                    0.0
+                };
+            let first_line_offset =
+                paragraph_style.line_indent(line_index) - right_first_line_indent;
+            let right_limit = base_x
+                + paragraph_style.line_base_width(default_base_width, line_index)
+                - right_first_line_indent;
 
             // 変更された行: a bar in the left margin beside a line a change is
             // on, as Word marks changed lines.
@@ -30018,10 +30041,12 @@ where
                         .all(|edge| edge.kind == BorderKind::Single);
                 let (border_left, border_right) = if windows_single_rules {
                     let outset = points_to_px(1.5);
-                    (
-                        paragraph_base_x + paragraph_style.first_line_indent.min(0.0) - outset,
-                        default_right_limit + outset,
-                    )
+                    let hang = paragraph_style.first_line_indent.min(0.0);
+                    if windows_rtl {
+                        (paragraph_base_x - outset, default_right_limit + outset - hang)
+                    } else {
+                        (paragraph_base_x + hang - outset, default_right_limit + outset)
+                    }
                 } else {
                     (paragraph_base_x, default_right_limit)
                 };
