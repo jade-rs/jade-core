@@ -67,7 +67,27 @@ def generate_continuations(output, sources=ROOT / 'public/fixtures'):
         yield name
 
 
+def double_variants():
+    for side, indent, width, space in product(('top', 'bottom', 'box'), ('flush', 'indent'), (8, 16), (0, 4)):
+        name = f'{PREFIX}{side}-{indent}-size{width}-space{space}'
+        yield name, name.replace(PREFIX, 'word-windows-edge-paragraph-double-borders-', 1)
+
+
+def generate_double_borders(output, sources=ROOT / 'public/fixtures'):
+    for seed, name in double_variants():
+        with ZipFile(sources / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pBdr>)(.*?)(</w:pBdr>)',
+                             lambda m: m[1] + m[2].replace('w:val="single"', 'w:val="double"') + m[3], xml)
+        if count != 1:
+            raise ValueError(f'Expected one paragraph border in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     output = ROOT / 'public/fixtures'
-    for name in (*generate(output), *generate_continuations(output)):
+    for name in (*generate(output), *generate_continuations(output), *generate_double_borders(output)):
         print(name)
