@@ -3286,6 +3286,7 @@ struct DoubleParagraphBorderJoin {
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
     incoming: Option<ParagraphBorderContinuation>,
+    outgoing_patterned_side_extension: f64,
     top: Option<ResolvedBorderEdge>,
     bottom: Option<ResolvedBorderEdge>,
     left: Option<ResolvedBorderEdge>,
@@ -3339,6 +3340,7 @@ fn resolve_paragraph_borders(
     }
     let resolved = ResolvedParagraphBorders {
         incoming: None,
+        outgoing_patterned_side_extension: 0.0,
         top: resolve(&borders.top),
         bottom: resolve(&borders.bottom),
         left: resolve(&borders.left),
@@ -3361,6 +3363,7 @@ fn resolve_paragraph_box_borders(
     continues: bool,
     windows_grouped_border: bool,
     incoming: Option<ParagraphBorderContinuation>,
+    outgoing_patterned_side_extension: f64,
 ) -> Option<ResolvedParagraphBorders> {
     if !continues_from_previous && !continues {
         return resolve_paragraph_borders(borders);
@@ -3379,6 +3382,7 @@ fn resolve_paragraph_box_borders(
     }
     let mut resolved = resolve_paragraph_borders(&boxed)?;
     resolved.incoming = incoming;
+    resolved.outgoing_patterned_side_extension = outgoing_patterned_side_extension;
     Some(resolved)
 }
 
@@ -22436,6 +22440,12 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.borders.as_ref());
+        let patterned_group_separator = paragraph_box_borders
+            .and_then(|borders| borders.between.as_ref())
+            .filter(|edge| edge.is_visible());
+        let vector_pattern = |kind| {
+            kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
+        };
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -22445,16 +22455,16 @@ where
                         .into_iter()
                         .flatten()
                         .filter(|edge| edge.is_visible())
-                        .all(|edge| matches!(
-                            parse_border_kind(edge.val.as_ref()),
-                            BorderKind::Single | BorderKind::Double
-                        ))
+                        .all(|edge| {
+                            let kind = parse_border_kind(edge.val.as_ref());
+                            matches!(kind, BorderKind::Single | BorderKind::Double)
+                                || patterned_group_separator.is_some() && vector_pattern(kind)
+                        })
                     && borders.between.as_ref().is_none_or(|edge| {
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
-                            || kind != BorderKind::DashSmallGap
-                                && windows_paragraph_dash_pattern(kind).is_some()
+                            || vector_pattern(kind)
                     })
             });
         let prefix_replay = self
@@ -23762,6 +23772,23 @@ where
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
+        let outgoing_patterned_side_extension = patterned_group_separator
+            .filter(|_| windows_grouped_border && border_box_continues)
+            .filter(|_| paragraph_box_borders.is_some_and(|borders| {
+                [&borders.left, &borders.right].into_iter().flatten().any(|edge| {
+                    edge.is_visible() && vector_pattern(parse_border_kind(edge.val.as_ref()))
+                })
+            }))
+            .map_or(0.0, |separator| {
+                let space_after = if self.contextual_suppresses_spacing_after(body_element_index) {
+                    0.0
+                } else {
+                    jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                        paragraph, line_height_points, self.paragraph_spacing_grid_pitch_pt(paragraph),
+                    )
+                };
+                space_after + points_to_px(separator.space.unwrap_or_default() as f32)
+            });
         let incoming_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
             .map(|borders| {
@@ -25742,6 +25769,7 @@ where
                                 border_box_continues,
                                 windows_grouped_border,
                                 incoming_border,
+                                outgoing_patterned_side_extension,
                             )
                         })
                         .map(Rc::new),
@@ -27914,9 +27942,32 @@ where
                         (horizontal.space_px + corner, corner)
                     })
             };
-            let (top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
-            let (bottom_gap, bottom_corner) = extension(bottom_edge);
-            let top_gap = incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
+            let (mut top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
+            let (mut bottom_gap, bottom_corner) = extension(bottom_edge);
+            let patterned = windows_box && windows_paragraph_dash_pattern(edge.kind).is_some();
+            if let Some(join) = incoming {
+                if let Some(separator) = top_edge.filter(|_| patterned) {
+                    // Word restarts a side's pattern at both edges of the separator band.
+                    let separator_bottom = join.separator_text_top - separator.space_px;
+                    let width = if separator.kind == BorderKind::Double {
+                        3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
+                    } else {
+                        windows_word_dash_width_px(separator.width_px)
+                    };
+                    self.paint_paragraph_border_edge(
+                        edge, side, separator_bottom - separator.width_px, width, outer,
+                        edge.width_px, None, true, commands_out,
+                    );
+                    top_gap = (top - separator_bottom).max(0.0);
+                } else {
+                    top_gap = top_gap.max(top - join.previous_line_bottom);
+                }
+            }
+            if patterned && is_last_line && borders.outgoing_patterned_side_extension > 0.0 {
+                // Extend the last line's dash run up to the next divider on this page.
+                let space_on_page = (self.effective_body_bottom() - top - line_box_height).max(0.0);
+                bottom_gap = borders.outgoing_patterned_side_extension.min(space_on_page);
+            }
             self.paint_paragraph_border_edge(
                 edge,
                 side,

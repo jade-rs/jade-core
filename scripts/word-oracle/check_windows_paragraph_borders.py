@@ -17,7 +17,7 @@ from generate_windows_paragraph_border_cases import (
 from generate_windows_patterned_paragraph_border_cases import SMALL_GAP_PATTERNS, patterned_variants, thin_variants
 from generate_windows_patterned_box_cases import (
     box_variants, corner_variants, mixed_double_variants, one_sided_corner_variants,
-    rtl_box_variants, separator_variants,
+    patterned_group_variants, rtl_box_variants, separator_variants,
 )
 from generate_windows_rtl_paragraph_border_cases import variants as rtl_variants
 
@@ -43,6 +43,7 @@ RTL_PATTERNED_BOX_CAPTURE_SHA256 = '59e1222325636fef442f654e4777faf0847e1483da19
 PATTERNED_CORNERS_CAPTURE_SHA256 = 'ec741cf29e6bcac718f45c3686578456f904b40fe41cf0a20f77d8876f7fba24'
 ONE_SIDED_CORNERS_CAPTURE_SHA256 = 'f76e34c088e08ba119ee37c117a2a596bb326d0c16591d66f3438b940b9c0a9e'
 MIXED_DOUBLE_CAPTURE_SHA256 = '7541d190d54381a7eb2b331fe6c7a57519dd24323fd3ad79a6e71aafe43a09d1'
+PATTERNED_GROUPS_CAPTURE_SHA256 = 'd6f8709150c4ce3edf0b191f67dc8896674f73a5bb30f869751f3541cf65ebfe'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -221,3 +222,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-patterned-groups' / f'word-{WORD_VERSION}.zip',
+                  PATTERNED_GROUPS_CAPTURE_SHA256, {name for name, *_ in patterned_group_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_separators)
