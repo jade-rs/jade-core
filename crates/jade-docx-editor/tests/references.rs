@@ -896,19 +896,28 @@ fn a_tracked_deletion_of_a_mark_alone_keeps_the_note() {
 /// `document` saved, with `word/document.xml` rewritten by `edit`, and
 /// opened again.
 fn with_document_xml(document: &WordDocument, edit: impl Fn(String) -> String) -> WordDocument {
+    with_part_xml(document, "word/document.xml", edit)
+}
+
+/// `document` saved, with part `name` rewritten by `edit`, and opened again.
+fn with_part_xml(
+    document: &WordDocument,
+    name: &str,
+    edit: impl Fn(String) -> String,
+) -> WordDocument {
     use std::io::Write;
     let exported = document.export_docx().unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(exported)).unwrap();
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).unwrap();
-        let name = file.name().unwrap().to_string();
+        let file_name = file.name().unwrap().to_string();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
-        if name == "word/document.xml" {
+        if file_name == name {
             bytes = edit(String::from_utf8(bytes).unwrap()).into_bytes();
         }
-        out.start_file(name, zip::write::SimpleFileOptions::default())
+        out.start_file(file_name, zip::write::SimpleFileOptions::default())
             .unwrap();
         out.write_all(&bytes).unwrap();
     }
@@ -1860,6 +1869,18 @@ fn a_tracked_replacement_from_cell_to_cell_over_a_footnote_mark_marks_it_deleted
     a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(true);
 }
 
+fn try_apply(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    commands: Value,
+) -> Result<(), String> {
+    let request: HeadlessEditRequest =
+        serde_json::from_value(json!({ "commands": commands })).unwrap();
+    apply_headless_commands_with_executor_to_document(document, executor, None, &request)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Whether `needle` is written inside a `w:ins` of `xml`.
 fn inside_insertion(xml: &str, needle: &str) -> bool {
     let at = xml
@@ -2078,4 +2099,254 @@ fn a_trimmed_tracked_replacement_after_reopening_gives_each_change_its_own_id() 
     let document = a_tracked_replacement_after_reopening("W");
     let xml = body_xml(&document);
     assert!(inside_deletion(&xml, "<w:delText>1</w:delText>"), "{xml}");
+}
+
+/// A range from one story into another — the body into a note, one note
+/// into another, a note into a table cell of the body — is refused, as Word
+/// cannot select it: nothing changes, tracked or not.
+fn a_range_across_stories_is_refused(
+    tracked: bool,
+    kind: Note,
+    range: impl Fn(&WordDocument) -> ((usize, usize), (usize, usize)),
+) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, _, _) = notes_and_a_table(kind, &mut executor);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let original_body = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    let ((start_paragraph, start_offset), (end_paragraph, end_offset)) = range(&document);
+    for text in ["X", ""] {
+        let result = try_apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "replace_range", "start_paragraph": start_paragraph,
+                     "start_offset": start_offset, "end_paragraph": end_paragraph,
+                     "end_offset": end_offset, "text": text }]),
+        );
+        assert!(result.is_err(), "{text:?}: {result:?}");
+        assert_eq!(body_xml(&document), original_body);
+        assert_eq!(part(&document, kind.part()), original_notes);
+    }
+}
+
+/// "Hello" with notes "first" after "He" and "second" after "Hell", then
+/// "World", then a 1x2 table with cells "aaaa" and "bbbb": the document and
+/// the paragraphs of the two cells.
+fn notes_and_a_table(kind: Note, executor: &mut CommandExecutor) -> (WordDocument, usize, usize) {
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let table = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/><w:sectPr>"#,
+        cell("aaaa"),
+        cell("bbbb"),
+    );
+    let mut document = with_document_xml(&hello(), |xml| xml.replacen("<w:sectPr>", &table, 1));
+    let paragraph = body_paragraph(&document);
+    for (offset, text) in [(4, "second"), (2, "first")] {
+        apply(
+            &mut document,
+            executor,
+            json!([{ "type": kind.insert(), "paragraph": paragraph, "offset": offset, "text": text }]),
+        );
+    }
+    let first = paragraph_of(&document, "aaaa");
+    let second = paragraph_of(&document, "bbbb");
+    assert_eq!(kind.texts(&document), ["first", "second"]);
+    (document, first, second)
+}
+
+fn body_to_note(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
+    (
+        (body_paragraph(document), 1),
+        (note_paragraph(document, "first"), 3),
+    )
+}
+
+fn note_to_note(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
+    (
+        (note_paragraph(document, "first"), 3),
+        (note_paragraph(document, "second"), 3),
+    )
+}
+
+fn note_to_cell(document: &WordDocument) -> ((usize, usize), (usize, usize)) {
+    (
+        (note_paragraph(document, "second"), 3),
+        (paragraph_of(document, "aaaa"), 2),
+    )
+}
+
+#[test]
+fn replacing_from_the_body_into_a_footnote_is_refused() {
+    a_range_across_stories_is_refused(false, Note::Foot, body_to_note);
+}
+
+#[test]
+fn a_tracked_replacement_from_the_body_into_a_footnote_is_refused() {
+    a_range_across_stories_is_refused(true, Note::Foot, body_to_note);
+}
+
+#[test]
+fn replacing_from_one_footnote_into_another_is_refused() {
+    a_range_across_stories_is_refused(false, Note::Foot, note_to_note);
+}
+
+#[test]
+fn a_tracked_replacement_from_one_footnote_into_another_is_refused() {
+    a_range_across_stories_is_refused(true, Note::Foot, note_to_note);
+}
+
+#[test]
+fn replacing_from_a_footnote_into_a_cell_is_refused() {
+    a_range_across_stories_is_refused(false, Note::Foot, note_to_cell);
+}
+
+#[test]
+fn a_tracked_replacement_from_a_footnote_into_a_cell_is_refused() {
+    a_range_across_stories_is_refused(true, Note::Foot, note_to_cell);
+}
+
+#[test]
+fn replacing_from_the_body_into_an_endnote_is_refused() {
+    a_range_across_stories_is_refused(false, Note::End, body_to_note);
+}
+
+#[test]
+fn a_tracked_replacement_from_one_endnote_into_another_is_refused() {
+    a_range_across_stories_is_refused(true, Note::End, note_to_note);
+}
+
+/// "Hello" with a note whose text "note" is followed by a 1x2 table with
+/// cells "aaaa" and "bbbb" and a paragraph "tail".
+fn note_with_a_table(kind: Note) -> WordDocument {
+    let document = hello_with(kind);
+    let id = marks(&document, body_paragraph(&document))[0].0.clone();
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let table = format!(
+        r#"</w:p><w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p><w:r><w:t>tail</w:t></w:r></w:p>"#,
+        cell("aaaa"),
+        cell("bbbb"),
+    );
+    let tag = match kind {
+        Note::Foot => "w:footnote",
+        Note::End => "w:endnote",
+    };
+    with_part_xml(&document, kind.part(), |xml| {
+        let note = xml
+            .find(&format!(r#"<{tag} w:id="{id}""#))
+            .unwrap_or_else(|| panic!("{xml}"));
+        let close = note + xml[note..].find("</w:p>").unwrap();
+        format!("{}{table}{}", &xml[..close], &xml[close + "</w:p>".len()..])
+    })
+}
+
+/// From cell to cell of a table inside a note: one story, a range Word can
+/// select. Only the selected text of the two cells changes; the note's other
+/// paragraphs and the body stay as they are.
+fn a_range_from_cell_to_cell_inside_a_note(kind: Note, tracked: bool, reject: bool) {
+    let mut executor = CommandExecutor::new();
+    let mut document = note_with_a_table(kind);
+    if tracked {
+        start_tracking(&mut document, &mut executor, "A");
+    }
+    let first = note_paragraph(&document, "aaaa");
+    let second = note_paragraph(&document, "bbbb");
+    assert!(!document.paragraphs_share_a_container(first, second));
+    assert!(document.paragraphs_share_a_story(first, second));
+    let original_body = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    replace_range(&mut document, &mut executor, (first, 2), (second, 2), "X");
+
+    let cells = |document: &WordDocument| {
+        let notes = part(document, kind.part());
+        assert!(notes.contains("<w:t>tail</w:t>"), "{notes}");
+        assert!(notes.contains(kind.own_number()), "{notes}");
+        (
+            text(document, note_paragraph(document, "aa")),
+            text(document, note_paragraph(document, "bb")),
+        )
+    };
+    for document in [&document, &reload(&document)] {
+        assert_eq!(body_xml(document), original_body);
+        let notes = part(document, kind.part());
+        if tracked {
+            assert_revision_ids_distinct(document, kind);
+            assert!(
+                inside_deletion(&notes, "<w:delText>aa</w:delText>"),
+                "{notes}"
+            );
+            assert!(
+                inside_deletion(&notes, "<w:delText>bb</w:delText>"),
+                "{notes}"
+            );
+            assert!(inside_insertion(&notes, "<w:t>X</w:t>"), "{notes}");
+            assert!(!inside_insertion(&notes, kind.own_number()), "{notes}");
+        } else {
+            assert!(!tracks_changes(&notes), "{notes}");
+            assert_eq!(cells(document), ("aaX".to_owned(), "bb".to_owned()));
+        }
+    }
+    if tracked {
+        let mut decided = reload(&document);
+        let decision = if reject {
+            "reject_revisions"
+        } else {
+            "accept_revisions"
+        };
+        apply(
+            &mut decided,
+            &mut CommandExecutor::new(),
+            json!([{ "type": decision }]),
+        );
+        for decided in [&decided, &reload(&decided)] {
+            assert!(!tracks_changes(&part(decided, kind.part())));
+            let expected = if reject {
+                ("aaaa".to_owned(), "bbbb".to_owned())
+            } else {
+                ("aaX".to_owned(), "bb".to_owned())
+            };
+            assert_eq!(cells(decided), expected);
+        }
+    }
+
+    let replaced = part(&document, kind.part());
+    undo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), original_notes);
+    assert_eq!(body_xml(&document), original_body);
+    redo(&mut document, &mut executor);
+    assert_eq!(part(&document, kind.part()), replaced);
+}
+
+#[test]
+fn replacing_from_cell_to_cell_inside_a_footnote() {
+    a_range_from_cell_to_cell_inside_a_note(Note::Foot, false, false);
+}
+
+#[test]
+fn a_tracked_replacement_from_cell_to_cell_inside_a_footnote_accepted() {
+    a_range_from_cell_to_cell_inside_a_note(Note::Foot, true, false);
+}
+
+#[test]
+fn a_tracked_replacement_from_cell_to_cell_inside_a_footnote_rejected() {
+    a_range_from_cell_to_cell_inside_a_note(Note::Foot, true, true);
+}
+
+#[test]
+fn a_tracked_replacement_from_cell_to_cell_inside_an_endnote_rejected() {
+    a_range_from_cell_to_cell_inside_a_note(Note::End, true, true);
+}
+
+#[test]
+fn replacing_from_cell_to_cell_inside_an_endnote() {
+    a_range_from_cell_to_cell_inside_a_note(Note::End, false, false);
 }

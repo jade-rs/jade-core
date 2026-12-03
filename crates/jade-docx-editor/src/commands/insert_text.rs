@@ -93,6 +93,7 @@ impl InsertTextCommand {
     fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
+        refuse_range_across_stories(ctx.document, start.paragraph, end.paragraph)?;
         if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
             return self.apply_across_hosted_stories(ctx, start, end, joins);
         }
@@ -1075,7 +1076,16 @@ fn sibling_story_paragraphs(
 /// The paragraphs of a range from `start` to `end` that crosses a container
 /// boundary (cell to cell, body to cell), in order, skipping the paragraphs
 /// of the notes and text boxes hosted in the range, which are listed right
-/// after their host. All of `start..=end` when `end` is not reached that way.
+/// after their host.
+///
+/// A range with an end in a note has both there
+/// ([`refuse_range_across_stories`]). Within a hosted story whose paragraphs
+/// [`WordDocument::story_neighbor`] does not walk — from cell to cell of a
+/// table inside a footnote — the range keeps only the paragraphs of that
+/// story listed from `start` to `end`, never those of another story listed
+/// between them.
+///
+/// [`WordDocument::story_neighbor`]: crate::word_document::WordDocument::story_neighbor
 fn range_story_paragraphs(
     document: &crate::word_document::WordDocument,
     start: usize,
@@ -1089,10 +1099,35 @@ fn range_story_paragraphs(
                 paragraphs.push(next);
                 paragraph = next;
             }
-            _ => return (start..=end).collect(),
+            _ => {
+                return (start..=end)
+                    .filter(|&index| document.paragraphs_share_a_story(start, index))
+                    .collect()
+            }
         }
     }
     paragraphs
+}
+
+/// A range with an end in a note has both ends in that note, as Word
+/// selects: one from the body into a note, from one note into another or
+/// from a note into a table cell is refused, rather than clearing (or marking
+/// deleted) the text of every story listed in between and tracking it under
+/// ids another story holds. (A range into a text box is left to the paths
+/// that handle it.)
+fn refuse_range_across_stories(
+    document: &crate::word_document::WordDocument,
+    start: usize,
+    end: usize,
+) -> CommandResult<()> {
+    let in_a_note =
+        document.is_note_paragraph_surface(start) || document.is_note_paragraph_surface(end);
+    if !in_a_note || document.paragraphs_share_a_story(start, end) {
+        return Ok(());
+    }
+    Err(CommandError::Custom(
+        "a range cannot run from one story into another".into(),
+    ))
 }
 
 /// For a range from one body paragraph to a later sibling with paragraphs of

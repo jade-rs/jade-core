@@ -21702,6 +21702,42 @@ impl WordDocument {
         }
     }
 
+    /// Whether two paragraphs belong to the same story: the main document
+    /// (its table cells included), one footnote or endnote, or one text box.
+    /// A range of text runs within one story; Word cannot select from the
+    /// body into a note or from one note into another.
+    pub fn paragraphs_share_a_story(&self, first: usize, second: usize) -> bool {
+        #[derive(PartialEq)]
+        enum Story<'a> {
+            Main,
+            Note(NoteKind, &'a str),
+            TextBox(&'a [PathEntry], usize),
+        }
+        fn story(surface: &ParagraphSurface) -> Story<'_> {
+            match surface {
+                ParagraphSurface::Body { .. } => Story::Main,
+                ParagraphSurface::Note { kind, note_id, .. } => Story::Note(*kind, note_id),
+                ParagraphSurface::TextBox {
+                    host_path,
+                    run_index,
+                    ..
+                } => Story::TextBox(host_path, *run_index),
+                ParagraphSurface::Math { text_box, note, .. } => match (text_box, note) {
+                    (Some(location), _) => Story::TextBox(&location.host_path, location.run_index),
+                    (None, Some(location)) => Story::Note(location.kind, &location.note_id),
+                    (None, None) => Story::Main,
+                },
+            }
+        }
+        match (
+            self.paragraph_surfaces.get(first),
+            self.paragraph_surfaces.get(second),
+        ) {
+            (Some(first), Some(second)) => story(first) == story(second),
+            _ => false,
+        }
+    }
+
     /// Whether deleting the mark of paragraph `index` joins it with the next
     /// paragraph of its story ([`Self::story_neighbor`]).
     pub(crate) fn joins_next_paragraph(&self, index: usize) -> bool {
