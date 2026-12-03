@@ -16,6 +16,7 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_hairline_keep_cases import (
+    wrapping_hairline_variants,
     explicit_keep_hairline_variants, keep_lines_hairline_variants,
     keep_next_hairline_variants, unmarked_dotted_keep_variants,
 )
@@ -114,6 +115,7 @@ DOTTED_KEEP_UNMARKED_CAPTURE_SHA256 = '79809c0d29d6924c7dab93f508482542650bde016
 KEEP_EXPLICIT_WIDTH_CAPTURE_SHA256 = '031d7f0613a0ff8bd773eb9a2badf56b231592ec7d0bd7bafb4b0e6b5b5e1088'
 KEEP_NEXT_WIDTH_CAPTURE_SHA256 = '644fd054db1b2a7573ed3d3cc5e8076fc0da81a8c1174f458d4dbb8689ca80a5'
 KEEP_LINES_WIDTH_CAPTURE_SHA256 = '6528d648fd7968cf8c6dd244f857e25446a645a9bf91c6bf21007770cf74b9cd'
+WRAPPING_WIDTH_CAPTURE_SHA256 = '0d4918a887e1070a148ab6daa0e6bfd5c57b5dda47f53738598edf2509448b5c'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -552,6 +554,7 @@ if __name__ == '__main__':
     for mode, digest, variants in (
         ('keep-next-width', KEEP_NEXT_WIDTH_CAPTURE_SHA256, keep_next_hairline_variants),
         ('keep-lines-width', KEEP_LINES_WIDTH_CAPTURE_SHA256, keep_lines_hairline_variants),
+        ('wrapping-width', WRAPPING_WIDTH_CAPTURE_SHA256, wrapping_hairline_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
                       digest, {name for _, name, _ in variants()},
