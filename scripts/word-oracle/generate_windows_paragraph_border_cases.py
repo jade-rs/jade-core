@@ -87,7 +87,59 @@ def generate_double_borders(output, sources=ROOT / 'public/fixtures'):
         yield name
 
 
+def group_variants():
+    for separator, indent, width, space in product(('none', 'between'), ('flush', 'indent'), (4, 8), (0, 4)):
+        seed = f'{PREFIX}box-{indent}-size{width}-space{space}'
+        name = f'word-windows-edge-paragraph-border-groups-{separator}-{indent}-size{width}-space{space}'
+        yield seed, name, separator, width, space
+
+
+def generate_border_groups(output, sources=ROOT / 'public/fixtures'):
+    for seed, name, separator, width, space in group_variants():
+        with ZipFile(sources / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        bordered = r'<w:p><w:pPr><w:pBdr>.*?<w:t>Bordered paragraph</w:t></w:r></w:p>'
+
+        def group_paragraphs(match):
+            first = match[0]
+            if separator == 'between':
+                edge = f'<w:between w:val="single" w:sz="{width}" w:space="{space}" w:color="4F81BD"/>'
+                first = first.replace('</w:pBdr>', edge + '</w:pBdr>')
+            return ''.join(first.replace('Bordered paragraph', label) for label in (
+                'Bordered paragraph', 'Second paragraph', 'Third paragraph',
+            ))
+
+        xml, count = re.subn(bordered, group_paragraphs, xml)
+        if count != 1:
+            raise ValueError(f'Expected one paragraph border in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def group_spacing_variants():
+    for separator, (before, after) in product(('none', 'between'), ((0, 200), (240, 0), (240, 100), (0, 0))):
+        seed = f'word-windows-edge-paragraph-border-groups-{separator}-flush-size8-space4'
+        yield seed, f'{seed}-before{before}-after{after}', before, after
+
+
+def generate_group_spacing(output, sources=ROOT / 'public/fixtures'):
+    original = b'<w:spacing w:before="160" w:after="200"/>'
+    for seed, name, before, after in group_spacing_variants():
+        with ZipFile(sources / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml']
+        if xml.count(original) != 3:
+            raise ValueError(f'Expected three bordered paragraphs in {seed}')
+        spacing = f'<w:spacing w:before="{before}" w:after="{after}"/>'.encode()
+        parts['word/document.xml'] = xml.replace(original, spacing)
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     output = ROOT / 'public/fixtures'
-    for name in (*generate(output), *generate_continuations(output), *generate_double_borders(output)):
-        print(name)
+    for group in (generate, generate_continuations, generate_double_borders, generate_border_groups, generate_group_spacing):
+        for name in group(output):
+            print(name)
