@@ -7228,6 +7228,15 @@ impl DocumentParser {
         Ok(String::from_utf8(bytes)?)
     }
 
+    /// The blocks and plain text of a text box's content (what its
+    /// `w:txbxContent` holds), parsed as loading parses them.
+    pub fn parse_text_box_xml(
+        &self,
+        inner_xml: &str,
+    ) -> Result<(Vec<BodyElement>, String), Box<dyn std::error::Error>> {
+        self.parse_text_box_content(inner_xml)
+    }
+
     fn parse_text_box_content(
         &self,
         inner_xml: &str,

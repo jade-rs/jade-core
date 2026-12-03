@@ -831,3 +831,146 @@ fn a_box_in_a_box_moves_with_its_joined_paragraph() {
         }
     }
 }
+
+/// The text the editor holds for each text box and grouped shape, as it
+/// draws them.
+fn drawn_box_texts(document: &WordDocument) -> Vec<String> {
+    fn group_texts(group: &jade_docx_reader::document::RunShapeGroup, out: &mut Vec<String>) {
+        out.extend(group.children.iter().map(|child| child.text.clone()));
+        for group in &group.groups {
+            group_texts(group, out);
+        }
+    }
+    let mut texts = Vec::new();
+    for index in 0..document.paragraph_count() {
+        for run in &document.paragraph(index).unwrap().runs {
+            texts.extend(run.text_box.as_ref().map(|text_box| text_box.text.clone()));
+            if let Some(group) = run
+                .image
+                .as_ref()
+                .and_then(|image| image.shape_group.as_ref())
+            {
+                group_texts(group, &mut texts);
+            }
+        }
+    }
+    texts
+}
+
+/// #1144 review: after a decision the editor draws a box with no surface
+/// as decided, not as it was loaded, and undo and redo bring back what it
+/// drew before and after.
+#[test]
+fn boxes_without_surfaces_are_drawn_as_decided() {
+    for shape in SHAPES {
+        for decision in ["accept_revisions", "reject_revisions"] {
+            let case = format!("{shape:?} {decision}");
+            let mut document = reload(&unsurfaced_box_document(shape, Container::Cell));
+            let loaded = "one+\ntwo-\nthree".to_owned();
+            assert!(
+                drawn_box_texts(&document).contains(&loaded),
+                "{case}: {:?}",
+                drawn_box_texts(&document)
+            );
+            let mut executor = CommandExecutor::new();
+            let before = xml(&document);
+            apply(&mut document, &mut executor, json!([{ "type": decision }]));
+            let drawn = all_decided(decision).join("\n");
+            let after = xml(&document);
+            let texts = drawn_box_texts(&document);
+            assert!(
+                texts.contains(&drawn) && !texts.contains(&loaded),
+                "{case}: {texts:?}"
+            );
+            undo(&mut document, &mut executor);
+            assert_eq!(xml(&document), before, "{case}");
+            assert!(drawn_box_texts(&document).contains(&loaded), "{case}");
+            redo(&mut document, &mut executor);
+            assert_eq!(xml(&document), after, "{case}");
+            assert!(drawn_box_texts(&document).contains(&drawn), "{case}");
+        }
+    }
+}
+
+/// #1144 review: Enter and Backspace in the paragraph of an editable box
+/// holding a decided box write that box again from what the editor holds:
+/// it is written as decided, in both copies, not with its changes back.
+#[test]
+fn editing_around_a_decided_box_inside_a_box_keeps_it_decided() {
+    for decision in ["accept_revisions", "reject_revisions"] {
+        let mut document = reload(&unsurfaced_box_document(
+            Unsurfaced::Nested,
+            Container::Body,
+        ));
+        let mut executor = CommandExecutor::new();
+        let mut steps = vec![xml(&document)];
+        apply(&mut document, &mut executor, json!([{ "type": decision }]));
+        steps.push(xml(&document));
+        let outer = paragraph_with_text(&document, "Outer");
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "insert_paragraph_break", "paragraph": outer, "offset": 2 }]),
+        );
+        steps.push(xml(&document));
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "delete_text", "paragraph": outer + 1, "offset": 0,
+                     "direction": "backward", "count": 1 }]),
+        );
+        steps.push(xml(&document));
+        for document in [&document, &reload(&document)] {
+            let xml = xml(document);
+            assert!(!tracks_changes(&xml), "{decision}: {xml}");
+            // The edit writes the outer box's VML copy of the inner box
+            // again from the editor's blocks, with paragraph properties of
+            // its own (as before #1144), so only the text is compared.
+            let copies: Vec<&str> = xml
+                .split("<w:txbxContent>")
+                .skip(1)
+                .filter_map(|rest| rest.find("</w:txbxContent>").map(|end| &rest[..end]))
+                .collect();
+            assert_eq!(copies.len(), 2, "{xml}");
+            for copy in copies {
+                assert_eq!(paragraph_texts(copy), all_decided(decision), "{decision}");
+            }
+            assert!(
+                drawn_box_texts(document).contains(&all_decided(decision).join("\n")),
+                "{decision}: {:?}",
+                drawn_box_texts(document)
+            );
+        }
+        for step in (0..3).rev() {
+            undo(&mut document, &mut executor);
+            assert_eq!(xml(&document), steps[step], "{decision}: undo to {step}");
+        }
+        // Redoing the edits writes the inner box again with a new drawing
+        // id (as before #1144): only the decision is redone byte for byte.
+        redo(&mut document, &mut executor);
+        assert_eq!(xml(&document), steps[1], "{decision}: redo");
+    }
+}
+
+/// Rejecting the only run of a hyperlink in a box with no surface takes the
+/// hyperlink with it, in both copies.
+#[test]
+fn rejecting_a_hyperlink_insertion_in_a_box_without_a_surface() {
+    let content = |base: u32| {
+        format!(
+            r#"<w:p><w:r><w:t>see </w:t></w:r><w:hyperlink w:anchor="x"><w:ins w:id="{base}" w:author="B" w:date="2026-01-01T00:00:00Z"><w:r><w:t>link</w:t></w:r></w:ins></w:hyperlink></w:p>"#
+        )
+    };
+    let document = common::load(&common::package(
+        &format!(
+            "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
+            grouped_box_run(&content(80), &content(90))
+        ),
+        &[],
+    ));
+    let rejected = decided(&document, "reject_revisions", json!({}));
+    for copy in unsurfaced_copies(&rejected) {
+        assert_eq!(paragraph_texts(&copy), ["see "]);
+        assert!(!copy.contains("hyperlink"), "{copy}");
+    }
+}

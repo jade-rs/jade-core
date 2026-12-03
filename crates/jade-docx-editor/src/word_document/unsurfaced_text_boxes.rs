@@ -69,22 +69,8 @@ fn collect_boxes(element: &XmlElement, boxes: &mut Vec<(BoxKey, XmlNodeId)>) {
 }
 
 fn collect_run_boxes(run: &XmlElement, key: BoxKey, boxes: &mut Vec<(BoxKey, XmlNodeId)>) {
-    fn contents<'a>(
-        element: &'a XmlElement,
-        branch: Branch,
-        out: &mut Vec<(Branch, &'a XmlElement)>,
-    ) {
-        for child in child_elements(element) {
-            match local(child) {
-                "txbxContent" => out.push((branch, child)),
-                "Choice" => contents(child, Branch::Choice, out),
-                "Fallback" => contents(child, Branch::Fallback, out),
-                _ => contents(child, branch, out),
-            }
-        }
-    }
     let mut found = Vec::new();
-    contents(run, Branch::Only, &mut found);
+    run_box_contents(run, Branch::Only, &mut found);
     let mut places: HashMap<Branch, usize> = HashMap::new();
     for (branch, content) in found {
         let place = places.entry(branch).or_default();
@@ -101,6 +87,109 @@ fn collect_run_boxes(run: &XmlElement, key: BoxKey, boxes: &mut Vec<(BoxKey, Xml
                 collect_run_boxes(run, key, boxes);
             }
         }
+    }
+}
+
+/// The `w:txbxContent`s of the boxes in `element` (a `w:r`), DrawingML
+/// first, but not those of boxes inside them.
+fn run_box_contents<'a>(
+    element: &'a XmlElement,
+    branch: Branch,
+    out: &mut Vec<(Branch, &'a XmlElement)>,
+) {
+    for child in child_elements(element) {
+        match local(child) {
+            "txbxContent" => out.push((branch, child)),
+            "Choice" => run_box_contents(child, Branch::Choice, out),
+            "Fallback" => run_box_contents(child, Branch::Fallback, out),
+            _ => run_box_contents(child, branch, out),
+        }
+    }
+}
+
+/// The first element named `name` under `element`, outside the boxes in it.
+fn find_descendant<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+    child_elements(element).find_map(|child| {
+        if local(child) == name {
+            Some(child)
+        } else if local(child) == "txbxContent" {
+            None
+        } else {
+            find_descendant(child, name)
+        }
+    })
+}
+
+/// The run bound to the `w:r` `id` among the paragraphs of `elements` and
+/// their tables.
+fn find_run(elements: &[BodyElement], id: XmlNodeId) -> Option<&Run> {
+    elements.iter().find_map(|element| match element {
+        BodyElement::Paragraph(paragraph) => {
+            paragraph.runs.iter().find(|run| run.node_id == Some(id))
+        }
+        BodyElement::Table(table) => table
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .find_map(|cell| find_run(&cell.blocks, id)),
+        BodyElement::Math(_) => None,
+    })
+}
+
+fn find_run_mut(elements: &mut [BodyElement], id: XmlNodeId) -> Option<&mut Run> {
+    elements.iter_mut().find_map(|element| match element {
+        BodyElement::Paragraph(paragraph) => paragraph
+            .runs
+            .iter_mut()
+            .find(|run| run.node_id == Some(id)),
+        BodyElement::Table(table) => table
+            .rows
+            .iter_mut()
+            .flat_map(|row| &mut row.cells)
+            .find_map(|cell| find_run_mut(&mut cell.blocks, id)),
+        BodyElement::Math(_) => None,
+    })
+}
+
+/// The paragraphs of `blocks`, in their tables too, in order.
+fn collect_paragraphs_mut<'a>(blocks: &'a mut [BodyElement], out: &mut Vec<&'a mut Paragraph>) {
+    for block in blocks {
+        match block {
+            BodyElement::Paragraph(paragraph) => out.push(paragraph),
+            BodyElement::Table(table) => {
+                for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    collect_paragraphs_mut(&mut cell.blocks, out);
+                }
+            }
+            BodyElement::Math(_) => {}
+        }
+    }
+}
+
+/// Reads the text of each shape of `group` again from `raw_group`, the
+/// `wpg:wgp` or `wpg:grpSp` it was read from, as loading reads it.
+fn refresh_group_texts(group: &mut RunShapeGroup, raw_group: &XmlElement) {
+    let shapes: Vec<&XmlElement> = child_elements(raw_group)
+        .filter(|child| matches!(local(child), "wsp" | "pic"))
+        .collect();
+    let groups: Vec<&XmlElement> = child_elements(raw_group)
+        .filter(|child| local(child) == "grpSp")
+        .collect();
+    if shapes.len() != group.children.len() || groups.len() != group.groups.len() {
+        return;
+    }
+    for (shape, raw_shape) in group.children.iter_mut().zip(shapes) {
+        if let Some(content) = find_descendant(raw_shape, "txbxContent") {
+            let inner: String = child_elements(content)
+                .map(super::rewrite::element_xml)
+                .collect();
+            if let Ok((_, text)) = DocumentParser::new().parse_text_box_xml(&inner) {
+                shape.text = text;
+            }
+        }
+    }
+    for (group, raw_group) in group.groups.iter_mut().zip(groups) {
+        refresh_group_texts(group, raw_group);
     }
 }
 
@@ -263,6 +352,8 @@ impl BoxCopy {
 
 /// The changes a decision takes in one box, by their place in each copy.
 struct BoxDecision {
+    /// The `w:r` holding the outermost box around this one.
+    host: XmlNodeId,
     copies: Vec<BoxCopy>,
     /// For each paragraph, the places among its mark's changes taken.
     marks: Vec<Vec<usize>>,
@@ -302,12 +393,162 @@ impl WordDocument {
         let Some(raw) = self.raw_document.as_mut() else {
             return Ok(0);
         };
+        let mut hosts = Vec::new();
         for decided in &decisions {
             for copy in &decided.copies {
                 decide_box_copy(raw, decision, copy, decided)?;
             }
+            if !hosts.contains(&decided.host) {
+                hosts.push(decided.host);
+            }
+        }
+        if count > 0 {
+            self.refresh_unsurfaced_text_boxes(&hosts);
         }
         Ok(count)
+    }
+
+    /// Reads what the editor holds of the boxes with no surface in each
+    /// host run of `hosts` again from the XML a decision changed: a box's
+    /// blocks are drawn from it, and an editable box's paragraph holding
+    /// one writes it back from them when edited (#1144 review: left as
+    /// loaded, an Enter there wrote the decided changes back).
+    fn refresh_unsurfaced_text_boxes(&mut self, hosts: &[XmlNodeId]) {
+        let surfaced = self.text_box_surface_host_runs();
+        let mut refreshed = Vec::new();
+        for &host in hosts {
+            let (Some(raw_run), Some(mut run)) = (
+                self.raw_document.as_ref().and_then(|raw| raw.element(host)),
+                self.document
+                    .as_ref()
+                    .and_then(|document| document.body.as_ref())
+                    .and_then(|body| find_run(&body.elements, host))
+                    .cloned(),
+            ) else {
+                continue;
+            };
+            // An editable box keeps its paragraphs (and their ties to the
+            // XML): only the boxes inside them are read again.
+            self.refresh_run_boxes(&mut run, raw_run, !surfaced.contains(&host));
+            refreshed.push((host, run));
+        }
+        if refreshed.is_empty() {
+            return;
+        }
+        if let Some(body) = self
+            .document_mut()
+            .and_then(|document| document.body.as_mut())
+        {
+            for (host, run) in refreshed {
+                if let Some(target) = find_run_mut(&mut body.elements, host) {
+                    *target = run;
+                }
+            }
+        }
+        self.rebuild_paragraph_surfaces();
+    }
+
+    /// Reads the boxes of `run` again from `raw_run`, its `w:r`: its own
+    /// box too when `whole`, otherwise only those inside its box's
+    /// paragraphs.
+    fn refresh_run_boxes(&self, run: &mut Run, raw_run: &XmlElement, whole: bool) {
+        let mut contents = Vec::new();
+        run_box_contents(raw_run, Branch::Only, &mut contents);
+        if let (Some(text_box), Some((_, content))) = (run.text_box.as_mut(), contents.first()) {
+            if whole {
+                if let Some((blocks, text)) = self.text_box_blocks(content) {
+                    text_box.blocks = blocks;
+                    text_box.text = text;
+                }
+            } else {
+                self.refresh_nested_boxes(&mut text_box.blocks, content);
+            }
+        }
+        if let (Some(group), Some(raw_group)) = (
+            run.image
+                .as_mut()
+                .and_then(|image| image.shape_group.as_mut()),
+            find_descendant(raw_run, "wgp"),
+        ) {
+            refresh_group_texts(group, raw_group);
+        }
+    }
+
+    /// Reads the boxes in the paragraphs `blocks` hold again from those of
+    /// `content`, the box's `w:txbxContent` they were read from.
+    fn refresh_nested_boxes(&self, blocks: &mut [BodyElement], content: &XmlElement) {
+        let mut paragraphs = Vec::new();
+        collect_paragraphs_mut(blocks, &mut paragraphs);
+        let raw_paragraphs = box_paragraphs(content);
+        if paragraphs.len() != raw_paragraphs.len() {
+            return;
+        }
+        for (paragraph, (_, raw_paragraph)) in paragraphs.into_iter().zip(raw_paragraphs) {
+            let runs: Vec<&mut Run> = paragraph
+                .runs
+                .iter_mut()
+                .filter(|run| {
+                    run.text_box.is_some()
+                        || run
+                            .image
+                            .as_ref()
+                            .is_some_and(|image| image.shape_group.is_some())
+                })
+                .collect();
+            let raw_runs: Vec<&XmlElement> = host_runs(raw_paragraph)
+                .into_iter()
+                .filter(|run| {
+                    find_descendant(run, "txbxContent").is_some()
+                        || find_descendant(run, "wgp").is_some()
+                })
+                .collect();
+            if runs.len() != raw_runs.len() {
+                continue;
+            }
+            for (run, raw_run) in runs.into_iter().zip(raw_runs) {
+                self.refresh_run_boxes(run, raw_run, true);
+            }
+        }
+    }
+
+    /// The blocks and text of the box whose `w:txbxContent` is `content`,
+    /// read as loading reads them, with the document's styles and theme.
+    fn text_box_blocks(&self, content: &XmlElement) -> Option<(Vec<BodyElement>, String)> {
+        let inner: String = child_elements(content)
+            .map(super::rewrite::element_xml)
+            .collect();
+        let (elements, text) = DocumentParser::new().parse_text_box_xml(&inner).ok()?;
+        let mut parsed = Document {
+            body: Some(Body { elements }),
+            ..Document::default()
+        };
+        if let (Some(package), Some(part)) = (self.package.as_ref(), self.document_part.as_ref()) {
+            Self::resolve_images(&mut parsed, part, package);
+        }
+        if let Some(part) = self.document_part.as_ref() {
+            Self::resolve_hyperlinks(&mut parsed, part);
+        }
+        if let Some(styles) = self.styles_part.as_ref() {
+            Self::apply_style_paragraph_defaults_to_document(
+                &mut parsed,
+                styles,
+                self.loaded_document_settings()
+                    .compat
+                    .setting_on("overrideTableStyleFontSizeAndJustification"),
+            );
+            Self::apply_table_style_cell_margins_to_document(&mut parsed, styles);
+            Self::apply_table_styles_to_document(&mut parsed, styles);
+            Self::apply_style_numbering_to_document(&mut parsed, styles);
+            Self::apply_run_font_defaults_to_document(&mut parsed, styles);
+        }
+        if let Some(theme) = self.loaded_theme_part().as_ref() {
+            Self::apply_theme_to_document(
+                &mut parsed,
+                theme,
+                &self.loaded_document_settings().color_scheme_mapping,
+            );
+        }
+        Some((parsed.body?.elements, text))
     }
 
     fn unsurfaced_text_box_decisions(
@@ -434,6 +675,7 @@ impl WordDocument {
                     );
                 }
                 let decided = BoxDecision {
+                    host: key.0,
                     copies,
                     marks,
                     runs,
@@ -593,7 +835,21 @@ fn decide_run_changes(
         } else {
             if holds_runs(&element) {
                 let children = std::mem::take(&mut element.children);
+                let had_content = children
+                    .iter()
+                    .any(|node| matches!(node, XmlNode::Element(_)));
                 element.children = decide_run_changes(children, place, selected, decision);
+                // A hyperlink whose every run the decision took goes with
+                // them, as in Word.
+                if local(&element) == "hyperlink"
+                    && had_content
+                    && !element
+                        .children
+                        .iter()
+                        .any(|node| matches!(node, XmlNode::Element(_)))
+                {
+                    continue;
+                }
             }
             out.push(XmlNode::Element(element));
         }
