@@ -47,8 +47,8 @@ def generate_changed_boxes(output, fixtures=FIXTURES):
         yield name
 
 
-def generate_invisible_rules(output, fixtures=FIXTURES):
-    for seed, name, mode in invisible_rule_variants():
+def generate_invisible_rules(output, fixtures=FIXTURES, *, variants=invisible_rule_variants):
+    for seed, name, mode in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -95,6 +95,58 @@ def generate_omitted_space(output, fixtures=FIXTURES):
         yield name
 
 
+def invisible_bar_flow_variants():
+    for pattern, width, flow in product(('dashed', 'dotted'), (8, 16), ('automatic-page', 'automatic-column')):
+        seed = f'{PREFIX}pattern-group-{pattern}-full-size{width}-{flow}'
+        yield seed, f'{seed}-bar-none', 'bar-none'
+
+
+def generate_invisible_bar_flow(output, fixtures=FIXTURES):
+    yield from generate_invisible_rules(output, fixtures, variants=invisible_bar_flow_variants)
+
+
+def invisible_outer_variants():
+    for pattern, width, mode in product(('dashed', 'dotted'), (8, 16), ('top-nil', 'right-none')):
+        seed = f'{PREFIX}pattern-group-{pattern}-size{width}-unmarked-groups'
+        yield seed, f'{seed}-{mode}', mode
+
+
+def generate_invisible_outer(output, fixtures=FIXTURES, *, variants=invisible_outer_variants):
+    for seed, name, mode in variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        side, value = mode.split('-', 1)
+
+        def change(match):
+            before, box, after = match.groups()
+            replacement = f'<w:{side} w:val="{value}"/>' if '<w:t>Second paragraph</w:t>' in after else ''
+            box, count = re.subn(rf'<w:{side} [^>]*/>', replacement, box)
+            if count != 1:
+                raise ValueError(f'Expected one {side} edge in each border box in {seed}')
+            return before + box + after
+
+        xml, count = re.subn(
+            r'(<w:pBdr>)((?:(?!</w:pBdr>).)*)(</w:pBdr>(?:(?!</w:p>).)*)',
+            change, xml,
+        )
+        if count != 3:
+            raise ValueError(f'Expected three bordered paragraphs in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def outer_sentinel_variants():
+    for pattern, mode in product(('dashed', 'dotted'), ('top-none', 'right-nil', 'bottom-nil', 'bottom-none', 'left-nil', 'left-none')):
+        seed = f'{PREFIX}pattern-group-{pattern}-size8-unmarked-groups'
+        yield seed, f'{seed}-{mode}', mode
+
+
+def generate_outer_sentinels(output, fixtures=FIXTURES):
+    yield from generate_invisible_outer(output, fixtures, variants=outer_sentinel_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_changed_boxes(FIXTURES):
         print(fixture)
@@ -102,4 +154,10 @@ if __name__ == '__main__':
     for fixture in generate_invisible_rules(FIXTURES):
         print(fixture)
     for fixture in generate_omitted_space(FIXTURES):
+        print(fixture)
+    for fixture in generate_invisible_bar_flow(FIXTURES):
+        print(fixture)
+    for fixture in generate_invisible_outer(FIXTURES):
+        print(fixture)
+    for fixture in generate_outer_sentinels(FIXTURES):
         print(fixture)

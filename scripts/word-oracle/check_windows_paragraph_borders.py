@@ -12,7 +12,8 @@ from generate_windows_mixed_paragraph_border_cases import (
     mixed_box_variants, rtl_mixed_box_variants,
 )
 from generate_windows_paragraph_border_boundary_cases import (
-    changed_box_variants, invisible_rule_variants, omitted_space_variants,
+    changed_box_variants, invisible_bar_flow_variants, invisible_outer_variants,
+    invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
@@ -79,6 +80,9 @@ KEEP_BORDER_FLOW_CAPTURES = {
 CHANGED_BOX_CAPTURE_SHA256 = '68db52cbd10fce47712b855d6aa9b9336f896f657484fb85349bd23412f5e9b8'
 INVISIBLE_RULE_CAPTURE_SHA256 = 'eb232c9b995232fc93d032ebfb27624c00902d234209aaa724baa206e24822d2'
 OMITTED_SPACE_CAPTURE_SHA256 = '4b4ee16123de7265659950c0396b536a0ed65cd538d41a51d2bcbc1c895c59cd'
+INVISIBLE_BAR_FLOW_CAPTURE_SHA256 = 'b120f3a2d7b22c41c397ea62b37385fc06436da6a4adae88b0836d0afde192dd'
+INVISIBLE_OUTER_CAPTURE_SHA256 = 'fdbe079371fa09965f3003e2e0c6beb616bda4907694f300481292f536ba103a'
+OUTER_SENTINEL_CAPTURE_SHA256 = '61566847c74cadc2689adce1cb2aec27f854cfc2002d202c2517f73809050ebc'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -89,7 +93,7 @@ def compare_borders(word_pdf, native_pdf, fixture):
     require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
 
 
-def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None, between=False, paged=False):
+def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None, between=False, paged=False, absent=()):
     def visible_rectangles(pdf, ink):
         # Equivalent PDF clip and fill coordinates can round to different
         # floats and leave a sub-millipoint sliver after clipping.
@@ -102,7 +106,9 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=N
         native = visible_rectangles(native_pdf, ink)
         require(len(word) == len(native) and (paged or len(word) == 1),
                 f'{fixture}: unexpected number of painted pages')
-        if side != 'between' or between or '-colour-group-' in fixture:
+        if side in absent:
+            require(not any(word), f'{fixture}: Word has unexpected {side} ink')
+        elif side != 'between' or between or '-colour-group-' in fixture:
             require(any(word), f'{fixture}: Word has no {side} ink')
         for page, (expected, observed) in enumerate(zip(word, native), 1):
             missing, extra = uncovered(expected, observed), uncovered(observed, expected)
@@ -116,6 +122,13 @@ def compare_patterned_borders(word_pdf, native_pdf, fixture):
 
 def compare_patterned_boxes(word_pdf, native_pdf, fixture):
     compare_coloured_borders(word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles)
+
+
+def compare_invisible_outer_border(word_pdf, native_pdf, fixture):
+    side = fixture.rsplit('-', 2)[1]
+    compare_coloured_borders(
+        word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles, absent=(side,),
+    )
 
 
 def compare_patterned_separators(word_pdf, native_pdf, fixture):
@@ -360,3 +373,21 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-invisible-bar-flow' / f'word-{WORD_VERSION}.zip',
+                  INVISIBLE_BAR_FLOW_CAPTURE_SHA256, {name for _, name, _ in invisible_bar_flow_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-invisible-outer' / f'word-{WORD_VERSION}.zip',
+                  INVISIBLE_OUTER_CAPTURE_SHA256, {name for _, name, _ in invisible_outer_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_invisible_outer_border)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-outer-sentinels' / f'word-{WORD_VERSION}.zip',
+                  OUTER_SENTINEL_CAPTURE_SHA256, {name for _, name, _ in outer_sentinel_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_invisible_outer_border)
