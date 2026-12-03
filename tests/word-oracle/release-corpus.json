@@ -41503,6 +41503,38 @@
     "fixture": "word-windows-edge-paragraph-colour-single-size8-space4",
     "docx_sha256": "6db7863e604edb8ccb05965dc26a638683267119731cba2f07346a747a24c2a0"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-flush-size16-space0-hairline-between",
+    "docx_sha256": "7979daafd1830f20f01dae8df274b2be048322b56562ad3ecf9497368f61549f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-flush-size16-space4-hairline-between",
+    "docx_sha256": "a886844400780afe79d4984b99c088348811763e17530ceba305fe3247f10f6f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-flush-size8-space0-hairline-between",
+    "docx_sha256": "ccca2c8ec024b0166e2803e89d57678e775f3a7a55aa6d45d5c76c31b2ca188b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-flush-size8-space4-hairline-between",
+    "docx_sha256": "568685818b8611290d2e497edd1903feab289196a43f2191da101b13229b54e1"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-indent-size16-space0-hairline-between",
+    "docx_sha256": "ef01db6bd51c0763ef1ae88e28329136d8716ed13639b0c449e8b3fd1e8ac3d5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-indent-size16-space4-hairline-between",
+    "docx_sha256": "b23229aaeda33f776370f8248a80dd5c69e1a8cfed14a01aba43292a19110986"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-indent-size8-space0-hairline-between",
+    "docx_sha256": "48b12c7eab51e4169ed826b42c0cce75ad6e7bebb5766ac3218cdb5d0e42bdd9"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-double-separator-double-box-indent-size8-space4-hairline-between",
+    "docx_sha256": "49a29e543c7c7ff54f99296e24961c561b5ac6c4e5e1e6addc301ea6ea77d519"
+  },
     {
       "fixture": "word-windows-edge-paragraph-far-tab-multi-far-adjacent-10020-compat12",
       "docx_sha256": "47d72204ed1f2a002e2666087bdac93a1edcbfef4fab1164623a6454f9bcbf5a"
