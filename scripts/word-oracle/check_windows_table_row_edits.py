@@ -42,7 +42,7 @@ if __name__ == '__main__':
               ('table-row-transitions', TRANSITIONS_SHA256, {name for name, *_ in cases()})]
     for group, digest, names in groups:
         check_capture(CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
-                      names, args.output_directory.resolve() / group,
+                      names.copy(), args.output_directory.resolve() / group,
                       args.native_executable.resolve(), args.system_fonts,
                       ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_horizontal_rules)
