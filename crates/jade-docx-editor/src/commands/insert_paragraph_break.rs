@@ -2093,6 +2093,55 @@ mod tests {
         }
     }
 
+    /// Typing in a paragraph with a field saved with an empty result keeps
+    /// the field as written, and never scans the body before the paragraph
+    /// for open fields: the field's run has no `w:r` of its own for good, and
+    /// treating it as a cut piece of a result made every keystroke read the
+    /// whole document before it.
+    #[test]
+    fn typing_beside_an_empty_result_simple_field_keeps_it_and_scans_nothing() {
+        let mut body = String::new();
+        for _ in 0..50 {
+            body.push_str(r#"<w:p><w:r><w:t>before</w:t></w:r></w:p>"#);
+        }
+        body.push_str(
+            r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr=" MERGEFIELD name "/><w:r><w:t>cd</w:t></w:r></w:p>"#,
+        );
+        let data = build_docx_with_body(&body);
+        let mut doc =
+            executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+        let scans = || crate::word_document::FIELDS_OPEN_SCANS.with(|scans| scans.get());
+        let before = scans();
+        for (count, character) in "xyz".chars().enumerate() {
+            let range = SelectionRange::collapsed(TextPosition::new(50, 1 + count));
+            let mut selection = Some(range);
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(crate::commands::insert_text::InsertTextCommand::new(
+                        range,
+                        character.to_string(),
+                        None,
+                    )),
+                    &mut ctx,
+                )
+                .expect("type");
+        }
+        assert_eq!(scans(), before, "typing scanned for open fields");
+        let xml = document_xml(&doc);
+        assert_eq!(
+            xml.matches(r#"<w:fldSimple w:instr=" MERGEFIELD name "/>"#)
+                .count(),
+            1,
+            "{xml}"
+        );
+        assert!(!xml.contains("w:dirty"), "{xml}");
+        assert_eq!(
+            paragraph_text(reload(&doc).paragraph(50).expect("paragraph")),
+            "axyzbcd"
+        );
+    }
+
     /// A simple field made complex for Enter: its code takes no part in the
     /// result's revisions, and the field's attributes and private data go to
     /// its `begin`.

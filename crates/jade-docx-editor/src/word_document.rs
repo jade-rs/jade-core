@@ -2336,6 +2336,13 @@ impl RevisionDecision {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread scanned for the fields open before a
+    /// paragraph ([`WordDocument::fields_open_before`]).
+    pub(crate) static FIELDS_OPEN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A complex field's marks, as a run holds them.
 enum FieldEvent {
     Begin,
@@ -39246,13 +39253,15 @@ impl WordDocument {
                     let Some(paragraph_id) = paragraph.node_id else {
                         return;
                     };
-                    // Only an unbound run of an existing field needs to know
-                    // which fields the paragraph starts inside of.
-                    let open_at_start = if paragraph
-                        .runs
-                        .iter()
-                        .any(|run| run.node_id.is_none() && run.field.is_some())
-                    {
+                    // Only an unbound piece of a field's result needs to know
+                    // which fields the paragraph starts inside of. A field
+                    // saved with an empty result is an unbound run for good,
+                    // and is matched to its own `w:fldSimple`: scanning for
+                    // it made every keystroke in its paragraph read the whole
+                    // body before it.
+                    let open_at_start = if paragraph.runs.iter().any(|run| {
+                        run.node_id.is_none() && run.field.is_some() && !run.text.is_empty()
+                    }) {
                         Self::fields_open_before(doc, paragraph_id)
                     } else {
                         Vec::new()
@@ -44509,6 +44518,8 @@ impl WordDocument {
     /// `element_id` starts, outermost first: the fields an earlier paragraph
     /// began and none has ended, which this one continues the result of.
     fn fields_open_before(doc: &DocxXmlDocument, element_id: XmlNodeId) -> Vec<String> {
+        #[cfg(test)]
+        FIELDS_OPEN_SCANS.with(|scans| scans.set(scans.get() + 1));
         let mut open = Vec::new();
         let mut unmatched_ends = 0usize;
         let mut code: Vec<String> = Vec::new();
@@ -44562,7 +44573,7 @@ impl WordDocument {
     ) -> Vec<Option<String>> {
         if !runs
             .iter()
-            .any(|run| run.node_id.is_none() && run.field.is_some())
+            .any(|run| run.node_id.is_none() && run.field.is_some() && !run.text.is_empty())
         {
             return Vec::new();
         }
