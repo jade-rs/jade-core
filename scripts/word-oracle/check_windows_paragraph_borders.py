@@ -6,7 +6,9 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
-from generate_windows_mixed_paragraph_border_cases import mixed_box_variants
+from generate_windows_mixed_paragraph_border_cases import (
+    double_box_spacing_variants, double_separator_variants, mixed_box_variants,
+)
 from generate_windows_paragraph_border_cases import (
     continuation_names, double_variants, group_spacing_variants, group_variants, variants,
 )
@@ -21,6 +23,8 @@ GROUP_CAPTURE_SHA256 = '7f28e93ee6264424115a1e59ae1560e85b99d5a5a58a57d992468949
 GROUP_SPACING_CAPTURE_SHA256 = '9e4077af324f478ed7e6a11d0f18b91bfcfcbd5bc797df9ac04dadb46e519584'
 THIN_DOUBLE_CAPTURE_SHA256 = '294d5f530e5516dfcb6687c982e3bb45700cb4829c2419a157a3c9f78e9beed0'
 MIXED_BOX_CAPTURE_SHA256 = '6eab2964da05db64a98e2abef7214c2dfd7d75d279ee47788e8d7e85f207de5f'
+DOUBLE_SEPARATOR_CAPTURE_SHA256 = '77f4e3f0d80bc1cf28b98ffffb6b5efb381848dcd57c6a2081fc457ab345bd79'
+DOUBLE_BOX_SPACING_CAPTURE_SHA256 = '8534574af7e73500edf50a3c7fb02ea2090e8ca4d24e80f7429d31641acfeb84'
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -80,6 +84,18 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-mixed-boxes' / f'word-{WORD_VERSION}.zip',
                   MIXED_BOX_CAPTURE_SHA256, {name for _, name, _ in mixed_box_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-double-separators' / f'word-{WORD_VERSION}.zip',
+                  DOUBLE_SEPARATOR_CAPTURE_SHA256, {name for _, name, *_ in double_separator_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-double-box-spacing' / f'word-{WORD_VERSION}.zip',
+                  DOUBLE_BOX_SPACING_CAPTURE_SHA256, {name for _, name, _ in double_box_spacing_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_borders)
