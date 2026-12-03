@@ -1,7 +1,7 @@
 use super::delete_text::{
-    capture_paragraph_range, paragraph_mark_is_removable, range_tail_inline_xml,
-    remove_whole_paragraphs, restore_multi_paragraph_edit, DeleteDirection, DeleteTextCommand,
-    FoldedSelection,
+    capture_paragraph_range, join_changes_following_section, paragraph_mark_is_removable,
+    range_tail_inline_xml, remove_whole_paragraphs, restore_multi_paragraph_edit, DeleteDirection,
+    DeleteTextCommand, FoldedSelection,
 };
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
 use super::raw_xml_undo::RawXmlUndo;
@@ -788,12 +788,15 @@ impl InsertTextCommand {
             }
         } else {
             let note_story = ctx.document.is_note_paragraph_surface(start.paragraph);
-            if note_story {
-                self.previous_snapshot = Some(
-                    ctx.document
-                        .snapshot_including_package()
-                        .ok_or(CommandError::DocumentUnavailable)?,
-                );
+            if note_story
+                || join_changes_following_section(ctx.document, start.paragraph, end.paragraph)
+            {
+                let snapshot = if note_story {
+                    ctx.document.snapshot_including_package()
+                } else {
+                    ctx.document.snapshot()
+                };
+                self.previous_snapshot = Some(snapshot.ok_or(CommandError::DocumentUnavailable)?);
             } else {
                 self.raw_xml_undo.begin(ctx);
                 let mut previous_paragraphs =
@@ -1135,6 +1138,11 @@ impl Command for InsertTextCommand {
         self.previous_revision_id = Some(ctx.document.revision_id_counter());
         let result = self.apply_edit(ctx);
         self.raw_xml_undo.finish(ctx, result.is_ok());
+        if result.is_err() {
+            if let Some(snapshot) = self.previous_snapshot.take() {
+                ctx.document.restore_snapshot(snapshot);
+            }
+        }
         result
     }
 

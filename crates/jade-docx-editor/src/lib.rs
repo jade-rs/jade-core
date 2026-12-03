@@ -15,7 +15,6 @@ pub mod draw_command;
 pub mod format_convert;
 pub mod headless_api;
 pub(crate) mod legal_structure;
-mod metafile_round_rect;
 pub(crate) mod number_format;
 pub mod plugins;
 pub mod revision_clock;
@@ -48,8 +47,6 @@ pub(crate) mod text_box_fit;
 pub(crate) mod typed_autoformat;
 pub mod word_document;
 pub(crate) mod wordart_paint;
-#[cfg(windows)]
-mod windows_wmf;
 
 use crate::canvas_view::OffscreenDocumentView;
 use crate::shortcuts::{ShortcutBinding, ShortcutConfig};
