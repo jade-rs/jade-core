@@ -1771,3 +1771,78 @@ fn enter_twice_right_after_an_object_keeps_it_in_the_first_paragraph() {
         assert_eq!(xml(&document), edited, "{case}: redo");
     }
 }
+
+/// #1151: Backspace (from the start of "three") and Delete (from the end of
+/// "one") pressed again and again in a text box, changes tracked. Each press
+/// steps over the marks and text already deleted and takes the next thing
+/// still there, in both copies of the box, until the box's edge, where it
+/// does nothing.
+#[test]
+fn repeated_tracked_backspace_and_delete_in_a_text_box() {
+    for backward in [true, false] {
+        let mut executor = CommandExecutor::new();
+        let mut document = text_box_document(&WORDS, "");
+        start_tracking(&mut document, &mut executor, "A");
+        let first = first_box_paragraph(&document);
+        let (at, carets, deleted, accepted): (_, &[(usize, usize)], _, _) = if backward {
+            (
+                (first + 2, 0),
+                &[
+                    (1, 3),
+                    (1, 2),
+                    (1, 1),
+                    (1, 0),
+                    (0, 3),
+                    (0, 2),
+                    (0, 1),
+                    (0, 0),
+                    (0, 0),
+                ],
+                "onetwo",
+                "three",
+            )
+        } else {
+            (
+                (first, 3),
+                &[
+                    (0, 3),
+                    (1, 0),
+                    (1, 1),
+                    (1, 2),
+                    (1, 3),
+                    (2, 0),
+                    (2, 1),
+                    (2, 2),
+                    (2, 3),
+                    (2, 4),
+                    (2, 5),
+                ],
+                "twothree",
+                "one",
+            )
+        };
+        for (press, &(paragraph, offset)) in carets.iter().enumerate() {
+            let caret =
+                common::delete_key(&mut document, &mut executor, at, backward, &text_box_xml);
+            assert_eq!(caret, (first + paragraph, offset), "{backward}: {press}");
+        }
+        for document in [&document, &reload(&document)] {
+            let xml = text_box_xml(document);
+            assert_eq!(box_texts(document), WORDS, "{xml}");
+            assert_eq!(tracked_marks(&xml), (2, 0), "{xml}");
+            let struck: String = xml
+                .split("<w:delText>")
+                .skip(1)
+                .map(|rest| &rest[..rest.find("</w:delText>").unwrap()])
+                .collect();
+            assert_eq!(struck, deleted, "{xml}");
+            assert_revision_ids_distinct(document);
+        }
+        let accepted_box = decided(&document, "accept_revisions", json!({}));
+        assert_eq!(box_texts(&accepted_box), [accepted]);
+        assert!(!tracks_changes(&text_box_xml(&accepted_box)));
+        let rejected = decided(&document, "reject_revisions", json!({}));
+        assert_eq!(box_texts(&rejected), WORDS);
+        assert!(!tracks_changes(&text_box_xml(&rejected)));
+    }
+}

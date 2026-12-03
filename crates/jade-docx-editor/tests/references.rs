@@ -3398,3 +3398,119 @@ fn enter_right_after_an_object_in_a_footnote_keeps_it_before_the_break() {
         );
     }
 }
+
+/// #1151: Backspace (from the start of "three") and Delete (from the end of
+/// "one") pressed again and again in a note of three paragraphs, changes
+/// tracked. Each press steps over the marks and text already deleted and
+/// takes the next thing still there, until the note's edge.
+fn repeated_tracked_delete_keys_in_a_note(kind: Note, backward: bool) {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello_with_note_paragraphs(kind, 3);
+    start_tracking(&mut document, &mut executor, "A");
+    let original_texts = note_texts(&document);
+    let prefix = original_texts[0][..original_texts[0].find("one").unwrap()].to_owned();
+    let first = note_paragraph(&document, "one");
+    // Offsets are rendered: the note's number counts.
+    let number = document
+        .model_to_rendered_text_position(TextPosition::new(first, prefix.len()))
+        .offset;
+    let (at, carets, deleted, accepted) = if backward {
+        let carets = vec![
+            (1, 3),
+            (1, 2),
+            (1, 1),
+            (1, 0),
+            (0, number + 3),
+            (0, number + 2),
+            (0, number + 1),
+            (0, number),
+        ];
+        ((first + 2, 0), carets, "onetwo", "three")
+    } else {
+        let mut carets = vec![(0, number + 3), (1, 0), (1, 1), (1, 2), (1, 3)];
+        carets.extend((0..=5).map(|offset| (2, offset)));
+        carets.push((2, 5));
+        ((first, number + 3), carets, "twothree", "one")
+    };
+    // Undoing a deletion of text in a note writes the note's part again,
+    // and the pieces of a split revision take fresh ids there (#1133: the
+    // ids it reserved stay handed out), so only the ids may differ.
+    let xml = |document: &WordDocument| {
+        without_ids(&(part(document, "word/document.xml") + &part(document, kind.part())))
+    };
+    for (press, &(paragraph, offset)) in carets.iter().enumerate() {
+        let caret = common::delete_key(&mut document, &mut executor, at, backward, &xml);
+        assert_eq!(caret, (first + paragraph, offset), "{backward}: {press}");
+    }
+    for document in [&document, &reload(&document)] {
+        let notes = part(document, kind.part());
+        assert_eq!(note_texts(document), original_texts, "{notes}");
+        assert_eq!(deleted_paragraph_marks(&notes), 2, "{notes}");
+        let struck: String = notes
+            .split("<w:delText")
+            .skip(1)
+            .map(|rest| {
+                let rest = &rest[rest.find('>').unwrap() + 1..];
+                &rest[..rest.find("</w:delText>").unwrap()]
+            })
+            .collect();
+        assert_eq!(struck, deleted, "{notes}");
+        assert!(
+            !inside_wrapper(&notes, "w:del", kind.own_number()),
+            "{notes}"
+        );
+        assert_revision_ids_distinct(document, kind);
+    }
+    let mut accepted_document = reload(&document);
+    apply(
+        &mut accepted_document,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert_eq!(
+        note_texts(&accepted_document),
+        [format!("{prefix}{accepted}")]
+    );
+    assert!(!tracks_changes(&part(&accepted_document, kind.part())));
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut CommandExecutor::new(),
+        json!([{ "type": "reject_revisions" }]),
+    );
+    assert_eq!(note_texts(&rejected), original_texts);
+    assert!(!tracks_changes(&part(&rejected, kind.part())));
+}
+
+#[test]
+fn repeated_tracked_backspace_in_a_footnote() {
+    repeated_tracked_delete_keys_in_a_note(Note::Foot, true);
+}
+
+#[test]
+fn repeated_tracked_delete_in_a_footnote() {
+    repeated_tracked_delete_keys_in_a_note(Note::Foot, false);
+}
+
+#[test]
+fn repeated_tracked_backspace_in_an_endnote() {
+    repeated_tracked_delete_keys_in_a_note(Note::End, true);
+}
+
+#[test]
+fn repeated_tracked_delete_in_an_endnote() {
+    repeated_tracked_delete_keys_in_a_note(Note::End, false);
+}
+
+/// `xml` without its `w:id` attributes.
+fn without_ids(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find(r#" w:id=""#) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 7..];
+        rest = &rest[rest.find('"').unwrap() + 1..];
+    }
+    out.push_str(rest);
+    out
+}

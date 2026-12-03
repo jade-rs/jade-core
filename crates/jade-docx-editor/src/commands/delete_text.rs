@@ -2,7 +2,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use std::collections::HashSet;
 
-use crate::document::{Paragraph, Run};
+use crate::document::{Paragraph, RevisionKind, RevisionMark, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
 use crate::word_document::{is_note_own_number, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -42,6 +42,9 @@ pub struct DeleteTextCommand {
     /// the round-trip XML: undo rolls the XML back and puts the revision id
     /// counter back to this value so a redo reuses the same id.
     tracked_join_revision_id: Option<u32>,
+    /// The revision id counter before a tracked edit of one paragraph's
+    /// runs, put back on undo so a redo writes the same ids.
+    revision_id_before: Option<u32>,
     previous_selection: Option<SelectionRange>,
     /// Package snapshot for edits that change a note part as well as its model.
     previous_snapshot: Option<WordDocumentSnapshot>,
@@ -69,6 +72,7 @@ impl DeleteTextCommand {
             previous_paragraphs: None,
             raw_xml_undo: RawXmlUndo::default(),
             tracked_join_revision_id: None,
+            revision_id_before: None,
             previous_selection: None,
             previous_snapshot: None,
             in_place: None,
@@ -532,12 +536,27 @@ impl DeleteTextCommand {
         {
             return Err(CommandError::ParagraphUnavailable);
         }
+        // Tracked, Backspace and Delete step over what is already deleted
+        // and take the next thing still there, as in Word.
+        let stepped_to = (start == end && ctx.document.revision_session().is_some())
+            .then(|| {
+                let model = ctx.document.rendered_to_model_text_position(start);
+                let past = past_struck_content(ctx.document, model, self.direction);
+                (past != model).then(|| ctx.document.model_to_rendered_text_position(past))
+            })
+            .flatten();
+        let (start, end) = stepped_to.map_or((start, end), |past| (past, past));
 
         self.paragraph_index = start.paragraph;
         self.previous_runs = None;
         self.previous_paragraphs = None;
         self.raw_xml_undo = RawXmlUndo::default();
         self.tracked_join_revision_id = None;
+        self.revision_id_before = ctx
+            .document
+            .revision_session()
+            .is_some()
+            .then(|| ctx.document.revision_id_counter());
         self.previous_snapshot = None;
         self.in_place = None;
         self.no_op = false;
@@ -692,6 +711,11 @@ impl DeleteTextCommand {
                 self.previous_runs = None;
                 self.previous_selection = previous_selection;
                 self.no_op = true;
+                // Nothing is left to delete before the edge it stopped at,
+                // but the caret still goes past the deleted content.
+                if let Some(past) = stepped_to {
+                    *ctx.selection = Some(SelectionRange::collapsed(past));
+                }
                 return Ok(());
             }
 
@@ -1283,6 +1307,11 @@ impl DeleteTextCommand {
         if let Some(anchors) = &self.previous_anchors {
             anchors.restore(paragraph);
         }
+        // Before the sync: writing a note's part reserves the ids it gives
+        // split revision pieces, which must stay handed out.
+        if let Some(revision_id) = self.revision_id_before.take() {
+            ctx.document.restore_revision_id_counter(revision_id);
+        }
         ctx.document
             .sync_paragraph_text_preserving_drawings(self.paragraph_index);
         *ctx.selection = self.previous_selection;
@@ -1386,6 +1415,100 @@ pub(crate) fn grapheme_delete_count(
 
 fn paragraph_len(paragraph: &Paragraph) -> usize {
     paragraph.runs.iter().map(|run| run.text.len()).sum()
+}
+
+/// Whether review shows `mark` struck out: a tracked deletion or the source
+/// of a tracked move.
+fn is_struck(mark: Option<&RevisionMark>) -> bool {
+    mark.is_some_and(|mark| matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom))
+}
+
+/// The byte ranges of `runs`' text that review shows struck out.
+fn struck_spans(runs: &[Run]) -> Vec<(usize, usize)> {
+    let mut position = 0;
+    let mut spans = Vec::new();
+    for run in runs {
+        let end = position + run.text.len();
+        if end > position && is_struck(run.revision.as_ref()) {
+            spans.push((position, end));
+        }
+        position = end;
+    }
+    spans
+}
+
+/// `offset` moved past the struck-out text right before it (`Backward`) or
+/// right after it (`Forward`).
+fn step_over_struck_text(runs: &[Run], offset: usize, direction: DeleteDirection) -> usize {
+    let spans = struck_spans(runs);
+    let mut offset = offset;
+    match direction {
+        DeleteDirection::Backward => {
+            for &(start, end) in spans.iter().rev() {
+                if start < offset && offset <= end {
+                    offset = start;
+                }
+            }
+        }
+        DeleteDirection::Forward => {
+            for &(start, end) in &spans {
+                if start <= offset && offset < end {
+                    offset = end;
+                }
+            }
+        }
+    }
+    offset
+}
+
+/// Where a tracked Backspace or Delete at the model position `at` really
+/// starts. Word steps over what review already shows deleted (struck-out
+/// text and deleted paragraph marks) and deletes the next thing still
+/// there, so a second Backspace after one that tracked a join reaches the
+/// text before that mark. It stops where an untracked one would: at the
+/// edge of a table cell, a note or a text box.
+fn past_struck_content(
+    document: &WordDocument,
+    mut at: TextPosition,
+    direction: DeleteDirection,
+) -> TextPosition {
+    let forward = direction == DeleteDirection::Forward;
+    loop {
+        let Some(paragraph) = document.paragraph(at.paragraph) else {
+            return at;
+        };
+        let len = paragraph_len(paragraph);
+        at.offset = step_over_struck_text(&paragraph.runs, at.offset.min(len), direction);
+        let at_edge = if forward {
+            at.offset == len
+        } else {
+            at.offset == 0
+        };
+        if !at_edge {
+            return at;
+        }
+        let Some(neighbor) = document
+            .story_neighbor(at.paragraph, forward)
+            .filter(|&neighbor| document.paragraphs_share_a_container(at.paragraph, neighbor))
+        else {
+            return at;
+        };
+        // The mark between the two paragraphs: this one's going forward,
+        // the previous one's going back.
+        let mark_owner = if forward { at.paragraph } else { neighbor };
+        let mark_struck = document
+            .paragraph(mark_owner)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .is_some_and(|properties| is_struck(properties.mark_revision.as_deref()));
+        if !mark_struck {
+            return at;
+        }
+        let neighbor_len = document
+            .paragraph(neighbor)
+            .map(paragraph_len)
+            .unwrap_or_default();
+        at = TextPosition::new(neighbor, if forward { 0 } else { neighbor_len });
+    }
 }
 
 /// Deleting a section mark can copy its story references into a section that
@@ -2250,13 +2373,16 @@ impl DeleteTextRunCommand {
         // span is measured there too. An offset that does not address that text
         // falls through to `None` and the run is taken one character at a time,
         // exactly as it was before.
-        let text: String = ctx
-            .document
-            .paragraph(paragraph)?
-            .runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect();
+        let runs = &ctx.document.paragraph(paragraph)?.runs;
+        let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+        // Tracked, struck-out text is stepped over rather than counted, as
+        // Word does: the span ends at the `count`th character still there.
+        let struck = if ctx.document.revision_session().is_some() {
+            struck_spans(runs)
+        } else {
+            Vec::new()
+        };
+        let is_struck_at = |at: usize| struck.iter().any(|&(start, end)| start <= at && at < end);
         // `offset` is rendered (note marks count); the run text is not.
         let rendered = |model: usize| {
             ctx.document
@@ -2275,6 +2401,9 @@ impl DeleteTextRunCommand {
                     if characters == count {
                         break;
                     }
+                    if is_struck_at(at) {
+                        continue;
+                    }
                     start = at;
                     characters += 1;
                 }
@@ -2286,6 +2415,9 @@ impl DeleteTextRunCommand {
                 for (at, character) in text.get(offset..)?.char_indices() {
                     if characters == count {
                         break;
+                    }
+                    if is_struck_at(offset + at) {
+                        continue;
                     }
                     end = offset + at + character.len_utf8();
                     characters += 1;
@@ -4450,14 +4582,32 @@ mod tests {
                 .expect("serialize XML");
             assert!(marked_xml.contains(&format!("<w:del w:id=\"{mark_id}\"")));
             assert!(marked_xml.contains("w:author=\"reviewer\""));
-            let duplicate = executor.execute(
-                Box::new(DeleteTextCommand::new(range, direction)),
-                &mut CommandContext::new(&mut word_doc, &mut selection),
-            );
-            assert!(duplicate
-                .expect_err("a second deletion of the same boundary must fail")
-                .to_string()
-                .contains("already has a review marker"));
+            // Pressed again at the same place, the key steps over the
+            // deleted mark (#1151): Backspace then over the deleted "Hello"
+            // to the document's start, where nothing is left to delete;
+            // Delete on to the "W" after it, which it marks deleted.
+            executor
+                .execute(
+                    Box::new(DeleteTextCommand::new(range, direction)),
+                    &mut CommandContext::new(&mut word_doc, &mut selection),
+                )
+                .expect("a second press steps over the deleted mark");
+            if direction == DeleteDirection::Forward {
+                let xml = word_doc.raw_document.as_ref().unwrap().to_string().unwrap();
+                assert!(xml.contains("<w:delText>W</w:delText>"), "{xml}");
+                assert_eq!(
+                    selection,
+                    Some(SelectionRange::collapsed(TextPosition::new(1, 0)))
+                );
+                executor
+                    .undo(&mut CommandContext::new(&mut word_doc, &mut selection))
+                    .expect("undo the second press");
+            } else {
+                assert_eq!(
+                    selection,
+                    Some(SelectionRange::collapsed(TextPosition::new(0, 0)))
+                );
+            }
             assert_eq!(
                 word_doc
                     .raw_document
