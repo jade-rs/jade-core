@@ -693,6 +693,7 @@ impl WordDocument {
                 let relationship = self.add_inline_image_media_part(bytes, mime)?;
                 let (width, height) = picture_extent(bytes, 1_905_000);
                 let id = sdt_id(xml, *control)?;
+                self.prime_drawing_object_ids_in(xml);
                 let docpr = xml.allocate_drawing_object_id();
                 let drawing = picture_run_xml(&relationship.id, docpr, width, height);
                 let nodes = xml_fragment(xml, &drawing);
@@ -1194,6 +1195,7 @@ impl WordDocument {
                     &bytes,
                     InlineImageMime::parse("image/png")?,
                 )?;
+                self.prime_drawing_object_ids_in(xml);
                 let docpr = xml.allocate_drawing_object_id();
                 xml_fragment(
                     xml,

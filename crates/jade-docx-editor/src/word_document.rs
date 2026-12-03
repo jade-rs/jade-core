@@ -33,8 +33,7 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
-    PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -924,6 +923,13 @@ mod page_fill;
 mod table_options;
 #[path = "word_document/table_tools.rs"]
 mod table_tools;
+
+// How many full paragraph-surface rebuilds this thread has made, for tests
+// that bound an edit's work by counting them rather than timing it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SURFACE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[path = "word_document/references.rs"]
 mod references;
@@ -5746,6 +5752,8 @@ impl WordDocument {
 
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
     pub(crate) fn rebuild_paragraph_surfaces(&mut self) {
+        #[cfg(test)]
+        SURFACE_REBUILDS.with(|count| count.set(count.get() + 1));
         self.text_metrics_cache.get_mut().invalidate_all();
         let Some(doc) = self.document.as_ref() else {
             self.set_paragraph_surfaces(Vec::new());
@@ -14112,6 +14120,19 @@ impl WordDocument {
         if start > end || end >= paragraph_count {
             return EditScope::Document;
         }
+        // A decided note reference mark can take its note's paragraphs out.
+        let decides_note_marks = (start..=end).any(|index| {
+            self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    run.revision.is_some()
+                        && !(run.footnote_reference_ids.is_empty()
+                            && run.endnote_reference_ids.is_empty())
+                })
+            })
+        });
+        if decides_note_marks {
+            return EditScope::Document;
+        }
         let range = (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end));
         match self.revision_join_paragraphs(
             RevisionDecision::from_accept(accept),
@@ -14307,6 +14328,9 @@ impl WordDocument {
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
+        // The notes whose reference marks a decision takes out: an accepted
+        // deletion or a rejected insertion of the mark takes its note too.
+        let mut unreferenced_notes: Vec<(NoteKind, String)> = Vec::new();
 
         for paragraph_index in start..=end {
             // A target may name part of a run: cut the runs there, so the
@@ -14450,6 +14474,16 @@ impl WordDocument {
                         if run_start < run_end {
                             removed_text_ranges.push((run_start, run_end));
                         }
+                        unreferenced_notes.extend(
+                            run.footnote_reference_ids
+                                .iter()
+                                .map(|id| (NoteKind::Footnote, id.clone()))
+                                .chain(
+                                    run.endnote_reference_ids
+                                        .iter()
+                                        .map(|id| (NoteKind::Endnote, id.clone())),
+                                ),
+                        );
                     } else {
                         run.revision = kept;
                         run.revision_node_id = None;
@@ -14595,6 +14629,32 @@ impl WordDocument {
         if !paragraph_mark_ids.is_empty() {
             for index in 0..self.paragraph_count() {
                 self.refresh_paragraph_mark_revision(index);
+            }
+        }
+        let mut decided_notes: Vec<(NoteKind, String)> = Vec::new();
+        for note in unreferenced_notes {
+            if !decided_notes.contains(&note) {
+                decided_notes.push(note);
+            }
+        }
+        for (kind, note_id) in decided_notes {
+            // A mark whose note the file lacks, or that names a separator,
+            // has nothing to take with it.
+            let deletable = self.document.as_ref().is_some_and(|document| {
+                match kind {
+                    NoteKind::Footnote => document.footnotes.get(&note_id),
+                    NoteKind::Endnote => document.endnotes.get(&note_id),
+                }
+                .is_some_and(|note| note.note_type.is_none())
+            });
+            if !deletable || self.note_is_referenced(kind, &note_id) {
+                continue;
+            }
+            if let Err(error) = self.delete_note(kind, &note_id) {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
             }
         }
         if !touched_paragraphs.is_empty() || !paragraph_mark_ids.is_empty() {
@@ -15243,6 +15303,25 @@ impl WordDocument {
     /// Footnote twin of [`Self::delete_endnote`].
     pub fn delete_footnote(&mut self, footnote_id: &str) -> Result<(), String> {
         self.delete_note(NoteKind::Footnote, footnote_id)
+    }
+
+    /// Whether a body or text box paragraph still holds a reference mark of
+    /// the note.
+    fn note_is_referenced(&self, kind: NoteKind, note_id: &str) -> bool {
+        (0..self.paragraph_count()).any(|index| {
+            matches!(
+                self.paragraph_surfaces.get(index),
+                Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
+            ) && self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    let ids = match kind {
+                        NoteKind::Footnote => &run.footnote_reference_ids,
+                        NoteKind::Endnote => &run.endnote_reference_ids,
+                    };
+                    ids.iter().any(|id| id == note_id)
+                })
+            })
+        })
     }
 
     fn delete_note(&mut self, kind: NoteKind, note_id: &str) -> Result<(), String> {
@@ -16442,10 +16521,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -16608,10 +16696,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -34912,6 +35009,150 @@ impl WordDocument {
         true
     }
 
+    /// Marks a reference mark of a footnote or endnote deleted while change
+    /// tracking records, as Word does for a tracked deletion over the mark:
+    /// the mark's run goes into a `w:del` and the note stays until the
+    /// deletion is accepted. The deletion joins a deletion of this session
+    /// right next to the mark. A mark that is still the author's own tracked
+    /// insertion goes outright, with its note when nothing else refers to it,
+    /// as own inserted text does.
+    ///
+    /// `occurrence` is which of the note's marks in the body it is, in
+    /// document order ([`crate::commands::range_notes::NoteMark`]). Nothing
+    /// changes when nothing records or there is no such mark.
+    pub(crate) fn apply_note_reference_deletion_revision(
+        &mut self,
+        note_id: &str,
+        is_footnote: bool,
+        occurrence: usize,
+    ) -> Result<(), String> {
+        let Some(session) = self.recording_revision_session() else {
+            return Ok(());
+        };
+        let ids = |run: &Run| {
+            if is_footnote {
+                &run.footnote_reference_ids
+            } else {
+                &run.endnote_reference_ids
+            }
+            .iter()
+            .filter(|id| *id == note_id)
+            .count()
+        };
+        let mut seen = 0usize;
+        let mut found = None;
+        'paragraphs: for paragraph_index in 0..self.paragraph_count() {
+            if !self.is_body_paragraph_surface(paragraph_index) {
+                continue;
+            }
+            let Some(paragraph) = self.paragraph(paragraph_index) else {
+                continue;
+            };
+            for (run_index, run) in paragraph.runs.iter().enumerate() {
+                seen += ids(run);
+                if seen > occurrence {
+                    found = Some((paragraph_index, run_index));
+                    break 'paragraphs;
+                }
+            }
+        }
+        let Some((paragraph_index, run_index)) = found else {
+            return Ok(());
+        };
+        let Some(runs) = self.paragraph(paragraph_index).map(|p| &p.runs) else {
+            return Ok(());
+        };
+        let target = &runs[run_index];
+        if target
+            .revision
+            .as_ref()
+            .is_some_and(RevisionMark::is_deletion)
+        {
+            return Ok(());
+        }
+        let own_insertion = target.revision.as_ref().is_some_and(|mark| {
+            mark.kind == RevisionKind::Inserted && mark.author == session.author
+        });
+        if own_insertion {
+            let kind = if is_footnote {
+                NoteKind::Footnote
+            } else {
+                NoteKind::Endnote
+            };
+            if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
+                let run = &mut paragraph.runs[run_index];
+                let ids = if is_footnote {
+                    &mut run.footnote_reference_ids
+                } else {
+                    &mut run.endnote_reference_ids
+                };
+                if let Some(at) = ids.iter().position(|id| id == note_id) {
+                    ids.remove(at);
+                }
+                if run.footnote_reference_ids.is_empty() {
+                    run.has_footnote_ref = false;
+                }
+                if run.endnote_reference_ids.is_empty() {
+                    run.has_endnote_ref = false;
+                }
+                let empty = run.text.is_empty()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.field.is_none()
+                    && run.comment_reference_ids.is_empty()
+                    && run.footnote_reference_ids.is_empty()
+                    && run.endnote_reference_ids.is_empty();
+                if empty {
+                    paragraph.runs.remove(run_index);
+                } else {
+                    run.node_id = None;
+                }
+            }
+            self.sync_paragraph_text_preserving_drawings(paragraph_index);
+            if !self.note_is_referenced(kind, note_id) {
+                self.delete_note(kind, note_id)?;
+            }
+            return Ok(());
+        }
+        let matches_session = |mark: &RevisionMark| {
+            mark.kind == RevisionKind::Deleted
+                && mark.id.is_some()
+                && mark.author == session.author
+                && mark.date == session.date
+                && mark.date_utc == session.date_utc
+        };
+        let neighbor = run_index
+            .checked_sub(1)
+            .and_then(|before| runs.get(before))
+            .into_iter()
+            .chain(runs.get(run_index + 1))
+            .filter_map(|run| run.revision.as_ref())
+            .find(|mark| matches_session(mark))
+            .cloned();
+        let mut mark = match neighbor {
+            Some(mark) => mark,
+            None => RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author.clone(),
+                date: session.date.clone(),
+                date_utc: session.date_utc.clone(),
+                insertion: None,
+            },
+        };
+        mark.insertion = None;
+        if let Some(run) = self
+            .paragraph_mut(paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get_mut(run_index))
+        {
+            run.revision = Some(deleted_over(run.revision.take(), &mark));
+            run.revision_node_id = None;
+        }
+        self.sync_paragraph_text_preserving_drawings(paragraph_index);
+        Ok(())
+    }
+
     /// Package metadata (`docProps/core.xml` and the extended/custom parts),
     /// keyed by property name and sorted for a stable read. Empty when the
     /// document was not loaded from a package.
@@ -39226,6 +39467,15 @@ impl WordDocument {
     }
 
     fn sync_paragraph_xml(&mut self, paragraph_index: usize, preserve_drawings: bool) {
+        if self.paragraph(paragraph_index).is_some_and(|paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .any(|run| run.image.is_some() || run.text_box.is_some())
+        }) {
+            // Its drawings are detached while it is rebuilt.
+            self.prime_drawing_object_ids();
+        }
         self.mark_paragraph_text_metrics_dirty(paragraph_index);
         let edited_paragraph_id = self
             .paragraph(paragraph_index)
@@ -40515,17 +40765,10 @@ impl WordDocument {
         }
 
         fn wrap_polygon(doc: &mut DocxXmlDocument, polygon: Option<&WrapPolygon>) -> XmlElement {
-            const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                WrapPolygonPoint { x: 0, y: 0 },
-                WrapPolygonPoint { x: 0, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 0 },
-                WrapPolygonPoint { x: 0, y: 0 },
-            ];
             let (edited, points) = polygon
                 .filter(|polygon| polygon.points.len() >= 3)
                 .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                .unwrap_or((false, DEFAULT_POINTS));
+                .unwrap_or((false, WrapPolygon::FRAME_POINTS));
             let mut children = Vec::new();
             let first = points[0];
             children.push(XmlNode::Element(doc.create_element(
@@ -41622,7 +41865,14 @@ impl WordDocument {
                                 _ => false,
                             }
                     }
-                    (Some(element), None) => element.name == "a:noFill",
+                    // A visible outline without a colour of its own keeps
+                    // the one the line has: the black a new shape is written
+                    // with, or what the file gave it. Only no outline at all
+                    // takes the line's fill away.
+                    (Some(element), None) => {
+                        text_box.border.style != TextBoxBorderStyle::None
+                            || element.name == "a:noFill"
+                    }
                     (None, None) => text_box.border.style != TextBoxBorderStyle::None,
                     (None, Some(_)) => false,
                 };
@@ -41724,19 +41974,12 @@ impl WordDocument {
                 } else {
                     "wp:wrapThrough"
                 };
-                const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                    WrapPolygonPoint { x: 0, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 0 },
-                ];
                 let (edited, points) = layout
                     .wrap_polygon
                     .as_ref()
                     .filter(|polygon| polygon.points.len() >= 3)
                     .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                    .unwrap_or((false, DEFAULT_POINTS));
+                    .unwrap_or((false, WrapPolygon::FRAME_POINTS));
                 let mut children = Vec::new();
                 let first = points[0];
                 children.push(XmlNode::Element(doc.create_element(

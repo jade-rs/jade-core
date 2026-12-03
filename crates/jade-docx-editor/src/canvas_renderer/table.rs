@@ -1922,7 +1922,9 @@ fn prepared_spacing_slot_scale(
     let Some(last) = cells.last() else {
         return 1.0;
     };
-    if windows_ltr_spaced_slots(table) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
         return spacing_slot_scale(width, first.cell_spacing, 0.0, 0.0, 0.0, 0.0);
     }
     let (leading, trailing) = if table.bidi_visual {
@@ -11020,6 +11022,25 @@ fn first_cell_padding(table: &Table, row: &TableRow, cell: &TableCell) -> CellPa
     )
 }
 
+/// The leading cell margin that places a legacy-mode RTL table on Windows.
+/// Word reads a mirrored table's margins logically: `w:start` leads, and a
+/// legacy `w:left` stands in for it, as it does for the table's outer rules.
+/// The physical left padding is `w:end` when the margins are named logically,
+/// so it must not stand in for the leading margin.
+fn windows_rtl_leading_cell_margin(table: &Table, row: &TableRow) -> f64 {
+    let Some(cell) = row.cells.first() else {
+        return 0.0;
+    };
+    resolve_cell_margin_edge_points(
+        cell.margins.as_ref(),
+        row.cell_margins.as_ref(),
+        table.effective_cell_margins(),
+        |margins| margins.start.or(margins.left),
+    )
+    .map(points_to_px)
+    .unwrap_or_else(|| first_cell_padding(table, row, cell).left)
+}
+
 /// Word for Mac in compatibility mode 15 measures `w:tblInd` to the outer
 /// edge of the table's leading border, so the cell edge (the border's centre
 /// line) and its text sit half that stroke further in. Default-style tables
@@ -11077,7 +11098,7 @@ fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
         cell_spacing,
     );
     let painted_width = visible_border_width(&border);
-    let width = if include_spacing {
+    let width = if include_spacing && !table.bidi_visual {
         spaced_content_border_width(
             cell,
             row,
@@ -11192,8 +11213,6 @@ fn compute_inline_body_table_x_inner(
         || (windows_first_row_indent(table).is_none() && table.style.contains_key("margin-left"));
     let first_row = table.rows.iter().find(|row| !table_row_is_hidden(row));
     let separated = first_row.is_some_and(|row| row_uses_separate_cell_borders(row, table));
-    // An explicit zero DXA selects separate borders without a physical gap.
-    // Unlike a positive gap, it still hangs a legacy bidi table by its inset.
     let positive_spacing =
         first_row.is_some_and(|row| resolve_cell_spacing_px(row, table) > f64::EPSILON);
     let ignored_indent = table_has_ignored_indent(table);
@@ -11215,6 +11234,97 @@ fn compute_inline_body_table_x_inner(
         x
     };
     let unindented = !ignored_indent && (!has_indent || ignores_numeric_indent);
+    if table.bidi_visual && separated && !ignored_indent && !automatic_indent {
+        let row = first_row.expect("separate borders require a row");
+        if (unindented || effective_indent == Some(0.0))
+            && compatibility_mode.is_some_and(|mode| mode >= 15)
+        {
+            let frame = spacing_frame_width(row, table, TableBorderSide::Right) * 0.5
+                + leading_cell_border_half_px(table, true);
+            return x - if centered {
+                frame * 0.5
+            } else if trailing {
+                0.0
+            } else {
+                frame
+            };
+        }
+        if compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14)) {
+            let indent = effective_indent.unwrap_or(0.0);
+            if centered {
+                return x + indent;
+            }
+            let table_is_leading = table_alignment(table).is_none_or(|value| {
+                let value = value.trim();
+                value.eq_ignore_ascii_case("left") || value.eq_ignore_ascii_case("start")
+            });
+            if !trailing && !has_indent && (!row_justified || table_is_leading) {
+                return x - leading_text_inset;
+            }
+            // Legacy RTL placement follows the leading cell margin.
+            // The nominal edge already includes the legacy text inset.
+            let margin = windows_rtl_leading_cell_margin(table, row);
+            let rule = if trailing {
+                2.0 * trailing_cell_border_half_px(table)
+            } else {
+                2.0 * leading_cell_border_half_px(table, true)
+            };
+            let offset = resolve_cell_spacing_px(row, table) + rule + margin - leading_text_inset;
+            return if trailing {
+                x + indent - offset
+            } else {
+                x + offset
+            };
+        }
+    }
+    if table.bidi_visual
+        && !separated
+        && !ignored_indent
+        && !automatic_indent
+        && table.cell_margins.is_some()
+    {
+        if let (Some(row), Some(indent)) = (first_row, effective_indent) {
+            let interior = effective_table_border_edge_for_side(
+                row,
+                table,
+                TableBorderSide::Right,
+                false,
+                false,
+                false,
+                false,
+            )
+            .map_or(0.0, |edge| visible_border_width(&border_edge_to_spec(edge)));
+            let grid = if centered {
+                x
+            } else if trailing {
+                x + leading_text_inset
+            } else {
+                x - leading_text_inset
+            };
+            if indent == 0.0 && compatibility_mode.is_some_and(|mode| mode >= 15) {
+                let right = spacing_frame_width(row, table, TableBorderSide::Right);
+                let anchor = (right + interior) * 0.5;
+                return grid
+                    - if centered {
+                        anchor * 0.5
+                    } else if trailing {
+                        0.0
+                    } else {
+                        anchor
+                    };
+            }
+            if compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14)) {
+                let margin = windows_rtl_leading_cell_margin(table, row);
+                return if centered {
+                    grid + indent
+                } else if trailing {
+                    grid + indent - margin
+                } else {
+                    grid + margin.max(interior * 0.5)
+                };
+            }
+        }
+    }
     if !ignored_indent
         && effective_indent == Some(0.0)
         && !table.bidi_visual
@@ -11228,41 +11338,10 @@ fn compute_inline_body_table_x_inner(
     }
     if unindented && compatibility_mode.is_some_and(|mode| mode >= 15) {
         if table.bidi_visual {
-            if separated {
-                let row = first_row.expect("separate borders require a row");
-                let frame = spacing_frame_width(row, table, TableBorderSide::Right);
-                return x - if centered {
-                    frame * 0.5
-                } else if trailing {
-                    0.0
-                } else {
-                    frame
-                };
-            }
             return x - leading_cell_border_half_px(table, true);
         }
         if !separated && trailing {
             return x - trailing_cell_border_half_px(table);
-        }
-    }
-    if unindented
-        && table.bidi_visual
-        && separated
-        && compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
-    {
-        let row = first_row.expect("separate borders require a row");
-        let frame = spacing_frame_width(row, table, TableBorderSide::Right);
-        if positive_spacing {
-            return if centered {
-                x
-            } else if trailing {
-                x + resolve_cell_spacing_px(row, table) - 2.0 * trailing_cell_border_half_px(table)
-            } else {
-                x - leading_text_inset
-            };
-        }
-        if trailing {
-            return x - frame;
         }
     }
     if !ignored_indent
@@ -12380,10 +12459,6 @@ struct WindowsPositiveSpacingGrid {
     spacing: f64,
     chrome: Vec<f64>,
     borders: Vec<f64>,
-    leading: f64,
-    trailing: f64,
-    frame_left: f64,
-    frame_right: f64,
 }
 
 impl WindowsPositiveSpacingGrid {
@@ -12505,18 +12580,6 @@ impl WindowsPositiveSpacingGrid {
                 return None;
             }
         }
-        let (leading, trailing, frame_left, frame_right) = if table.bidi_visual {
-            (
-                metrics[0].2,
-                metrics[columns - 1].1,
-                spacing_frame_width(first, table, TableBorderSide::Left),
-                spacing_frame_width(first, table, TableBorderSide::Right),
-            )
-        } else {
-            // The outside gaps reduce the total span. The rules only affect
-            // how the remaining span is distributed between the columns.
-            (0.0, 0.0, 0.0, 0.0)
-        };
         Some(Self {
             spacing,
             chrome: metrics
@@ -12527,10 +12590,6 @@ impl WindowsPositiveSpacingGrid {
                 .iter()
                 .map(|(_, left, right)| left + right)
                 .collect(),
-            leading,
-            trailing,
-            frame_left,
-            frame_right,
         })
     }
 
@@ -12539,14 +12598,9 @@ impl WindowsPositiveSpacingGrid {
         if !width.is_finite() || width <= f64::EPSILON || widths.len() != self.chrome.len() {
             return;
         }
-        let slot_scale = spacing_slot_scale(
-            width,
-            self.spacing,
-            self.leading,
-            self.trailing,
-            self.frame_left,
-            self.frame_right,
-        );
+        // The outside gaps reduce the span. The rules only affect how the
+        // remaining width is distributed between the columns.
+        let slot_scale = spacing_slot_scale(width, self.spacing, 0.0, 0.0, 0.0, 0.0);
         let floors: Vec<_> = self
             .chrome
             .iter()
@@ -14914,6 +14968,20 @@ fn windows_zero_spacing_cell_padding(
     padding
 }
 
+fn windows_zero_spacing_rtl_cell_padding(
+    padding: CellPadding,
+    [frame_left, frame_right]: [f64; 2],
+    [cell_left, cell_right]: [f64; 2],
+) -> CellPadding {
+    // Word shares space against the cell rules first, then substitutes the
+    // outer rule widths on the two outside edges of the mirrored row.
+    let share = (cell_right - frame_right).max(0.0).min(padding.left) * 0.5;
+    let mut padding = windows_zero_spacing_cell_padding(padding, cell_left, cell_right);
+    padding.left += frame_left - cell_left + share;
+    padding.right += frame_right - cell_right - share;
+    padding
+}
+
 /// Grows auto/at-least rows by their drawn horizontal borders, as Word does:
 /// a row's height is its content plus the border below it, and the first row
 /// also holds the table's top border above its text. Word for Mac prints
@@ -16684,14 +16752,30 @@ fn table_border_edge_for_side(
         }
         TableBorderSide::Left => {
             if is_left_col {
-                borders.physical_left(bidi_visual)
+                if bidi_visual
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    // Windows Word treats the legacy table edges as logical
+                    // edges when it mirrors an RTL table.
+                    borders.end.as_ref().or(borders.right.as_ref())
+                } else {
+                    borders.physical_left(bidi_visual)
+                }
             } else {
                 borders.inside_v.as_ref()
             }
         }
         TableBorderSide::Right => {
             if is_right_col {
-                borders.physical_right(bidi_visual)
+                if bidi_visual
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    borders.start.as_ref().or(borders.left.as_ref())
+                } else {
+                    borders.physical_right(bidi_visual)
+                }
             } else {
                 borders.inside_v.as_ref()
             }
@@ -17610,7 +17694,11 @@ fn spaced_content_border_width(
     separated: bool,
     painted_width: f64,
 ) -> f64 {
-    if !outside || !separated || !windows_ltr_spaced_slots(table) {
+    if !outside
+        || !separated
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
         return painted_width;
     }
     let name = if matches!(side, TableBorderSide::Left) {
@@ -17721,7 +17809,9 @@ fn table_row_slot_scale(
         return 1.0;
     }
     let cell_spacing = resolve_cell_spacing_px(row, table);
-    if windows_ltr_spaced_slots(table) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
         return spacing_slot_scale(column_widths.iter().sum(), cell_spacing, 0.0, 0.0, 0.0, 0.0);
     }
     let edge_width = |index: usize, name, side| {
@@ -17983,55 +18073,60 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 overhang
             }
         });
-        let border_inset =
-            if separated && cell_spacing <= f64::EPSILON && windows_ltr_spaced_slots(table) {
-                padding = windows_zero_spacing_cell_padding(
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let border_inset = if separated && cell_spacing <= f64::EPSILON && windows {
+            padding = if table.bidi_visual {
+                windows_zero_spacing_rtl_cell_padding(
+                    padding,
+                    spacing_border_widths,
+                    painted_border_widths,
+                )
+            } else {
+                windows_zero_spacing_cell_padding(
                     padding,
                     spacing_border_widths[0],
                     spacing_border_widths[1],
-                );
-                0.0
-            } else if separated {
-                let windows = jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-                let factor = if windows && cell_spacing > f64::EPSILON {
-                    if config.windows_legacy_spaced_text_margins {
-                        // This legacy separated RTL grid measures its text frame
-                        // from the authored margins without charging the rule again.
-                        0.0
-                    } else {
-                        1.0
-                    }
-                } else {
-                    0.5
-                };
-                let [left, right] = spacing_border_widths.map(|width| width * factor);
-                padding.left += left;
-                padding.right += right;
-                if windows {
+                )
+            };
+            0.0
+        } else if separated {
+            let factor = if windows && cell_spacing > f64::EPSILON {
+                if config.windows_legacy_spaced_text_margins {
+                    // This legacy separated RTL grid measures its text frame
+                    // from the authored margins without charging the rule again.
                     0.0
                 } else {
-                    left + right
+                    1.0
                 }
             } else {
-                if jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                {
-                    padding = windows_collapsed_cell_padding(
-                        padding,
-                        visible_border_width(&border_left),
-                        visible_border_width(&border_right),
-                    );
-                    if let Some((_, offset)) = wrap_context
-                        .floating_cell_text_frame
-                        .filter(|(body_table, _)| std::ptr::eq(*body_table, table))
-                    {
-                        padding.left += offset;
-                        padding.right -= offset;
-                    }
-                }
-                0.0
+                0.5
             };
+            let [left, right] = spacing_border_widths.map(|width| width * factor);
+            padding.left += left;
+            padding.right += right;
+            if windows {
+                0.0
+            } else {
+                left + right
+            }
+        } else {
+            if windows {
+                padding = windows_collapsed_cell_padding(
+                    padding,
+                    visible_border_width(&border_left),
+                    visible_border_width(&border_right),
+                );
+                if let Some((_, offset)) = wrap_context
+                    .floating_cell_text_frame
+                    .filter(|(body_table, _)| std::ptr::eq(*body_table, table))
+                {
+                    padding.left += offset;
+                    padding.right -= offset;
+                }
+            }
+            0.0
+        };
 
         // Word normally reserves one line for the non-printing end-of-cell
         // marker. `w:hideMark` removes only that marker from row-height
@@ -18815,7 +18910,8 @@ pub(crate) fn windows_nested_resize_grid(
                 border_width("right", TableBorderSide::Right, edges[3]),
             ]
         };
-        if separated && !table.bidi_visual && spacing <= f64::EPSILON {
+        if separated && spacing <= f64::EPSILON {
+            // The RTL adjustment keeps the same total horizontal inset.
             padding = windows_zero_spacing_cell_padding(padding, left, right);
         } else if separated {
             let factor = if spacing > 0.0 { 1.0 } else { 0.5 };
@@ -30148,10 +30244,6 @@ mod tests {
             spacing: 8.0,
             chrome: vec![44.0 / 3.0; 3],
             borders: vec![4.0 / 3.0; 3],
-            leading: 2.0 / 3.0,
-            trailing: 2.0 / 3.0,
-            frame_left: 2.0 / 3.0,
-            frame_right: 2.0 / 3.0,
         };
         let original = vec![200.0 / 3.0, 400.0 / 3.0, 200.0];
         let mut fixed = original.clone();
@@ -34858,6 +34950,80 @@ mod tests {
         }
         set_word_layout_platform(previous);
     }
+    #[test]
+    fn windows_legacy_rtl_table_hangs_its_logical_start_cell_margin() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // A compatibility-mode 14 `w:bidiVisual` table names its cell margins
+        // logically (start 360, end 72 DXA). Windows Word 16.0.19127.20936
+        // hangs it past the right margin by the start margin, so each cell
+        // paragraph's first "L" sits at these EMF origins (pt).
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/word-oracle/mac-elsa-synthetic/table-bidi-visual-mac/source.docx"
+        ));
+        let word = [212.4, 212.4, 392.4, 392.4, 518.4];
+        let model = futures::executor::block_on(
+            crate::word_document::WordDocument::load_for_initial_render(
+                bytes,
+                &crate::Options::default(),
+            ),
+        )
+        .unwrap();
+        let painter = RecordingPainter::with_width_per_char(7.0);
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(super::super::recording_host::RecordingHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .unwrap();
+        renderer.set_style_context(model.styles_part.clone().map(std::rc::Rc::new), None);
+        renderer
+            .render(
+                model.document.as_deref().unwrap(),
+                &crate::Options::default(),
+            )
+            .unwrap();
+        // The recording painter draws one glyph per call.
+        let glyphs = painter
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, x, _) => Some((text, x * 0.75)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut origins = glyphs
+            .windows(9)
+            .filter(|run| {
+                let text = run
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<String>();
+                ["Logical 1", "Logical 2", "Logical 3"].contains(&text.as_str())
+            })
+            .map(|run| run[0].1)
+            .collect::<Vec<_>>();
+        origins.sort_by(f64::total_cmp);
+        assert_eq!(origins.len(), word.len(), "{origins:?}");
+        for (actual, expected) in origins.into_iter().zip(word) {
+            assert!(
+                (actual - expected).abs() <= 0.375,
+                "RTL cell text origin {actual}, Word {expected}"
+            );
+        }
+    }
+
     #[test]
     fn windows_legacy_aligned_spaced_tables_keep_the_leading_cell_margin() {
         use jade_docx_layout::line_metrics::{

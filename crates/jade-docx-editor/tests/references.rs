@@ -584,3 +584,614 @@ fn bookmarks_stay_with_their_paragraphs_when_a_paragraph_is_added() {
         );
     }
 }
+
+/// The kind of note a tracked replacement runs over.
+#[derive(Clone, Copy)]
+enum Note {
+    Foot,
+    End,
+}
+
+impl Note {
+    fn insert(self) -> &'static str {
+        match self {
+            Note::Foot => "insert_footnote",
+            Note::End => "insert_endnote",
+        }
+    }
+
+    fn reference(self) -> &'static str {
+        match self {
+            Note::Foot => "w:footnoteReference",
+            Note::End => "w:endnoteReference",
+        }
+    }
+
+    fn part(self) -> &'static str {
+        match self {
+            Note::Foot => "word/footnotes.xml",
+            Note::End => "word/endnotes.xml",
+        }
+    }
+
+    fn texts(self, document: &WordDocument) -> Vec<String> {
+        let notes = match self {
+            Note::Foot => document.footnote_infos(),
+            Note::End => document.endnote_infos(),
+        };
+        notes.into_iter().map(|note| note.text).collect()
+    }
+}
+
+/// "Hello" with a note "gone" after "He" and a note "later" after "Hell",
+/// change tracking on: the note ids and the paragraph.
+fn tracked_hello_with_notes(
+    kind: Note,
+    executor: &mut CommandExecutor,
+) -> (WordDocument, usize, String, String) {
+    let mut document = hello();
+    let paragraph = body_paragraph(&document);
+    apply(
+        &mut document,
+        executor,
+        json!([{ "type": kind.insert(), "paragraph": paragraph, "offset": 4, "text": "later" }]),
+    );
+    apply(
+        &mut document,
+        executor,
+        json!([{ "type": kind.insert(), "paragraph": paragraph, "offset": 2, "text": "gone" }]),
+    );
+    apply(
+        &mut document,
+        executor,
+        json!([{ "type": "start_change_tracking", "author": "A" }]),
+    );
+    let marks = marks(&document, paragraph);
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    (document, paragraph, marks[0].0.clone(), marks[1].0.clone())
+}
+
+/// Replaces "e¹l" (the "e", the first note's mark and the "l") with "XY".
+fn replace_over_first_mark(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    paragraph: usize,
+) {
+    let (_, at) = marks(document, paragraph)[0].clone();
+    apply(
+        document,
+        executor,
+        json!([{ "type": "replace_range", "start_paragraph": paragraph, "start_offset": at - 1,
+                 "end_paragraph": paragraph, "end_offset": at + 2, "text": "XY" }]),
+    );
+}
+
+/// Whether `needle` is written inside a `w:del` of `xml`.
+fn inside_deletion(xml: &str, needle: &str) -> bool {
+    let at = xml
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} missing: {xml}"));
+    let before = &xml[..at];
+    before
+        .rfind("<w:del ")
+        .is_some_and(|open| !before[open..].contains("</w:del>"))
+}
+
+/// `xml` with each plain text run joined onto the plain text run before it
+/// when both carry the same run properties.
+fn join_text_runs(xml: &str) -> String {
+    // A plain text run: `<w:r>`, optional `<w:rPr>…</w:rPr>`, one `<w:t>`.
+    fn plain(run: &str) -> Option<(&str, &str)> {
+        let inner = run.strip_prefix("<w:r>")?.strip_suffix("</w:r>")?;
+        let (properties, rest) = match inner.strip_prefix("<w:rPr>") {
+            Some(after) => {
+                let end = after.find("</w:rPr>")?;
+                (&after[..end], &after[end + "</w:rPr>".len()..])
+            }
+            None => ("", inner),
+        };
+        let text = rest.strip_prefix("<w:t>")?.strip_suffix("</w:t>")?;
+        (!text.contains('<')).then_some((properties, text))
+    }
+    let mut out = String::new();
+    let mut previous: Option<(String, String)> = None;
+    let flush = |out: &mut String, previous: &mut Option<(String, String)>| {
+        if let Some((properties, text)) = previous.take() {
+            if properties.is_empty() {
+                out.push_str(&format!("<w:r><w:t>{text}</w:t></w:r>"));
+            } else {
+                out.push_str(&format!(
+                    "<w:r><w:rPr>{properties}</w:rPr><w:t>{text}</w:t></w:r>"
+                ));
+            }
+        }
+    };
+    let mut rest = xml;
+    while let Some(start) = rest.find("<w:r>") {
+        let Some(end) = rest[start..].find("</w:r>").map(|end| start + end + 6) else {
+            break;
+        };
+        if start > 0 {
+            flush(&mut out, &mut previous);
+            out.push_str(&rest[..start]);
+        }
+        let run = &rest[start..end];
+        match plain(run) {
+            Some((properties, text)) => match previous.as_mut() {
+                Some((previous_properties, previous_text)) if previous_properties == properties => {
+                    previous_text.push_str(text)
+                }
+                _ => {
+                    flush(&mut out, &mut previous);
+                    previous = Some((properties.to_owned(), text.to_owned()));
+                }
+            },
+            None => {
+                flush(&mut out, &mut previous);
+                out.push_str(run);
+            }
+        }
+        rest = &rest[end..];
+    }
+    flush(&mut out, &mut previous);
+    out.push_str(rest);
+    out
+}
+
+fn body_xml(document: &WordDocument) -> String {
+    let xml = part(document, "word/document.xml");
+    let start = xml.find("<w:body>").unwrap();
+    let end = xml.find("</w:body>").unwrap();
+    xml[start..end].to_owned()
+}
+
+fn tracked_replace_keeps_the_note_and_deletes_its_mark(kind: Note) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone, later) = tracked_hello_with_notes(kind, &mut executor);
+    replace_over_first_mark(&mut document, &mut executor, paragraph);
+
+    for document in [&document, &reload(&document)] {
+        let xml = body_xml(document);
+        let gone_ref = format!(r#"<{} w:id="{gone}"/>"#, kind.reference());
+        let later_ref = format!(r#"<{} w:id="{later}"/>"#, kind.reference());
+        assert!(inside_deletion(&xml, &gone_ref), "{xml}");
+        assert!(!inside_deletion(&xml, &later_ref), "{xml}");
+        assert!(inside_deletion(&xml, "<w:delText>e</w:delText>"), "{xml}");
+        assert!(inside_deletion(&xml, "<w:delText>l</w:delText>"), "{xml}");
+        assert!(xml.contains("<w:ins "), "{xml}");
+        assert!(xml.contains("<w:t>XY</w:t>"), "{xml}");
+        assert_eq!(kind.texts(document), ["gone", "later"]);
+        let notes = part(document, kind.part());
+        assert!(notes.contains(&format!(r#"w:id="{gone}""#)), "{notes}");
+        assert_eq!(marks(document, paragraph).len(), 2);
+    }
+}
+
+#[test]
+fn a_tracked_replacement_over_a_footnote_mark_keeps_the_note() {
+    tracked_replace_keeps_the_note_and_deletes_its_mark(Note::Foot);
+}
+
+#[test]
+fn a_tracked_replacement_over_an_endnote_mark_keeps_the_note() {
+    tracked_replace_keeps_the_note_and_deletes_its_mark(Note::End);
+}
+
+fn accepting_a_tracked_replacement_removes_the_note(kind: Note) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, _, later) = tracked_hello_with_notes(kind, &mut executor);
+    replace_over_first_mark(&mut document, &mut executor, paragraph);
+    let mut document = reload(&document);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert_eq!(text(&document, paragraph), "HXYlo\u{c}");
+    assert_eq!(kind.texts(&document), ["later"]);
+    let marks = marks(&document, paragraph);
+    assert_eq!(marks, [(later.clone(), 4)]);
+    let reloaded = reload(&document);
+    assert_eq!(kind.texts(&reloaded), ["later"]);
+    let xml = body_xml(&reloaded);
+    assert!(
+        !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+        "{xml}"
+    );
+    assert_eq!(xml.matches(kind.reference()).count(), 1, "{xml}");
+}
+
+#[test]
+fn accepting_a_tracked_replacement_over_a_footnote_mark_removes_the_note() {
+    accepting_a_tracked_replacement_removes_the_note(Note::Foot);
+}
+
+#[test]
+fn accepting_a_tracked_replacement_over_an_endnote_mark_removes_the_note() {
+    accepting_a_tracked_replacement_removes_the_note(Note::End);
+}
+
+fn rejecting_or_undoing_restores_the_original(kind: Note, reject: bool) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, _, _) = tracked_hello_with_notes(kind, &mut executor);
+    let original = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    replace_over_first_mark(&mut document, &mut executor, paragraph);
+    let mut document = if reject {
+        let mut document = reload(&document);
+        apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": "reject_revisions" }]),
+        );
+        document
+    } else {
+        let mut selection = None;
+        let mut context =
+            jade_docx_editor::commands::CommandContext::new(&mut document, &mut selection);
+        executor.undo(&mut context).unwrap();
+        document
+    };
+    assert_eq!(text(&document, paragraph), "Hello\u{c}");
+    assert_eq!(kind.texts(&document), ["gone", "later"]);
+    assert_eq!(marks(&document, paragraph).len(), 2);
+    // Rejecting leaves the text split into runs where the edit cut it, the
+    // same formatting each side.
+    assert_eq!(
+        join_text_runs(&body_xml(&document)),
+        join_text_runs(&original)
+    );
+    assert_eq!(part(&document, kind.part()), original_notes);
+    document = reload(&document);
+    assert_eq!(kind.texts(&document), ["gone", "later"]);
+}
+
+#[test]
+fn rejecting_a_tracked_replacement_over_a_footnote_mark_restores_it() {
+    rejecting_or_undoing_restores_the_original(Note::Foot, true);
+}
+
+#[test]
+fn rejecting_a_tracked_replacement_over_an_endnote_mark_restores_it() {
+    rejecting_or_undoing_restores_the_original(Note::End, true);
+}
+
+#[test]
+fn undoing_a_tracked_replacement_over_a_footnote_mark_restores_it() {
+    rejecting_or_undoing_restores_the_original(Note::Foot, false);
+}
+
+#[test]
+fn undoing_a_tracked_replacement_over_an_endnote_mark_restores_it() {
+    rejecting_or_undoing_restores_the_original(Note::End, false);
+}
+
+#[test]
+fn a_tracked_deletion_of_a_mark_alone_keeps_the_note() {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone, _) = tracked_hello_with_notes(Note::Foot, &mut executor);
+    let (_, at) = marks(&document, paragraph)[0].clone();
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": paragraph, "start_offset": at,
+                 "end_paragraph": paragraph, "end_offset": at + 1, "text": "" }]),
+    );
+    let xml = body_xml(&document);
+    assert!(
+        inside_deletion(&xml, &format!(r#"<w:footnoteReference w:id="{gone}"/>"#)),
+        "{xml}"
+    );
+    assert!(!xml.contains("<w:delText>"), "{xml}");
+    assert_eq!(Note::Foot.texts(&document), ["gone", "later"]);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert_eq!(text(&document, paragraph), "Hello\u{c}");
+    assert_eq!(Note::Foot.texts(&document), ["later"]);
+}
+
+/// `document` saved, with `word/document.xml` rewritten by `edit`, and
+/// opened again.
+fn with_document_xml(document: &WordDocument, edit: impl Fn(String) -> String) -> WordDocument {
+    use std::io::Write;
+    let exported = document.export_docx().unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(exported)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        let name = file.name().unwrap().to_string();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        if name == "word/document.xml" {
+            bytes = edit(String::from_utf8(bytes).unwrap()).into_bytes();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&bytes).unwrap();
+    }
+    load_bytes(&out.finish().unwrap().into_inner())
+}
+
+/// The body paragraph whose text starts with `start`.
+fn paragraph_of(document: &WordDocument, start: &str) -> usize {
+    (0..document.paragraph_count())
+        .find(|&index| {
+            document.is_body_paragraph_surface(index) && text(document, index).starts_with(start)
+        })
+        .unwrap()
+}
+
+/// The run `insert_footnote` writes for a mark of note `id`.
+fn footnote_mark_run(id: &str) -> String {
+    format!(
+        r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="{id}"/></w:r>"#
+    )
+}
+
+fn start_tracking(document: &mut WordDocument, executor: &mut CommandExecutor, author: &str) {
+    apply(
+        document,
+        executor,
+        json!([{ "type": "start_change_tracking", "author": author }]),
+    );
+}
+
+#[test]
+fn accepting_a_deleted_mark_of_a_missing_note_succeeds() {
+    let mut executor = CommandExecutor::new();
+    let (document, _, _, _) = tracked_hello_with_notes(Note::Foot, &mut executor);
+    let mut document = with_document_xml(&document, |xml| {
+        xml.replace(
+            "<w:t>World</w:t></w:r>",
+            r#"<w:t>World</w:t></w:r><w:del w:id="90" w:author="B"><w:r><w:footnoteReference w:id="99"/></w:r></w:del>"#,
+        )
+    });
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert!(!body_xml(&document).contains(r#"w:id="99""#));
+    assert_eq!(Note::Foot.texts(&document), ["gone", "later"]);
+}
+
+#[test]
+fn accepting_two_deleted_marks_of_one_note_deletes_it_once() {
+    let mut executor = CommandExecutor::new();
+    let (document, paragraph, gone, _) = tracked_hello_with_notes(Note::Foot, &mut executor);
+    let run = footnote_mark_run(&gone);
+    let mut document = with_document_xml(&document, |xml| {
+        xml.replace(
+            &run,
+            &format!(r#"<w:del w:id="91" w:author="B">{run}</w:del>"#),
+        )
+        .replace(
+            "<w:t>World</w:t></w:r>",
+            &format!(r#"<w:t>World</w:t></w:r><w:del w:id="92" w:author="B">{run}</w:del>"#),
+        )
+    });
+    let world = paragraph_of(&document, "World");
+    assert_eq!(marks(&document, world).len(), 1);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert_eq!(Note::Foot.texts(&document), ["later"]);
+    assert_eq!(marks(&document, paragraph).len(), 1);
+    assert!(marks(&document, paragraph_of(&document, "World")).is_empty());
+    assert_eq!(Note::Foot.texts(&reload(&document)), ["later"]);
+}
+
+/// A note marked twice (as a tracked move leaves it): deleting the second
+/// mark marks that one deleted, whether or not the first is deleted.
+fn deleting_the_second_mark_of_a_note_marks_that_one(first_deleted: bool) {
+    let mut executor = CommandExecutor::new();
+    let (document, _, gone, _) = tracked_hello_with_notes(Note::Foot, &mut executor);
+    let run = footnote_mark_run(&gone);
+    let mut document = with_document_xml(&document, |xml| {
+        let xml = xml.replace(
+            "<w:t>World</w:t></w:r>",
+            &format!("<w:t>World</w:t></w:r>{run}"),
+        );
+        if first_deleted {
+            xml.replacen(
+                &run,
+                &format!(r#"<w:del w:id="93" w:author="B">{run}</w:del>"#),
+                1,
+            )
+        } else {
+            xml
+        }
+    });
+    start_tracking(&mut document, &mut executor, "A");
+    let second = paragraph_of(&document, "World");
+    let (_, at) = marks(&document, second)[0].clone();
+    assert_eq!(at, 5);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": second, "start_offset": at,
+                 "end_paragraph": second, "end_offset": at + 1, "text": "" }]),
+    );
+    let xml = body_xml(&document);
+    let world = xml.find("World").unwrap();
+    assert!(inside_deletion(&xml[world..], &run), "{xml}");
+    assert_eq!(inside_deletion(&xml[..world], &run), first_deleted, "{xml}");
+    assert_eq!(Note::Foot.texts(&document), ["gone", "later"]);
+}
+
+#[test]
+fn deleting_the_second_mark_of_a_note_leaves_the_first_alone() {
+    deleting_the_second_mark_of_a_note_marks_that_one(false);
+}
+
+#[test]
+fn deleting_the_second_mark_of_a_note_whose_first_is_deleted() {
+    deleting_the_second_mark_of_a_note_marks_that_one(true);
+}
+
+fn tracked_delete_key_over_a_mark(kind: Note, forward: bool) {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone, later) = tracked_hello_with_notes(kind, &mut executor);
+    let original = body_xml(&document);
+    let original_notes = part(&document, kind.part());
+    let (_, at) = marks(&document, paragraph)[0].clone();
+    let (offset, direction) = if forward {
+        (at, "forward")
+    } else {
+        (at + 1, "backward")
+    };
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "delete_text", "paragraph": paragraph, "offset": offset,
+                 "direction": direction, "count": 1 }]),
+    );
+    let xml = body_xml(&document);
+    let gone_ref = format!(r#"<{} w:id="{gone}"/>"#, kind.reference());
+    assert!(inside_deletion(&xml, &gone_ref), "{xml}");
+    assert!(!xml.contains("<w:delText>"), "{xml}");
+    assert_eq!(text(&document, paragraph), "Hello\u{c}");
+    assert_eq!(kind.texts(&document), ["gone", "later"]);
+
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut executor,
+        json!([{ "type": "reject_revisions" }]),
+    );
+    assert_eq!(
+        join_text_runs(&body_xml(&rejected)),
+        join_text_runs(&original)
+    );
+    assert_eq!(part(&rejected, kind.part()), original_notes);
+
+    let mut accepted = reload(&document);
+    apply(
+        &mut accepted,
+        &mut executor,
+        json!([{ "type": "accept_revisions" }]),
+    );
+    assert_eq!(kind.texts(&accepted), ["later"]);
+    assert_eq!(marks(&accepted, paragraph), [(later, 4)]);
+}
+
+#[test]
+fn a_tracked_backspace_over_a_footnote_mark_keeps_the_note() {
+    tracked_delete_key_over_a_mark(Note::Foot, false);
+}
+
+#[test]
+fn a_tracked_delete_over_a_footnote_mark_keeps_the_note() {
+    tracked_delete_key_over_a_mark(Note::Foot, true);
+}
+
+#[test]
+fn a_tracked_backspace_over_an_endnote_mark_keeps_the_note() {
+    tracked_delete_key_over_a_mark(Note::End, false);
+}
+
+#[test]
+fn a_tracked_delete_over_an_endnote_mark_keeps_the_note() {
+    tracked_delete_key_over_a_mark(Note::End, true);
+}
+
+/// The mark of note "gone" as a tracked insertion by `author`, change
+/// tracking on for author A.
+fn hello_with_inserted_mark(
+    executor: &mut CommandExecutor,
+    author: &str,
+) -> (WordDocument, usize, String) {
+    let (document, paragraph, gone, _) = tracked_hello_with_notes(Note::Foot, executor);
+    let run = footnote_mark_run(&gone);
+    let mut document = with_document_xml(&document, |xml| {
+        xml.replace(
+            &run,
+            &format!(r#"<w:ins w:id="94" w:author="{author}">{run}</w:ins>"#),
+        )
+    });
+    start_tracking(&mut document, executor, "A");
+    (document, paragraph, gone)
+}
+
+#[test]
+fn deleting_an_own_inserted_mark_deletes_the_note_outright() {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone) = hello_with_inserted_mark(&mut executor, "A");
+    let (_, at) = marks(&document, paragraph)[0].clone();
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": paragraph, "start_offset": at,
+                 "end_paragraph": paragraph, "end_offset": at + 1, "text": "" }]),
+    );
+    let xml = body_xml(&document);
+    assert!(!xml.contains(&format!(r#"w:id="{gone}""#)), "{xml}");
+    assert!(
+        !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+        "{xml}"
+    );
+    assert_eq!(Note::Foot.texts(&document), ["later"]);
+    assert_eq!(Note::Foot.texts(&reload(&document)), ["later"]);
+}
+
+#[test]
+fn deleting_another_authors_inserted_mark_marks_it_deleted() {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone) = hello_with_inserted_mark(&mut executor, "B");
+    let (_, at) = marks(&document, paragraph)[0].clone();
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": paragraph, "start_offset": at,
+                 "end_paragraph": paragraph, "end_offset": at + 1, "text": "" }]),
+    );
+    let xml = body_xml(&document);
+    assert!(
+        inside_deletion(&xml, &format!(r#"w:id="{gone}"/>"#)),
+        "{xml}"
+    );
+    assert_eq!(Note::Foot.texts(&document), ["gone", "later"]);
+    // Rejected, the deletion goes and then B's insertion, mark and note.
+    let mut rejected = reload(&document);
+    apply(
+        &mut rejected,
+        &mut executor,
+        json!([{ "type": "reject_revisions" }]),
+    );
+    assert_eq!(Note::Foot.texts(&rejected), ["later"]);
+}
+
+#[test]
+fn accepting_a_mark_deletion_by_id_removes_the_note_and_undo_restores_it() {
+    let mut executor = CommandExecutor::new();
+    let (mut document, paragraph, gone, _) = tracked_hello_with_notes(Note::Foot, &mut executor);
+    replace_over_first_mark(&mut document, &mut executor, paragraph);
+    // Opened again, the ids are the ones the file and the revisions list give.
+    let mut document = reload(&document);
+    let xml = body_xml(&document);
+    let gone_ref = format!(r#"<w:footnoteReference w:id="{gone}"/>"#);
+    let before = &xml[..xml.find(&gone_ref).unwrap()];
+    let del = &before[before.rfind("<w:del w:id=\"").unwrap() + 13..];
+    let id = &del[..del.find('"').unwrap()];
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "accept_revisions", "revision_id": id }]),
+    );
+    assert_eq!(Note::Foot.texts(&document), ["later"]);
+    let xml_after = body_xml(&document);
+    assert!(!xml_after.contains(&gone_ref), "{xml_after}");
+    assert!(xml_after.contains("<w:ins "), "{xml_after}");
+
+    let mut selection = None;
+    let mut context =
+        jade_docx_editor::commands::CommandContext::new(&mut document, &mut selection);
+    executor.undo(&mut context).unwrap();
+    assert_eq!(Note::Foot.texts(&document), ["gone", "later"]);
+    assert_eq!(body_xml(&document), xml);
+}
