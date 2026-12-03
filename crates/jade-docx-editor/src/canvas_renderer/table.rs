@@ -1076,6 +1076,7 @@ struct PreparedCell {
     /// geometry without consulting mutable document state.
     cell_spacing: f64,
     row_height_is_exact: bool,
+    bottom_rule_after_row: bool,
     blocks: Vec<CellBlock>,
     height: f64,
     background: Option<String>,
@@ -1149,6 +1150,7 @@ impl PreparedCell {
             padding: self.padding,
             cell_spacing: self.cell_spacing,
             row_height_is_exact: self.row_height_is_exact,
+            bottom_rule_after_row: self.bottom_rule_after_row,
             blocks,
             height: 0.0,
             background: self.background.clone(),
@@ -1240,11 +1242,16 @@ impl HorizontalBorderBands {
         let (bottom_width, bottom_nonuniform) = extent(false);
         let bottom = band((bottom_width, bottom_nonuniform));
         if platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows {
+            let reserve_closing = reserve_bottom
+                && !cells
+                    .iter()
+                    .any(|cell| !cell.skip_render && cell.bottom_rule_after_row);
             return Self {
                 top: if reserve_bottom { top_width } else { 0.0 },
-                bottom: if reserve_bottom { bottom_width } else { 0.0 },
+                bottom: if reserve_closing { bottom_width } else { 0.0 },
                 content_top: if reserve_bottom { 0.0 } else { top },
-                content_bottom: if reserve_bottom { bottom } else { 0.0 },
+                // Align text within the row above its full closing rule.
+                content_bottom: if reserve_closing { bottom_width } else { 0.0 },
             };
         }
         // Word for Mac aligns a cell's content within the row above the
@@ -10128,10 +10135,11 @@ where
         let collapsed_band =
             windows && !cell.has_separate_borders() && bands.top == 0.0 && bands.bottom == 0.0;
         let windows_collapsed = windows && !cell.has_separate_borders();
+        let closing_starts_at_boundary = collapsed_band || cell.bottom_rule_after_row;
         let shared_right = windows_collapsed && cell.right_border_shared;
         let vertical_bottom = y
             + height
-            + if collapsed_band {
+            + if closing_starts_at_boundary {
                 cell.bottom_border_extent()
             } else if windows_collapsed && cell.closes_table {
                 cell.bottom_border_extent() - bands.bottom
@@ -10186,7 +10194,7 @@ where
             context,
             horizontal_x,
             y + height
-                + if collapsed_band {
+                + if closing_starts_at_boundary {
                     cell.bottom_border_extent() * 0.5
                 } else {
                     0.0
@@ -10194,7 +10202,7 @@ where
             horizontal_width,
             &cell.border_bottom,
             &cell.border_bottom_segments,
-            if collapsed_band {
+            if closing_starts_at_boundary {
                 Some(y + height)
             } else {
                 (bands.bottom > 0.0).then_some(y + height - bands.bottom)
@@ -14693,12 +14701,10 @@ fn resolve_row_height(
         (Some(explicit_height), TableRowHeightRule::AtLeast) => {
             // Horizontal rows retain vertical padding around the minimum.
             // Separated Windows cells keep both gaps around that minimum.
-            // Other cases retain the shared horizontal border band: half
-            // of each border, or on Mac the bottom border below the padding
-            // (a 14.25pt minimum under a 1.5pt bottom is 23.75pt with 4pt
-            // padding; the first row's top border is added with the others).
-            let mac = jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+            // The collapsed minimum includes its closing border. The opening
+            // rule is budgeted separately wherever the row starts a band.
+            let windows = jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
             let minimum = cells
                 .iter()
                 .filter(|cell| !cell.skip_render)
@@ -14708,12 +14714,10 @@ fn resolve_row_height(
                     } else {
                         0.0
                     };
-                    let border_band = if mac {
-                        cell.bottom_border_extent()
-                    } else if cell.has_separate_borders() {
+                    let border_band = if windows && cell.has_separate_borders() {
                         2.0 * cell.cell_spacing + cell.bottom_border_extent()
                     } else {
-                        (cell.top_border_extent() + cell.bottom_border_extent()) * 0.5
+                        cell.bottom_border_extent()
                     };
                     points_to_px(explicit_height) + padding + border_band
                 })
@@ -15183,10 +15187,16 @@ fn add_row_border_extents(
     write_insets: bool,
 ) -> f64 {
     let grows = row_grows_for_borders(row);
-    let windows_collapsed_minimum = row.height_rule == Some(TableRowHeightRule::AtLeast)
-        && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-        && !row_uses_separate_cell_borders(row, table);
+    let platform = jade_docx_layout::line_metrics::word_layout_platform();
+    let separated = row_uses_separate_cell_borders(row, table);
+    let windows_collapsed =
+        platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows && !separated;
+    let closing_after_row = windows_collapsed
+        && cells
+            .iter()
+            .any(|cell| !cell.skip_render && cell.bottom_rule_after_row);
+    let windows_collapsed_minimum =
+        row.height_rule == Some(TableRowHeightRule::AtLeast) && windows_collapsed;
     if windows_collapsed_minimum {
         // Shared-edge conflicts are resolved after the initial row minimum.
         // The winning rules must size that minimum before its opening band.
@@ -15197,7 +15207,10 @@ fn add_row_border_extents(
         .filter(|cell| !cell.skip_render)
         .map(|cell| cell.bottom_border_extent())
         .fold(0.0_f64, f64::max);
-    let top = if *first_visible {
+    // An exact row keeps its declared height. The next growing row
+    // reserves the shared rule at its opening, below the exact row.
+    let opens_after_exact = grows && windows_collapsed && !*previous_row_grows;
+    let top = if *first_visible || opens_after_exact {
         cells
             .iter()
             .filter(|cell| !cell.skip_render)
@@ -15206,10 +15219,9 @@ fn add_row_border_extents(
     } else {
         0.0
     };
-    let platform = jade_docx_layout::line_metrics::word_layout_platform();
     let spacing = resolve_cell_spacing_px(row, table);
     if !grows
-        && row_uses_separate_cell_borders(row, table)
+        && separated
         && (platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             || (platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                 && spacing > 0.0
@@ -15257,7 +15269,7 @@ fn add_row_border_extents(
             .clone()
             .map(|cell| cell.height)
             .fold(0.0_f64, f64::max);
-        if row_uses_separate_cell_borders(row, table)
+        if separated
             && (platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 || (platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     && spacing > 0.0
@@ -15325,6 +15337,9 @@ fn add_row_border_extents(
                 cell.page_top_inset = top;
             }
         }
+        if closing_after_row {
+            *height -= bottom;
+        }
     } else if !*previous_row_grows {
         // Auto rows already reserve the shared border below their content.
         // Exact rows keep their height and reserve it inside the next row.
@@ -15336,7 +15351,7 @@ fn add_row_border_extents(
         }
     }
     *first_visible = false;
-    *previous_row_grows = grows;
+    *previous_row_grows = grows && !closing_after_row;
     bottom
 }
 
@@ -17165,6 +17180,20 @@ fn resolve_shared_horizontal_border_conflicts_between_rows(
     column_widths: &[f64],
     bidi_visual: bool,
 ) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        let lower_starts_with_rule = lower
+            .iter()
+            .find(|cell| !cell.skip_render)
+            .is_some_and(|cell| cell.row_height_is_exact && !cell.has_separate_borders());
+        // The shared rule opens the exact row below the growing row.
+        for cell in upper.iter_mut().filter(|cell| {
+            !cell.skip_render && !cell.row_height_is_exact && !cell.has_separate_borders()
+        }) {
+            cell.bottom_rule_after_row = lower_starts_with_rule;
+        }
+    }
     // Keep the common aligned-grid path allocation-free; only mismatched row
     // topologies need the segment partitioner below.
     let aligned = upper.len() == lower.len()
@@ -18588,6 +18617,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             cell_spacing,
             row_height_is_exact: row.height_rule == Some(TableRowHeightRule::Exact)
                 && row.height.is_some(),
+            bottom_rule_after_row: false,
             blocks,
             height: cell_height,
             background,
@@ -27601,11 +27631,7 @@ mod tests {
             );
             assert_eq!(
                 (below.top, below.bottom, below.content_bottom),
-                (
-                    4.0,
-                    if windows { 1.0 } else { 0.0 },
-                    if windows { 0.0 } else { 1.0 }
-                )
+                (4.0, if windows { 1.0 } else { 0.0 }, 1.0)
             );
             let exact = HorizontalBorderBands::for_row(&lower, false);
             assert_eq!(
@@ -27626,7 +27652,7 @@ mod tests {
             assert_eq!(
                 (uniform.top, uniform.bottom, uniform.content_bottom),
                 if windows {
-                    (1.0, 1.0, 0.0)
+                    (1.0, 1.0, 1.0)
                 } else {
                     (0.0, 0.0, 1.0)
                 }
@@ -27637,9 +27663,8 @@ mod tests {
     }
 
     #[test]
-    fn mac_aligns_cell_content_above_a_uniform_bottom_rule() {
-        // scroll-offset-repro's centred rows under 0.5pt rules: Word for Mac
-        // keeps the reserved bottom rule out of the alignment slack.
+    fn growing_rows_align_cell_content_above_a_uniform_bottom_rule() {
+        // With a 0.5pt rule, Word keeps that band out of the alignment slack.
         use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         let mut cells = vec![
             make_prepared_cell(0, 1, None, false),
@@ -27655,7 +27680,10 @@ mod tests {
         let windows = HorizontalBorderBands::for_row(&cells, true);
         assert_eq!((mac.bottom, mac.content_bottom), (0.0, 2.0 / 3.0));
         assert_eq!(exact.content_bottom, 0.0);
-        assert_eq!(windows.content_bottom, 0.0);
+        assert_eq!(
+            (windows.bottom, windows.content_bottom),
+            (2.0 / 3.0, 2.0 / 3.0)
+        );
     }
 
     #[test]
@@ -27732,6 +27760,7 @@ mod tests {
             },
             cell_spacing: 0.0,
             row_height_is_exact: false,
+            bottom_rule_after_row: false,
             blocks: Vec::new(),
             height: 0.0,
             background: None,

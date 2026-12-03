@@ -631,9 +631,13 @@ jobs:
       - name: Assert versioned Windows text box autofit
         run: python scripts/word-oracle/check_windows_textbox_autofit.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-textbox-autofit
       - name: Assert versioned Windows table row justification
-        run: python scripts/word-oracle/check_windows_table_rows.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-justification
+        run: |
+          python scripts/word-oracle/check_windows_table_rows.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-justification
+          python scripts/word-oracle/check_windows_table_row_edits.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-row-edits
       - name: Assert versioned Windows section endnote printing
         run: python scripts/word-oracle/check_windows_section_endnotes.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-endnotes
+      - name: Assert versioned Windows section footer unlink printing
+        run: python scripts/word-oracle/check_windows_footer_unlink.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-footer-unlink
       - name: Assert versioned Windows metafile picture frames
         run: |
           python -m unittest discover -s scripts/word-oracle -p test_windows_wmf_reference.py
