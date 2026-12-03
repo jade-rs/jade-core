@@ -2,6 +2,11 @@ type PreparedCrossReference = (String, CrossReferenceKind, Option<(NoteKind, Str
 
 #[path = "formatting_revisions.rs"]
 mod formatting_revisions;
+#[path = "metafile_round_rect.rs"]
+mod metafile_round_rect;
+#[cfg(windows)]
+#[path = "windows_wmf.rs"]
+mod windows_wmf;
 use crate::chart::{
     build_chart_workbook, build_chart_xml, chart_preview_data_uri, parse_chart_xml,
     parse_chart_xml_for_preview, validate_chart,
@@ -8836,7 +8841,7 @@ impl WordDocument {
             return None;
         }
         let to_svg = |data: &[u8]| {
-            let records = crate::metafile_round_rect::expand_emf_round_rects(data);
+            let records = metafile_round_rect::expand_emf_round_rects(data);
             let wmf_player = wmf_core::converter::SVGPlayer::new();
             let emf_player = emf_core::converter::SVGPlayer::new();
             let svg =
@@ -8858,9 +8863,9 @@ impl WordDocument {
                 if jade_docx_reader::word_platform::word_layout_platform()
                     == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
                 {
-                    let replay = crate::windows_wmf::replay_vector(bytes)?;
+                    let replay = windows_wmf::replay_vector(bytes)?;
                     let svg = to_svg(&replay)?;
-                    return crate::windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
+                    return windows_wmf::with_replay_frame(&svg).map(String::into_bytes);
                 }
                 None
             })
