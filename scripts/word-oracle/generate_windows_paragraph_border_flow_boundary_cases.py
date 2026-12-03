@@ -23,7 +23,40 @@ def generate_changed_styles(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, changed_style_variants, change)
 
 
+def patterned_hairline_flow_variants():
+    for pattern, width, flow in product(('dashed', 'dotted'), (8, 16), ('page', 'column')):
+        seed = f'{PREFIX}pattern-group-{pattern}-full-size{width}-matching-divider-automatic-{flow}'
+        yield seed, f'{PREFIX}hairline-divider-{pattern}-size{width}-{flow}', None
+
+
+def generate_hairline_flow(output, fixtures=FIXTURES, *, variants=patterned_hairline_flow_variants):
+    def change(box, index, style):
+        def omit_width(edge):
+            edge = re.sub(r' w:sz="[0-9]+"', '', edge)
+            if style is not None:
+                edge = re.sub(r'w:val="[^"]+"', f'w:val="{style}"', edge)
+            return edge
+
+        return update_edge(box, 'between', omit_width)
+
+    yield from generate_variants(output, fixtures, variants, change)
+
+
+def shared_colour_hairline_variants():
+    for indent, width, space in product(('flush', 'indent'), (8, 16), (0, 4)):
+        seed = f'{PREFIX}double-separator-double-box-{indent}-size{width}-space{space}'
+        yield seed, f'{seed}-hairline-between', None
+
+
+def generate_shared_colour_hairlines(output, fixtures=FIXTURES):
+    yield from generate_hairline_flow(output, fixtures, variants=shared_colour_hairline_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_changed_styles(FIXTURES):
         print(fixture)
 
+    for fixture in generate_hairline_flow(FIXTURES):
+        print(fixture)
+    for fixture in generate_shared_colour_hairlines(FIXTURES):
+        print(fixture)
