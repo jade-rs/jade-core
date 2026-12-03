@@ -3321,12 +3321,13 @@ fn resolve_paragraph_borders(
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
             (true, kind)
-                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() => {
+                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
+            {
                 points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
-            (true, BorderKind::Double) => points_to_px(
-                jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge),
-            ),
+            (true, BorderKind::Double) => {
+                points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge))
+            }
             _ => border_edge_width_px(edge.size_eighths),
         };
         Some(ResolvedBorderEdge {
@@ -22440,14 +22441,22 @@ where
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_box_borders.is_some_and(|borders| {
                 borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
-                    && [&borders.top, &borders.bottom, &borders.left, &borders.right, &borders.between]
-                        .into_iter()
-                        .flatten()
-                        .filter(|edge| edge.is_visible())
-                        .all(|edge| matches!(
+                    && [
+                        &borders.top,
+                        &borders.bottom,
+                        &borders.left,
+                        &borders.right,
+                        &borders.between,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|edge| edge.is_visible())
+                    .all(|edge| {
+                        matches!(
                             parse_border_kind(edge.val.as_ref()),
                             BorderKind::Single | BorderKind::Double
-                        ))
+                        )
+                    })
             });
         let prefix_replay = self
             .prefix_replay_until
@@ -23758,15 +23767,20 @@ where
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
             .map(|borders| {
                 let flow = (self.current_page_number, self.column_index);
-                let after = self.trailing_spacing_after
+                let after = self
+                    .trailing_spacing_after
                     .filter(|&(page, column, end_y, _)| {
                         (page, column) == flow && (end_y - self.current_y).abs() <= 1e-3
                     })
-                    .filter(|_| previous_body_element.is_some_and(|previous| {
-                        !self.contextual_suppresses_spacing_after(previous)
-                    }))
+                    .filter(|_| {
+                        previous_body_element.is_some_and(|previous| {
+                            !self.contextual_suppresses_spacing_after(previous)
+                        })
+                    })
                     .map_or(0.0, |(_, _, _, spacing)| spacing);
-                let separator = points_to_px(word_paragraph_between_border_extent_pt(borders.between.as_ref()));
+                let separator = points_to_px(word_paragraph_between_border_extent_pt(
+                    borders.between.as_ref(),
+                ));
                 ParagraphBorderContinuation {
                     flow,
                     previous_line_bottom: self.current_y - after - separator,
@@ -27881,14 +27895,19 @@ where
             double_width(borders.left.as_ref()),
             double_width(borders.right.as_ref()),
         ];
-        let bar_outer = borders.bar.as_ref().map_or(base_x, |edge| {
-            box_left - edge.space_px - edge.width_px
-        });
-        let double_separator = incoming.zip(top_edge)
+        let bar_outer = borders
+            .bar
+            .as_ref()
+            .map_or(base_x, |edge| box_left - edge.space_px - edge.width_px);
+        let double_separator = incoming
+            .zip(top_edge)
             .filter(|(_, edge)| edge.kind == BorderKind::Double);
         let separator_gap = double_separator.map(|(join, edge)| {
             let inner = join.separator_text_top - edge.space_px;
-            [inner - edge.width_px * (2.0 / 3.0), inner - edge.width_px / 3.0]
+            [
+                inner - edge.width_px * (2.0 / 3.0),
+                inner - edge.width_px / 3.0,
+            ]
         });
         for (edge, side, outer) in [
             (borders.left.as_ref(), BorderSide::Left, box_left),
@@ -27898,17 +27917,23 @@ where
             let Some(edge) = edge else { continue };
             let double = windows_box && edge.kind == BorderKind::Double;
             let extension = |horizontal: Option<&ResolvedBorderEdge>| {
-                horizontal.filter(|_| windows_box)
+                horizontal
+                    .filter(|_| windows_box)
                     .map_or((0.0, 0.0), |horizontal| {
                         // At a mixed corner the horizontal rule crosses the
                         // full box and the side ends at its inner edge.
-                        let corner = if double { double_width(Some(horizontal)) } else { 0.0 };
+                        let corner = if double {
+                            double_width(Some(horizontal))
+                        } else {
+                            0.0
+                        };
                         (horizontal.space_px + corner, corner)
                     })
             };
             let (top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
             let (bottom_gap, bottom_corner) = extension(bottom_edge);
-            let top_gap = incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
+            let top_gap =
+                incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
             self.paint_paragraph_border_edge(
                 edge,
                 side,
@@ -27932,17 +27957,23 @@ where
                 // A group's separator follows the upper paragraph's space
                 // after. Any extra space before the lower text follows it.
                 let rule_top = incoming.map_or(top, |join| join.separator_text_top);
-                let trim = |side: Option<&ResolvedBorderEdge>| side.map_or(0.0, |side| {
-                    // A different-coloured side keeps both strokes at the
-                    // crossing, and the separator starts at its inner edge.
-                    if side.kind == BorderKind::Double && side.color == edge.color {
-                        side.width_px * (2.0 / 3.0)
-                    } else {
-                        side.width_px
-                    }
-                });
+                let trim = |side: Option<&ResolvedBorderEdge>| {
+                    side.map_or(0.0, |side| {
+                        // A different-coloured side keeps both strokes at the
+                        // crossing, and the separator starts at its inner edge.
+                        if side.kind == BorderKind::Double && side.color == edge.color {
+                            side.width_px * (2.0 / 3.0)
+                        } else {
+                            side.width_px
+                        }
+                    })
+                };
                 let (left_trim, right_trim, end_trim) = if incoming.is_some() {
-                    (trim(borders.left.as_ref()), trim(borders.right.as_ref()), [0.0; 2])
+                    (
+                        trim(borders.left.as_ref()),
+                        trim(borders.right.as_ref()),
+                        [0.0; 2],
+                    )
                 } else {
                     (0.0, 0.0, horizontal_corners)
                 };
@@ -27953,10 +27984,12 @@ where
                     box_width - left_trim - right_trim,
                     rule_top - edge.space_px - edge.width_px,
                     edge.width_px,
-                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
-                        end_trim,
-                        inner_gap: None,
-                    }),
+                    (windows_box && edge.kind == BorderKind::Double).then_some(
+                        DoubleParagraphBorderJoin {
+                            end_trim,
+                            inner_gap: None,
+                        },
+                    ),
                     windows_box,
                     commands_out,
                 );
@@ -27971,10 +28004,12 @@ where
                     box_width,
                     top + line_box_height + edge.space_px + edge.width_px,
                     edge.width_px,
-                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
-                        end_trim: horizontal_corners,
-                        inner_gap: None,
-                    }),
+                    (windows_box && edge.kind == BorderKind::Double).then_some(
+                        DoubleParagraphBorderJoin {
+                            end_trim: horizontal_corners,
+                            inner_gap: None,
+                        },
+                    ),
                     windows_box,
                     commands_out,
                 );
@@ -28082,25 +28117,9 @@ where
                 }
                 let span = to - from;
                 if horizontal {
-                    fill(
-                        self,
-                        from,
-                        band_start,
-                        span,
-                        band,
-                        &color,
-                        commands_out,
-                    );
+                    fill(self, from, band_start, span, band, &color, commands_out);
                 } else {
-                    fill(
-                        self,
-                        band_start,
-                        from,
-                        band,
-                        span,
-                        &color,
-                        commands_out,
-                    );
+                    fill(self, band_start, from, band, span, &color, commands_out);
                 }
             };
             for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
@@ -28108,8 +28127,9 @@ where
                 let to = from + run;
                 // At an internal double separator the outside rail remains
                 // continuous. The inside rail meets both separator strokes.
-                if let Some([gap_top, gap_bottom]) =
-                    double_join.and_then(|join| join.inner_gap).filter(|_| stripe.start > 0.0)
+                if let Some([gap_top, gap_bottom]) = double_join
+                    .and_then(|join| join.inner_gap)
+                    .filter(|_| stripe.start > 0.0)
                 {
                     paint(from, to.min(gap_top), commands_out);
                     paint(from.max(gap_bottom), to, commands_out);
@@ -30204,21 +30224,30 @@ where
                         .flatten()
                         .all(|edge| {
                             matches!(edge.kind, BorderKind::Single | BorderKind::Double)
-                                || horizontal_only && windows_paragraph_dash_pattern(edge.kind).is_some()
+                                || horizontal_only
+                                    && windows_paragraph_dash_pattern(edge.kind).is_some()
                         });
                 let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);
                     if windows_rtl {
-                        (paragraph_base_x - outset, default_right_limit + outset - hang)
+                        (
+                            paragraph_base_x - outset,
+                            default_right_limit + outset - hang,
+                        )
                     } else {
-                        (paragraph_base_x + hang - outset, default_right_limit + outset)
+                        (
+                            paragraph_base_x + hang - outset,
+                            default_right_limit + outset,
+                        )
                     }
                 } else {
                     (paragraph_base_x, default_right_limit)
                 };
                 let flow = (self.current_page_number, self.column_index);
-                let incoming = borders.incoming.filter(|join| line_index == 0 && join.flow == flow);
+                let incoming = borders
+                    .incoming
+                    .filter(|join| line_index == 0 && join.flow == flow);
                 self.paint_paragraph_border_band(
                     borders,
                     border_left,
