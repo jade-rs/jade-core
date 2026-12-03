@@ -6,6 +6,7 @@ from pathlib import Path
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare
+from generate_windows_rtl_logical_margin_cases import override_cases, table_cases
 from generate_windows_rtl_spaced_table_cases import border_cases, fixture_name, placement_cases
 from generate_windows_table_asymmetric_border_cases import variants as asymmetric_variants
 from generate_windows_table_cell_margin_cases import variants as cell_margin_variants
@@ -17,6 +18,7 @@ ASYMMETRIC_SHA256 = '3988cbcec664c4bcf9271130c4960dd4c074932d09ced78158f7b75dae4
 CELL_MARGIN_SHA256 = 'c7912e9117ec97adeb6b5d5f5badeb3597c583197766349cb447c9a6d449bb44'
 RTL_PLACEMENT_SHA256 = 'e9b9bfbfe78564d9b9763f7c70236cbb7a9ee9c00982142fed87405005ce97be'
 RTL_BORDER_SHA256 = 'ff85704cc2c46849e74381f07751ca2882718fa5f8385abec7a7b61677b9c9c5'
+RTL_LOGICAL_MARGIN_SHA256 = '72233a2c676d8ddbdeb65c0f9ab198f4ae86cd2312448ba5f1af8b1d8a0a37fd'
 
 
 def compare_rules(word_pdf, native_pdf, fixture):
@@ -42,6 +44,8 @@ if __name__ == '__main__':
          {name for name, *_ in cell_margin_variants()}),
         ('table-spacing-rtl-placement', RTL_PLACEMENT_SHA256, {fixture_name(case) for case in placement_cases()}),
         ('table-rtl-borders', RTL_BORDER_SHA256, {fixture_name(case) for case in border_cases()}),
+        ('table-rtl-logical-margins', RTL_LOGICAL_MARGIN_SHA256,
+         {case.name for case in (*table_cases(), *override_cases())}),
     )
     for group, digest, names in groups:
         check_capture(CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
