@@ -11,6 +11,7 @@ from generate_windows_rtl_logical_margin_cases import override_cases, table_case
 from generate_windows_rtl_spaced_table_cases import border_cases, fixture_name, placement_cases
 from generate_windows_table_asymmetric_border_cases import variants as asymmetric_variants
 from generate_windows_table_cell_margin_cases import variants as cell_margin_variants
+from generate_windows_table_colour_joins import priority_variants
 from generate_windows_table_colour_joins import variants as coloured_join_variants
 from generate_windows_table_spacing_margin_cases import variants
 
@@ -24,12 +25,25 @@ RTL_LOGICAL_MARGIN_SHA256 = '72233a2c676d8ddbdeb65c0f9ab198f4ae86cd2312448ba5f1a
 DIRECT_RULE_SHA256 = '56e862989117433287df6a6addc04c716413ca8f03b748d21acdd60c2c5382a9'
 DOUBLE_RULE_SHA256 = 'dc4cb76f523b4882417428cc48dde68a97d90c5d723c46d0f760cbc35ae0616d'
 COLOURED_JOIN_SHA256 = '60ab76493b1e4be3df01e288027f43090a8f736bedb4a87e82571d76d57e6555'
+COLOURED_PRIORITY_SHA256 = 'f4ed8600006ec1ab98b4ee7695f2af06d9d7fdf57c16915b9ddbffb8166b3027'
 
 
 def compare_rules(word_pdf, native_pdf, fixture):
     unmatched = [page for page in compare(word_pdf, native_pdf)
                  if page['word_uncovered_count'] or page['native_uncovered_count']]
     require(not unmatched, f'{fixture}: unmatched painted rules: {unmatched}')
+
+
+def compare_coloured_rules(word_pdf, native_pdf, fixture):
+    inks = [(0, 0, 0), (112, 48, 160), (0, 176, 80), (68, 114, 196)]
+    if fixture.endswith('-colour-horizontal'):
+        inks.append((198, 89, 17))
+    for rgb in inks:
+        ink = tuple(component / 255 for component in rgb)
+        unmatched = [page for page in compare(word_pdf, native_pdf, ink=ink, visible_ink_only=True)
+                     if not page['word_rectangles'] or page['word_uncovered_count']
+                     or page['native_uncovered_count']]
+        require(not unmatched, f'{fixture}: unmatched visible rules of colour {rgb}: {unmatched}')
 
 
 if __name__ == '__main__':
@@ -54,10 +68,12 @@ if __name__ == '__main__':
         ('table-direct-cell-rules', DIRECT_RULE_SHA256, {case.name for case in direct_rule_cases()}),
         ('table-double-rules', DOUBLE_RULE_SHA256, {case.name for case in double_rule_cases()}),
         ('table-coloured-joins', COLOURED_JOIN_SHA256, {name for name, *_ in coloured_join_variants()}),
+        ('table-coloured-rule-priority', COLOURED_PRIORITY_SHA256, {name for name, *_ in priority_variants()}),
     )
     for group, digest, names in groups:
+        compare_paint = compare_coloured_rules if group.startswith('table-coloured-') else compare_rules
         check_capture(CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
                       names, args.output_directory.resolve() / group,
                       args.native_executable.resolve(), args.system_fonts,
                       ('--without-page-image',), page_size_tolerance=.05,
-                      independent_print_layout=True, compare_vector_shapes=compare_rules)
+                      independent_print_layout=True, compare_vector_shapes=compare_paint)
