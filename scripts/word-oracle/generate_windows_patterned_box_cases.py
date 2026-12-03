@@ -70,28 +70,36 @@ def corner_variants():
     for pattern, axis, (horizontal, vertical) in product(
             ('dashed', 'dotted'), ('horizontal', 'vertical', 'full'), ((8, 16), (16, 8))):
         base = f'{PREFIX}pattern-box-{pattern}-{axis}'
-        yield f'{base}-lines1-size8', f'{base}-h{horizontal}-v{vertical}', horizontal, vertical, None
+        widths = {'top': (horizontal, None), 'bottom': (horizontal, None),
+                  'left': (vertical, None), 'right': (vertical, None)}
+        yield f'{base}-lines1-size8', f'{base}-h{horizontal}-v{vertical}', widths
     for pattern, width in product(('dashed', 'dotted'), (8, 16)):
         base = f'{PREFIX}pattern-box-{pattern}'
-        yield f'{base}-full-lines1-size{width}', f'{base}-dotdash-size{width}', width, width, 'dotDash'
+        sides = {'left': (width, 'dotDash'), 'right': (width, 'dotDash')}
+        yield f'{base}-full-lines1-size{width}', f'{base}-dotdash-size{width}', sides
 
 
-def generate_corners(output, fixtures=FIXTURES):
-    for seed, name, horizontal, vertical, vertical_pattern in corner_variants():
+def one_sided_corner_variants():
+    for pattern in ('dashed', 'dotted', 'dotdash'):
+        base = f'{PREFIX}pattern-box-{pattern}'
+        seed = f'{base}-full-lines1-size8'
+        other = 'dashed' if pattern == 'dotted' else 'dotted'
+        yield seed, f'{base}-left-wider', {'left': (16, None)}
+        yield seed, f'{base}-right-different', {'right': (8, other)}
+
+
+def generate_corners(output, fixtures=FIXTURES, *, variants=corner_variants):
+    for seed, name, sides in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
 
         def replace(match):
-            side, pattern = match.groups()
-            if side in ('top', 'bottom'):
-                width = horizontal
-            else:
-                width = vertical
-                pattern = vertical_pattern or pattern
-            return f'<w:{side} w:val="{pattern}" w:sz="{width}"'
+            side, pattern, width = match.groups()
+            new_width, new_pattern = sides.get(side, (width, None))
+            return f'<w:{side} w:val="{new_pattern or pattern}" w:sz="{new_width}"'
 
         xml, count = re.subn(
-            r'<w:(top|bottom|left|right) w:val="([^"]+)" w:sz="[0-9]+"',
+            r'<w:(top|bottom|left|right) w:val="([^"]+)" w:sz="([0-9]+)"',
             replace, parts['word/document.xml'].decode(),
         )
         if count != 4:
@@ -129,4 +137,6 @@ if __name__ == '__main__':
         for name in generate(FIXTURES):
             print(name)
     for name in generate_boxes(FIXTURES, variants=rtl_box_variants):
+        print(name)
+    for name in generate_corners(FIXTURES, variants=one_sided_corner_variants):
         print(name)
