@@ -3289,11 +3289,20 @@ fn resolve_paragraph_borders(
         if !edge.is_visible() {
             return None;
         }
+        let kind = parse_border_kind(edge.val.as_ref());
+        let width_px = if kind == BorderKind::Single
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
+        } else {
+            border_edge_width_px(edge.size_eighths)
+        };
         Some(ResolvedBorderEdge {
-            width_px: border_edge_width_px(edge.size_eighths),
+            width_px,
             space_px: points_to_px(edge.space.unwrap_or(0) as f32),
             color: Rc::from(edge.color.as_deref().unwrap_or("#000000")),
-            kind: parse_border_kind(edge.val.as_ref()),
+            kind,
         })
     }
     let resolved = ResolvedParagraphBorders {
@@ -27675,23 +27684,22 @@ where
     // Adjacent line backgrounds must meet at their original vector edges.
     // Encoding each line's fractional-pixel coverage separately creates pale
     // seams where the partially transparent edge rectangles overlap.
-    fn paint_vector_shading(
+    fn fill_vector_rect(
         &self,
-        shading: &ShadingPaint,
-        rect: (f64, f64, f64, f64),
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        color: &Rc<str>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
-        let Some(fill) = shading.fill.as_ref() else {
-            return;
-        };
-        let (x, y, width, height) = rect;
         if width <= 0.0 || height <= 0.0 {
             return;
         }
         if self.should_draw_current_page_for_render() {
             let context = self.host.painter();
             context.save();
-            context.set_fill_style_str(fill);
+            context.set_fill_style_str(color);
             context.begin_path();
             context.rect(x, y, width, height);
             context.fill();
@@ -27704,7 +27712,7 @@ where
                 y,
                 width,
                 height,
-                color: Rc::clone(fill),
+                color: Rc::clone(color),
             });
         }
     }
@@ -27758,6 +27766,7 @@ where
         line_box_height: f64,
         is_first_line: bool,
         is_last_line: bool,
+        windows_single_rules: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         let left_w = borders.left.as_ref().map(|e| e.width_px).unwrap_or(0.0);
@@ -27769,6 +27778,19 @@ where
         let box_left = base_x - left_space - left_w;
         let box_right = right_limit + right_space + right_w;
         let box_width = (box_right - box_left).max(0.0);
+        // Word extends the box sides across the gap up to the horizontal rules.
+        let top_gap = if windows_single_rules && is_first_line {
+            borders.top.as_ref().map_or(0.0, |edge| edge.space_px)
+        } else {
+            0.0
+        };
+        let bottom_gap = if windows_single_rules && is_last_line {
+            borders.bottom.as_ref().map_or(0.0, |edge| edge.space_px)
+        } else {
+            0.0
+        };
+        let side_top = top - top_gap;
+        let side_height = line_box_height + top_gap + bottom_gap;
 
         use border_styles::BorderSide;
         // Vertical rules run down this line's box; their bands are given by
@@ -27777,8 +27799,8 @@ where
             self.paint_paragraph_border_edge(
                 edge,
                 BorderSide::Left,
-                top,
-                line_box_height,
+                side_top,
+                side_height,
                 box_left,
                 left_w,
                 commands_out,
@@ -27799,9 +27821,9 @@ where
             self.paint_paragraph_border_edge(
                 edge,
                 BorderSide::Right,
-                top,
-                line_box_height,
-                right_limit + right_space + right_w,
+                side_top,
+                side_height,
+                box_right,
                 right_w,
                 commands_out,
             );
@@ -27860,6 +27882,15 @@ where
             BorderSide::Bottom | BorderSide::Right => outer - from_outer,
         };
         let horizontal = matches!(side, BorderSide::Top | BorderSide::Bottom);
+        let fill = if self.page_export_mode
+            && edge.kind == BorderKind::Single
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            Self::fill_vector_rect
+        } else {
+            Self::fill_border_rect
+        };
         let pattern = border_styles::pattern(edge.kind);
         let (line_width, polylines) = border_styles::pattern_polylines(pattern, length, thickness);
         if !polylines.is_empty() {
@@ -27890,7 +27921,8 @@ where
             };
             for (offset, run) in border_styles::pattern_runs(pattern, length, thickness) {
                 if horizontal {
-                    self.fill_border_rect(
+                    fill(
+                        self,
                         start + offset,
                         band_start,
                         run,
@@ -27899,7 +27931,8 @@ where
                         commands_out,
                     );
                 } else {
-                    self.fill_border_rect(
+                    fill(
+                        self,
                         band_start,
                         start + offset,
                         band,
@@ -29954,7 +29987,16 @@ where
                 if let Some(band_w) = paragraph_shading_band_width(band_x, band_right) {
                     let rect = (band_x, band_top, band_w, top + line_box_height - band_top);
                     if windows_shading && self.page_export_mode && shading.pattern.is_none() {
-                        self.paint_vector_shading(shading, rect, &mut commands_out);
+                        if let Some(fill) = shading.fill.as_ref() {
+                            self.fill_vector_rect(
+                                rect.0,
+                                rect.1,
+                                rect.2,
+                                rect.3,
+                                fill,
+                                &mut commands_out,
+                            );
+                        }
                     } else {
                         self.paint_shading(shading, rect, &mut commands_out);
                     }
@@ -29967,14 +30009,31 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
+                let windows_single_rules = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && borders.bar.is_none()
+                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
+                        .into_iter()
+                        .flatten()
+                        .all(|edge| edge.kind == BorderKind::Single);
+                let (border_left, border_right) = if windows_single_rules {
+                    let outset = points_to_px(1.5);
+                    (
+                        paragraph_base_x + paragraph_style.first_line_indent.min(0.0) - outset,
+                        default_right_limit + outset,
+                    )
+                } else {
+                    (paragraph_base_x, default_right_limit)
+                };
                 self.paint_paragraph_border_band(
                     borders,
-                    paragraph_base_x,
-                    default_right_limit,
+                    border_left,
+                    border_right,
                     top,
                     line_box_height,
                     line_index == 0,
                     line_index + 1 == lines_len,
+                    windows_single_rules,
                     &mut commands_out,
                 );
             }

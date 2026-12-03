@@ -1,0 +1,32 @@
+"""Compare paragraph border placement and paint with the Windows Word capture."""
+
+import argparse
+from pathlib import Path
+
+from check_platform_coordinates import require
+from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
+from compare_windows_borders import compare
+from generate_windows_paragraph_border_cases import variants
+
+CAPTURE_SHA256 = 'd92940110af35cefbc86b276e143a7c41723fcf9e23ac2a3b3e4d840a2354d12'
+BORDER_INK = tuple(component / 255 for component in (79, 129, 189))
+
+
+def compare_borders(word_pdf, native_pdf, fixture):
+    unmatched = [page for page in compare(word_pdf, native_pdf, ink=BORDER_INK)
+                 if not page['word_rectangles'] or page['word_uncovered_count']
+                 or page['native_uncovered_count']]
+    require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-directory', type=Path, required=True)
+    parser.add_argument('--native-executable', type=Path, required=True)
+    parser.add_argument('--system-fonts', action='store_true')
+    args = parser.parse_args()
+    check_capture(CAPTURE_ROOT / 'paragraph-borders' / f'word-{WORD_VERSION}.zip',
+                  CAPTURE_SHA256, {name for name, *_ in variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_borders)
