@@ -3215,6 +3215,21 @@ fn border_edge_width_px(size_eighths: Option<u32>) -> f64 {
     points_to_px(points as f32).max(1.0)
 }
 
+fn windows_word_dash_width_px(width_px: f64) -> f64 {
+    // Windows Word rounds down to whole dots on its 600 dpi print grid.
+    let device_dot = 96.0 / 600.0;
+    (width_px / device_dot).floor().max(1.0) * device_dot
+}
+
+fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
+    match kind {
+        BorderKind::Dashed => Some(&[3.0, 1.0]),
+        BorderKind::Dotted => Some(&[1.0, 1.0]),
+        BorderKind::DotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
+        _ => None,
+    }
+}
+
 /// Renderer-ready single paragraph border edge: a stroke thickness in px, a
 /// CSS color, and the line style ([`BorderKind`]). Built from a
 /// [`jade_docx_reader::document::BorderEdge`]. The kind lets the draw seam render
@@ -3260,6 +3275,12 @@ struct ParagraphBorderContinuation {
     separator_text_top: f64,
 }
 
+#[derive(Clone, Copy)]
+struct DoubleParagraphBorderJoin {
+    end_trim: [f64; 2],
+    inner_gap: Option<[f64; 2]>,
+}
+
 /// Renderer-ready paragraph borders, including the incoming edge of a group.
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
@@ -3299,7 +3320,8 @@ fn resolve_paragraph_borders(
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
-            (true, BorderKind::Single) => {
+            (true, kind)
+                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() => {
                 points_to_px(edge.size_eighths.unwrap_or(4).max(2) as f32 / 8.0)
             }
             (true, BorderKind::Double) => points_to_px(
@@ -22422,7 +22444,10 @@ where
                         .into_iter()
                         .flatten()
                         .filter(|edge| edge.is_visible())
-                        .all(|edge| parse_border_kind(edge.val.as_ref()) == BorderKind::Single)
+                        .all(|edge| matches!(
+                            parse_border_kind(edge.val.as_ref()),
+                            BorderKind::Single | BorderKind::Double
+                        ))
             });
         let prefix_replay = self
             .prefix_replay_until
@@ -27833,72 +27858,71 @@ where
         line_box_height: f64,
         is_first_line: bool,
         is_last_line: bool,
-        windows_box_kind: Option<BorderKind>,
+        windows_box: bool,
         incoming: Option<ParagraphBorderContinuation>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         let left_w = borders.left.as_ref().map(|e| e.width_px).unwrap_or(0.0);
         let right_w = borders.right.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let bar_w = borders.bar.as_ref().map(|e| e.width_px).unwrap_or(0.0);
         let left_space = borders.left.as_ref().map(|e| e.space_px).unwrap_or(0.0);
         let right_space = borders.right.as_ref().map(|e| e.space_px).unwrap_or(0.0);
         // Horizontal rules span the full outer box so the corners meet.
         let box_left = base_x - left_space - left_w;
         let box_right = right_limit + right_space + right_w;
         let box_width = (box_right - box_left).max(0.0);
-        // Word extends the box sides across the gap up to the horizontal rules.
-        let double = windows_box_kind == Some(BorderKind::Double);
-        let extension = |edge: Option<&ResolvedBorderEdge>| {
-            edge.filter(|_| windows_box_kind.is_some())
-                .map_or((0.0, 0.0), |edge| {
-                    let corner = if double { edge.width_px } else { 0.0 };
-                    (edge.space_px + corner, corner)
-                })
-        };
-        let (top_gap, top_corner) = extension(borders.top.as_ref().filter(|_| is_first_line));
-        let (bottom_gap, bottom_corner) = extension(borders.bottom.as_ref().filter(|_| is_last_line));
-        let top_gap = incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
-        let side_top = top - top_gap;
-        let side_height = line_box_height + top_gap + bottom_gap;
-        let vertical_corners = double.then_some([top_corner, bottom_corner]);
-        let horizontal_corners = double.then_some([left_w, right_w]);
-
         use border_styles::BorderSide;
-        // Vertical rules run down this line's box; their bands are given by
-        // their outer edge.
-        if let Some(edge) = &borders.left {
+        let top_edge = borders.top.as_ref().filter(|_| is_first_line);
+        let bottom_edge = borders.bottom.as_ref().filter(|_| is_last_line);
+        let double_width = |edge: Option<&ResolvedBorderEdge>| {
+            edge.filter(|edge| edge.kind == BorderKind::Double)
+                .map_or(0.0, |edge| edge.width_px)
+        };
+        let horizontal_corners = [
+            double_width(borders.left.as_ref()),
+            double_width(borders.right.as_ref()),
+        ];
+        let bar_outer = borders.bar.as_ref().map_or(base_x, |edge| {
+            box_left - edge.space_px - edge.width_px
+        });
+        let double_separator = incoming.zip(top_edge)
+            .filter(|(_, edge)| edge.kind == BorderKind::Double);
+        let separator_gap = double_separator.map(|(join, edge)| {
+            let inner = join.separator_text_top - edge.space_px;
+            [inner - edge.width_px * (2.0 / 3.0), inner - edge.width_px / 3.0]
+        });
+        for (edge, side, outer) in [
+            (borders.left.as_ref(), BorderSide::Left, box_left),
+            (borders.bar.as_ref(), BorderSide::Left, bar_outer),
+            (borders.right.as_ref(), BorderSide::Right, box_right),
+        ] {
+            let Some(edge) = edge else { continue };
+            let double = windows_box && edge.kind == BorderKind::Double;
+            let extension = |horizontal: Option<&ResolvedBorderEdge>| {
+                horizontal.filter(|_| windows_box)
+                    .map_or((0.0, 0.0), |horizontal| {
+                        // At a mixed corner the horizontal rule crosses the
+                        // full box and the side ends at its inner edge.
+                        let corner = if double { double_width(Some(horizontal)) } else { 0.0 };
+                        (horizontal.space_px + corner, corner)
+                    })
+            };
+            let (top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
+            let (bottom_gap, bottom_corner) = extension(bottom_edge);
+            let top_gap = incoming.map_or(top_gap, |join| top_gap.max(top - join.previous_line_bottom));
             self.paint_paragraph_border_edge(
                 edge,
-                BorderSide::Left,
-                side_top,
-                side_height,
-                box_left,
-                left_w,
-                vertical_corners,
-                commands_out,
-            );
-        }
-        if let Some(edge) = &borders.bar {
-            self.paint_paragraph_border_edge(
-                edge,
-                BorderSide::Left,
-                top,
-                line_box_height,
-                base_x - left_space - left_w - edge.space_px - bar_w,
-                bar_w,
-                None,
-                commands_out,
-            );
-        }
-        if let Some(edge) = &borders.right {
-            self.paint_paragraph_border_edge(
-                edge,
-                BorderSide::Right,
-                side_top,
-                side_height,
-                box_right,
-                right_w,
-                vertical_corners,
+                side,
+                top - top_gap,
+                line_box_height + top_gap + bottom_gap,
+                outer,
+                edge.width_px,
+                double.then_some(DoubleParagraphBorderJoin {
+                    end_trim: [top_corner, bottom_corner],
+                    inner_gap: separator_gap.filter(|_| {
+                        top_edge.is_some_and(|separator| separator.color == edge.color)
+                    }),
+                }),
+                false,
                 commands_out,
             );
         }
@@ -27908,14 +27932,32 @@ where
                 // A group's separator follows the upper paragraph's space
                 // after. Any extra space before the lower text follows it.
                 let rule_top = incoming.map_or(top, |join| join.separator_text_top);
+                let trim = |side: Option<&ResolvedBorderEdge>| side.map_or(0.0, |side| {
+                    // A different-coloured side keeps both strokes at the
+                    // crossing, and the separator starts at its inner edge.
+                    if side.kind == BorderKind::Double && side.color == edge.color {
+                        side.width_px * (2.0 / 3.0)
+                    } else {
+                        side.width_px
+                    }
+                });
+                let (left_trim, right_trim, end_trim) = if incoming.is_some() {
+                    (trim(borders.left.as_ref()), trim(borders.right.as_ref()), [0.0; 2])
+                } else {
+                    (0.0, 0.0, horizontal_corners)
+                };
                 self.paint_paragraph_border_edge(
                     edge,
                     BorderSide::Top,
-                    box_left,
-                    box_width,
+                    box_left + left_trim,
+                    box_width - left_trim - right_trim,
                     rule_top - edge.space_px - edge.width_px,
                     edge.width_px,
-                    horizontal_corners,
+                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
+                        end_trim,
+                        inner_gap: None,
+                    }),
+                    windows_box,
                     commands_out,
                 );
             }
@@ -27929,7 +27971,11 @@ where
                     box_width,
                     top + line_box_height + edge.space_px + edge.width_px,
                     edge.width_px,
-                    horizontal_corners,
+                    (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
+                        end_trim: horizontal_corners,
+                        inner_gap: None,
+                    }),
+                    windows_box,
                     commands_out,
                 );
             }
@@ -27949,7 +27995,8 @@ where
         length: f64,
         outer: f64,
         thickness: f64,
-        double_corners: Option<[f64; 2]>,
+        double_join: Option<DoubleParagraphBorderJoin>,
+        windows_horizontal_pattern: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
@@ -27962,8 +28009,32 @@ where
             BorderSide::Bottom | BorderSide::Right => outer - from_outer,
         };
         let horizontal = matches!(side, BorderSide::Top | BorderSide::Bottom);
+        if let Some(pattern) = windows_paragraph_dash_pattern(edge.kind)
+            .filter(|_| windows_horizontal_pattern && horizontal)
+        {
+            let width = windows_word_dash_width_px(thickness);
+            let pattern = border_styles::Pattern::Dash(pattern);
+            let center = across(thickness * 0.5);
+            let fill = if self.page_export_mode {
+                Self::fill_vector_rect
+            } else {
+                Self::fill_border_rect
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, length / width, 1.0) {
+                fill(
+                    self,
+                    start + offset * width,
+                    center - width * 0.5,
+                    run * width,
+                    width,
+                    &edge.color,
+                    commands_out,
+                );
+            }
+            return;
+        }
         let fill = if self.page_export_mode
-            && (edge.kind == BorderKind::Single || double_corners.is_some())
+            && (edge.kind == BorderKind::Single || double_join.is_some())
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -27994,7 +28065,7 @@ where
             // The outer stroke spans the corner. The inner stroke meets the
             // inner stripe of the perpendicular rule.
             let [leading_trim, trailing_trim] =
-                double_corners.map_or([0.0, 0.0], |corners| corners.map(|w| w * stripe.start));
+                double_join.map_or([0.0, 0.0], |join| join.end_trim.map(|w| w * stripe.start));
             let stripe_length = (length - leading_trim - trailing_trim).max(0.0);
             let start = start + leading_trim;
             let near = stripe.start * thickness;
@@ -28005,13 +28076,17 @@ where
                 border_styles::Tone::Line => Rc::clone(&edge.color),
                 tone => Rc::from(border_styles::tone_color(&edge.color, tone, side)),
             };
-            for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
+            let paint = |from: f64, to: f64, commands_out: &mut Option<&mut Vec<DrawCommand>>| {
+                if to <= from {
+                    return;
+                }
+                let span = to - from;
                 if horizontal {
                     fill(
                         self,
-                        start + offset,
+                        from,
                         band_start,
-                        run,
+                        span,
                         band,
                         &color,
                         commands_out,
@@ -28020,12 +28095,26 @@ where
                     fill(
                         self,
                         band_start,
-                        start + offset,
+                        from,
                         band,
-                        run,
+                        span,
                         &color,
                         commands_out,
                     );
+                }
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
+                let from = start + offset;
+                let to = from + run;
+                // At an internal double separator the outside rail remains
+                // continuous. The inside rail meets both separator strokes.
+                if let Some([gap_top, gap_bottom]) =
+                    double_join.and_then(|join| join.inner_gap).filter(|_| stripe.start > 0.0)
+                {
+                    paint(from, to.min(gap_top), commands_out);
+                    paint(from.max(gap_bottom), to, commands_out);
+                } else {
+                    paint(from, to, commands_out);
                 }
             }
         }
@@ -30106,22 +30195,18 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
-                let windows_box_kind = if paragraph_style.word_platform
+                let horizontal_only = borders.left.is_none() && borders.right.is_none();
+                let windows_box = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && borders.bar.is_none()
-                {
-                    let mut kinds = [&borders.top, &borders.bottom, &borders.left, &borders.right]
+                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .map(|edge| edge.kind);
-                    kinds.next().filter(|kind| {
-                        matches!(kind, BorderKind::Single | BorderKind::Double)
-                            && kinds.all(|other| other == *kind)
-                    })
-                } else {
-                    None
-                };
-                let (border_left, border_right) = if windows_box_kind.is_some() {
+                        .all(|edge| {
+                            matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                                || horizontal_only && windows_paragraph_dash_pattern(edge.kind).is_some()
+                        });
+                let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);
                     if windows_rtl {
@@ -30142,7 +30227,7 @@ where
                     line_box_height,
                     line_index == 0 && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
-                    windows_box_kind,
+                    windows_box,
                     incoming,
                     &mut commands_out,
                 );
@@ -42516,6 +42601,7 @@ where
                     outer,
                     thickness,
                     None,
+                    false,
                     &mut commands_out,
                 );
             }
