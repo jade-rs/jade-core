@@ -53,6 +53,10 @@ EXPLICIT_PATTERNED_FLOW_CAPTURE_SHA256 = {
     'explicit-page': '6dab39f484a5c7a2331049d2096bae6754c1859881dbd18a2e6d594b0c240e10',
     'explicit-column': 'f9207458e3f0a98419d2b0bd3476b6c09e3404209b8f1fd9d4609b1216e546f9',
 }
+AUTOMATIC_PATTERNED_FLOW_CAPTURE_SHA256 = {
+    'automatic-page': '89cce1222ee8e4d2439ab16a683653f1127f116522911d84a47ac72111ec6d9d',
+    'automatic-column': 'ec9d89ea3ae543046ef0d5480d2ecffdc89e08bddadd2e7d8f5c838a5c7fb9bf',
+}
 
 
 def compare_borders(word_pdf, native_pdf, fixture):
@@ -262,7 +266,7 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_separators)
 
-    for flow, digest in EXPLICIT_PATTERNED_FLOW_CAPTURE_SHA256.items():
+    for flow, digest in (EXPLICIT_PATTERNED_FLOW_CAPTURE_SHA256 | AUTOMATIC_PATTERNED_FLOW_CAPTURE_SHA256).items():
         check_capture(CAPTURE_ROOT / f'paragraph-patterned-{flow}' / f'word-{WORD_VERSION}.zip',
                       digest, {name for _, name, _ in flow_variants((flow,))},
                       args.output_directory.resolve(), args.native_executable.resolve(),
