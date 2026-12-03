@@ -1219,6 +1219,237 @@ mod tests {
         }
     }
 
+    /// Every range marker of `xml`, by element name and `w:id`.
+    fn range_markers(xml: &str) -> Vec<(String, String)> {
+        let mut markers = range_markers_in_order(xml);
+        markers.sort();
+        markers
+    }
+
+    /// The range markers of `xml` in document order, after checking that no
+    /// range's end comes before its start.
+    fn range_markers_in_order(xml: &str) -> Vec<(String, String)> {
+        let markers: Vec<(String, String)> = xml
+            .split("<w:")
+            .skip(1)
+            .filter_map(|tag| {
+                let tag = &tag[..tag.find('>')?];
+                let name = &tag[..tag.find([' ', '/']).unwrap_or(tag.len())];
+                let kind = name.strip_suffix("Start").or(name.strip_suffix("End"))?;
+                if !["bookmark", "commentRange", "perm"].contains(&kind) {
+                    return None;
+                }
+                let id = tag.split("w:id=\"").nth(1)?.split('"').next()?;
+                Some((name.to_string(), id.to_string()))
+            })
+            .collect();
+        for (index, (name, id)) in markers.iter().enumerate() {
+            if let Some(kind) = name.strip_suffix("End") {
+                let start = format!("{kind}Start");
+                assert!(
+                    !markers[index..]
+                        .iter()
+                        .any(|(name, start_id)| *name == start && start_id == id),
+                    "{name} {id} comes before its start in {xml}"
+                );
+            }
+        }
+        markers
+    }
+
+    /// A footnote paragraph splits through the same marker rules as a body
+    /// paragraph: no range marker is written on both sides of the break, and
+    /// the ones outside a hyperlink all survive. (A note paragraph is
+    /// rebuilt from the model, which drops markers inside a hyperlink: a
+    /// known gap, not checked here.)
+    #[test]
+    fn a_break_in_a_footnote_keeps_every_range_marker_exactly_once() {
+        use std::io::{Read, Write};
+        let footnotes = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>ab</w:t></w:r><w:bookmarkStart w:id="6" w:name="outer"/><w:hyperlink w:anchor="top"><w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>one</w:t></w:r><w:bookmarkStart w:id="5" w:name="two"/><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/><w:bookmarkEnd w:id="5"/></w:hyperlink><w:bookmarkEnd w:id="6"/><w:r><w:t>yz</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (path, content) in [
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+                ),
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#,
+                ),
+                ("word/footnotes.xml", footnotes),
+            ] {
+                zip.start_file(path, options).expect("start entry");
+                zip.write_all(content.as_bytes()).expect("write entry");
+            }
+            zip.finish().expect("finish package");
+        }
+        let data = cursor.into_inner();
+        let footnotes_xml = |doc: &WordDocument| {
+            let exported = doc.export_docx().expect("export");
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(exported)).expect("zip");
+            let mut xml = String::new();
+            archive
+                .by_name("word/footnotes.xml")
+                .expect("footnotes XML")
+                .read_to_string(&mut xml)
+                .expect("read XML");
+            xml
+        };
+        let original =
+            executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+        let outer = [
+            ("bookmarkEnd".to_string(), "6".to_string()),
+            ("bookmarkStart".to_string(), "6".to_string()),
+        ];
+        assert_eq!(range_markers(&footnotes_xml(&original)).len(), 6);
+        let surface = original
+            .surface_index_for_story("footnote", 0, None, Some("1"))
+            .expect("footnote paragraph");
+        let text = paragraph_text(original.paragraph(surface).expect("paragraph"));
+        let start = text.find("ab").expect("footnote text");
+        for offset in (start..=text.len()).filter(|&offset| text.is_char_boundary(offset)) {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+            let range = SelectionRange::collapsed(
+                doc.model_to_rendered_text_position(TextPosition::new(surface, offset)),
+            );
+            let mut selection = Some(range);
+            let mut executor = CommandExecutor::new();
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            executor
+                .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+                .expect("break");
+            let xml = footnotes_xml(&doc);
+            let mut markers = range_markers(&xml);
+            let count = markers.len();
+            markers.dedup();
+            assert_eq!(markers.len(), count, "{offset}: a marker twice in {xml}");
+            for marker in &outer {
+                assert!(
+                    markers.contains(marker),
+                    "{offset}: {marker:?} lost in {xml}"
+                );
+            }
+        }
+    }
+
+    /// Enter anywhere in a paragraph leaves each range marker on exactly one
+    /// side of the break, including markers nested in a run container. The
+    /// split used to copy a hyperlink whole into both halves, so a comment
+    /// range inside it was written twice with the same `w:id`, which Word
+    /// rejects (found by the `edit_docx` fuzz target). Splitting the
+    /// container instead must not lose the markers that trail its text: the
+    /// tail's sync drops a container whose runs moved out of it.
+    #[test]
+    fn a_break_keeps_every_range_marker_exactly_once() {
+        // Markers trailing the container's text, and markers between its
+        // runs, as Word writes a comment: range end, then reference.
+        let inners = [
+            r#"<w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>one</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/><w:commentRangeEnd w:id="2"/>"#,
+            r#"<w:r><w:t>one</w:t></w:r><w:commentRangeStart w:id="2"/><w:r><w:t>two</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r><w:bookmarkStart w:id="4" w:name="inner"/><w:r><w:t>six</w:t></w:r><w:bookmarkEnd w:id="4"/><w:r><w:t>ten</w:t></w:r>"#,
+        ];
+        let mut containers: Vec<String> = inners
+            .iter()
+            .flat_map(|inner| {
+                [
+                    format!(r#"<w:hyperlink w:anchor="top">{inner}</w:hyperlink>"#),
+                    format!(r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#),
+                    format!(r#"<w:smartTag w:uri="urn:x" w:element="place">{inner}</w:smartTag>"#),
+                    format!(r#"<w:customXml w:element="place">{inner}</w:customXml>"#),
+                    format!(r#"<w:fldSimple w:instr=" HYPERLINK \l &quot;top&quot; ">{inner}</w:fldSimple>"#),
+                ]
+            })
+            .collect();
+        // A field whose markers sit in a hyperlink inside it, and a comment
+        // in a field's result with text after its reference.
+        containers.push(r#"<w:fldSimple w:instr=" REF x \h "><w:hyperlink w:anchor="t"><w:bookmarkStart w:id="3" w:name="x"/><w:r><w:t>result</w:t></w:r><w:bookmarkEnd w:id="3"/></w:hyperlink></w:fldSimple>"#.to_string());
+        for instr in [
+            r#" HYPERLINK \l &quot;top&quot; "#,
+            " QUOTE x ",
+            " REF x \\h ",
+            " PAGE ",
+            " MERGEFIELD name ",
+        ] {
+            containers.push(format!(r#"<w:fldSimple w:instr="{instr}"><w:r><w:t>res</w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>ult</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r><w:r><w:t>more</w:t></w:r></w:fldSimple>"#));
+        }
+        // A start that ends its container, at the split after "one".
+        containers.push(r#"<w:hyperlink w:anchor="top"><w:r><w:t>one</w:t></w:r><w:bookmarkStart w:id="4" w:name="inner"/></w:hyperlink><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id="4"/>"#.to_string());
+        let paragraphs = containers.iter().flat_map(|container| {
+            [
+                format!(
+                    r#"<w:p><w:r><w:t>ab</w:t></w:r><w:permStart w:id="7" w:edGrp="everyone"/>{container}<w:permEnd w:id="7"/><w:r><w:t>yz</w:t></w:r></w:p>"#
+                ),
+                format!(
+                    r#"<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r>{container}<w:r><w:t xml:space="preserve"> z</w:t></w:r></w:p>"#
+                ),
+            ]
+        });
+        for paragraph in paragraphs {
+            let container = &paragraph;
+            let data = build_docx_with_body(&paragraph);
+            let original =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+            let markers = range_markers(&document_xml(&original));
+            let text = paragraph_text(original.paragraph(0).expect("paragraph"));
+            for offset in (0..=text.len()).filter(|&offset| text.is_char_boundary(offset)) {
+                let mut doc = executor::block_on(WordDocument::load(&data, &Options::default()))
+                    .expect("load");
+                let range = SelectionRange::collapsed(
+                    doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
+                );
+                let mut selection = Some(range);
+                let mut executor = CommandExecutor::new();
+                let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                executor
+                    .execute(Box::new(InsertParagraphBreakCommand::new(range)), &mut ctx)
+                    .expect("break");
+                let xml = document_xml(&doc);
+                assert_eq!(
+                    range_markers(&xml),
+                    markers,
+                    "{container} at {offset}: {xml}"
+                );
+                // A simple field the split reaches is rebuilt from the model
+                // with its reference inside; its range now spans the field.
+                if let Some(reference) = xml
+                    .find("<w:commentReference")
+                    .filter(|_| !container.contains("<w:fldSimple"))
+                {
+                    assert!(
+                        xml.find("<w:commentRangeEnd")
+                            .is_some_and(|end| end < reference),
+                        "{container} at {offset}: the range ends before its reference in {xml}"
+                    );
+                }
+                let reloaded = executor::block_on(WordDocument::load(
+                    &doc.export_docx().expect("export"),
+                    &Options::default(),
+                ))
+                .expect("reload");
+                let reloaded_text: String = (0..reloaded.paragraph_count())
+                    .filter_map(|index| reloaded.paragraph(index))
+                    .map(paragraph_text)
+                    .collect();
+                // Known gap: Enter at or before a QUOTE simple field replaces
+                // it with its cached result as plain text.
+                if !container.contains("QUOTE") {
+                    assert_eq!(reloaded_text, text, "{container} at {offset}");
+                }
+            }
+        }
+    }
+
     #[test]
     /// Splitting inside a simple paragraph should move trailing text into a new block.
     fn splits_paragraph_at_caret() {
