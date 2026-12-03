@@ -1250,7 +1250,8 @@ impl HorizontalBorderBands {
                 top: if reserve_bottom { top_width } else { 0.0 },
                 bottom: if reserve_closing { bottom_width } else { 0.0 },
                 content_top: if reserve_bottom { 0.0 } else { top },
-                content_bottom: if reserve_closing { bottom } else { 0.0 },
+                // Align text within the row above its full closing rule.
+                content_bottom: if reserve_closing { bottom_width } else { 0.0 },
             };
         }
         // Word for Mac aligns a cell's content within the row above the
@@ -27613,11 +27614,7 @@ mod tests {
             );
             assert_eq!(
                 (below.top, below.bottom, below.content_bottom),
-                (
-                    4.0,
-                    if windows { 1.0 } else { 0.0 },
-                    if windows { 0.0 } else { 1.0 }
-                )
+                (4.0, if windows { 1.0 } else { 0.0 }, 1.0)
             );
             let exact = HorizontalBorderBands::for_row(&lower, false);
             assert_eq!(
@@ -27638,7 +27635,7 @@ mod tests {
             assert_eq!(
                 (uniform.top, uniform.bottom, uniform.content_bottom),
                 if windows {
-                    (1.0, 1.0, 0.0)
+                    (1.0, 1.0, 1.0)
                 } else {
                     (0.0, 0.0, 1.0)
                 }
@@ -27649,9 +27646,8 @@ mod tests {
     }
 
     #[test]
-    fn mac_aligns_cell_content_above_a_uniform_bottom_rule() {
-        // scroll-offset-repro's centred rows under 0.5pt rules: Word for Mac
-        // keeps the reserved bottom rule out of the alignment slack.
+    fn growing_rows_align_cell_content_above_a_uniform_bottom_rule() {
+        // With a 0.5pt rule, Word keeps that band out of the alignment slack.
         use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         let mut cells = vec![
             make_prepared_cell(0, 1, None, false),
@@ -27667,7 +27663,10 @@ mod tests {
         let windows = HorizontalBorderBands::for_row(&cells, true);
         assert_eq!((mac.bottom, mac.content_bottom), (0.0, 2.0 / 3.0));
         assert_eq!(exact.content_bottom, 0.0);
-        assert_eq!(windows.content_bottom, 0.0);
+        assert_eq!(
+            (windows.bottom, windows.content_bottom),
+            (2.0 / 3.0, 2.0 / 3.0)
+        );
     }
 
     #[test]
