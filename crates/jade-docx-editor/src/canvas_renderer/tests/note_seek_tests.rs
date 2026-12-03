@@ -21,6 +21,8 @@ struct NoteLayout {
     /// Splits the body into two sections (next page) at this element.
     split: Option<usize>,
     endnote_position: Option<EndnotePosition>,
+    /// The sections (by start element) that set `w:noEndnote`.
+    no_endnote_sections: &'static [usize],
 }
 
 fn note(id: &str, text: String) -> Note {
@@ -73,7 +75,10 @@ fn note_document(layout: &NoteLayout) -> Document {
         .map(|(start, end)| SectionRange {
             start,
             end,
-            properties: Some(properties()),
+            properties: Some(SectionProperties {
+                no_endnote: layout.no_endnote_sections.contains(&start),
+                ..properties()
+            }),
         })
         .collect();
     document.endnote_position = layout.endnote_position;
@@ -424,6 +429,89 @@ fn section_end_endnotes_before_the_seek_are_not_drawn_again() {
             &format!("{position:?}"),
         );
         assert_bounded(&outcome, &format!("{position:?}"));
+    }
+}
+
+/// A section that suppresses its endnotes (`w:noEndnote`) hands them to the
+/// next section's end, or to the document end when every later section
+/// suppresses too. A seek past the suppressed section has not drawn them
+/// yet: the resumed walk must.
+#[test]
+fn endnotes_carried_past_a_suppressed_section_survive_a_seek() {
+    for no_endnote_sections in [&[0][..], &[0, 150][..]] {
+        let context = format!("noEndnote in {no_endnote_sections:?}");
+        let layout = NoteLayout {
+            footnotes: early_footnotes(),
+            endnotes: vec![(3, "1"), (20, "2"), (200, "3"), (PARAGRAPHS - 2, "4")],
+            split: Some(150),
+            endnote_position: Some(EndnotePosition::SectionEnd),
+            no_endnote_sections,
+            ..Default::default()
+        };
+        let mut document = note_document(&layout);
+        let options = options();
+        let (mut renderer, pages) = renderer_with_pages();
+        renderer
+            .render_with_numbering(&document, &options, None, None, None, None)
+            .unwrap();
+        let typed = PARAGRAPHS - 1;
+        let last_page = page_of(&renderer, &document, typed);
+        paragraph_mut(&mut document, typed)
+            .runs
+            .last_mut()
+            .unwrap()
+            .text
+            .insert_str(0, "typed ");
+        for painter in &pages {
+            painter.clear();
+        }
+        let dirty = surface(&document, typed);
+        renderer.set_visible_page_range(Some(last_page..=last_page + 2));
+        renderer.prefer_visible_window_seek_once();
+        renderer.set_incremental_dirty_from(dirty);
+        renderer.invalidate_layout_from(dirty);
+        renderer.invalidate_paragraph_wrap_cache_from(dirty);
+        renderer.mark_paragraph_dirty(dirty);
+        let seek = renderer.try_prepare_visible_window_page_seek(&options);
+        assert!(
+            seek.as_ref()
+                .is_some_and(|snapshot| snapshot.section_index == 1),
+            "{context}: the edit resumes inside the second section"
+        );
+        renderer
+            .render_with_numbering(&document, &options, None, None, None, None)
+            .unwrap();
+        let drawn: String = pages
+            .iter()
+            .flat_map(painted)
+            .filter_map(|op| match op {
+                Op::FillText(text, ..) | Op::FillShapedText(text, ..) => Some(text),
+                _ => None,
+            })
+            .collect();
+        for id in ["1", "2", "3", "4"] {
+            assert!(
+                drawn.contains(&format!("endnote {id}")),
+                "{context}: endnote {id} is drawn after the seek"
+            );
+        }
+        // Every page the seek repainted matches a from-start walk of the
+        // edited document: the paint and the note numbers registered.
+        let mut compared = 0;
+        for page in last_page..=last_page + 2 {
+            let ours = window(&renderer, &pages, page);
+            let expected = reference(&document, page, None);
+            if ours.page.is_empty() && expected.page.is_empty() {
+                continue;
+            }
+            compared += 1;
+            assert!(
+                ours.page == expected.page,
+                "{context}: page {page} differs from a from-start render"
+            );
+            assert_eq!(ours, expected, "{context}: page {page} note numbers");
+        }
+        assert!(compared > 0, "{context}: the seek repainted a page");
     }
 }
 
