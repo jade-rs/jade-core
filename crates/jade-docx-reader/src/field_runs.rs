@@ -138,17 +138,16 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             Event::End(element) => {
                 if element.name().as_ref() == b"w:r" {
                     if let Some(run) = runs.pop() {
-                        let mixed_inline = run
-                            .children
-                            .iter()
-                            .any(|&(_, kind)| kind == ChildKind::Text)
+                        // A run holds at most one inline object in the model,
+                        // even when there is no text between its objects.
+                        let split_inline_objects = run.children.len() > 1
                             && run.children.iter().all(|&(_, kind)| {
                                 matches!(kind, ChildKind::InlineObject | ChildKind::Text)
                             });
                         let cuts = run.children.windows(2).filter(|pair| {
                             matches!(pair[0].1, ChildKind::FieldMarker)
                                 || matches!(pair[1].1, ChildKind::FieldMarker)
-                                || (mixed_inline
+                                || (split_inline_objects
                                     && (pair[0].1 == ChildKind::InlineObject
                                         || pair[1].1 == ChildKind::InlineObject))
                         });

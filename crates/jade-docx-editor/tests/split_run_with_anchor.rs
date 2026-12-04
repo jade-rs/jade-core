@@ -763,3 +763,47 @@ fn deferred_inline_picture_load_keeps_the_text_with_its_xml_runs() {
     apply(&mut session, typing(1));
     assert_eq!(layout(&export(&session.document)), ["axb|1cdEF"]);
 }
+
+#[test]
+fn adjacent_inline_pictures_in_one_run_have_individual_edit_positions() {
+    let bytes = common::package(
+        &body(&[inline(1), inline(2).replace("rId10", "rId11")]),
+        &[
+            ("a.png", common::png()),
+            (
+                "b.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="2" height="1" fill="#080"/></svg>"##.to_vec(),
+            ),
+        ],
+    );
+    let mut document = futures::executor::block_on(WordDocument::load_for_initial_render(
+        &bytes,
+        &Default::default(),
+    ))
+    .unwrap();
+    let images = |document: &WordDocument, paragraph: usize| {
+        document
+            .paragraph(paragraph)
+            .unwrap()
+            .runs
+            .iter()
+            .filter_map(|run| run.image.as_ref()?.relationship_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(images(&document, 0), ["rId10", "rId11"]);
+    assert_eq!(document.rendered_paragraph_text(0), "\u{fffc}\u{fffc}EF");
+    assert!(document.ensure_roundtrip_xml().unwrap());
+    let mut session = common::Session::new(document);
+    let before = export(&session.document);
+    apply(&mut session, enter('\u{fffc}'.len_utf8()));
+    let after = export(&session.document);
+    assert_eq!(layout(&after), ["|1", "|2EF"]);
+    for edited in [&session.document, &common::load(&after)] {
+        assert_eq!(images(edited, 0), ["rId10"]);
+        assert_eq!(images(edited, 1), ["rId11"]);
+    }
+    session.undo();
+    assert_eq!(export(&session.document), before);
+    session.redo();
+    assert_eq!(export(&session.document), after);
+}
