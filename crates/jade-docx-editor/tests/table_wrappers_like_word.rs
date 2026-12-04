@@ -5,7 +5,9 @@
 //! bookmark's markers between rows. The edit used to rebuild the rows flat:
 //! it lost the whole table, brought a deleted row back, reordered the rows
 //! or dropped the content control. Each case checks the saved XML live and
-//! after reopening, and that undo and redo give it back byte for byte.
+//! after reopening, that every content control keeps its properties (a
+//! repeating section's data binding among them), and that undo and redo give
+//! it back byte for byte.
 
 use jade_docx_editor::commands::{CommandContext, CommandExecutor};
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
@@ -30,7 +32,7 @@ fn row(cells: &[&str]) -> String {
 
 fn sdt(id: u32, content: &str) -> String {
     format!(
-        r#"<w:sdt><w:sdtPr><w:alias w:val="Item"/><w:id w:val="{id}"/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#
+        r#"<w:sdt><w:sdtPr><w:alias w:val="Item"/><w:id w:val="{id}"/><w:dataBinding w:xpath="/items[1]/item[{id}]" w:storeItemID="{{A}}"/></w:sdtPr><w:sdtEndPr><w:rPr><w:b/></w:rPr></w:sdtEndPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#
     )
 }
 
@@ -44,8 +46,17 @@ fn xml(document: &WordDocument) -> String {
     common::document_xml(document)
 }
 
+/// Each content control's properties: what comes before its content.
+fn content_control_properties(xml: &str) -> Vec<&str> {
+    xml.split("<w:sdt>")
+        .skip(1)
+        .map(|rest| &rest[..rest.find("<w:sdtContent>").expect("content")])
+        .collect()
+}
+
 /// The table as a short string: `(…)` a row, `|` between cells, `sdt[…]` a
-/// content control, `cx[…]` custom XML, `{name … }` a bookmark.
+/// content control, `cx[…]` custom XML, `ins[…]` a tracked insertion, `{name
+/// … }` a bookmark, `«…»` an editing permission.
 fn shape(xml: &str) -> String {
     let start = xml.find("<w:tbl>").expect("a table");
     let end = xml.rfind("</w:tbl>").expect("a table") + "</w:tbl>".len();
@@ -61,7 +72,7 @@ fn shape(xml: &str) -> String {
             .split([' ', '/'])
             .next()
             .unwrap();
-        if !closing && cell_ended && matches!(name, "w:tc" | "w:sdt" | "w:customXml") {
+        if !closing && cell_ended && matches!(name, "w:tc" | "w:sdt" | "w:customXml" | "w:ins") {
             out.push('|');
             cell_ended = false;
         }
@@ -77,7 +88,10 @@ fn shape(xml: &str) -> String {
             ("w:tc", true) => cell_ended = true,
             ("w:sdt", false) => out.push_str("sdt["),
             ("w:customXml", false) => out.push_str("cx["),
-            ("w:sdt" | "w:customXml", true) => out.push(']'),
+            ("w:ins", false) => out.push_str("ins["),
+            ("w:sdt" | "w:customXml" | "w:ins", true) => out.push(']'),
+            ("w:permStart", false) => out.push('«'),
+            ("w:permEnd", false) => out.push('»'),
             ("w:bookmarkStart", false) => {
                 let name = tag.split("w:name=\"").nth(1).unwrap();
                 out.push('{');
@@ -112,6 +126,13 @@ fn edit(body: &str, commands: Value) -> String {
         after,
         "reopened"
     );
+    let properties = content_control_properties(&before);
+    for kept in content_control_properties(&after) {
+        assert!(
+            properties.contains(&kept),
+            "content control lost its properties: {kept}"
+        );
+    }
 
     let mut selection = None;
     let mut ctx = CommandContext::new(&mut document, &mut selection);
@@ -136,6 +157,12 @@ fn insert_row(row: usize, template: usize) -> Value {
 
 fn insert_column(column: usize) -> Value {
     json!([{ "type": "insert_table_column", "table_order_index": 0, "column_index": column, "width": null, "template_column": 0 }])
+}
+
+fn then(first: Value, second: Value) -> Value {
+    let mut commands = first.as_array().unwrap().clone();
+    commands.extend(second.as_array().unwrap().iter().cloned());
+    Value::Array(commands)
 }
 
 fn delete_column(column: usize) -> Value {
@@ -288,4 +315,170 @@ fn deleting_the_row_a_whole_bookmark_is_in_takes_the_bookmark() {
         cell("b2")
     ));
     assert_eq!(edit(&body, delete_row(1)), "(a1|a2)");
+}
+
+/// A cell holding `text`, with `before` and `after` its run.
+fn marked_cell(text: &str, before: &str, after: &str) -> String {
+    format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p>{before}<w:r><w:t>{text}</w:t></w:r>{after}</w:p></w:tc>"#
+    )
+}
+
+const SPAN_START: &str = r#"<w:bookmarkStart w:id="7" w:name="Span"/>"#;
+const SPAN_END: &str = r#"<w:bookmarkEnd w:id="7"/>"#;
+
+/// A bookmark from b1 to c1, across two rows.
+fn spanning_rows() -> String {
+    table(&format!(
+        "{}<w:tr>{}{}</w:tr><w:tr>{}{}</w:tr>{}",
+        row(&["a1", "a2"]),
+        marked_cell("b1", SPAN_START, ""),
+        cell("b2"),
+        marked_cell("c1", "", SPAN_END),
+        cell("c2"),
+        row(&["d1", "d2"])
+    ))
+}
+
+#[test]
+fn deleting_both_rows_a_bookmark_spans_takes_the_bookmark() {
+    assert_eq!(
+        edit(&spanning_rows(), delete_row(1)),
+        "(a1|a2){Span(c1}|c2)(d1|d2)"
+    );
+    assert_eq!(
+        edit(&spanning_rows(), then(delete_row(1), delete_row(1))),
+        "(a1|a2)(d1|d2)"
+    );
+    assert_eq!(
+        edit(&spanning_rows(), delete_row(2)),
+        "(a1|a2)({Spanb1|b2)}(d1|d2)"
+    );
+    assert_eq!(
+        edit(&spanning_rows(), then(delete_row(2), delete_row(1))),
+        "(a1|a2)(d1|d2)"
+    );
+}
+
+#[test]
+fn a_bookmark_moved_between_cells_keeps_its_other_end() {
+    let body = table(&format!(
+        "{}<w:tr>{}{}</w:tr><w:tr>{}{}</w:tr>",
+        row(&["a1", "a2"]),
+        cell("b1"),
+        marked_cell("b2", SPAN_START, ""),
+        marked_cell("d1", "", SPAN_END),
+        cell("d2")
+    ));
+    assert_eq!(
+        edit(&body, then(delete_column(1), delete_row(2))),
+        "(a1)(b1{Span)}"
+    );
+}
+
+#[test]
+fn a_bookmark_starting_between_rows_keeps_its_end_when_the_end_row_goes() {
+    let body = table(&format!(
+        "{}{SPAN_START}{}<w:tr>{}{}</w:tr>{}",
+        row(&["a1", "a2"]),
+        row(&["b1", "b2"]),
+        marked_cell("c1", "", SPAN_END),
+        cell("c2"),
+        row(&["d1", "d2"])
+    ));
+    assert_eq!(edit(&body, delete_row(2)), "(a1|a2){Span(b1|b2)}(d1|d2)");
+    assert_eq!(
+        edit(&body, then(delete_row(2), delete_row(1))),
+        "(a1|a2)(d1|d2)"
+    );
+}
+
+#[test]
+fn deleting_a_bookmarked_row_takes_its_bookmark() {
+    let body = table(&format!(
+        r#"{}<w:bookmarkStart w:id="3" w:name="Row" w:colFirst="0" w:colLast="1"/>{}<w:bookmarkEnd w:id="3"/>{}"#,
+        row(&["a1", "a2"]),
+        row(&["b1", "b2"]),
+        row(&["d1", "d2"])
+    ));
+    assert_eq!(edit(&body, delete_row(1)), "(a1|a2)(d1|d2)");
+}
+
+#[test]
+fn an_empty_bookmark_between_rows_stays() {
+    let body = table(&format!(
+        r#"{}<w:bookmarkStart w:id="3" w:name="Here"/><w:bookmarkEnd w:id="3"/>{}{}"#,
+        row(&["a1", "a2"]),
+        row(&["b1", "b2"]),
+        row(&["d1", "d2"])
+    ));
+    assert_eq!(edit(&body, delete_row(0)), "{Here}(b1|b2)(d1|d2)");
+}
+
+#[test]
+fn deleting_the_row_an_editing_permission_starts_in_starts_it_where_the_row_was() {
+    let body = table(&format!(
+        "{}<w:tr>{}{}</w:tr><w:tr>{}{}</w:tr>",
+        row(&["a1", "a2"]),
+        marked_cell("b1", r#"<w:permStart w:id="1" w:edGrp="everyone"/>"#, ""),
+        cell("b2"),
+        marked_cell("c1", "", r#"<w:permEnd w:id="1"/>"#),
+        cell("c2")
+    ));
+    assert_eq!(edit(&body, delete_row(1)), "(a1|a2)«(c1»|c2)");
+}
+
+#[test]
+fn a_tracked_insertion_around_a_row_stays() {
+    let body = table(&format!(
+        r#"{}<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z">{}</w:ins>{}"#,
+        row(&["a1", "a2"]),
+        row(&["b1", "b2"]),
+        row(&["d1", "d2"])
+    ));
+    assert_eq!(edit(&body, delete_row(0)), "ins[(b1|b2)](d1|d2)");
+    assert_eq!(
+        edit(&body, insert_column(1)),
+        "(a1||a2)ins[(b1||b2)](d1||d2)"
+    );
+    assert_eq!(
+        edit(
+            &body,
+            then(delete_row(0), then(delete_row(0), insert_column(0)))
+        ),
+        "(|d1|d2)"
+    );
+}
+
+#[test]
+fn a_table_the_edit_cannot_rebuild_stays_as_it_was() {
+    // Two `w:sdtContent` in one content control: the rows of the second
+    // would be written twice, so the rebuild fails.
+    let body = table(&format!(
+        r#"{}<w:sdt><w:sdtPr><w:id w:val="5"/></w:sdtPr><w:sdtContent>{}</w:sdtContent><w:sdtContent>{}</w:sdtContent></w:sdt>"#,
+        row(&["a1", "a2"]),
+        row(&["b1", "b2"]),
+        row(&["c1", "c2"])
+    ));
+    let mut document = common::load(&common::package(&body, &[]));
+    let mut executor = CommandExecutor::new();
+    let before = xml(&document);
+    let mut apply = |document: &mut WordDocument, commands: Value| {
+        let request: HeadlessEditRequest =
+            serde_json::from_value(json!({ "commands": commands })).unwrap();
+        apply_headless_commands_with_executor_to_document(document, &mut executor, None, &request)
+    };
+    let error = apply(&mut document, delete_row(0)).expect_err("the rebuild fails");
+    assert_eq!(xml(&document), before);
+    // The table is still the one the model points at: the same edit fails the
+    // same way, and an edit that does not rebuild it works.
+    let again = apply(&mut document, delete_row(0)).expect_err("the rebuild fails");
+    assert_eq!(format!("{again:?}"), format!("{error:?}"));
+    assert_eq!(xml(&document), before);
+    apply(
+        &mut document,
+        json!([{ "type": "set_table_alignment", "table_order_index": 0, "alignment": "center" }]),
+    )
+    .unwrap();
+    assert!(xml(&document).contains(r#"<w:jc w:val="center"/>"#));
 }
