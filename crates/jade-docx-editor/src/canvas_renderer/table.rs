@@ -22338,6 +22338,20 @@ fn cell_floating_origin(
     let horizontal = layout.position_h.as_ref();
     let (x_start, x_extent) = match horizontal.and_then(|p| p.relative_from.as_deref()) {
         Some("page") => (frame.cell_left, frame.cell_width),
+        Some(side @ ("insideMargin" | "outsideMargin"))
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows =>
+        {
+            // In a cell, Word resolves the facing margin to the cell padding.
+            let odd_page = !facing_page_number.is_multiple_of(2);
+            if (side == "insideMargin") == odd_page {
+                (frame.cell_left, frame.content_left - frame.cell_left)
+            } else {
+                let content_right = frame.content_left + frame.content_width;
+                let cell_right = frame.cell_left + frame.cell_width;
+                (content_right, (cell_right - content_right).max(0.0))
+            }
+        }
         _ => (frame.content_left, frame.content_width),
     };
     let vertical = layout.position_v.as_ref();
