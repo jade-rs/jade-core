@@ -449,7 +449,12 @@ def close_auto_leading_fit_variants():
         yield seed, f'{seed}-auto-leading-paper{height}-stroke{stroke}-line{line}', height, stroke, 2, line
 
 
-def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES):
+def close_auto_compat15_fit_variants():
+    for seed, name, height, stroke, columns, line in close_auto_stroke_fit_variants():
+        yield seed, name.replace('-auto-limit-', '-auto-compat15-'), height, stroke, columns, line
+
+
+def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES, *, compatibility=None):
     for seed, name, height, stroke, columns, line in variants:
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
@@ -475,6 +480,13 @@ def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES):
             close = spacings[-1].end() - 2
             xml = xml[:close] + f' w:line="{line}" w:lineRule="auto"' + xml[close:]
         parts['word/document.xml'] = xml.encode()
+        if compatibility is not None:
+            settings = parts['word/settings.xml'].decode()
+            settings, count = re.subn(r'(<w:compatSetting w:name="compatibilityMode"[^>]* w:val=)"14"',
+                                      lambda match: f'{match[1]}"{compatibility}"', settings)
+            if count != 1:
+                raise ValueError(f'Expected the original compatibility mode in {seed}')
+            parts['word/settings.xml'] = settings.encode()
         write(output / f'{name}.docx', parts)
         yield name
 
@@ -508,6 +520,41 @@ def generate_pdf_paper_ties(output, fixtures=FIXTURES):
             raise ValueError(f'Expected the original paper probe text in {seed}')
         xml = xml[:body.start()] + ''.join(body.groups()) + xml[body.end():]
         parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def unbordered_fit_variants():
+    for kind, heights in (
+        ('after-box', (5142, 5166, 5190, 5214, 5238)),
+        ('plain', (3790, 3802, 3814, 3826, 3838, 3850, 3862)),
+    ):
+        for height, line in product(heights, (240, 276, 360)):
+            yield (f'{PREFIX}hairline-join-close-side-double-size8-space0-column',
+                   f'{PREFIX}auto-unbordered-fit-{kind}-paper{height}-line{line}', kind, height, line)
+
+
+def generate_unbordered_fit_cases(output, fixtures=FIXTURES):
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    with ZipFile(fixtures / f'{seed}.docx') as archive:
+        original = {member: archive.read(member) for member in archive.namelist()}
+    source = original['word/document.xml'].decode()
+    paragraphs = list(re.finditer(r'<w:p\b.*?</w:p>', source, re.S))
+    before, after = paragraphs[0], paragraphs[-1]
+    if 'Reference before' not in before[0] or 'Reference after' not in after[0]:
+        raise ValueError(f'Expected the original sample paragraphs in {seed}')
+    for _, name, kind, height, line in unbordered_fit_variants():
+        spacing = f'<w:spacing w:line="{line}" w:lineRule="auto"/>'
+        last = after[0].replace('<w:pPr></w:pPr>', f'<w:pPr>{spacing}</w:pPr>')
+        if kind == 'plain':
+            prefix = ''.join(before[0].replace('Reference before', f'Plain paragraph {i}') for i in range(1, 4))
+            xml = source[:before.start()] + prefix + last + source[after.end():]
+            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        else:
+            xml = source[:after.start()] + last + source[after.end():]
+            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        parts = original.copy()
+        parts['word/document.xml'] = xml.replace('w:h="3900"', f'w:h="{height}"').encode()
         write(output / f'{name}.docx', parts)
         yield name
 
@@ -567,4 +614,8 @@ if __name__ == '__main__':
     for fixture in generate_pdf_paper_ties(FIXTURES):
         print(fixture)
     for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_paper_tie_variants):
+        print(fixture)
+    for fixture in generate_unbordered_fit_cases(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_auto_fit_controls(FIXTURES, close_auto_compat15_fit_variants(), compatibility=15):
         print(fixture)
