@@ -6469,7 +6469,7 @@ impl WordDocument {
                 .unwrap_or_default()
                 .into_iter()
                 .enumerate()
-                .map(|(position, run)| (run.id, (position, Self::is_object_run_element(run))))
+                .map(|(position, (run, _))| (run.id, (position, Self::is_object_run_element(run))))
                 .collect();
             paragraph
                 .runs
@@ -6690,17 +6690,40 @@ impl WordDocument {
         }
     }
 
-    /// The `w:r` children of a text box paragraph, the runs a copy's runs
-    /// are paired by.
-    fn text_box_runs(paragraph_element: &XmlElement) -> Vec<&XmlElement> {
-        paragraph_element
-            .children
-            .iter()
-            .filter_map(|child| match child {
-                XmlNode::Element(run) if run.name == "w:r" => Some(run),
-                _ => None,
-            })
-            .collect()
+    /// Runs used to pair the box copies, including the saved results inside
+    /// simple fields. Retain their instructions so a field result cannot
+    /// take the binding of plain text in the other copy.
+    fn text_box_runs(paragraph: &XmlElement) -> Vec<(&XmlElement, Option<&str>)> {
+        fn collect<'a>(
+            nodes: &'a [XmlNode],
+            instruction: Option<&'a str>,
+            runs: &mut Vec<(&'a XmlElement, Option<&'a str>)>,
+        ) {
+            for node in nodes {
+                let XmlNode::Element(element) = node else {
+                    continue;
+                };
+                match element.name.as_str() {
+                    "w:r" => runs.push((element, instruction)),
+                    "w:fldSimple" => {
+                        let code = element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "w:instr")
+                            .map_or("", |attribute| attribute.value.as_str());
+                        collect(&element.children, Some(code), runs);
+                    }
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" if instruction.is_some() => {
+                        collect(&element.children, instruction, runs);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut runs = Vec::new();
+        collect(&paragraph.children, None, &mut runs);
+        runs
     }
 
     /// Whether `run` (a `w:r`) holds a box, group, picture or other object
@@ -6741,15 +6764,17 @@ impl WordDocument {
         let copy = Self::text_box_runs(copy);
         let mut pairs = Vec::with_capacity(first.len());
         let mut at = 0;
-        for run in first {
-            while copy
-                .get(at)
-                .is_some_and(|other| is_object(other) && !is_object(run))
-            {
+        for (run, instruction) in first {
+            while copy.get(at).is_some_and(|(other, code)| {
+                (is_object(other) && !is_object(run)) || (code.is_some() && instruction.is_none())
+            }) {
                 at += 1;
             }
             match copy.get(at) {
-                Some(other) if is_object(other) == is_object(run) => {
+                Some((other, code))
+                    if is_object(other) == is_object(run)
+                        && code.map(str::trim) == instruction.map(str::trim) =>
+                {
                     pairs.push(Some(*other));
                     at += 1;
                 }
@@ -36288,7 +36313,7 @@ impl WordDocument {
                             Self::text_box_runs(first)
                                 .into_iter()
                                 .zip(Self::pair_text_box_runs(first, paragraph))
-                                .filter_map(|(run, copy)| Some((run.id, copy?.id)))
+                                .filter_map(|((run, _), copy)| Some((run.id, copy?.id)))
                                 .collect()
                         })
                         .unwrap_or_default()
@@ -38264,6 +38289,30 @@ impl WordDocument {
                 // A field's code runs are empty in the model; read which
                 // before the split, as a body paragraph's does.
                 let zero_width = self.zero_width_runs(index);
+                let head_runs = {
+                    let Some(doc) = self.document_mut() else {
+                        return false;
+                    };
+                    let Some(text_box) = Self::locate_text_box_mut(doc, &host_path, run_index)
+                    else {
+                        return false;
+                    };
+                    if !Self::split_paragraph_by_path(
+                        &mut text_box.blocks,
+                        &block_path,
+                        offset,
+                        Some(&zero_width),
+                        kept_objects,
+                    ) {
+                        return false;
+                    }
+                    let head_runs = Self::locate_paragraph(&text_box.blocks, &block_path)
+                        .map(Self::split_head_run_ids)
+                        .unwrap_or_default();
+                    Self::refresh_text_box_text(text_box);
+                    head_runs
+                };
+
                 let mut tail_run_copies = SplitTailCopies::default();
                 let mut tail_copy_id = None;
                 if let (Some(raw), Some(run_id)) = (self.raw_document.as_mut(), host_run_id) {
@@ -38272,22 +38321,57 @@ impl WordDocument {
                     if let Some(run_element) = raw.element(run_id) {
                         Self::collect_text_box_content_ids(run_element, &mut content_ids);
                     }
-                    for (content_index, content_id) in content_ids.into_iter().enumerate() {
-                        let Some(paragraph_id) = raw
-                            .element(content_id)
-                            .and_then(|content| {
-                                Self::locate_text_box_paragraph_element(content, &block_path)
-                            })
-                            .map(|paragraph| paragraph.id)
-                        else {
+                    let paragraphs: Vec<_> = content_ids
+                        .into_iter()
+                        .map(|content_id| {
+                            let content = raw.element(content_id)?;
+                            Self::locate_text_box_paragraph_element(content, &block_path)
+                        })
+                        .collect();
+                    let first = paragraphs.first().copied().flatten();
+                    // Map the model's head runs while the primary XML still
+                    // holds every field. The fallback has its own XML IDs.
+                    let splits: Vec<_> = paragraphs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, copy)| {
+                            let copy = (*copy)?;
+                            let mapped_head =
+                                (index > 0).then_some(first).flatten().and_then(|first| {
+                                    let mut paired_fields = 0;
+                                    let mapped_head = Self::text_box_runs(first)
+                                        .into_iter()
+                                        .zip(Self::pair_text_box_runs(first, copy))
+                                        .filter_map(|((run, instruction), other)| {
+                                            let other = other?;
+                                            paired_fields += usize::from(instruction.is_some());
+                                            head_runs.contains(&run.id).then_some(other.id)
+                                        })
+                                        .collect::<HashSet<_>>();
+                                    let fields = Self::text_box_runs(copy)
+                                        .into_iter()
+                                        .filter(|(_, instruction)| instruction.is_some())
+                                        .count();
+                                    (paired_fields == fields).then_some(mapped_head)
+                                });
+                            Some((copy.id, mapped_head))
+                        })
+                        .collect();
+                    for (content_index, split) in splits.into_iter().enumerate() {
+                        let Some((paragraph_id, mapped_head)) = split else {
                             continue;
+                        };
+                        let xml_head_runs = if content_index == 0 {
+                            Some(&head_runs)
+                        } else {
+                            mapped_head.as_ref()
                         };
                         let split = Self::split_paragraph_element(
                             raw,
                             paragraph_id,
                             offset,
                             objects_before,
-                            None,
+                            xml_head_runs,
                         );
                         // The model binds to the first box; syncing gives the
                         // fallback the same runs by position.
@@ -38300,24 +38384,6 @@ impl WordDocument {
                     }
                 }
 
-                let Some(doc) = self.document_mut() else {
-                    return false;
-                };
-                let Some(text_box) = Self::locate_text_box_mut(doc, &host_path, run_index) else {
-                    return false;
-                };
-
-                if !Self::split_paragraph_by_path(
-                    &mut text_box.blocks,
-                    &block_path,
-                    offset,
-                    Some(&zero_width),
-                    kept_objects,
-                ) {
-                    return false;
-                }
-
-                Self::refresh_text_box_text(text_box);
                 // Find the halves by story position: relisting can reorder
                 // the surfaces before them.
                 let story = self.paragraph_story(index);
