@@ -22748,12 +22748,9 @@ impl WordDocument {
         let table = self.body_table_at_path(table_path)?;
         let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
         let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
-        let (rows, (left, right)) = Self::grow_cell_rectangle_over_merges(
-            table,
-            (first_row.min(last_row), first_row.max(last_row)),
-            (first.start.min(last.start), first.end.max(last.end)),
-        );
-        let cells = (rows.0..=rows.1)
+        let left = first.start.min(last.start);
+        let right = first.end.max(last.end);
+        let cells = (first_row.min(last_row)..=first_row.max(last_row))
             .flat_map(|row| {
                 Self::row_cell_boundaries(&table.rows[row])
                     .into_iter()
@@ -22770,7 +22767,7 @@ impl WordDocument {
             && first_cell == 0
             && last_cell + 1 == table.rows[last_row].cells.len()
             && rectangle.len()
-                == table.rows[rows.0..=rows.1]
+                == table.rows[first_row..=last_row]
                     .iter()
                     .map(|row| row.cells.len())
                     .sum::<usize>()
