@@ -627,7 +627,9 @@ def single_column_mirror_variants():
         yield seed, name, height, right, kind, single
 
 
-def generate_single_column_mirrors(output, fixtures=FIXTURES, *, variants=single_column_mirror_variants):
+def generate_single_column_mirrors(
+    output, fixtures=FIXTURES, *, variants=single_column_mirror_variants, page_start=None,
+):
     for seed, name, height, right, kind, single in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {key: archive.read(key) for key in archive.namelist()}
@@ -645,6 +647,8 @@ def generate_single_column_mirrors(output, fixtures=FIXTURES, *, variants=single
         xml = source[:paragraphs[0].start()] + body + source[paragraphs[-1].end():]
         xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
         xml = xml.replace('w:h="3900"', f'w:h="{height}"').replace('w:right="1152"', f'w:right="{right}"')
+        if page_start is not None:
+            xml = xml.replace('<w:cols', f'<w:pgNumType w:start="{page_start}"/><w:cols')
         parts['word/document.xml'] = xml.encode()
         settings = parts['word/settings.xml'].decode()
         parts['word/settings.xml'] = settings.replace(

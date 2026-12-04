@@ -19341,7 +19341,7 @@ where
                         self.current_page_number = jump_page;
                         self.current_page_cleared_whole = false;
                         self.current_page_border_frame = None;
-                        self.apply_mirrored_margins_for_page(jump_page);
+                        self.apply_mirrored_margins_for_page(jump_page, None);
                         self.deferred_cached_draw_page = jump_page;
                         self.deferred_cached_draw_commands.clear();
                         self.current_y =
@@ -19355,7 +19355,7 @@ where
                         let previous_page_height = self.page_height;
                         self.advance_page_offset(previous_page_height);
                         let next_page = self.current_page_number + 1;
-                        self.begin_next_page_backing(next_page)?;
+                        self.begin_next_page_backing(next_page, None)?;
                         self.record_valign_used_height_for_current_page();
                         self.current_page_number += 1;
                         self.deferred_cached_draw_page = self.current_page_number;
@@ -21459,9 +21459,17 @@ where
             document.mirror_margins || document.book_fold_printing,
             1,
         );
-        margin_left_pt = odd_page_margins.left;
-        margin_right_pt = odd_page_margins.right;
-        margin_top_pt = odd_page_margins.top;
+        let mut first_page_margins = odd_page_margins;
+        if (document.mirror_margins || document.book_fold_printing)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.page_number_value(1).is_multiple_of(2)
+        {
+            std::mem::swap(&mut first_page_margins.left, &mut first_page_margins.right);
+        }
+        margin_left_pt = first_page_margins.left;
+        margin_right_pt = first_page_margins.right;
+        margin_top_pt = first_page_margins.top;
 
         if self.pageless_mode {
             let pageless_margin_pt = 32.0 * 72.0 / 96.0; // convert px -> pt assuming 96px = 72pt
@@ -21732,6 +21740,14 @@ where
             document.mirror_margins || document.book_fold_printing,
             1,
         );
+        let binding_page = if (document.mirror_margins || document.book_fold_printing)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.page_number_value(self.current_page_number)
+        } else {
+            self.current_page_number
+        };
         let current_page_margins = resolve_page_margins(
             margin_left_pt,
             margin_right_pt,
@@ -21739,7 +21755,7 @@ where
             gutter_pt,
             document.gutter_at_top,
             document.mirror_margins || document.book_fold_printing,
-            self.current_page_number,
+            binding_page,
         );
         margin_left_pt = current_page_margins.left;
         margin_right_pt = current_page_margins.right;
@@ -21949,8 +21965,15 @@ where
         // Page chrome is painted while the backing is created, so activate the
         // target section first. The outgoing page's vAlign measurement was
         // captured above against its own geometry and section state.
+        let displayed_number = (self.mirror_margins
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+            .then(|| {
+                self.section_page_number_start(target_section_index)
+                    .unwrap_or_else(|| self.page_number_value(self.current_page_number) + 1)
+            });
         self.active_section_index = target_section_index;
-        self.begin_next_page_backing(next_page)?;
+        self.begin_next_page_backing(next_page, displayed_number)?;
 
         self.current_page_number += 1;
         self.record_page_section(self.current_page_number);
@@ -22168,7 +22191,7 @@ where
             let previous_page_height = self.page_height;
             self.advance_page_offset(previous_page_height);
             let next_page = self.current_page_number + 1;
-            self.begin_next_page_backing(next_page)?;
+            self.begin_next_page_backing(next_page, None)?;
             self.record_valign_used_height_for_current_page();
             self.current_page_number += 1;
             self.record_page_section(self.current_page_number);
@@ -22229,6 +22252,21 @@ where
                     ),
                 }
             }
+            SectionTransition::NextPage { .. }
+                if section_break == SectionBreakType::NextPage
+                    && (self.mirror_margins || self.even_and_odd_headers)
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self
+                        .section_page_number_start(target_section)
+                        .is_some_and(|start| {
+                            start % 2 == self.page_number_value(self.current_page_number) % 2
+                        }) =>
+            {
+                // Facing pages keep their handedness when a next-page
+                // section restarts its numbering at the opposite parity.
+                SectionTransition::NextPage { page_advances: 2 }
+            }
             transition => transition,
         }
     }
@@ -22266,7 +22304,7 @@ where
         if parity_filler {
             self.parity_filler_pages.insert(next_page);
         }
-        self.begin_next_page_backing(next_page)?;
+        self.begin_next_page_backing(next_page, None)?;
         self.record_valign_used_height_at(valign_end.unwrap_or(self.current_y));
         self.current_page_number += 1;
         self.record_page_section(self.current_page_number);
@@ -43853,13 +43891,17 @@ where
         result
     }
 
-    fn begin_next_page_backing(&mut self, next_page: usize) -> Result<(), JsValue> {
+    fn begin_next_page_backing(
+        &mut self,
+        next_page: usize,
+        displayed_number: Option<usize>,
+    ) -> Result<(), JsValue> {
         // The next page has neither been cleared nor settled its page
         // borders until `clear_current_page_for_render` says so: a skipped
         // page must not inherit this page's answers.
         self.current_page_cleared_whole = false;
         self.current_page_border_frame = None;
-        self.apply_mirrored_margins_for_page(next_page);
+        self.apply_mirrored_margins_for_page(next_page, displayed_number);
         self.current_page_started_this_pass = true;
         if self.drawing_uncached_paragraph {
             // The walk is painting a paragraph that continues onto `next_page`,
@@ -43888,10 +43930,27 @@ where
         Ok(())
     }
 
-    fn apply_mirrored_margins_for_page(&mut self, page_number: usize) {
+    fn apply_mirrored_margins_for_page(
+        &mut self,
+        page_number: usize,
+        displayed_number: Option<usize>,
+    ) {
         if !self.mirror_margins || self.pageless_mode || self.view_geometry.is_some() {
             return;
         }
+        let binding_page = if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            displayed_number.unwrap_or_else(|| {
+                if page_number == self.current_page_number + 1 {
+                    self.page_number_value(self.current_page_number) + 1
+                } else {
+                    self.page_number_value(page_number)
+                }
+            })
+        } else {
+            page_number
+        };
         let previous_left = self.margin_left;
         let margins = resolve_page_margins(
             self.odd_page_margin_left_pt,
@@ -43900,7 +43959,7 @@ where
             0.0,
             false,
             true,
-            page_number,
+            binding_page,
         );
         self.margin_left = points_to_px(margins.left);
         self.margin_right = points_to_px(margins.right);
@@ -52129,7 +52188,7 @@ mod tests {
         let (mut renderer, pages) = renderer_with_band_clip_on_page_one();
 
         renderer
-            .begin_next_page_backing(2)
+            .begin_next_page_backing(2, None)
             .expect("advance to page 2");
 
         assert_band_clip_released_on_page_one(&renderer, &pages);
@@ -78259,7 +78318,7 @@ mod tests {
         let (mut renderer, events) = touch_tracking_renderer();
 
         renderer
-            .begin_next_page_backing(2)
+            .begin_next_page_backing(2, None)
             .expect("advance to page 2");
         renderer.current_page_number = 2;
         assert_eq!(events.borrow().as_slice(), &["advance-without-touch"]);
@@ -78327,7 +78386,7 @@ mod tests {
         renderer.drawing_uncached_paragraph = false;
         renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
         renderer
-            .begin_next_page_backing(2)
+            .begin_next_page_backing(2, None)
             .expect("advance to page 2");
         assert_eq!(events.borrow().as_slice(), &["advance-without-touch"]);
         assert!(!renderer
@@ -88806,12 +88865,12 @@ mod tests {
         renderer.margin_right = points_to_px(54.0);
         renderer.column_layout = ColumnLayout::single(500.0, renderer.margin_left);
 
-        renderer.apply_mirrored_margins_for_page(2);
+        renderer.apply_mirrored_margins_for_page(2, None);
         assert!((renderer.margin_left - points_to_px(54.0)).abs() < 1e-6);
         assert!((renderer.margin_right - points_to_px(90.0)).abs() < 1e-6);
         assert!((renderer.current_column_x() - points_to_px(54.0)).abs() < 1e-6);
 
-        renderer.apply_mirrored_margins_for_page(3);
+        renderer.apply_mirrored_margins_for_page(3, None);
         assert!((renderer.margin_left - points_to_px(90.0)).abs() < 1e-6);
         assert!((renderer.margin_right - points_to_px(54.0)).abs() < 1e-6);
         assert!((renderer.current_column_x() - points_to_px(90.0)).abs() < 1e-6);

@@ -8603,6 +8603,174 @@
     "fixture": "word-windows-edge-paragraph-soft-line-fit-h2760-line360",
     "docx_sha256": "dd2ddfc978ad8d3a47b69eb83be1df11ed90a0a91a0245649ae991e1361e7030"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart0",
+    "docx_sha256": "13b9431da6ad91a2cee7dfbfadbe9127d9c043c594dd3896c616da1ceec1a564"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart0-evenodd0",
+    "docx_sha256": "52c80e79f38ebcb9b680dc7f232d437c43680041d664b099966808c7a1da2e29"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart0-evenodd1",
+    "docx_sha256": "fbbf09688700a78762ff7b062638d89df29bc9ded82fb20d98089686815cf235"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart1",
+    "docx_sha256": "479d4bc2b8a0f8f33a084fa9357fa6614776324032852e25ddde747ea18abbf0"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart1-evenodd0",
+    "docx_sha256": "d59b7f856b2b43162830f4df4a5c06cbdd012ea2144758f0df4da96413bcb1e6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart1-evenodd1",
+    "docx_sha256": "8d16204c48f8dfd78ca64e2f8c4a64286a7c64aa2c5eda1dc4c73f0c58aba693"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart2",
+    "docx_sha256": "8e03e12bf8a281c849d6e9b191d2c9768b2344146c305d24bbf9ff6b57643e96"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart2-evenodd0",
+    "docx_sha256": "e1b6d50236ef09103322bc231cd3e1693a4b3acb42a61888fe30502141aaeb91"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart2-evenodd1",
+    "docx_sha256": "f43f5eec312e844b5c716e76e5ca1fe84914a5729e4443c1baa0f4fb1e909413"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart3",
+    "docx_sha256": "36ec2e0bc8da6e449535bd48fef655f51553bb78936418ef45d037a238a0be1f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart3-evenodd0",
+    "docx_sha256": "1978fde0455c07d48df8d1e984265db2987bc1340cf2182cca8e3051c3e3e0d4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start1-restart3-evenodd1",
+    "docx_sha256": "f82311673396156957c7cb2b241095d79600d2ac1aebdf0ef248db11f59a29da"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart0",
+    "docx_sha256": "93e755242f256e3149a04d026b05d0ef312c8c39ed0da39914f2322894f9a4f2"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart0-evenodd0",
+    "docx_sha256": "2470e17b66f85b7ae560cf1b310a31831ec308ac1243e47c1ee87bfd5fb27121"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart0-evenodd1",
+    "docx_sha256": "ccbc290627cb19d4d0abe0607134f1605dad3230de12d4cf5d7a7ef2294568d3"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart1",
+    "docx_sha256": "1c45db8a735393d3613dec8957bbeee813008d8a6dd42f37e0ca0f96701bcbb8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart1-evenodd0",
+    "docx_sha256": "dcd833852821f749c1eca96c09f86e597c781bfe65a8cf01538a39f5334f7653"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart1-evenodd1",
+    "docx_sha256": "b4bbb7b6b64712daabfe6392eba9b4023db5ec610078971ce175b9644c920225"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart2",
+    "docx_sha256": "0a1ded9a7b1d9fc403d19d6345a20aa950995dc006163e0c33420af217fc862a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart2-evenodd0",
+    "docx_sha256": "ed4552807dee43d7825877441eead9b6b9d0d6ddfd75b269d82b1392801c3742"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart2-evenodd1",
+    "docx_sha256": "7a60f84b7c9337f9e93336a3de0fcabfdc3e05ede1c7d76ea1f3adfcfa24e0cf"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart3",
+    "docx_sha256": "de28aafbf86e04f3ff2fab00b9ea123c73492bca3bc39a1f2029826e3d299c47"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart3-evenodd0",
+    "docx_sha256": "6c61166cff1e682298a9ceee1ab963e42187fdb5d39a9c246b95b25c46ecac6e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-mirror-section-start2-restart3-evenodd1",
+    "docx_sha256": "16531567b10a83484131c1acda5383f8bd0b29a0bbb41d680b7aae390c3b9d47"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right1320-start1",
+    "docx_sha256": "0d056a7b39abe9fb653e8ae76096670ae3fdf2d646770e460622148fe2f90bc6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right1320-start2",
+    "docx_sha256": "c9de8445b45a809a112e163db5849ec0c02238e7ab415a7bcd1f4c772b22f18b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right1320-start4",
+    "docx_sha256": "e186764fbfc351542a25b9be73c209d08d9efe4ad9567781d510144a6723a9e5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right960-start1",
+    "docx_sha256": "b1a36c461a3347991e59f9c83a91c7f2b3b530d7c649f425604f486e1845eec1"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right960-start2",
+    "docx_sha256": "421bdf215b1673922bfb2b5f5ec20ba11139eacd85bf1a9157c299cf9588a44c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-explicit-h2450-right960-start4",
+    "docx_sha256": "a6cd1e283f5110646c75d48cd46290e691ae3e6afbf46f9b3482a069bfc998bf"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right1320-start1",
+    "docx_sha256": "2506ad381ef35197d9d722113792d8a311e5346bc74a428d327bfa0b0e79383e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right1320-start2",
+    "docx_sha256": "010986b97dda45f942f989baf4d966c80e6bf681e0c6c9b15612d60762a7a81d"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right1320-start4",
+    "docx_sha256": "6b4fb3f3e6097ad128dfbb3e29c637de5b0340373084e85de00ac9c1c6c6f5c3"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right960-start1",
+    "docx_sha256": "53c984487ab9ef215b0ed5ff2a0689c5e10ff7b571429231e7cb918b3ac70418"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right960-start2",
+    "docx_sha256": "b39ba21b895e20c03e8383c5a2cdabae6583b3d34ee50af4f91a5f287716bb28"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-hard-h2450-right960-start4",
+    "docx_sha256": "5c983d367b770ca4a7aca3ccb5d59aa9692abe72faa4df28189e98cdb23d7451"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right1320-start1",
+    "docx_sha256": "9c6ca7b692af37aecc40ff5dc1de4b2716751e94b2e2ca4dc663929f57e9a8d3"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right1320-start2",
+    "docx_sha256": "7bb384d8bb8d807413d2ac91dc040cbfe80c08712859287edcd6d7956178f5f6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right1320-start4",
+    "docx_sha256": "ec5ab08a41cc7bc48c017e51a83d1fd4924039e1a0259d8ea249eafbad64eae8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right960-start1",
+    "docx_sha256": "c4fd7ed1926f2c28da0d714e9328b0f43c57c127483b14157c223c3f14b2bda4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right960-start2",
+    "docx_sha256": "5090d9cd366229d8ff383b571c51123a2f17ef563594c0e090de0793b153ee6a"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-single-column-mirror-separate-h2450-right960-start4",
+    "docx_sha256": "777078ddd974d1038bbdda56bd9e385be42621503b302f368a2887883372c0ae"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
