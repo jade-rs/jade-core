@@ -13,6 +13,7 @@ from compare_windows_dash_marks import axis_aligned_dash_rectangles, compare_das
 from generate_windows_auto_line_fit_cases import automatic_line_fit_names
 from generate_windows_facing_page_number_cases import facing_page_number_names
 from generate_windows_facing_paragraph_border_cases import facing_border_variants
+from generate_windows_between_padding_cases import between_padding_variants
 from generate_windows_open_paragraph_side_cases import open_paragraph_side_variants, open_side_footer_variants
 from generate_windows_invisible_paragraph_edge_cases import invisible_paragraph_edge_variants
 from generate_windows_mixed_paragraph_border_cases import (
@@ -187,6 +188,7 @@ LEGACY_BAR_FLOW_CAPTURE_SHA256 = 'bed5156e0311f345c05fa6828f313956e5e837e1c76fea
 MIRRORED_BAR_CAPTURE_SHA256 = '6ed1aa97498c71b2c612349e407347192ff02f9ba07b083f477a942c5b6adb79'
 PLAIN_AUTO_LINE_FIT_CAPTURE_SHA256 = '3c8254ad6132ba876b52b803380b0178be3668586cae173a67e60cdab65f2833'
 FACING_PAGE_NUMBER_CAPTURE_SHA256 = '5ed5a3b20411b3be3204e1eb3e4beec97cf7b3d0e2b99028416c8f112d0d31ee'
+BETWEEN_PADDING_CAPTURE_SHA256 = 'ccd51ce664bd848cfdd5baf69b0415751640fc8851d9016b1953fa745b972f11'
 INVISIBLE_PARAGRAPH_EDGE_CAPTURE_SHA256 = 'feba711e87e491a4f01c1be2e14450a2d18e93aa29725d591b0a878cfe02a6ff'
 OPEN_SIDE_FOOTER_CAPTURE_SHA256 = 'b4f9ce6de4996fd16eb301179b14b30e2d37818c61870737b2e8712f04dc3cfa'
 OPEN_PARAGRAPH_SIDE_CAPTURE_SHA256 = '7794459cdcdf0cefd33242958467f9d60812e48b08f13b5328c496d5c84fd1d5'
@@ -240,6 +242,14 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=N
             missing, extra = uncovered(expected, observed), uncovered(observed, expected)
             require(not missing and not extra,
                     f'{fixture}: page {page} {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def compare_between_padding(word_pdf, native_pdf, fixture):
+    compare_coloured_side_borders(word_pdf, native_pdf, fixture)
+    ink = tuple(value / 255 for value in bytes.fromhex('BF9000'))
+    for pdf in (word_pdf, native_pdf):
+        painted = any(rectangles(pdf, ink=ink))
+        require(painted == ('-spacing-single-' in fixture), f'{fixture}: unexpected divider paint')
 
 
 def compare_coloured_side_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None):
@@ -1027,3 +1037,10 @@ if __name__ == '__main__':
                   args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
                   page_size_tolerance=.05, independent_print_layout=True,
                   compare_vector_shapes=compare_coloured_side_borders)
+
+    capture = CAPTURE_ROOT / 'paragraph-between-padding' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, BETWEEN_PADDING_CAPTURE_SHA256,
+                  {case[0] for case in between_padding_variants()}, args.output_directory.resolve(),
+                  args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
+                  page_size_tolerance=.05, independent_print_layout=True,
+                  compare_vector_shapes=compare_between_padding)
