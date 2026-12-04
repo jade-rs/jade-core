@@ -816,11 +816,17 @@ impl DeleteTextCommand {
             // pushed some together, re-syncing the restored runs cannot tell
             // which side of a marker the text goes back on, and the comment
             // lost or gained text after an undo; journal this paragraph's XML.
-            // So too when a field's code runs can go: the model holds nothing
-            // to rebuild their `w:fldChar`s and `w:instrText` from.
+            // The journal also restores a field's code runs and the original
+            // position of a floating drawing inside a text run.
             // (Note paragraphs keep their XML in their own part.)
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
-            let mut anchored = if commented_body_paragraph(ctx, start.paragraph)
+            let mut anchored = if (recording
+                && ctx.document.has_mixed_floating_drawing_in_range(
+                    start.paragraph,
+                    delete_start,
+                    delete_end,
+                ))
+                || commented_body_paragraph(ctx, start.paragraph)
                 || ctx
                     .document
                     .paragraph(start.paragraph)
