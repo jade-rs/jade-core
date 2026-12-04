@@ -1283,6 +1283,35 @@ def check_line_alignment_boundaries(output_dir, native_executable, system_fonts)
         )
 
 
+def check_natural_drawing_collisions(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_line_cases import natural_spacing_variants, short_shape_collision_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'natural-drawing-collisions' / f'word-{WORD_VERSION}.zip',
+        'a1ab1b42ed79bdeab7f048682e5a7ca96971f863fab76c752c689018e2aa1be1',
+        {name for variants in (natural_spacing_variants, short_shape_collision_variants)
+         for name, *_ in variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_auto_terminal_mark_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_line_cases import auto_terminal_mark_variants
+
+    def compare_bounds(word_pdf, native_pdf, name):
+        if name.endswith('-objects1'):
+            compare_mixed_drawing_bounds(word_pdf, native_pdf, name)
+
+    check_capture(
+        CAPTURE_ROOT / 'auto-terminal-mark-lines' / f'word-{WORD_VERSION}.zip',
+        '374a9665032993f9d0793bda5d6bbeac4139b32f69f53f9d87ccb252747a810a',
+        {name for name, *_ in auto_terminal_mark_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1442,6 +1471,8 @@ def check(output_dir, native_executable, system_fonts):
     check_rotated_mixed_drawing_collisions(output_dir, native_executable, system_fonts)
     check_mixed_line_anchors(output_dir, native_executable, system_fonts)
     check_line_alignment_boundaries(output_dir, native_executable, system_fonts)
+    check_natural_drawing_collisions(output_dir, native_executable, system_fonts)
+    check_auto_terminal_mark_lines(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
