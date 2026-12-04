@@ -341,3 +341,13 @@ fn a_rectangle_leaves_pictures_in_neighbouring_cells() {
         assert_eq!(common::document_xml(&session.document), after);
     }
 }
+
+#[test]
+fn deleting_a_column_selection_ending_in_an_empty_cell_keeps_its_neighbors() {
+    let body = table(&[
+        [cell("a1"), cell("b1"), cell("c1")].concat(),
+        [cell(""), cell("b2"), cell("c2")].concat(),
+    ]);
+    let document = edit(&body, (0, 0), (3, 0), "", false);
+    assert_eq!(contents(&document), ["", "b1", "c1", "", "b2", "c2"]);
+}
