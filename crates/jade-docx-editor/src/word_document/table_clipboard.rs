@@ -6,6 +6,7 @@ use super::{BodyElement, ParagraphSurface, PathEntry, Table, TableCellRectangle,
 use crate::commands::snapshot_edit::SnapshotEditCommand;
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 use jade_docx_reader::docx_xml::attach_table_xml_ids;
+use std::ops::Range;
 
 /// A copied table and its nested grids, with slots for the pasted paragraphs.
 #[derive(Clone, Debug)]
@@ -25,6 +26,11 @@ impl NestedTableClipboard {
     /// Number of copied body paragraphs, including paragraphs in nested cells.
     pub fn paragraph_count(&self) -> usize {
         self.paragraphs
+    }
+
+    /// Number of logical grid columns in the copied region.
+    pub fn column_count(&self) -> usize {
+        WordDocument::resolved_table_column_count(&self.table)
     }
 
     /// Replaces consecutive pasted paragraphs with the copied grid as one edit.
@@ -138,27 +144,40 @@ impl NestedTableClipboard {
 }
 
 impl WordDocument {
-    /// Captures a full rectangular table containing another table. Cell
+    /// Captures the selected grid and any nested tables in its cells. Cell
     /// contents are taken separately by the clipboard's ordinary text path.
     pub fn copy_nested_table(
         &self,
         rectangle: &TableCellRectangle,
     ) -> Option<NestedTableClipboard> {
         let source = rectangle.table(self)?;
-        if rectangle.cells().len() != source.rows.iter().map(|row| row.cells.len()).sum::<usize>() {
+        if !rectangle.cells().iter().any(|&(row, cell)| {
+            source.rows[row].cells[cell]
+                .blocks
+                .iter()
+                .any(|block| matches!(block, BodyElement::Table(_)))
+        }) {
             return None;
         }
-        let mut table = source.clone();
-        let (paragraphs, nested) = empty_table(&mut table)?;
-        if !nested || paragraphs == 0 || paragraphs != rectangle.paragraphs(self).count() {
-            return None;
-        }
+        let whole =
+            rectangle.cells().len() == source.rows.iter().map(|row| row.cells.len()).sum::<usize>();
+        let raw = self.raw_document.as_ref()?.element(source.node_id?)?;
         let mut slots = 0;
-        let grid = copy_grid(
-            self.raw_document.as_ref()?.element(source.node_id?)?,
-            &mut slots,
-        )?;
-        (slots == paragraphs).then_some(NestedTableClipboard {
+        let (mut table, grid) = if whole {
+            (source.clone(), copy_grid(raw, &mut slots)?)
+        } else {
+            let crop = TableCrop::from_selection(source, rectangle)?;
+            let grid = crop.copy_grid(raw, &mut slots)?;
+            (crop.copy_table(source), grid)
+        };
+        let paragraphs = empty_table(&mut table)?;
+        if paragraphs == 0
+            || paragraphs != rectangle.paragraphs(self).count()
+            || slots != paragraphs
+        {
+            return None;
+        }
+        Some(NestedTableClipboard {
             table,
             grid,
             paragraphs,
@@ -166,9 +185,251 @@ impl WordDocument {
     }
 }
 
-fn empty_table(table: &mut Table) -> Option<(usize, bool)> {
+struct TableCrop {
+    first_row: usize,
+    columns: Range<usize>,
+    source_columns: usize,
+    rows: Vec<RowCrop>,
+}
+
+struct RowCrop {
+    cells: Range<usize>,
+    columns: Range<usize>,
+    raw_row: XmlNodeId,
+    raw_cells: Vec<XmlNodeId>,
+}
+
+impl TableCrop {
+    fn from_selection(table: &Table, rectangle: &TableCellRectangle) -> Option<Self> {
+        let first_row = rectangle.cells().first()?.0;
+        let mut rows = Vec::new();
+        for (offset, selected) in rectangle.cells().chunk_by(|a, b| a.0 == b.0).enumerate() {
+            let (row_index, first_cell) = selected[0];
+            if row_index != first_row + offset
+                || !selected
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, &(_, cell))| cell == first_cell + offset)
+            {
+                return None;
+            }
+            let cells = first_cell..first_cell + selected.len();
+            let row = table.rows.get(row_index)?;
+            let boundaries = WordDocument::row_cell_boundaries(row);
+            let selected = boundaries.get(cells.clone())?;
+            rows.push(RowCrop {
+                columns: selected.first()?.start..selected.last()?.end,
+                raw_row: row.node_id?,
+                raw_cells: row
+                    .cells
+                    .get(cells.clone())?
+                    .iter()
+                    .map(|cell| cell.node_id)
+                    .collect::<Option<_>>()?,
+                cells,
+            });
+        }
+        let columns = rows.iter().map(|row| row.columns.start).min()?
+            ..rows.iter().map(|row| row.columns.end).max()?;
+        let source_columns = WordDocument::resolved_table_column_count(table);
+        (columns.end <= source_columns).then_some(Self {
+            first_row,
+            columns,
+            source_columns,
+            rows,
+        })
+    }
+
+    fn narrower(&self) -> bool {
+        self.columns.len() != self.source_columns
+    }
+
+    fn copy_table(&self, source: &Table) -> Table {
+        let rows = self
+            .rows
+            .iter()
+            .zip(&source.rows[self.first_row..])
+            .map(|(crop, source)| {
+                let mut row = source.clone();
+                row.cells.truncate(crop.cells.end);
+                row.cells.drain(..crop.cells.start);
+                let (before, after) = self.omissions(crop);
+                row.grid_before = (before != 0).then_some(before as u32);
+                row.grid_after = (after != 0).then_some(after as u32);
+                row.width_before = None;
+                row.width_after = None;
+                row
+            })
+            .collect();
+        let columns = self
+            .columns
+            .clone()
+            .map(|index| source.columns.get(index).cloned().unwrap_or_default())
+            .collect();
+        let mut style = source.style.clone();
+        if self.narrower() {
+            style.remove("width");
+        }
+        // Clone only the selected rows, not the unselected document content.
+        Table {
+            rows,
+            columns,
+            style,
+            cell_style: source.cell_style.clone(),
+            style_name: source.style_name.clone(),
+            class_name: source.class_name.clone(),
+            col_band_size: source.col_band_size,
+            row_band_size: source.row_band_size,
+            look: source.look,
+            resolved_style: None,
+            borders: source.borders.clone(),
+            cell_margins: source.cell_margins.clone(),
+            cell_spacing: source.cell_spacing,
+            table_layout: source.table_layout,
+            bidi_visual: source.bidi_visual,
+            node_id: source.node_id,
+        }
+    }
+
+    fn omissions(&self, row: &RowCrop) -> (usize, usize) {
+        (
+            row.columns.start - self.columns.start,
+            self.columns.end - row.columns.end,
+        )
+    }
+
+    fn copy_grid(&self, source: &XmlElement, slots: &mut usize) -> Option<XmlElement> {
+        let mut grid = grid_shell(source);
+        let mut row_index = 0usize;
+        let mut has_grid = false;
+        for child in grid_children(source, &["w:tblPr", "w:tblGrid", "w:tr"]) {
+            let child = child?;
+            match child.name.as_str() {
+                "w:tblPr" => {
+                    let mut props = copy_grid_properties(child);
+                    if self.narrower() {
+                        props.children.retain(|node| !is_element(node, "w:tblW"));
+                    }
+                    grid.children.push(XmlNode::Element(props));
+                }
+                "w:tblGrid" => {
+                    if has_grid {
+                        return None;
+                    }
+                    let columns = grid_children(child, &["w:gridCol", "w:tblGridChange"])
+                        .collect::<Option<Vec<_>>>()?;
+                    let columns: Vec<_> = columns
+                        .into_iter()
+                        .filter(|col| col.name == "w:gridCol")
+                        .collect();
+                    let mut copied = grid_shell(child);
+                    copied.children =
+                        self.columns
+                            .clone()
+                            .map(|index| {
+                                XmlNode::Element(columns.get(index).map_or_else(
+                                    || empty_element("w:gridCol"),
+                                    |col| (*col).clone(),
+                                ))
+                            })
+                            .collect();
+                    grid.children.push(XmlNode::Element(copied));
+                    has_grid = true;
+                }
+                "w:tr" => {
+                    if let Some(crop) = row_index
+                        .checked_sub(self.first_row)
+                        .and_then(|index| self.rows.get(index))
+                    {
+                        if !has_grid {
+                            let mut columns = empty_element("w:tblGrid");
+                            columns.children = self
+                                .columns
+                                .clone()
+                                .map(|_| XmlNode::Element(empty_element("w:gridCol")))
+                                .collect();
+                            grid.children.push(XmlNode::Element(columns));
+                            has_grid = true;
+                        }
+                        grid.children
+                            .push(XmlNode::Element(self.copy_row(child, crop, slots)?));
+                    }
+                    row_index += 1;
+                }
+                _ => unreachable!("validated grid child"),
+            }
+        }
+        (row_index >= self.first_row + self.rows.len()).then_some(grid)
+    }
+
+    fn copy_row(
+        &self,
+        source: &XmlElement,
+        crop: &RowCrop,
+        slots: &mut usize,
+    ) -> Option<XmlElement> {
+        if source.id != crop.raw_row {
+            return None;
+        }
+        let mut row = grid_shell(source);
+        let mut properties = empty_element("w:trPr");
+        let mut cells = Vec::with_capacity(crop.cells.len());
+        let mut cell_index = 0;
+        for child in grid_children(source, &["w:tblPrEx", "w:trPr", "w:tc"]) {
+            let child = child?;
+            match child.name.as_str() {
+                "w:tblPrEx" => row
+                    .children
+                    .push(XmlNode::Element(copy_grid_properties(child))),
+                "w:trPr" => properties = copy_grid_properties(child),
+                "w:tc" => {
+                    if crop.cells.contains(&cell_index) {
+                        if crop.raw_cells.get(cells.len()) != Some(&child.id) {
+                            return None;
+                        }
+                        cells.push(XmlNode::Element(copy_grid(child, slots)?));
+                    }
+                    cell_index += 1;
+                }
+                _ => unreachable!("validated row child"),
+            }
+        }
+        if cells.len() != crop.cells.len() {
+            return None;
+        }
+        properties.children.retain(|node| {
+            !["w:gridBefore", "w:gridAfter", "w:wBefore", "w:wAfter"]
+                .iter()
+                .any(|name| is_element(node, name))
+        });
+        let at = properties
+            .children
+            .iter()
+            .take_while(|node| is_element(node, "w:cnfStyle") || is_element(node, "w:divId"))
+            .count();
+        let (before, after) = self.omissions(crop);
+        let omissions = [("w:gridBefore", before), ("w:gridAfter", after)]
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(name, count)| {
+                let mut element = empty_element(name);
+                element.attributes.push(crate::docx_xml::XmlAttribute {
+                    name: String::from("w:val"),
+                    value: count.to_string(),
+                });
+                XmlNode::Element(element)
+            });
+        properties.children.splice(at..at, omissions);
+        if !properties.children.is_empty() || !properties.attributes.is_empty() {
+            row.children.push(XmlNode::Element(properties));
+        }
+        row.children.extend(cells);
+        Some(row)
+    }
+}
+
+fn empty_table(table: &mut Table) -> Option<usize> {
     let mut paragraphs = 0;
-    let mut nested = false;
     table.resolved_style = None;
     for row in &mut table.rows {
         row.revision = None;
@@ -186,17 +447,13 @@ fn empty_table(table: &mut Table) -> Option<(usize, bool)> {
                         paragraph.comment_markers.clear();
                         paragraphs += 1;
                     }
-                    BodyElement::Table(table) => {
-                        let (count, _) = empty_table(table)?;
-                        paragraphs += count;
-                        nested = true;
-                    }
+                    BodyElement::Table(table) => paragraphs += empty_table(table)?,
                     BodyElement::Math(_) => return None,
                 }
             }
         }
     }
-    Some((paragraphs, nested))
+    Some(paragraphs)
 }
 
 // Keep authored widths, styles, borders, and cell geometry. The actual
@@ -208,34 +465,54 @@ fn copy_grid(source: &XmlElement, slots: &mut usize) -> Option<XmlElement> {
         "w:tc" => &["w:tcPr", "w:p", "w:tbl"],
         _ => return None,
     };
-    let mut children = Vec::new();
-    for node in &source.children {
-        let child = match node {
-            XmlNode::Text(text) if text.trim().is_empty() => continue,
-            XmlNode::Element(child) if allowed.contains(&child.name.as_str()) => child,
-            _ => return None,
-        };
+    let mut grid = grid_shell(source);
+    for child in grid_children(source, allowed) {
+        let child = child?;
         let child = match child.name.as_str() {
             "w:p" => {
                 *slots += 1;
-                XmlElement {
-                    id: XmlNodeId::new(0),
-                    name: String::from("w:p"),
-                    attributes: Vec::new(),
-                    children: Vec::new(),
-                }
+                empty_element("w:p")
             }
             "w:tbl" | "w:tr" | "w:tc" => copy_grid(child, slots)?,
             _ => copy_grid_properties(child),
         };
-        children.push(XmlNode::Element(child));
+        grid.children.push(XmlNode::Element(child));
     }
-    Some(XmlElement {
+    Some(grid)
+}
+
+fn grid_children<'a, 'b>(
+    source: &'a XmlElement,
+    allowed: &'b [&'b str],
+) -> impl Iterator<Item = Option<&'a XmlElement>> + use<'a, 'b> {
+    source
+        .children
+        .iter()
+        .filter(|node| !matches!(node, XmlNode::Text(text) if text.trim().is_empty()))
+        .map(|node| match node {
+            XmlNode::Element(child) if allowed.contains(&child.name.as_str()) => Some(child),
+            _ => None,
+        })
+}
+
+fn is_element(node: &XmlNode, name: &str) -> bool {
+    matches!(node, XmlNode::Element(element) if element.name == name)
+}
+
+fn empty_element(name: &str) -> XmlElement {
+    XmlElement {
         id: XmlNodeId::new(0),
-        name: source.name.clone(),
+        name: name.into(),
+        attributes: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn grid_shell(source: &XmlElement) -> XmlElement {
+    XmlElement {
         attributes: source.attributes.clone(),
-        children,
-    })
+        ..empty_element(&source.name)
+    }
 }
 
 fn copy_grid_properties(source: &XmlElement) -> XmlElement {

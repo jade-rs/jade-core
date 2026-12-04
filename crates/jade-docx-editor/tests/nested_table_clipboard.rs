@@ -59,3 +59,68 @@ fn wrapping_the_clipboard_paragraphs_keeps_their_xml_and_nested_geometry() {
         .is_err());
     assert_eq!(target.xml(), after);
 }
+
+#[test]
+fn copying_an_offset_rectangle_keeps_nested_grids_and_vertical_merges() {
+    let source = common::Session::open(
+        concat!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>"#,
+            r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p/></w:tc><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>D</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p/></w:tc><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>F</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        ),
+        &[],
+    );
+    let rectangle = source
+        .document
+        .table_cell_rectangle(SelectionRange::new(
+            TextPosition::new(4, 0),
+            TextPosition::new(10, 1),
+        ))
+        .expect("rectangle ending below the nested table");
+    assert_eq!(rectangle.cells(), [(1, 1), (1, 2), (2, 1), (2, 2)]);
+    let fragment = source.document.copy_nested_table(&rectangle).unwrap();
+    assert_eq!(fragment.paragraph_count(), 6);
+
+    let mut target = common::Session::open(
+        concat!(
+            r#"<w:p><w:r><w:t>B</w:t></w:r></w:p><w:p><w:r><w:t>C</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>D</w:t></w:r></w:p><w:p><w:r><w:t>E</w:t></w:r></w:p>"#,
+            r#"<w:p/><w:p><w:r><w:t>F</w:t></w:r></w:p><w:p/>"#,
+        ),
+        &[],
+    );
+    let original = target.xml();
+    target.run(Box::new(fragment.wrap_paragraphs(0)));
+    let pasted = target.xml();
+    let reopened = target.reopened();
+    let outer = reopened.table_by_order(0).unwrap();
+    assert_eq!(reopened.table_dimensions(0), Some((2, 2)));
+    assert_eq!(reopened.table_dimensions(1), Some((1, 1)));
+    assert_eq!(
+        outer
+            .columns
+            .iter()
+            .map(|col| col.width)
+            .collect::<Vec<_>>(),
+        [Some(100.0), Some(150.0)]
+    );
+    assert!(!outer.rows[0].is_header);
+    assert_eq!(
+        outer.rows[0].cells[0].vertical_merge.as_deref(),
+        Some("restart")
+    );
+    assert_eq!(
+        outer.rows[1].cells[0].vertical_merge.as_deref(),
+        Some("continue")
+    );
+    assert!(!pasted.contains("w:w=\"6000\""));
+    target.undo();
+    assert_eq!(target.xml(), original);
+    target.redo();
+    assert_eq!(target.xml(), pasted);
+}
