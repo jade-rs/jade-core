@@ -4063,6 +4063,54 @@
       "fixture": "word-windows-edge-small-slack-yu22-left-balance1-compat15",
       "docx_sha256": "eccd444c2e408e0cfa1eb69a712513d3a966431253de806f12e2460e827cfe83"
     },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start0-mirror0",
+    "docx_sha256": "81509cc55af00f27353288d0ff25478ce72a9810ea30a7d2b34c84645c88a73b"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start0-mirror1",
+    "docx_sha256": "1e386b03b58341cba043e0b30fcbd88f26af33ef66532d3ce50c145bfef1355e"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start1-mirror0",
+    "docx_sha256": "b36eab288909508dfd0c901cfb835b68e472eeaa7c7436b8aeeb75d210ce21b1"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start1-mirror1",
+    "docx_sha256": "05d91ad9df48799992b30d367cbadcdae3c83080952ce76c202854c172adbd44"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start2-mirror0",
+    "docx_sha256": "16b5f820e510267a3b203ce590393ae4107714db9ea791dd2b1021d765df8f26"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-inside-start2-mirror1",
+    "docx_sha256": "47ddea2e2b2cdfae13c5ee8578e4819a18e473995c79aa2e6407d6fcb07cfe20"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start0-mirror0",
+    "docx_sha256": "5e4d4a96cf542ce9ee35f99662f07e77cfce114528472af3bfc2940bf7c45087"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start0-mirror1",
+    "docx_sha256": "e36a7b510570bfc339fe662bf5590af83bcf68aa5de814eb5baf35382cd1cea2"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start1-mirror0",
+    "docx_sha256": "b311f2f13266976b68fa3a799d953c4599a0302d766682e3c86505a0ba22924a"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start1-mirror1",
+    "docx_sha256": "564b88d68caa21531d35e12bb53e37bba4a12f91355975553504e7803e998a8b"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start2-mirror0",
+    "docx_sha256": "18fd576b52c570629174dfa261b318d55d7b77faf0bd6f59cf3de2de7cec094c"
+  },
+  {
+    "fixture": "word-windows-edge-facing-paragraph-frame-outside-start2-mirror1",
+    "docx_sha256": "6c7aa88085a00536d537b7425065a5c04db412c07e8e3668a2bc27e46d8a9c87"
+  },
     {
       "fixture": "word-windows-edge-fallback-residual-arial-arial-size12-both-balance0-compat15",
       "docx_sha256": "dd68e71a2809c687f154d3d4c445450231cdfb89218b89c9eb600ae244632941"

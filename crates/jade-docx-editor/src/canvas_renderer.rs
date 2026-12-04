@@ -27261,7 +27261,7 @@ where
                     column_left,
                     column_width,
                     anchor_top: self.current_y,
-                    page_number: self.current_page_number,
+                    page_number: self.facing_layout_page_number(),
                 };
                 let rect = resolve_paragraph_frame_rect(&frame, &boxes, width, estimated_height);
                 ActiveParagraphFrame {
@@ -48845,6 +48845,17 @@ where
     /// The number a `PAGE` field shows on a 1-based physical page, the
     /// sections' `w:pgNumType` starts applied, before its numeral format
     /// (ECMA-376 Part 1 §17.6.12).
+    fn facing_layout_page_number(&self) -> usize {
+        if !self.pageless_mode
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.page_number_value(self.current_page_number)
+        } else {
+            self.current_page_number
+        }
+    }
+
     fn page_number_value(&self, physical_page: usize) -> usize {
         let value = self.page_number_value_from_table(physical_page);
         #[cfg(test)]
