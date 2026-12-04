@@ -2405,7 +2405,7 @@ impl Painter for SkiaPainter {
         self.shared.text_output_dpi.get()
     }
 
-    fn supports_font_glyphs(&self) -> bool {
+    fn is_vector_output(&self) -> bool {
         matches!(
             &*self.shared.surface.borrow(),
             PaintSurface::Recording {
@@ -2413,6 +2413,10 @@ impl Painter for SkiaPainter {
                 ..
             }
         )
+    }
+
+    fn supports_font_glyphs(&self) -> bool {
+        self.is_vector_output()
     }
 
     fn try_fill_font_glyph(
