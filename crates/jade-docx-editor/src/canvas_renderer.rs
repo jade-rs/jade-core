@@ -3460,6 +3460,12 @@ fn resolve_paragraph_box_borders(
         };
     }
     let mut resolved = resolve_paragraph_borders(&boxed)?;
+    if let Some(divider) = resolved.top.as_mut().filter(|edge| {
+        incoming.is_some() && edge.kind == BorderKind::DashSmallGap && edge.width_px == 0.0
+    }) {
+        // Word's widthless close-dash separator paints one continuous printer dot.
+        divider.kind = BorderKind::Single;
+    }
     resolved.incoming = incoming;
     resolved.outgoing = outgoing;
     Some(resolved)
@@ -22540,7 +22546,7 @@ where
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
-                            || vector_pattern(kind)
+                            || windows_paragraph_dash_pattern(kind).is_some()
                     })
             });
         // Without a bottom rule, Word extends the patterned sides through the
@@ -28094,7 +28100,7 @@ where
                         };
                         self.paint_paragraph_border_edge(
                             edge, side, separator_inner - separator.width_px, width, outer,
-                            edge.width_px, None, true, false, commands_out,
+                            edge.width_px, None, true, 0.0, false, commands_out,
                         );
                         separator_inner + if solid_hairline_separator { width } else { 0.0 }
                     });
@@ -28131,6 +28137,7 @@ where
                     }),
                 }),
                 windows_box,
+                0.0,
                 trim_subdot_end,
                 commands_out,
             );
@@ -28183,6 +28190,8 @@ where
                     inner_gap: None,
                 }),
                 windows_box,
+                // Word positions the divider's close dashes on its PDF tile grid.
+                if separator.is_some() { points_to_px(0.375) } else { 0.0 },
                 false,
                 commands_out,
             );
@@ -28237,13 +28246,13 @@ where
             left
         };
         self.paint_paragraph_border_edge(
-            edge, side, start, right_corner - start, outer, edge.width_px, None, true, false, commands_out,
+            edge, side, start, right_corner - start, outer, edge.width_px, None, true, 0.0, false, commands_out,
         );
         if right_matches {
             fill(self, right_corner, top, right_print_width, edge.width_px, &edge.color, commands_out);
         } else {
             self.paint_paragraph_border_edge(
-                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, false,
+                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, 0.0, false,
                 commands_out,
             );
         }
@@ -28264,6 +28273,7 @@ where
         thickness: f64,
         double_join: Option<DoubleParagraphBorderJoin>,
         windows_pattern: bool,
+        dash_origin: f64,
         trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
@@ -28302,7 +28312,7 @@ where
             // clips the tiles to the paragraph rule's span.
             let pattern_start = if edge.kind == BorderKind::DashSmallGap {
                 let period = width * pattern.iter().sum::<f64>();
-                (start / period).floor() * period
+                dash_origin + ((start - dash_origin) / period).floor() * period
             } else {
                 start
             };
@@ -30531,17 +30541,22 @@ where
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
                 let horizontal_only = borders.left.is_none() && borders.right.is_none();
+                let windows_box_edge = |edge: &ResolvedBorderEdge| {
+                    matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                        || windows_paragraph_dash_pattern(edge.kind).is_some()
+                            && (horizontal_only || edge.kind != BorderKind::DashSmallGap)
+                };
                 let windows_box = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && borders.bar.is_none()
-                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
+                    && borders.top.as_ref().is_none_or(|edge| {
+                        windows_box_edge(edge)
+                            || borders.incoming.is_some() && edge.kind == BorderKind::DashSmallGap
+                    })
+                    && [&borders.bottom, &borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .all(|edge| {
-                            matches!(edge.kind, BorderKind::Single | BorderKind::Double)
-                                || windows_paragraph_dash_pattern(edge.kind).is_some()
-                                    && (horizontal_only || edge.kind != BorderKind::DashSmallGap)
-                        });
+                        .all(windows_box_edge);
                 let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);
@@ -42947,6 +42962,7 @@ where
                     thickness,
                     None,
                     false,
+                    0.0,
                     false,
                     &mut commands_out,
                 );
