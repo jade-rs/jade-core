@@ -3460,6 +3460,12 @@ fn resolve_paragraph_box_borders(
         };
     }
     let mut resolved = resolve_paragraph_borders(&boxed)?;
+    if let Some(divider) = resolved.top.as_mut().filter(|edge| {
+        incoming.is_some() && edge.kind == BorderKind::DashSmallGap && edge.width_px == 0.0
+    }) {
+        // Word's widthless close-dash separator paints one continuous printer dot.
+        divider.kind = BorderKind::Single;
+    }
     resolved.incoming = incoming;
     resolved.outgoing = outgoing;
     Some(resolved)
@@ -22540,7 +22546,7 @@ where
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
-                            || vector_pattern(kind)
+                            || windows_paragraph_dash_pattern(kind).is_some()
                     })
             });
         // Without a bottom rule, Word extends the patterned sides through the
@@ -30531,17 +30537,22 @@ where
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
                 let horizontal_only = borders.left.is_none() && borders.right.is_none();
+                let windows_box_edge = |edge: &ResolvedBorderEdge| {
+                    matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                        || windows_paragraph_dash_pattern(edge.kind).is_some()
+                            && (horizontal_only || edge.kind != BorderKind::DashSmallGap)
+                };
                 let windows_box = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && borders.bar.is_none()
-                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
+                    && borders.top.as_ref().is_none_or(|edge| {
+                        windows_box_edge(edge)
+                            || borders.incoming.is_some() && edge.kind == BorderKind::DashSmallGap
+                    })
+                    && [&borders.bottom, &borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .all(|edge| {
-                            matches!(edge.kind, BorderKind::Single | BorderKind::Double)
-                                || windows_paragraph_dash_pattern(edge.kind).is_some()
-                                    && (horizontal_only || edge.kind != BorderKind::DashSmallGap)
-                        });
+                        .all(windows_box_edge);
                 let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);
