@@ -1,6 +1,7 @@
 """Compare paragraph border placement and paint with the Windows Word capture."""
 
 import argparse
+from functools import partial
 from pathlib import Path
 
 from check_platform_coordinates import require
@@ -19,7 +20,10 @@ from generate_windows_hairline_pattern_cases import (
     column_padding_variants, crossed_flow_pattern_variants, default_padding_variants,
     divider_padding_variants, explicit_padding_variants, same_flow_pattern_variants,
 )
-from generate_windows_close_dash_join_cases import close_dash_divider_variants
+from compare_windows_close_dash_print import compare_close_dash_sides
+from generate_windows_close_dash_join_cases import (
+    close_dash_divider_variants, close_dash_side_variants, close_side_spacing_variants,
+)
 from generate_windows_hairline_join_cases import (
     hairline_shared_side_variants, hairline_solid_side_variants, nominal_mixed_join_variants,
 )
@@ -138,6 +142,8 @@ SOLID_MIXED_JOIN_CAPTURE_SHA256 = '8dfca9be4abb526205693ca9c7f64e4b5c947126a8387
 HAIRLINE_SOLID_SIDE_CAPTURE_SHA256 = '5d76087f089d5e0b4e76c85ac533739d64873498caadef6d03ac6eb763b4edfc'
 HAIRLINE_SHARED_SIDE_CAPTURE_SHA256 = '1744ea8649539b4a84162cd667e24b09780dc2d4d651aa30809f93483aad1bd9'
 CLOSE_DASH_DIVIDERS_CAPTURE_SHA256 = '85ddb1dbccc40c4133df0297e61b920d3f5ff2f90f6a44e2ae9817f3046b5b60'
+CLOSE_DASH_SIDES_CAPTURE_SHA256 = 'bf2f6b6c779d6e5c52d471e062a378007363025673497901f9c155a3c0bacbe6'
+CLOSE_SIDE_SPACING_CAPTURE_SHA256 = '0d69bda4d13c6a0a08f82bde0cc12c9a15e1806c8c1b44bdc68e0cd18e8eb280'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -669,3 +675,14 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_close_dash_dividers)
+
+    for mode, digest, variants in (
+        ('close-dash-sides', CLOSE_DASH_SIDES_CAPTURE_SHA256, close_dash_side_variants),
+        ('close-side-spacing', CLOSE_SIDE_SPACING_CAPTURE_SHA256, close_side_spacing_variants),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        check_capture(capture, digest, {name for _, name, _ in variants()},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True,
+                      compare_vector_shapes=partial(compare_close_dash_sides, capture))

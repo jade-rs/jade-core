@@ -22534,14 +22534,18 @@ where
             && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
                 borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
-                    && [&borders.top, &borders.bottom, &borders.left, &borders.right]
+                    && [
+                        (&borders.top, false), (&borders.bottom, false),
+                        (&borders.left, true), (&borders.right, true),
+                    ]
                         .into_iter()
-                        .flatten()
-                        .filter(|edge| edge.is_visible())
-                        .all(|edge| {
+                        .all(|(edge, vertical)| edge.as_ref().is_none_or(|edge| {
                             let kind = parse_border_kind(edge.val.as_ref());
-                            matches!(kind, BorderKind::Single | BorderKind::Double) || vector_pattern(kind)
-                        })
+                            !edge.is_visible()
+                                || matches!(kind, BorderKind::Single | BorderKind::Double)
+                                || vector_pattern(kind)
+                                || vertical && kind == BorderKind::DashSmallGap && edge.size_eighths.is_some()
+                        }))
                     && borders.between.as_ref().is_none_or(|edge| {
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
@@ -30553,10 +30557,17 @@ where
                         windows_box_edge(edge)
                             || borders.incoming.is_some() && edge.kind == BorderKind::DashSmallGap
                     })
-                    && [&borders.bottom, &borders.left, &borders.right]
+                    && borders.bottom.as_ref().is_none_or(windows_box_edge)
+                    && [&borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .all(windows_box_edge);
+                        .all(|edge| {
+                            windows_box_edge(edge)
+                                // Word's print mask tiles sized close dashes
+                                // against the page's vertical origin.
+                                || edge.kind == BorderKind::DashSmallGap && edge.width_px > 0.0
+                                    && (borders.incoming.is_some() || borders.outgoing.is_some())
+                        });
                 let (border_left, border_right) = if windows_box {
                     let outset = points_to_px(1.5);
                     let hang = paragraph_style.first_line_indent.min(0.0);

@@ -17,6 +17,13 @@ def close_dash_divider_variants():
         yield seed, name, hairline
 
 
+def close_dash_side_variants():
+    for divider, width, spacing in product(('single', 'double'), (8, 16), (0, 4)):
+        seed = f'{PREFIX}hairline-{divider}-size{width}-keep-lines-page'
+        name = f'{PREFIX}hairline-join-close-side-{divider}-size{width}-space{spacing}'
+        yield seed, name, spacing
+
+
 def generate_close_dash_dividers(output, fixtures=FIXTURES):
     def change(box, index, hairline):
         def divider(edge):
@@ -27,6 +34,28 @@ def generate_close_dash_dividers(output, fixtures=FIXTURES):
 
     yield from generate_variants(output, fixtures, close_dash_divider_variants, change)
 
+
+def generate_close_dash_sides(output, fixtures=FIXTURES, *, variants=close_dash_side_variants):
+    def change(box, index, spacing):
+        for side in ('left', 'right'):
+            box = update_edge(box, side, lambda edge: edge.replace('w:val="dashed"', 'w:val="dashSmallGap"'))
+        return update_edge(box, 'between', lambda edge: edge.replace('w:space="4"', f'w:space="{spacing}"'))
+
+    yield from generate_variants(output, fixtures, variants, change)
+
+
+def close_side_spacing_variants():
+    for width, padding in product((8, 16), (1, 2, 3, 6)):
+        seed = f'{PREFIX}hairline-double-size{width}-keep-lines-page'
+        name = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, name, padding
+
+
+def generate_close_side_spacing(output, fixtures=FIXTURES):
+    yield from generate_close_dash_sides(output, fixtures, variants=close_side_spacing_variants)
+
+
 if __name__ == '__main__':
-    for fixture in generate_close_dash_dividers(FIXTURES):
-        print(fixture)
+    for generate in (generate_close_dash_dividers, generate_close_dash_sides, generate_close_side_spacing):
+        for fixture in generate(FIXTURES):
+            print(fixture)
