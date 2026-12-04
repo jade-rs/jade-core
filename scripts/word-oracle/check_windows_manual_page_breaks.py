@@ -786,6 +786,21 @@ def check_behind_text_anchor_pictures(output_dir, native_executable, system_font
     )
 
 
+def check_text_anchored_picture_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_wrapped_picture_flow_cases import wrapped_flow_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'text-anchored-picture-flow' / f'word-{WORD_VERSION}.zip',
+        '7f04438e3fae7ceb36b3101a9934d25a70c5c125a575061682251b0184a8737e',
+        {name for name, *_ in wrapped_flow_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -877,6 +892,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
+    check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
