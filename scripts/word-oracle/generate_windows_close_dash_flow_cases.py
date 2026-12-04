@@ -348,6 +348,28 @@ def generate_close_interior_tile_origins(output, fixtures=FIXTURES):
         yield name
 
 
+def close_leading_width_variants():
+    for width, padding, after in product((6, 12), (0, 4), (153, 227)):
+        base = f'{PREFIX}hairline-join-close-side-double-size'
+        seed = f'{base}8-space{padding}-line330'
+        yield seed, f'{base}{width}-space{padding}-line330-leading-after{after}', width, after
+
+
+def generate_close_leading_width_controls(output, fixtures=FIXTURES):
+    for seed, name, width, after in close_leading_width_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, sides = re.subn(r'(<w:(?:left|right)\b[^>]* w:sz=)"8"',
+                             lambda match: f'{match[1]}"{width}"', xml)
+        spacing = 'w:after="200" w:line="330"'
+        if sides != 6 or xml.count(spacing) != 3:
+            raise ValueError(f'Expected the sides and spacing of three boxes in {seed}')
+        parts['word/document.xml'] = xml.replace(spacing, f'w:after="{after}" w:line="330"', 1).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -386,4 +408,6 @@ if __name__ == '__main__':
     for fixture in generate_close_tail_width_controls(FIXTURES):
         print(fixture)
     for fixture in generate_close_interior_tile_origins(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_width_controls(FIXTURES):
         print(fixture)

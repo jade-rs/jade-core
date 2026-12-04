@@ -28,7 +28,7 @@ from generate_windows_close_dash_flow_cases import (
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
     close_side_column_variants, close_side_dashed_divider_variants, close_side_divider_padding_variants,
-    close_tail_width_variants, close_interior_tile_origin_variants,
+    close_tail_width_variants, close_interior_tile_origin_variants, close_leading_width_variants,
     close_closing_tail_variants, close_leading_pdf_variants, close_leading_tail_variants, close_side_compound_variants, close_side_exact_line_variants,
     close_side_footer_boundary_variants, close_side_footer_threshold_variants, close_side_origin_variants,
 )
@@ -167,6 +167,7 @@ CLOSE_SIDE_EXACT_CAPTURE_SHA256 = '1cf7bf9e8b53a2688ea367149735944a57fc65f27009d
 CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b5a714a7f936e1bd46'
 CLOSE_TAIL_WIDTH_CAPTURE_SHA256 = 'ab579f6a9d9768e4fa8738b6bfc499e28dbf80244ae258c36220b79f260d29c3'
 CLOSE_CLOSING_TAIL_CAPTURE_SHA256 = '37d618d1443d1813404c9751d18b684b7f2c6921a7f233489a2172e215c85eae'
+CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda180210fd02868ae5b10875'
 CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
 CLOSE_BOX_MINIMUM_CAPTURE_SHA256 = '862b9a6ef6c58fedb90be40c900dac8b2cb7de1f8fcd0fa0e8eb3ff914efd666'
@@ -829,3 +830,15 @@ if __name__ == '__main__':
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
+
+    capture = CAPTURE_ROOT / 'paragraph-close-leading-width-controls' / f'word-{WORD_VERSION}.zip'
+    for options, comparator, output in (
+        (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+        (('--without-page-image', '--word-pdf-patterns'),
+         compare_close_leading_tail_pdf, args.output_directory / 'word-pdf'),
+    ):
+        check_capture(capture, CLOSE_LEADING_WIDTH_CAPTURE_SHA256,
+                      {case[1] for case in close_leading_width_variants()},
+                      output.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, options, page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=comparator)
