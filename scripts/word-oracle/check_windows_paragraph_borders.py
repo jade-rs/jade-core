@@ -14,6 +14,7 @@ from generate_windows_auto_line_fit_cases import automatic_line_fit_names
 from generate_windows_facing_page_number_cases import facing_page_number_names
 from generate_windows_facing_paragraph_border_cases import facing_border_variants
 from generate_windows_open_paragraph_side_cases import open_paragraph_side_variants
+from generate_windows_invisible_paragraph_edge_cases import invisible_paragraph_edge_variants
 from generate_windows_mixed_paragraph_border_cases import (
     COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
     mixed_box_variants, rtl_mixed_box_variants,
@@ -186,6 +187,7 @@ LEGACY_BAR_FLOW_CAPTURE_SHA256 = 'bed5156e0311f345c05fa6828f313956e5e837e1c76fea
 MIRRORED_BAR_CAPTURE_SHA256 = '6ed1aa97498c71b2c612349e407347192ff02f9ba07b083f477a942c5b6adb79'
 PLAIN_AUTO_LINE_FIT_CAPTURE_SHA256 = '3c8254ad6132ba876b52b803380b0178be3668586cae173a67e60cdab65f2833'
 FACING_PAGE_NUMBER_CAPTURE_SHA256 = '5ed5a3b20411b3be3204e1eb3e4beec97cf7b3d0e2b99028416c8f112d0d31ee'
+INVISIBLE_PARAGRAPH_EDGE_CAPTURE_SHA256 = 'feba711e87e491a4f01c1be2e14450a2d18e93aa29725d591b0a878cfe02a6ff'
 OPEN_PARAGRAPH_SIDE_CAPTURE_SHA256 = '7794459cdcdf0cefd33242958467f9d60812e48b08f13b5328c496d5c84fd1d5'
 FACING_PARAGRAPH_BORDERS_CAPTURE_SHA256 = 'be45a264ad20f02d0043b01a8cb669fe35614f93f4ab9562e927ec3f0604e4f1'
 SINGLE_COLUMN_MIRROR_CAPTURE_SHA256 = '58b896b31293aedf6f3d17e2bac12cf7766f52f8614cd976a5a9ac6813e8044e'
@@ -239,16 +241,26 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=N
                     f'{fixture}: page {page} {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
 
 
-def compare_coloured_side_borders(word_pdf, native_pdf, fixture):
+def compare_coloured_side_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=None):
     for colour in ('548235', '7030A0'):
         ink = tuple(value / 255 for value in bytes.fromhex(colour))
-        word = rectangles(word_pdf, ink=ink)
-        native = rectangles(native_pdf, ink=ink)
+        word = rectangles(word_pdf, ink=ink, dash_rectangles=dash_rectangles)
+        native = rectangles(native_pdf, ink=ink, dash_rectangles=dash_rectangles)
         require(len(word) == len(native) and any(word), f'{fixture}: incomplete side borders for {colour}')
         for page, (expected, observed) in enumerate(zip(word, native), 1):
             missing, extra = uncovered(expected, observed), uncovered(observed, expected)
             require(not missing and not extra,
                     f'{fixture}: page {page} {colour} borders differ: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def compare_invisible_paragraph_edge(word_pdf, native_pdf, fixture):
+    if '-padding-only-' not in fixture:
+        compare_coloured_side_borders(word_pdf, native_pdf, fixture,
+                                      dash_rectangles=axis_aligned_dash_rectangles)
+    ink = tuple(value / 255 for value in bytes.fromhex('2233AA'))
+    for pdf in (word_pdf, native_pdf):
+        require(not any(rectangles(pdf, ink=ink, dash_rectangles=axis_aligned_dash_rectangles)),
+                f'{fixture}: an invisible edge was painted')
 
 
 def compare_facing_page_number_borders(word_pdf, native_pdf, fixture):
@@ -1000,3 +1012,10 @@ if __name__ == '__main__':
                   args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
                   page_size_tolerance=.05, independent_print_layout=True,
                   compare_vector_shapes=compare_coloured_side_borders)
+
+    capture = CAPTURE_ROOT / 'paragraph-invisible-edge-padding' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, INVISIBLE_PARAGRAPH_EDGE_CAPTURE_SHA256,
+                  {case[0] for case in invisible_paragraph_edge_variants()}, args.output_directory.resolve(),
+                  args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
+                  page_size_tolerance=.05, independent_print_layout=True,
+                  compare_vector_shapes=compare_invisible_paragraph_edge)

@@ -4563,9 +4563,20 @@ pub fn word_space_for_underline_depth_pt(
 /// Calibri paragraph with a 1pt top border 4pt from it 5pt lower, and the one
 /// after a 1pt bottom border 6pt from it 7pt lower.
 pub fn word_paragraph_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
-    edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
+    if let Some(edge) = edge.filter(|edge| edge.is_visible()) {
         word_paragraph_border_width_pt(edge) + edge.space.unwrap_or(0) as f32
+    } else {
+        word_paragraph_invisible_border_padding_pt(edge)
+    }
+}
+
+/// Windows Word keeps the padding of a horizontal paragraph edge marked none.
+pub fn word_paragraph_invisible_border_padding_pt(edge: Option<&BorderEdge>) -> f32 {
+    edge.filter(|edge| {
+        edge.val.as_deref() == Some("none") && word_layout_platform() == WordLayoutPlatform::Windows
     })
+    .and_then(|edge| edge.space)
+    .unwrap_or(0) as f32
 }
 
 /// Painted width of a paragraph border, excluding its spacing.
