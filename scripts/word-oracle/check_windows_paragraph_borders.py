@@ -25,7 +25,8 @@ from compare_windows_close_dash_print import (
 )
 from generate_windows_close_dash_flow_cases import (
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
-    close_resumed_pdf_variants, close_side_column_variants,
+    close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
+    close_side_column_variants,
     close_leading_pdf_variants, close_side_compound_variants, close_side_exact_line_variants,
     close_side_footer_boundary_variants, close_side_footer_threshold_variants, close_side_origin_variants,
 )
@@ -154,6 +155,8 @@ CLOSE_DASH_SIDES_CAPTURE_SHA256 = 'bf2f6b6c779d6e5c52d471e062a378007363025673497
 CLOSE_SIDE_SPACING_CAPTURE_SHA256 = '0d69bda4d13c6a0a08f82bde0cc12c9a15e1806c8c1b44bdc68e0cd18e8eb280'
 CLOSE_DIVIDER_SPACE_CAPTURE_SHA256 = '59327f1bd7a96e6f609d2404c6b5c9653d498bf1a6482b786e7f3b36702b712d'
 CLOSE_SIDE_COLUMN_CAPTURE_SHA256 = '5b6b9c1a20ca00ab5e9c7867b155951b1792ce4e2e312627aad1d8b1a84f7bda'
+CLOSE_COLUMN_PAGES_CAPTURE_SHA256 = '85a5d0213de59f9d67d1a58f1a15b614c4f64a3c83059d9b09dccdc84cddf289'
+CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256 = '7461a9a488976f19c1bd3aca574d9c6effadc904ebcb3edfbb4ff56ba0f7f3e1'
 CLOSE_SIDE_ORIGINS_CAPTURE_SHA256 = 'e5ec74a94f6764edefc92baba47cc4633b70148427f7a8598894f26ed912f9b1'
 CLOSE_SIDE_EXACT_CAPTURE_SHA256 = '1cf7bf9e8b53a2688ea367149735944a57fc65f27009d9986156883f1bca8e61'
 CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b5a714a7f936e1bd46'
@@ -773,14 +776,18 @@ if __name__ == '__main__':
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=partial(compare_close_dash_sides, capture))
 
-    capture = CAPTURE_ROOT / 'paragraph-close-resumed-pdf' / f'word-{WORD_VERSION}.zip'
-    for options, comparator, output in (
-        (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
-        (('--without-page-image', '--word-pdf-patterns'), compare_close_resumed_pdf,
-         args.output_directory / 'word-pdf'),
+    for mode, digest, variants, first_pdf_page in (
+        ('close-resumed-pdf', CLOSE_RESUMED_PDF_CAPTURE_SHA256, close_resumed_pdf_variants, 1),
+        ('close-side-column-margin', CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256, close_side_column_origin_variants, 0),
+        ('close-side-column-page', CLOSE_COLUMN_PAGES_CAPTURE_SHA256, close_side_column_page_variants, 0),
     ):
-        check_capture(capture, CLOSE_RESUMED_PDF_CAPTURE_SHA256,
-                      {name for _, name, _ in close_resumed_pdf_variants()},
-                      output.resolve(), args.native_executable.resolve(),
-                      args.system_fonts, options, page_size_tolerance=.05,
-                      independent_print_layout=True, compare_vector_shapes=comparator)
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        for options, comparator, output in (
+            (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+            (('--without-page-image', '--word-pdf-patterns'),
+             partial(compare_close_resumed_pdf, first_page=first_pdf_page), args.output_directory / 'word-pdf'),
+        ):
+            check_capture(capture, digest, {name for _, name, _ in variants()},
+                          output.resolve(), args.native_executable.resolve(),
+                          args.system_fonts, options, page_size_tolerance=.05,
+                          independent_print_layout=True, compare_vector_shapes=comparator)

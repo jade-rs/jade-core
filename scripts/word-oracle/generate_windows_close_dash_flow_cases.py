@@ -39,8 +39,15 @@ def close_side_origin_variants():
         yield seed, f'{seed}-margin-plus{offset}', offset
 
 
-def generate_close_side_origins(output, fixtures=FIXTURES):
-    for seed, name, offset in close_side_origin_variants():
+def close_side_column_origin_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (-17, -13, 3, 11)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-column'
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-top-margin-{direction}{abs(offset)}', offset
+
+
+def generate_close_side_origins(output, fixtures=FIXTURES, variants=close_side_origin_variants):
+    for seed, name, offset in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -186,12 +193,33 @@ def generate_close_side_compounds(output, fixtures=FIXTURES):
         yield name
 
 
+def close_side_column_page_variants():
+    for width, height in product((8, 16), (3420, 3500)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-column'
+        yield seed, f'{seed}-paper{height}', height
+
+
+def generate_close_side_column_pages(output, fixtures=FIXTURES):
+    for seed, name, height in close_side_column_page_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        previous = 'w:h="3900"'
+        if xml.count(previous) != 1:
+            raise ValueError(f'Expected one original paper height in {seed}')
+        parts['word/document.xml'] = xml.replace(previous, f'w:h="{height}"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_columns(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_origins(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_origins(FIXTURES, variants=close_side_column_origin_variants):
         print(fixture)
     for fixture in generate_close_side_exact_lines(FIXTURES):
         print(fixture)
@@ -208,4 +236,6 @@ if __name__ == '__main__':
     for fixture in generate_close_side_footer_thresholds(FIXTURES, variants=close_side_footer_boundary_variants):
         print(fixture)
     for fixture in generate_close_side_compounds(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_column_pages(FIXTURES):
         print(fixture)

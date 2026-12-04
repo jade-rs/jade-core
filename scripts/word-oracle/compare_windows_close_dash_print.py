@@ -194,15 +194,14 @@ def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
 
 
 
-def compare_close_resumed_pdf(word_pdf, native_pdf, fixture):
+def compare_close_resumed_pdf(word_pdf, native_pdf, fixture, *, first_page=1):
     native_sides = {
         colour: rectangles(native_pdf, ink=tuple(channel / 255 for channel in colour))
         for colour in SIDE_INKS
     }
     compared = 0
     with pymupdf.open(word_pdf) as document:
-        # The new fixtures contain one box, beginning on the first page.
-        for page_index in range(1, len(document)):
+        for page_index in range(first_page, len(document)):
             for colour, tiles in _pdf_side_tiles(document, document[page_index]).items():
                 for tile_top, tile_bottom, marks in tiles:
                     left, _, right, _ = marks[0]
@@ -225,4 +224,4 @@ def compare_close_resumed_pdf(word_pdf, native_pdf, fixture):
                             require(native_ink == word_ink,
                                     f'{fixture}: page {page_index + 1} PDF tile differs at {y:.3f}pt')
                             compared += 1
-    require(compared, f'{fixture}: no complete resumed PDF side tiles')
+    require(compared, f'{fixture}: no complete PDF side tiles')
