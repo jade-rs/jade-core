@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use crate::document::{Paragraph, RevisionKind, RevisionMark, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
-use crate::word_document::{is_note_own_number, WordDocument, WordDocumentSnapshot};
+use crate::word_document::{
+    is_note_own_number, DeferredBodyParagraphRemovals, WordDocument, WordDocumentSnapshot,
+};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
@@ -523,20 +525,7 @@ impl Command for DeleteTextCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        self.single_paragraph_edit = false;
-        let result = self.apply_edit(ctx);
-        self.raw_xml_undo.finish(ctx, result.is_ok());
-        if result.is_err() {
-            if let Some(snapshot) = self.previous_snapshot.take() {
-                ctx.document.restore_snapshot(snapshot);
-            }
-        }
-        result?;
-        self.single_paragraph_edit = self.previous_snapshot.is_none()
-            && self.previous_paragraphs.is_none()
-            && self.in_place.is_none()
-            && !self.raw_xml_undo.restores_xml();
-        Ok(())
+        self.apply_with_body_removals(ctx, None)
     }
 
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
@@ -563,7 +552,34 @@ impl Command for DeleteTextCommand {
 }
 
 impl DeleteTextCommand {
-    fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+    /// A table conversion already owns undo for the entire edit. It can join
+    /// adjacent body paragraphs here and remove the emptied slots in one batch.
+    pub(crate) fn apply_with_body_removals(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        deferred: Option<&mut DeferredBodyParagraphRemovals>,
+    ) -> CommandResult<()> {
+        self.single_paragraph_edit = false;
+        let result = self.apply_edit(ctx, deferred);
+        self.raw_xml_undo.finish(ctx, result.is_ok());
+        if result.is_err() {
+            if let Some(snapshot) = self.previous_snapshot.take() {
+                ctx.document.restore_snapshot(snapshot);
+            }
+        }
+        result?;
+        self.single_paragraph_edit = self.previous_snapshot.is_none()
+            && self.previous_paragraphs.is_none()
+            && self.in_place.is_none()
+            && !self.raw_xml_undo.restores_xml();
+        Ok(())
+    }
+
+    fn apply_edit(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        deferred: Option<&mut DeferredBodyParagraphRemovals>,
+    ) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
 
@@ -900,7 +916,9 @@ impl DeleteTextCommand {
             return Ok(());
         }
 
-        self.capture_structural_edit(ctx, start.paragraph, end.paragraph)?;
+        if deferred.is_none() {
+            self.capture_structural_edit(ctx, start.paragraph, end.paragraph)?;
+        }
         self.previous_runs = None;
 
         let start_offset = {
@@ -936,6 +954,15 @@ impl DeleteTextCommand {
             !ctx.document
                 .paragraphs_share_a_container(start.paragraph, index)
         });
+        if deferred.is_some()
+            && (crosses_containers
+                || end.paragraph != start.paragraph + 1
+                || ctx.document.revision_session().is_some())
+        {
+            return Err(CommandError::Custom(
+                "expected two adjacent untracked body paragraphs".into(),
+            ));
+        }
         if crosses_containers {
             // Nothing is removed here, so the paragraphs, a journal of the
             // XML and the revision id counter restore the cleared cells
@@ -1201,8 +1228,14 @@ impl DeleteTextCommand {
         ctx.document
             .move_section_break(end.paragraph, start.paragraph)
             .map_err(CommandError::Custom)?;
-        for idx in (start.paragraph + 1..=end.paragraph).rev() {
-            remove_paragraph_at_checked(ctx, idx)?;
+        if let Some(deferred) = deferred {
+            ctx.document
+                .defer_body_paragraph_removal(end.paragraph, deferred)
+                .map_err(CommandError::Custom)?;
+        } else {
+            for idx in (start.paragraph + 1..=end.paragraph).rev() {
+                remove_paragraph_at_checked(ctx, idx)?;
+            }
         }
         ctx.document
             .append_paragraph_inline_xml_copies(start.paragraph, tail_inline_xml)
