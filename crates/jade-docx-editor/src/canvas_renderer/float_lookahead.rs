@@ -616,12 +616,14 @@ where
             })
             .filter_map(|object| {
                 if let Some(&transform) = collision_transforms.get(&object.run_index) {
-                    return self.floating_wrap_exclusion_for_transform(
-                        object.kind,
-                        &object.layout,
-                        transform,
-                        Some((self.current_column_x(), self.current_column_width())),
-                    );
+                    return self
+                        .floating_wrap_exclusion_for_transform(
+                            object.kind,
+                            &object.layout,
+                            transform,
+                            Some((self.current_column_x(), self.current_column_width())),
+                        )
+                        .map(|bounds| (bounds, true));
                 }
                 // Modern Word uses the anchor's first-pass position; legacy
                 // Word lays it out as if this earlier paragraph anchored it.
@@ -647,16 +649,21 @@ where
                     anchor_top,
                     object_line_height,
                 )
+                .map(|bounds| (bounds, false))
             })
-            .filter(|bounds| {
-                if lookahead.modern {
+            .filter_map(|(bounds, collision_adjusted)| {
+                // A moved page drawing can overlap a fragment already routed
+                // around a closer drawing. In that case the final line's
+                // unwrapped text width does not describe its occupied lanes.
+                let overlaps = if lookahead.modern || collision_adjusted {
                     bounds.top < text_top_y + natural_height - TOUCH_EPSILON_PX
                         && bounds.bottom > text_top_y + TOUCH_EPSILON_PX
                         && line_right > bounds.left
                         && line_left < bounds.right
                 } else {
                     text_right > bounds.left && text_left < bounds.right
-                }
+                };
+                overlaps.then_some(bounds)
             })
             .collect::<Vec<_>>();
         (!exclusions.is_empty()).then_some(exclusions)
