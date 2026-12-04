@@ -1,4 +1,4 @@
-use super::{Font, Paint, Path, Rect, SkiaPainter};
+use super::{pdf_text::PositionedScalar, Font, Paint, Path, Rect, SkiaPainter};
 use skia_safe::{Canvas, Point, TextBlobBuilder};
 
 pub(super) struct GlyphRun {
@@ -96,6 +96,53 @@ impl GlyphRun {
             }
         }
         scalars.into_iter().map(|(_, width)| width).collect()
+    }
+
+    /// Use the painted positions when each right-to-left source scalar has
+    /// its own cluster. A glyph for a dot can precede the advancing glyph.
+    pub(super) fn pdf_scalar_positions(
+        &self,
+        font: &Font,
+        text: &str,
+        clusters: &[(usize, f64)],
+    ) -> Option<Vec<PositionedScalar>> {
+        if !text.starts_with(jade_painter::is_arabic) {
+            return None;
+        }
+        let x_scale = self.scale * font.scale_x();
+        let mut glyphs = self
+            .positioned(font, clusters)
+            .zip(self.glyphs.glyph_infos())
+            .zip(self.glyphs.glyph_positions())
+            .peekable();
+        let mut scalars = Vec::with_capacity(self.glyphs.len());
+        for (byte, _) in text.char_indices().rev() {
+            let (((_, point), info), position) = glyphs.next()?;
+            if info.cluster as usize != byte {
+                return None;
+            }
+            let mut scalar = PositionedScalar {
+                advance: position.x_advance as f32 * x_scale,
+                offset: (point.x, point.y),
+            };
+            while glyphs
+                .peek()
+                .is_some_and(|((_, info), _)| info.cluster as usize == byte)
+            {
+                let (((_, point), _), position) = glyphs.next().unwrap();
+                let advance = position.x_advance as f32 * x_scale;
+                if scalar.advance == 0.0 && advance != 0.0 {
+                    scalar.offset = (point.x, point.y);
+                }
+                scalar.advance += advance;
+            }
+            scalars.push(scalar);
+        }
+        if glyphs.next().is_some() {
+            return None;
+        }
+        scalars.reverse();
+        Some(scalars)
     }
 
     pub(super) fn draw_outline(

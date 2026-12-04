@@ -26,11 +26,19 @@ ARCHIVED_REFERENCE = {
 # The third column extends past the page edge. The PDF paint trace includes
 # those literal characters and origins without expanding or moving the page.
 PDF_PAINT_TRACE = {'yokohama_table'}
+ARABIC_TABLE_FIXTURE = 'table-object-edge-cases'
+# The source word مرحبا is stored as base letters in the DOCX. Word's PDF
+# maps four of its shaped glyphs to these single-letter presentation forms.
+WORD_ARABIC_TABLE_FORMS = str.maketrans({
+    '\ufee3': '\u0645',
+    '\ufea3': '\u062d',
+    '\ufe91': '\u0628',
+    '\ufe8e': '\u0627',
+})
 # Keep both comparisons visible while these cases are investigated in #222.
 PENDING = {
     'char-effects': 'Word paints outline, shadow, emboss and imprint differently',
     'math': 'PDF character mapping and equation layout need separate checks',
-    'table-object-edge-cases': 'Word PDF emits Arabic presentation forms and glyph origins differ',
     'toc-tc-field-edge-cases': 'Empty simple TC fields reorder visible text in Word',
     'unicode-segmentation': 'Word paints a joined family emoji and reports different Unicode text units',
 }
@@ -88,6 +96,14 @@ def pdf_paint_origins(path):
         }
 
 
+def arabic_table_reference(layout):
+    return {
+        **layout,
+        'glyphs': [[page, text.translate(WORD_ARABIC_TABLE_FORMS), x, y]
+                   for page, text, x, y in layout['glyphs']],
+    }
+
+
 def compare_capture(name, expected, actual):
     word_glyphs = sum(not glyph[1].isspace() for glyph in expected['glyphs'])
     jade_glyphs = sum(not glyph[1].isspace() for glyph in actual['glyphs'])
@@ -112,8 +128,14 @@ def replay_captures(row, executable, output, result):
     reference = archived_reference(archived, row)
     result['pages'] = raw['page_count']
     capture = output / f'{name}.json'
-    subprocess.run([executable, source, capture, 'mac', '--final-view',
-                    '--without-formatting-marks', '--without-page-image'], check=True, timeout=180)
+    command = [executable, source, capture, 'mac']
+    if name == ARABIC_TABLE_FIXTURE:
+        raw = arabic_table_reference(raw)
+        reference = arabic_table_reference(reference)
+        exported = output / f'{name}-jade.pdf'
+        command.append(exported)
+    subprocess.run(command + ['--final-view', '--without-formatting-marks',
+                              '--without-page-image'], check=True, timeout=180)
     actual = read_json(capture)
     require(actual['input_sha256'] == actual['render_input_sha256'] == row['docx_sha256'],
             f'{name}: rendered source hash changed')
@@ -121,6 +143,8 @@ def replay_captures(row, executable, output, result):
     actual['glyphs'] = [glyph for glyph in actual['glyphs'] if glyph[1] != '\ufffc']
     result['pdf'] = compare_capture(name, raw, actual)
     result['archive'] = compare_capture(name, reference, actual)
+    if name == ARABIC_TABLE_FIXTURE:
+        result['pdf_export'] = compare_capture(name, raw, pdf_origins(exported, unclipped=True))
     require(raw['page_count'] == reference['page_count'] == actual['page_count'],
             f'Page count changed: PDF {raw["page_count"]}, archive {reference["page_count"]}, '
             f'Jade {actual["page_count"]}')
@@ -148,6 +172,8 @@ def replay(row, executable, output):
         result['replay_error'] = str(error)
     else:
         result['passed'] = result[selected]['error'] is None
+        if 'pdf_export' in result:
+            result['passed'] &= result['pdf_export']['error'] is None
     return result
 
 

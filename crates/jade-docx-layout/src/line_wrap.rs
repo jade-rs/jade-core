@@ -10593,9 +10593,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let zero_width_oracle_glyph =
                     computed.measured_width_is_oracle && candidate_width <= f64::EPSILON;
 
-                // Word leaves a narrow float segment empty if the next one can
-                // take the whole word. Measure before committing any glyphs so
-                // the following fragment can wrap from the original boundary.
+                // Word leaves a narrow float segment empty when a later one
+                // in the same band can take the whole word. Measure before
+                // committing glyphs so wrapping can keep the original boundary.
                 let current_index = lines.len();
                 let shares_float_band = windows_float_words
                     && paragraph_style
@@ -10633,13 +10633,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     None => 0.0,
                 };
                 let next_index = current_index + 1;
+                let segment_fits_word = |index| {
+                    let available =
+                        paragraph_style.available_width_for_line(frame_available, index);
+                    float_word_width
+                        <= (available - WRAP_SAFETY_PX).max(1.0) + WRAP_FIT_TOLERANCE_PX
+                };
                 let empty_float_segment = current_width <= f64::EPSILON
                     && float_word_width > effective_available + WRAP_FIT_TOLERANCE_PX
-                    && (float_word_width
-                        <= (paragraph_style.available_width_for_line(frame_available, next_index)
-                            - WRAP_SAFETY_PX)
-                            .max(1.0)
-                            + WRAP_FIT_TOLERANCE_PX
+                    && (segment_fits_word(next_index)
+                        || (paragraph_style.line_shares_float_band(next_index)
+                            && (next_index + 1..paragraph_style.float_line_segments.len())
+                                .take_while(|&index| paragraph_style.line_shares_float_band(index))
+                                .any(segment_fits_word))
                         || (paragraph_style.skipped_float_lines_before(next_index) > 0
                             && paragraph_style.line_base_width(frame_available, next_index)
                                 >= frame_available - f64::EPSILON));
