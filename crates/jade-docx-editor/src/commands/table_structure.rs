@@ -182,7 +182,7 @@ impl Command for TableStructureCommand {
         let previous_selection = *ctx.selection;
         let snapshot = TableStructureBackup::capture(ctx.document, self.table_order_index)?;
 
-        match self.op {
+        let applied = match self.op {
             TableStructureOp::InsertRow {
                 row_index,
                 template_row,
@@ -262,8 +262,12 @@ impl Command for TableStructureCommand {
             TableStructureOp::DistributeColumns { total_width } => ctx
                 .document
                 .distribute_table_columns(self.table_order_index, total_width),
+        };
+        if let Err(error) = applied {
+            // A failed edit leaves the table as it found it.
+            snapshot.restore(ctx.document, self.table_order_index)?;
+            return Err(CommandError::Custom(error));
         }
-        .map_err(CommandError::Custom)?;
 
         self.backup = Some(snapshot);
         self.previous_selection = previous_selection;
