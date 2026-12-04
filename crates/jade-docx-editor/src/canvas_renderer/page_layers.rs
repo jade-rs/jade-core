@@ -67,7 +67,7 @@ struct HeldHostImage {
 /// A floating object's captured drawing.
 struct HeldObject {
     behind_text: bool,
-    relative_height: u32,
+    stacking_key: (u32, u32),
     sequence: usize,
     ops: Vec<PaintOp>,
 }
@@ -113,7 +113,7 @@ pub(super) struct FloatLayerToken {
     sequence: Option<usize>,
     sink: CaptureSink,
     behind_text: bool,
-    relative_height: u32,
+    stacking_key: (u32, u32),
 }
 
 impl<P: Painter> RenderHostSlot<P>
@@ -454,9 +454,7 @@ where
             sequence,
             sink,
             behind_text,
-            relative_height: layout
-                .relative_height
-                .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT),
+            stacking_key: floating_stacking_key(layout),
         })
     }
 
@@ -493,7 +491,7 @@ where
             let sequence = token.sequence.unwrap_or_else(|| self.next_float_sequence());
             self.host.layers.objects.borrow_mut().push(HeldObject {
                 behind_text: token.behind_text,
-                relative_height: token.relative_height,
+                stacking_key: token.stacking_key,
                 sequence,
                 ops,
             });
@@ -512,7 +510,7 @@ where
         }
         layers.stack.borrow_mut().clear();
         let mut objects = std::mem::take(&mut *layers.objects.borrow_mut());
-        objects.sort_by_key(|object| (object.relative_height, object.sequence));
+        objects.sort_by_key(|object| (object.stacking_key, object.sequence));
         let body = layers.body.borrow_mut().take();
         let mut result = Ok(());
         for object in objects.iter().filter(|object| object.behind_text) {
