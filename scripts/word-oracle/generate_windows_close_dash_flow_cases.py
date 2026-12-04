@@ -212,6 +212,25 @@ def generate_close_side_column_pages(output, fixtures=FIXTURES):
         yield name
 
 
+def close_side_dashed_divider_variants():
+    for width, padding in product((8, 16), (0, 4)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-dashed-divider'
+
+
+def generate_close_side_dashed_dividers(output, fixtures=FIXTURES):
+    for seed, name in close_side_dashed_divider_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:between\b[^>]* w:val=)"double"', r'\1"dashed"', xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching dividers in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -238,4 +257,6 @@ if __name__ == '__main__':
     for fixture in generate_close_side_compounds(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_column_pages(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_dashed_dividers(FIXTURES):
         print(fixture)

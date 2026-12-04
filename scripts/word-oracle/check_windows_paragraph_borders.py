@@ -26,7 +26,7 @@ from compare_windows_close_dash_print import (
 from generate_windows_close_dash_flow_cases import (
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
-    close_side_column_variants,
+    close_side_column_variants, close_side_dashed_divider_variants,
     close_leading_pdf_variants, close_side_compound_variants, close_side_exact_line_variants,
     close_side_footer_boundary_variants, close_side_footer_threshold_variants, close_side_origin_variants,
 )
@@ -155,6 +155,7 @@ CLOSE_DASH_SIDES_CAPTURE_SHA256 = 'bf2f6b6c779d6e5c52d471e062a378007363025673497
 CLOSE_SIDE_SPACING_CAPTURE_SHA256 = '0d69bda4d13c6a0a08f82bde0cc12c9a15e1806c8c1b44bdc68e0cd18e8eb280'
 CLOSE_DIVIDER_SPACE_CAPTURE_SHA256 = '59327f1bd7a96e6f609d2404c6b5c9653d498bf1a6482b786e7f3b36702b712d'
 CLOSE_SIDE_COLUMN_CAPTURE_SHA256 = '5b6b9c1a20ca00ab5e9c7867b155951b1792ce4e2e312627aad1d8b1a84f7bda'
+CLOSE_DASHED_DIVIDER_CAPTURE_SHA256 = '361231ebb44940e436aa1c114c251f925dbc604c9ca2dd1f5bf4520a0aeaa5f7'
 CLOSE_COLUMN_PAGES_CAPTURE_SHA256 = '85a5d0213de59f9d67d1a58f1a15b614c4f64a3c83059d9b09dccdc84cddf289'
 CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256 = '7461a9a488976f19c1bd3aca574d9c6effadc904ebcb3edfbb4ff56ba0f7f3e1'
 CLOSE_SIDE_ORIGINS_CAPTURE_SHA256 = 'e5ec74a94f6764edefc92baba47cc4633b70148427f7a8598894f26ed912f9b1'
@@ -780,6 +781,7 @@ if __name__ == '__main__':
         ('close-resumed-pdf', CLOSE_RESUMED_PDF_CAPTURE_SHA256, close_resumed_pdf_variants, 1),
         ('close-side-column-margin', CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256, close_side_column_origin_variants, 0),
         ('close-side-column-page', CLOSE_COLUMN_PAGES_CAPTURE_SHA256, close_side_column_page_variants, 0),
+        ('close-side-dashed-divider', CLOSE_DASHED_DIVIDER_CAPTURE_SHA256, close_side_dashed_divider_variants, 1),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         for options, comparator, output in (
