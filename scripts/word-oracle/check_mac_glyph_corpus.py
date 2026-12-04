@@ -103,11 +103,14 @@ def compare_capture(name, expected, actual):
     return {'word_glyphs': word_glyphs, 'jade_glyphs': jade_glyphs, 'error': error}
 
 
-def replay(row, executable, output):
+def replay_captures(row, executable, output, result):
     name = row['fixture']
     archived = checked_file(ROOT, {'file': f'{CORPUS}/{name}.json', 'sha256': row['json_sha256']})
     pdf = checked_file(ROOT, {'file': f'{CORPUS}/pdf/{name}.pdf', 'sha256': row['pdf_sha256']})
     source = fixture_source(name, row['docx_sha256'], output)
+    raw = pdf_paint_origins(pdf) if name in PDF_PAINT_TRACE else pdf_origins(pdf, unclipped=True)
+    reference = archived_reference(archived, row)
+    result['pages'] = raw['page_count']
     capture = output / f'{name}.json'
     subprocess.run([executable, source, capture, 'mac', '--final-view',
                     '--without-formatting-marks', '--without-page-image'], check=True, timeout=180)
@@ -116,28 +119,36 @@ def replay(row, executable, output):
             f'{name}: rendered source hash changed')
     # U+FFFC is the layout engine's inline object placeholder.
     actual['glyphs'] = [glyph for glyph in actual['glyphs'] if glyph[1] != '\ufffc']
-    use_trace = name in PDF_PAINT_TRACE
-    raw = pdf_paint_origins(pdf) if use_trace else pdf_origins(pdf, unclipped=True)
-    reference = archived_reference(archived, row)
+    result['pdf'] = compare_capture(name, raw, actual)
+    result['archive'] = compare_capture(name, reference, actual)
     require(raw['page_count'] == reference['page_count'] == actual['page_count'],
-            f'{name}: page count changed')
+            f'Page count changed: PDF {raw["page_count"]}, archive {reference["page_count"]}, '
+            f'Jade {actual["page_count"]}')
     if name not in EMPTY_REFERENCES:
         require(all(any(not glyph[1].isspace() for glyph in layout['glyphs'])
-                    for layout in (raw, reference, actual)), f'{name}: empty text capture')
-    pdf_result = compare_capture(name, raw, actual)
-    archive_result = compare_capture(name, reference, actual)
+                    for layout in (raw, reference, actual)), 'Empty text capture')
+
+
+def replay(row, executable, output):
+    name = row['fixture']
     selected = 'archive' if name in ARCHIVED_REFERENCE else 'pdf'
-    result = archive_result if selected == 'archive' else pdf_result
-    return {
+    result = {
         'fixture': name,
-        'pages': raw['page_count'],
+        'pages': None,
         'gate': 'pending' if name in PENDING else selected,
         'reason': PENDING.get(name) or ARCHIVED_REFERENCE.get(name),
-        'pdf_method': 'paint-trace' if use_trace else 'rawdict',
-        'pdf': pdf_result,
-        'archive': archive_result,
-        'passed': result['error'] is None,
+        'pdf_method': 'paint-trace' if name in PDF_PAINT_TRACE else 'rawdict',
+        'pdf': None,
+        'archive': None,
+        'passed': False,
     }
+    try:
+        replay_captures(row, executable, output, result)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
+        result['replay_error'] = str(error)
+    else:
+        result['passed'] = result[selected]['error'] is None
+    return result
 
 
 def main():
@@ -154,9 +165,14 @@ def main():
     report = args.output / 'report.json'
     report.write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     for row in results:
-        state = 'pass' if row['passed'] else 'diff'
+        if 'replay_error' in row:
+            state = 'error'
+            print(f'{row["fixture"]}: {row["replay_error"]}', file=sys.stderr)
+        else:
+            state = 'pass' if row['passed'] else 'diff'
         print(f'{row["fixture"]}\t{row["pages"]}\t{row["gate"]}\t{state}')
-    failures = [row['fixture'] for row in results if row['gate'] != 'pending' and not row['passed']]
+    failures = [row['fixture'] for row in results
+                if 'replay_error' in row or (row['gate'] != 'pending' and not row['passed'])]
     print(f'{len(results)} fixtures, {len(failures)} gate failures, {len(PENDING)} pending')
     if failures:
         print(f'Failed fixtures: {", ".join(failures)}', file=sys.stderr)
