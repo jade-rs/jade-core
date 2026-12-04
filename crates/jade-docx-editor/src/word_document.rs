@@ -16867,6 +16867,8 @@ impl WordDocument {
             .and_then(|settings| settings.margin_top)
             .map(f64::from)
             .unwrap_or(72.0);
+        // Word stacks a new shape in front of every other object.
+        let relative_height = Some(self.front_relative_height());
 
         let text_box = RunTextBox {
             width_px: Some(spec.width_px),
@@ -16874,6 +16876,7 @@ impl WordDocument {
             text: spec.text.clone(),
             layout: RunImageLayout {
                 kind: RunImageKind::Floating,
+                relative_height,
                 position_h: Some(ImagePosition {
                     relative_from: Some("page".to_string()),
                     offset_px: Some(margin_left),

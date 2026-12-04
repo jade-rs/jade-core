@@ -144,6 +144,7 @@ impl Command for FormatTextBoxCommand {
             ));
         }
         self.previous_selection = *ctx.selection;
+        let front = ctx.document.front_relative_height();
         let paragraph = ctx
             .document
             .paragraph_mut(self.target.paragraph_index)
@@ -161,6 +162,7 @@ impl Command for FormatTextBoxCommand {
         let text_box = run.text_box.as_mut().ok_or_else(|| {
             CommandError::Custom("target run does not contain a text box or shape".into())
         })?;
+        let was_inline = text_box.layout.kind == RunImageKind::Inline;
 
         if self.spec.clear_fill {
             text_box.fill_color = None;
@@ -284,6 +286,10 @@ impl Command for FormatTextBoxCommand {
         if let Some(rotation) = self.spec.rotation_deg {
             let normalized = rotation.rem_euclid(360.0);
             text_box.layout.rotation_deg = (normalized.abs() > f64::EPSILON).then_some(normalized);
+        }
+        // Word stacks a shape it takes out of line with the text in front.
+        if was_inline && text_box.layout.kind == RunImageKind::Floating {
+            text_box.layout.relative_height = Some(front);
         }
 
         ctx.document
