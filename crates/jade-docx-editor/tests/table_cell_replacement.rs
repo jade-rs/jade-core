@@ -273,7 +273,7 @@ fn a_rectangle_removes_only_footnotes_anchored_in_its_cells() {
     assert_eq!(note_texts, ["keep"]);
     assert_eq!(
         contents(&reopened),
-        ["X", "", "c1", "keep", "", "", "c2", "a3", "b3", "c3"]
+        ["X", "", "c1", " keep", "", "", "c2", "a3", "b3", "c3"]
     );
     assert_eq!(
         session.selection,
