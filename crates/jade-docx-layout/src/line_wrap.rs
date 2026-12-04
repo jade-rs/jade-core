@@ -6387,9 +6387,9 @@ fn line_available_segments_with_contour_bottom(
     if occupied.is_empty() {
         return (single(), false);
     }
-    let minimum_width = if windows_square_drawing {
-        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
-    } else if windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15) {
+    let minimum_width = if windows_square_drawing
+        || (windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15))
+    {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
     } else if windows_contour_drawing {
         WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
