@@ -789,7 +789,7 @@ if __name__ == '__main__':
             (('--without-page-image', '--word-pdf-patterns'),
              partial(compare_close_resumed_pdf, first_page=first_pdf_page), args.output_directory / 'word-pdf'),
         ):
-            check_capture(capture, digest, {name for _, name, _ in variants()},
+            check_capture(capture, digest, {case[1] for case in variants()},
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
