@@ -46806,6 +46806,12 @@ where
         let windows_picture = target.kind == FloatingObjectKind::Image
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let legacy_contour = windows_picture
+            && self
+                .document_east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15)
+                < 15;
         let polygon = if matches!(layout.wrap, WrapMode::Tight | WrapMode::Through) {
             layout.wrap_polygon.as_ref().and_then(|polygon| {
                 (polygon.points.len() >= 3).then(|| {
@@ -46832,15 +46838,19 @@ where
                         })
                         .collect::<Vec<_>>()
                         .into();
-                    // Windows Word applies side clearance to a picture
-                    // contour and uses the contour itself for its Y extent.
-                    let (distance_top, distance_bottom) = if windows_picture {
+                    // Legacy Word ignores vertical distances on picture
+                    // contours. Mode 15 applies both and keeps a line that
+                    // touches the padded lower edge in the wrap band.
+                    let (distance_top, distance_bottom) = if legacy_contour {
                         (0.0, 0.0)
                     } else {
-                        (
-                            layout.dist_top.unwrap_or(0.0),
-                            layout.dist_bottom.unwrap_or(0.0),
-                        )
+                        let bottom = layout.dist_bottom.unwrap_or(0.0);
+                        let contact = if windows_picture && bottom > 0.0 {
+                            points_to_px(0.05)
+                        } else {
+                            0.0
+                        };
+                        (layout.dist_top.unwrap_or(0.0), bottom + contact)
                     };
                     FloatWrapPolygon {
                         points,
@@ -47020,7 +47030,7 @@ where
             / safe_line_height)
             .ceil() as usize
             + 2;
-        jade_docx_layout::line_wrap::plan_usable_line_segments_with_contour_font_box(
+        jade_docx_layout::line_wrap::plan_usable_line_segments_for_word(
             first_line_top,
             safe_line_height,
             contour_font_box,
@@ -47029,6 +47039,9 @@ where
             content_right,
             &exclusions,
             exact_clearance,
+            self.document_east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15),
         )
     }
 
