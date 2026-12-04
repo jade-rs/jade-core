@@ -283,11 +283,10 @@ fn a_narrowed_axis_frees_a_lane_beside_the_rotated_bounds() {
     assert_near(rotated.1, unrotated.1, "on the first line");
 }
 
-/// A 200 by 100 picture at 30° whose effect extent already holds its
-/// rotated box (as Word likely writes it) wraps at the rotated bounds, not
-/// beyond them: each edge reaches the farther of the two, not their sum.
+/// A 30° picture has the authored wrap width in Word for Windows, and
+/// the effect extent can enlarge that width to clear the rotated picture.
 #[test]
-fn a_rotated_floating_picture_counts_its_rotation_once() {
+fn windows_rotated_picture_adds_extents_to_its_authored_width() {
     let (width, height) = (200.0_f64, 100.0_f64);
     let radians = 30.0_f64.to_radians();
     let grow_x = (width * radians.cos() + height * radians.sin() - width) / 2.0;
@@ -299,16 +298,17 @@ fn a_rotated_floating_picture_counts_its_rotation_once() {
         ));
         glyph(&renderer.host.painter().inner().ops(), "H").0
     };
-    let rotated = text_x([0.0; 4]);
+    let bare = text_x([0.0; 4]);
+    assert_near(bare, 296.0, "the authored width");
     assert_near(
         text_x([grow_x, grow_y, grow_x, grow_y]),
-        rotated,
-        "the extent's rotation is not added to the rotated bounds",
+        bare + grow_x,
+        "the authored width plus the right extent",
     );
     assert_near(
-        text_x([grow_x, grow_y, grow_x + 3.0, grow_y]) - rotated,
-        3.0,
-        "an effect beyond the rotated box still keeps text clear",
+        text_x([grow_x, grow_y, grow_x + 3.0, grow_y]),
+        bare + grow_x + 3.0,
+        "a larger right extent",
     );
 }
 

@@ -829,6 +829,22 @@ def check_text_anchored_picture_flow(output_dir, native_executable, system_fonts
     )
 
 
+
+def check_rotated_picture_frames(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_rotated_picture_cases import rotated_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'rotated-picture-frames' / f'word-{WORD_VERSION}.zip',
+        '410ada55635994a5285ee4865aa60196381467029d9907ec4ba7fd35c0fc761b',
+        {name for name, *_ in rotated_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
 def check_contour_anchored_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1003,6 +1019,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_stacks(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
+    check_rotated_picture_frames(output_dir, native_executable, system_fonts)
     check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
     check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
