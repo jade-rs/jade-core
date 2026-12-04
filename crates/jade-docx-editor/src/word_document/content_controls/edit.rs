@@ -1722,7 +1722,7 @@ fn build_sdt(xml: &mut DocxXmlDocument, properties: &str, content: Vec<XmlNode>)
 }
 
 /// An unused `w:id` for a content control.
-fn next_sdt_id(xml: &DocxXmlDocument) -> i64 {
+pub(in crate::word_document) fn next_sdt_id(xml: &DocxXmlDocument) -> i64 {
     fn walk(element: &XmlElement, maximum: &mut i64) {
         if element.name == "w:sdtPr" {
             if let Some(id) = child(Some(element), "w:id")
@@ -1766,7 +1766,7 @@ fn next_bookmark_id(xml: &DocxXmlDocument) -> i64 {
     maximum + 1
 }
 
-fn renumber_sdt_ids(element: &mut XmlElement, next: &mut i64) {
+pub(in crate::word_document) fn renumber_sdt_ids(element: &mut XmlElement, next: &mut i64) {
     if element.name == "w:sdtPr" {
         for node in &mut element.children {
             if let XmlNode::Element(id) = node {

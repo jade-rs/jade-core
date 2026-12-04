@@ -12451,7 +12451,7 @@ impl WordDocument {
         body_index: usize,
         row: usize,
     ) -> Result<(usize, usize), String> {
-        let (table_node_id, row_count) = {
+        let (table_node_id, row_count, split_rows) = {
             let document = self
                 .document
                 .as_ref()
@@ -12461,7 +12461,17 @@ impl WordDocument {
                 .as_ref()
                 .ok_or_else(|| "document body is unavailable".to_string())?;
             match body.elements.get(body_index) {
-                Some(BodyElement::Table(table)) => (table.node_id, table.rows.len()),
+                Some(BodyElement::Table(table)) => (
+                    table.node_id,
+                    table.rows.len(),
+                    row.checked_sub(1).and_then(|prior| {
+                        table
+                            .rows
+                            .get(prior)?
+                            .node_id
+                            .zip(table.rows.get(row)?.node_id)
+                    }),
+                ),
                 _ => return Err("section break table is unavailable".into()),
             }
         };
@@ -12501,20 +12511,32 @@ impl WordDocument {
                     .ok_or_else(|| "table XML is not indexed".to_string())?;
                 let paragraph = raw.create_element("w:p", Vec::new(), Vec::new());
                 if split {
-                    let (attributes, properties, tail_indices) = {
-                        let table = raw
-                            .element(table_id)
-                            .ok_or_else(|| "table XML is unavailable".to_string())?;
-                        let split_at = table
+                    let (left_row, right_row) = split_rows
+                        .ok_or_else(|| "split rows are not bound to document XML".to_string())?;
+                    let table_path = raw.path(table_id).ok_or("table XML is not indexed")?;
+                    let left_path = raw
+                        .path(left_row)
+                        .ok_or("previous row XML is not indexed")?;
+                    let right_path = raw.path(right_row).ok_or("split row XML is not indexed")?;
+                    let left_branch = left_path
+                        .as_slice()
+                        .strip_prefix(table_path.as_slice())
+                        .ok_or("previous row is outside its table")?;
+                    let right_branch = right_path
+                        .as_slice()
+                        .strip_prefix(table_path.as_slice())
+                        .ok_or("split row is outside its table")?;
+                    let split_at = *right_branch.first().ok_or("split row is missing")?;
+                    let shared = left_branch
+                        .iter()
+                        .zip(right_branch)
+                        .take_while(|(left, right)| left == right)
+                        .count();
+
+                    let (attributes, properties, tail_indices, wrapper) = {
+                        let table = raw.element(table_id).ok_or("table XML is unavailable")?;
+                        let properties = table
                             .children
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, child)| {
-                                matches!(child, XmlNode::Element(element) if element.name == "w:tr")
-                            })
-                            .nth(row)
-                            .map_or(table.children.len(), |(index, _)| index);
-                        let properties = table.children[..split_at]
                             .iter()
                             .filter(|child| {
                                 matches!(child, XmlNode::Element(element)
@@ -12523,11 +12545,34 @@ impl WordDocument {
                             .cloned()
                             .collect::<Vec<_>>();
                         let tail_indices = (split_at..table.children.len()).collect::<Vec<_>>();
-                        (table.attributes.clone(), properties, tail_indices)
+                        let wrapper = (shared > 0).then(|| table.children[split_at].clone());
+                        (table.attributes.clone(), properties, tail_indices, wrapper)
                     };
-                    let tail = raw
+
+                    // Both tables share a wrapper only if the adjacent rows
+                    // are both inside it. Prepare the two shells while the
+                    // original XML and its row bindings are still in place.
+                    let split_wrapper = if let Some(XmlNode::Element(mut left)) = wrapper {
+                        let mut next_sdt_id = content_controls::edit::next_sdt_id(&raw);
+                        let right = table_wrappers::split_row_wrapper(
+                            &mut raw,
+                            &mut left,
+                            &right_branch[1..],
+                            shared - 1,
+                            &mut next_sdt_id,
+                        )?;
+                        Some((left, right))
+                    } else {
+                        None
+                    };
+                    let mut tail = raw
                         .remove_child_nodes(table_id, &tail_indices)
                         .map_err(|error| error.to_string())?;
+                    if let Some((left, right)) = split_wrapper {
+                        tail[0] = XmlNode::Element(right);
+                        raw.insert_node_preserving_ids(table_id, split_at, XmlNode::Element(left))
+                            .map_err(|error| error.to_string())?;
+                    }
                     // Property copies need fresh ids; the moved rows keep theirs
                     // so the model's row/cell/paragraph bindings stay valid.
                     let mut children = Vec::with_capacity(properties.len() + tail.len());
