@@ -697,8 +697,30 @@ def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
                   independent_print_layout=True)
 
 
+def raster_picture_ink_bounds(pdf, page_number, image_index):
+    import numpy
+
+    with pymupdf.open(pdf) as document:
+        page = document[page_number]
+        image = page.get_image_info(xrefs=True)[image_index]
+        mask_ref = next((mask for xref, mask, *_ in page.get_images(full=True)
+                         if xref == image['xref']), 0)
+        left, top, right, bottom = image['bbox']
+        if not mask_ref:
+            return left, top, right, bottom
+        mask = pymupdf.Pixmap(document, mask_ref)
+        pixels = numpy.frombuffer(mask.samples, dtype=numpy.uint8).reshape(mask.height, mask.width)
+        rows, columns = numpy.nonzero(pixels)
+        require(rows.size > 0, f'{pdf}: picture has a fully transparent mask')
+        dx = (right - left) / mask.width
+        dy = (bottom - top) / mask.height
+        return (left + columns.min() * dx, top + rows.min() * dy,
+                left + (columns.max() + 1) * dx, top + (rows.max() + 1) * dy)
+
+
 def compare_facing_picture_bounds(
-    word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False, pictures_per_page=1,
+    word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False,
+    pictures_per_page=1, allow_transparent_padding=False,
 ):
     import math
     import pymupdf
@@ -724,7 +746,12 @@ def compare_facing_picture_bounds(
                 # PDF's 96 dpi image layer.
                 expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
                                  zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
-            require(all(abs(a - b) <= (.03 if raster_grid else .375) for a, b in zip(expected, actual)),
+            tolerance = .03 if raster_grid else .375
+            if allow_transparent_padding and any(abs(a - b) > tolerance for a, b in zip(expected, actual)):
+                # A quarter-turn can expand the raster allocation by a
+                # transparent pixel at a grid edge. Compare the painted bounds.
+                actual = raster_picture_ink_bounds(native_pdf, page - 1, index - 1)
+            require(all(abs(a - b) <= tolerance for a, b in zip(expected, actual)),
                     f'{label} page {page} picture {index}: bounds {expected} differ from {actual}')
 
 
@@ -841,7 +868,8 @@ def check_rotated_picture_frames(output_dir, native_executable, system_fonts):
         {name for name, *_ in rotated_picture_variants()},
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         page_size_tolerance=.05, independent_print_layout=True,
-        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
     )
 
 
