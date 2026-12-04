@@ -46530,8 +46530,31 @@ where
                 line_height,
             ) + pos.offset_px.unwrap_or(0.0);
         }
-        let (box_start, box_extent) = self.vertical_reference_box(pos.relative_from.as_deref());
-        box_start + align_offset_within(pos.align.as_deref(), box_extent, height)
+        let relative = pos.relative_from.as_deref();
+        let alignment = pos.align.as_deref();
+        let (mut box_start, mut box_extent) = self.vertical_reference_box(relative);
+        if matches!(alignment, Some("inside" | "outside"))
+            && !self.pageless_mode
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            if relative == Some("page") {
+                // Facing placement uses half the header and footer distances
+                // as page-edge insets. Explicit top and bottom use the page edges.
+                let top = self.header_distance.max(0.0) * 0.5;
+                let bottom = self.footer_distance.max(0.0) * 0.5;
+                box_start += top;
+                box_extent = (box_extent - top - bottom).max(0.0);
+            }
+            return box_start
+                + horizontal_align_offset_within(
+                    alignment,
+                    box_extent,
+                    height,
+                    self.facing_layout_page_number(),
+                );
+        }
+        box_start + align_offset_within(alignment, box_extent, height)
     }
 
     /// Returns the `(start, extent)` of the horizontal reference box used for
@@ -46580,10 +46603,25 @@ where
 
     /// Returns the `(start, extent)` of the vertical reference box used for
     /// `wp:align` positioning and as the origin of `wp:posOffset` for the
-    /// margin areas, keyed by the `relativeFrom` attribute.  Page-local
-    /// coordinates (page top edge = 0).  Vertically the inside margin is the
-    /// top margin area and the outside margin the bottom one.
+    /// margin areas, keyed by the `relativeFrom` attribute. Coordinates are
+    /// relative to the top of the page.
     fn vertical_reference_box(&self, relative: Option<&str>) -> (f64, f64) {
+        let relative = match relative {
+            Some("insideMargin" | "outsideMargin")
+                if !self.pageless_mode
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows =>
+            {
+                // Windows Word resolves either vertical facing margin to
+                // the top area on odd pages and the bottom area on even ones.
+                if self.facing_layout_page_number().is_multiple_of(2) {
+                    Some("bottomMargin")
+                } else {
+                    Some("topMargin")
+                }
+            }
+            _ => relative,
+        };
         match relative {
             Some("page") => (0.0, self.page_height),
             Some("topMargin" | "insideMargin") => (0.0, self.margin_top),
@@ -46632,9 +46670,7 @@ where
         match relative {
             Some("page") => 0.0,
             Some("margin") => self.margin_top,
-            // The top / bottom (inside / outside) margin areas start at the
-            // page top and at the bottom margin's top edge; Word offsets
-            // from there.
+            // Offsets start at the leading edge of the selected margin area.
             Some(frame @ ("topMargin" | "bottomMargin" | "insideMargin" | "outsideMargin")) => {
                 self.vertical_reference_box(Some(frame)).0
             }
