@@ -502,6 +502,14 @@ fn tracked_heading_table_decisions_can_be_reviewed_separately() {
             if accept { "HETAIL" } else { "HEADABCDTAIL" }
         );
     }
+    // Once the row deletions have been rejected, the table has no pending
+    // removal. Accept the heading's changes and retain the separate blocks.
+    let rows_restored = edit(&tracked, vec![decide(false, row_ids.clone())]);
+    let heading_accepted = edit(&rows_restored, vec![decide(true, heading_ids.clone())]);
+    assert_eq!(body_paragraph_count(&heading_accepted), 2);
+    assert_eq!(table_shape(&heading_accepted), table_shape(&input));
+    assert_eq!(final_text(&heading_accepted), "HEABCDTAIL");
+
     let heading_first = edit(&tracked, vec![decide(false, heading_ids)]);
     let decided = edit(&heading_first, vec![decide(false, row_ids)]);
     assert_eq!(body_paragraph_count(&decided), 2);
@@ -700,14 +708,23 @@ proptest! {
             }).collect();
             let mut expected = model.clone();
             let mut invalid = scope == 6;
-            // A paragraph boundary can join only when every intervening table
-            // is physically removed in this same decision (or already gone).
+            // A heading waiting on pending table removals needs those row
+            // decisions first or together. A table without pending removals
+            // keeps the block boundary even when the heading mark is accepted.
             if accept {
                 for i in 0..model.len() {
                     if matches!(model[i], HeadingTableBlock::Paragraph { deleted_break: true, .. }) && selected[i].1 {
-                        let mut next = i+1;
-                        while next < model.len() && matches!(model[next], HeadingTableBlock::Table { deleted: true }) && selected[next].0 { next += 1; }
-                        if !matches!(model.get(next), Some(HeadingTableBlock::Paragraph { .. })) { invalid = true; }
+                        let mut following = model.iter().enumerate().skip(i + 1);
+                        let after_this_decision = following.clone().find(|&(block, item)| {
+                            !selected[block].0 || !matches!(item, HeadingTableBlock::Table { deleted: true })
+                        });
+                        let after_all_row_removals = following
+                            .find(|&(_, item)| !matches!(item, HeadingTableBlock::Table { deleted: true }));
+                        if matches!(after_all_row_removals, Some((_, HeadingTableBlock::Paragraph { .. })))
+                            && !matches!(after_this_decision, Some((_, HeadingTableBlock::Paragraph { .. })))
+                        {
+                            invalid = true;
+                        }
                     }
                 }
             }
@@ -733,8 +750,8 @@ proptest! {
                     if accept && selected[i].1 && matches!(model[i], HeadingTableBlock::Paragraph { deleted_break:true, .. }) {
                         let mut next = i+1;
                         while remove.contains(&next) { next += 1; }
-                        let right = expected[next].clone();
-                        if let (HeadingTableBlock::Paragraph { runs, deleted_break }, HeadingTableBlock::Paragraph { runs:right_runs, deleted_break:right_break }) = (&mut expected[i], right) {
+                        let right = expected.get(next).cloned();
+                        if let (HeadingTableBlock::Paragraph { runs, deleted_break }, Some(HeadingTableBlock::Paragraph { runs:right_runs, deleted_break:right_break })) = (&mut expected[i], right) {
                             runs.extend(right_runs);
                             *runs = normalize_heading_runs(std::mem::take(runs));
                             *deleted_break = right_break;

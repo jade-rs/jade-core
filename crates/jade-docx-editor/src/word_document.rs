@@ -13769,8 +13769,9 @@ impl WordDocument {
     /// The body and cell paragraph marks a decision deletes: the paragraphs
     /// it joins with the next one, by their mark's decided change, and the
     /// changes on marks with no paragraph after them to join (the last of
-    /// the body or of a cell, one above a table), which only lose the
-    /// change, as in Word.
+    /// the body or of a cell, one above a surviving table), which only lose
+    /// the change. A table removable by pending row revisions still lets
+    /// the mark join, so those revisions must be decided first or together.
     fn revision_join_paragraphs(
         &self,
         decision: RevisionDecision,
@@ -13793,19 +13794,25 @@ impl WordDocument {
             );
         }
         let (start, end) = range.unwrap_or((0, self.paragraph_count().saturating_sub(1)));
-        let removed_tables = self.table_ids_removed_by_rows(
-            &self
-                .rows_to_decide(
-                    decision == RevisionDecision::Accept,
-                    kind_filter,
-                    id_filter,
-                    range,
-                    targets,
-                )
-                .into_iter()
-                .map(|(table, row, removes, _)| (table, row, removes))
-                .collect::<Vec<_>>(),
-        );
+        let removed_tables_for = |kind_filter, id_filter, range, targets| {
+            self.table_ids_removed_by_rows(
+                &self
+                    .rows_to_decide(
+                        decision == RevisionDecision::Accept,
+                        kind_filter,
+                        id_filter,
+                        range,
+                        targets,
+                    )
+                    .into_iter()
+                    .map(|(table, row, removes, _)| (table, row, removes))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let removed_tables = removed_tables_for(kind_filter, id_filter, range, targets);
+        let selective =
+            kind_filter.is_some() || id_filter.is_some() || range.is_some() || targets.is_some();
+        let mut removable_tables = None;
         let mut joins = Vec::new();
         let mut unjoined = Vec::new();
         for index in start..=end {
@@ -13862,6 +13869,20 @@ impl WordDocument {
             if joinable {
                 joins.push((index, ids[0]));
             } else {
+                if selective
+                    && index + 1 < self.paragraph_count()
+                    && self
+                        .paragraph_after_removed_tables(
+                            index,
+                            removable_tables
+                                .get_or_insert_with(|| removed_tables_for(None, None, None, None)),
+                        )
+                        .is_some()
+                {
+                    return Err(
+                        "Paragraph-mark revision cannot safely join its next paragraph".into(),
+                    );
+                }
                 unjoined.push(ids[0]);
             }
         }
