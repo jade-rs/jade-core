@@ -921,6 +921,8 @@ mod revision_dates;
 mod section_revisions;
 #[path = "word_document/signature_lines.rs"]
 mod signature_lines;
+#[path = "word_document/table_breaks.rs"]
+mod table_breaks;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
@@ -9098,7 +9100,101 @@ impl WordDocument {
                 None
             })
             .or_else(|| convert(bytes))?;
+        let svg = Self::unquote_metafile_font_families(&svg).unwrap_or(svg);
         Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    }
+
+    /// Skia resolves the simple font names emitted by the metafile converter
+    /// when they are passed without CSS quotes.
+    fn unquote_metafile_font_families(svg: &[u8]) -> Option<Vec<u8>> {
+        use quick_xml::events::Event;
+        use quick_xml::{Reader, Writer, XmlVersion};
+
+        const ATTRIBUTE_PREFIX: &[u8] = b"font-family=\"";
+        if !svg
+            .windows(ATTRIBUTE_PREFIX.len())
+            .any(|bytes| bytes == ATTRIBUTE_PREFIX)
+        {
+            return None;
+        }
+        let mut reader = Reader::from_reader(svg);
+        let mut writer = Writer::new(Vec::with_capacity(svg.len()));
+        let mut changed = false;
+        loop {
+            let (element, wrap) = match reader.read_event().ok()? {
+                Event::Start(element) => (element, Event::Start as fn(_) -> _),
+                Event::Empty(element) => (element, Event::Empty as fn(_) -> _),
+                Event::Eof => break,
+                event => {
+                    writer.write_event(event).ok()?;
+                    continue;
+                }
+            };
+            let Some(family) = element.try_get_attribute("font-family").ok()? else {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            };
+            let value = family
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .ok()?;
+            let Some(quoted) = value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+            else {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            };
+            let families = || quoted.split("','").map(str::trim);
+            if families().any(|family| {
+                family.is_empty()
+                    || family
+                        .split_ascii_whitespace()
+                        .any(|word| !word.starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
+                    || !family
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_'))
+                    || [
+                        "inherit",
+                        "initial",
+                        "unset",
+                        "revert",
+                        "revert-layer",
+                        "serif",
+                        "sans-serif",
+                        "monospace",
+                        "cursive",
+                        "fantasy",
+                        "system-ui",
+                        "ui-serif",
+                        "ui-sans-serif",
+                        "ui-monospace",
+                        "ui-rounded",
+                        "math",
+                        "emoji",
+                        "fangsong",
+                    ]
+                    .iter()
+                    .any(|keyword| family.eq_ignore_ascii_case(keyword))
+            }) {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            }
+
+            let unquoted = families().collect::<Vec<_>>().join(", ");
+            let mut rewritten = element.to_owned();
+            rewritten.clear_attributes();
+            for attribute in element.attributes() {
+                let attribute = attribute.ok()?;
+                if attribute.key == family.key {
+                    rewritten.push_attribute(("font-family", unquoted.as_str()));
+                } else {
+                    rewritten.push_attribute(attribute);
+                }
+            }
+            writer.write_event(wrap(rewritten)).ok()?;
+            changed = true;
+        }
+        changed.then(|| writer.into_inner())
     }
 
     fn emf_svg_with_picture_frame(svg: &[u8], data: &[u8]) -> Option<String> {
@@ -13857,6 +13953,7 @@ impl WordDocument {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
             let joinable = self.joins_next_paragraph(index)
+                || self.mark_deletion_removes_table_break(index)
                 || (index + 1 < self.paragraph_count()
                     && self
                         .paragraph_after_removed_tables(index, &removed_tables)
@@ -15233,9 +15330,14 @@ impl WordDocument {
     }
 
     /// Joins paragraph `index` with the next one by deleting its mark, as
-    /// accepting a deleted mark or rejecting an inserted one does. The caller
-    /// takes the revision session away first, so the join is not tracked.
+    /// accepting a deleted mark or rejecting an inserted one does; a section
+    /// break between the halves of a split table goes, and the halves join
+    /// ([`Self::remove_table_break`]). The caller takes the revision session
+    /// away first, so the join is not tracked.
     fn join_reviewed_paragraph(&mut self, index: usize) -> Result<(), String> {
+        if self.mark_deletion_removes_table_break(index) {
+            return self.remove_table_break(index);
+        }
         let model_offset = self
             .paragraph(index)
             .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
@@ -54970,6 +55072,10 @@ mod tests {
                 let svg = String::from_utf8(BASE64.decode(encoded).expect("decode SVG"))
                     .expect("SVG UTF-8");
                 assert!(svg.contains("<text"), "metafile equation has no text paint");
+                if cfg!(not(windows)) {
+                    assert!(svg.contains("font-family=\"Times New Roman\""), "{svg}");
+                    assert!(svg.contains("font-family=\"Symbol, Σψμβολ\""), "{svg}");
+                }
             }
         }
         assert_eq!(
