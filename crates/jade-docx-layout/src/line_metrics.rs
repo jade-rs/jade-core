@@ -4600,9 +4600,11 @@ pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
 /// its `w:space` on both sides. Word for Mac 16.113 leaves 5pt for a 1pt
 /// border 2pt away, 9pt for one 4pt away and 3pt for a 3pt one 0pt away.
 pub fn word_paragraph_between_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
-    edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
+    if let Some(edge) = edge.filter(|edge| edge.is_visible()) {
         word_paragraph_border_width_pt(edge) + 2.0 * edge.space.unwrap_or(0) as f32
-    })
+    } else {
+        2.0 * word_paragraph_invisible_border_padding_pt(edge)
+    }
 }
 
 fn word_windows_paragraph_border_edges_match(
