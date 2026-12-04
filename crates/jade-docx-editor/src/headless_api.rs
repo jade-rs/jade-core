@@ -24284,7 +24284,8 @@ mod tests {
             },
         )
         .expect("accept by id set");
-        assert_eq!(revision_ids(&word_doc), ["2", "4", "5", "6"]);
+        // The move source's id takes its destination, 4, too (#1174).
+        assert_eq!(revision_ids(&word_doc), ["2", "5", "6"]);
         assert_eq!(
             paragraph_text(&word_doc, 0),
             "Base inserted-A mid deleted-B end"
@@ -24303,7 +24304,7 @@ mod tests {
 
         let mut context = CommandContext::new(&mut word_doc, &mut selection);
         assert!(executor.redo(&mut context).expect("redo succeeds"));
-        assert_eq!(revision_ids(&word_doc), ["2", "4", "5", "6"]);
+        assert_eq!(revision_ids(&word_doc), ["2", "5", "6"]);
         assert_eq!(paragraph_text(&word_doc, 1), " stays");
     }
 

@@ -4,9 +4,11 @@
 //! as it decides the moved text: accepting a move takes its source out,
 //! text and marks, joining as for a deletion, and keeps the destination as
 //! plain text; rejecting does the opposite. The range markers go with the
-//! half they bracket. A decision by id, range or targets takes the half it
-//! names, and one by the kind "inserted" or "deleted" leaves a move alone,
-//! as it does the moved text.
+//! half they bracket. #1174: a decision by id, range or targets on either
+//! half takes the whole move, both halves linked by the `w:name` of their
+//! range markers, as Word's Accept and Reject do on a move; without that
+//! link it takes the half it names. One by the kind "inserted" or "deleted"
+//! leaves a move alone, as it does the moved text.
 
 use jade_docx_editor::commands::{CommandContext, CommandExecutor};
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
@@ -235,15 +237,22 @@ const BOTH: [&str; 7] = ["Keep", "One", "Two", "Middle", "One", "Two", "End"];
 /// saved file, and checks the paragraphs and the move markup left, live
 /// and reloaded, and that undo and redo give the XML back byte for byte.
 fn decide(story: Story, command: Value, expected: &[&str], left: Left) {
+    decide_in(story, || story.document(), command, expected, left);
+}
+
+/// [`decide`] on the document `build` gives, `story`'s move in it.
+fn decide_in(
+    story: Story,
+    build: impl Fn() -> WordDocument,
+    command: Value,
+    expected: &[&str],
+    left: Left,
+) {
     let label = format!("{story:?} {command}");
-    let original = story.document();
+    let original = build();
     assert_eq!(story.texts(&original), BOTH, "{label}");
     for fresh in [false, true] {
-        let mut document = if fresh {
-            reload(&original)
-        } else {
-            story.document()
-        };
+        let mut document = if fresh { reload(&original) } else { build() };
         let mut executor = CommandExecutor::new();
         let before = common::document_xml(&document);
         try_apply(&mut document, &mut executor, json!([command.clone()]))
@@ -291,123 +300,145 @@ fn rejecting_every_change_takes_a_moved_paragraphs_destination_out() {
     }
 }
 
-/// The ids of one half decide that half alone: the other is left as it
-/// was, range markers and all.
+fn decision(accept: bool) -> &'static str {
+    if accept {
+        "accept_revisions"
+    } else {
+        "reject_revisions"
+    }
+}
+
+/// What a decision on the whole move leaves.
+fn whole_move(accept: bool) -> &'static [&'static str] {
+    if accept {
+        &MOVED
+    } else {
+        &UNMOVED
+    }
+}
+
+/// #1174: the ids of one half decide the whole move, as Word's Accept and
+/// Reject on either half of a move do.
 #[test]
-fn a_decision_by_the_ids_of_one_half_decides_that_half() {
+fn a_decision_by_the_ids_of_one_half_decides_the_whole_move() {
     let (source, destination) = halves(BASE);
     for story in Story::ALL {
+        for accept in [true, false] {
+            for ids in [&source, &destination] {
+                decide(
+                    story,
+                    json!({ "type": decision(accept), "revision_ids": ids }),
+                    whole_move(accept),
+                    Left::Nothing,
+                );
+            }
+        }
+    }
+}
+
+/// #1174: one id of either half, a moved text's or a moved mark's, decides
+/// the whole move.
+#[test]
+fn a_decision_by_any_one_id_of_a_move_decides_the_whole_move() {
+    let (source, destination) = halves(BASE);
+    for story in Story::ALL {
+        for accept in [true, false] {
+            for id in source.iter().chain(&destination) {
+                decide(
+                    story,
+                    json!({ "type": decision(accept), "revision_id": id }),
+                    whole_move(accept),
+                    Left::Nothing,
+                );
+            }
+        }
+    }
+}
+
+/// Without the `w:name` that links the two halves, nothing says which
+/// destination a source belongs to: a decision takes the half it names,
+/// and one mark's id that mark.
+#[test]
+fn without_named_ranges_a_decision_decides_the_half_it_names() {
+    let (source, destination) = halves(BASE);
+    let unnamed = |story: Story| {
+        move || {
+            let body = moved_paragraphs(BASE, true).replace(r#" w:name="move1""#, "");
+            let body = match story {
+                Story::Cell => format!(
+                    r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{body}</w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p>"#
+                ),
+                _ => body,
+            };
+            common::load(&common::package(&body, &[]))
+        }
+    };
+    for story in [Story::Body, Story::Cell] {
         for (accept, ids, expected, left) in [
             (true, &source, &MOVED[..], Left::Destination),
             (false, &source, &BOTH[..], Left::Destination),
             (true, &destination, &BOTH[..], Left::Source),
             (false, &destination, &UNMOVED[..], Left::Source),
         ] {
-            let decision = if accept {
-                "accept_revisions"
-            } else {
-                "reject_revisions"
-            };
-            decide(
+            decide_in(
                 story,
-                json!({ "type": decision, "revision_ids": ids }),
+                unnamed(story),
+                json!({ "type": decision(accept), "revision_ids": ids }),
                 expected,
                 left,
             );
         }
-    }
-}
-
-/// One moved mark, by its id: rejecting the destination's first mark
-/// joins its paragraph with the next, as rejecting an inserted mark does,
-/// and leaves the rest of the move.
-#[test]
-fn a_decision_by_one_moved_marks_id_decides_that_mark() {
-    let (source, destination) = halves(BASE);
-    for story in [Story::Body, Story::Cell, Story::TextBox] {
-        for (decision, id, expected) in [
+        for (accept, id, expected) in [
             (
-                "reject_revisions",
+                false,
                 &destination[0],
                 ["Keep", "One", "Two", "Middle", "OneTwo", "End"],
             ),
             (
-                "accept_revisions",
+                true,
                 &source[2],
                 ["Keep", "One", "TwoMiddle", "One", "Two", "End"],
             ),
         ] {
-            let label = format!("{story:?} {decision} {id}");
-            for fresh in [false, true] {
-                let mut document = story.document();
-                if fresh {
-                    document = reload(&document);
-                }
-                let mut executor = CommandExecutor::new();
-                let before = common::document_xml(&document);
-                try_apply(
-                    &mut document,
-                    &mut executor,
-                    json!([{ "type": decision, "revision_id": id }]),
-                )
-                .unwrap_or_else(|error| panic!("{label}: {error}"));
-                let after = common::document_xml(&document);
-                for document in [&document, &reload(&document)] {
-                    assert_eq!(story.texts(document), expected, "{label}: {after}");
-                    for xml in story.xml(document) {
-                        assert!(!xml.contains(&format!(r#"w:id="{id}""#)), "{label}: {xml}");
-                        assert_revision_ids_distinct(&xml);
-                    }
-                }
-                let mut selection = None;
-                let mut ctx = CommandContext::new(&mut document, &mut selection);
-                assert!(executor.undo(&mut ctx).unwrap(), "{label}");
-                assert_eq!(
-                    common::document_xml(ctx.document),
-                    before,
-                    "undo of {label}"
+            let label = format!("unnamed {story:?} {accept} {id}");
+            let mut document = unnamed(story)();
+            try_apply(
+                &mut document,
+                &mut CommandExecutor::new(),
+                json!([{ "type": decision(accept), "revision_id": id }]),
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(story.texts(&document), expected, "{label}");
+        }
+    }
+}
+
+/// A paragraph range over one half decides the whole move.
+#[test]
+fn a_decision_over_the_paragraphs_of_one_half_decides_the_whole_move() {
+    for story in Story::ALL {
+        let paragraphs = story.paragraphs(&story.document());
+        for accept in [true, false] {
+            for (start, end) in [
+                (paragraphs[1], paragraphs[2]),
+                (paragraphs[4], paragraphs[5]),
+                (paragraphs[4], paragraphs[4]),
+            ] {
+                decide(
+                    story,
+                    json!({ "type": decision(accept), "start_paragraph": start, "end_paragraph": end }),
+                    whole_move(accept),
+                    Left::Nothing,
                 );
-                assert!(executor.redo(&mut ctx).unwrap(), "{label}");
-                assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
             }
         }
     }
 }
 
-/// A paragraph range over one half decides that half.
-#[test]
-fn a_decision_over_the_paragraphs_of_one_half_decides_that_half() {
-    for story in Story::ALL {
-        let paragraphs = story.paragraphs(&story.document());
-        let (source, destination) = (
-            (paragraphs[1], paragraphs[2]),
-            (paragraphs[4], paragraphs[5]),
-        );
-        for (accept, (start, end), expected, left) in [
-            (true, source, &MOVED[..], Left::Destination),
-            (false, source, &BOTH[..], Left::Destination),
-            (true, destination, &BOTH[..], Left::Source),
-            (false, destination, &UNMOVED[..], Left::Source),
-        ] {
-            let decision = if accept {
-                "accept_revisions"
-            } else {
-                "reject_revisions"
-            };
-            decide(
-                story,
-                json!({ "type": decision, "start_paragraph": start, "end_paragraph": end }),
-                expected,
-                left,
-            );
-        }
-    }
-}
-
 /// Targets naming one half's text and marks, as a selection over it
-/// gives them, decide that half.
+/// gives them, decide the whole move.
 #[test]
-fn a_decision_by_targets_over_one_half_decides_that_half() {
+fn a_decision_by_targets_over_one_half_decides_the_whole_move() {
     let (source, destination) = halves(BASE);
     for story in [Story::Body, Story::Cell] {
         let paragraphs = story.paragraphs(&story.document());
@@ -421,21 +452,90 @@ fn a_decision_by_targets_over_one_half_decides_that_half() {
                   "paragraph_mark": true, "id": ids[2] },
             ])
         };
-        for (accept, first, ids, expected, left) in [
-            (true, 1, &source, &MOVED[..], Left::Destination),
-            (false, 4, &destination, &UNMOVED[..], Left::Source),
-        ] {
-            let decision = if accept {
-                "accept_revisions"
-            } else {
-                "reject_revisions"
-            };
-            decide(
-                story,
-                json!({ "type": decision, "revision_targets": targets(first, ids) }),
-                expected,
-                left,
-            );
+        for accept in [true, false] {
+            for (first, ids) in [(1, &source), (4, &destination)] {
+                decide(
+                    story,
+                    json!({ "type": decision(accept), "revision_targets": targets(first, ids) }),
+                    whole_move(accept),
+                    Left::Nothing,
+                );
+            }
+        }
+    }
+}
+
+/// #1174: two moves side by side, the first's source in two pieces with
+/// the second's between them, each piece between range markers of its
+/// own. One id of the first decides the first move, both pieces and its
+/// destination, and leaves the second's runs and markers as they were.
+#[test]
+fn a_decision_by_one_id_leaves_a_neighbouring_move_alone() {
+    let range = |change: &str, id: u32, name: &str, text_id: u32, text: &str| {
+        format!(
+            r#"<w:{change}RangeStart w:id="{id}" {CHANGE} w:name="{name}"/><w:{change} w:id="{text_id}" {CHANGE}><w:r><w:t>{text}</w:t></w:r></w:{change}><w:{change}RangeEnd w:id="{id}"/>"#
+        )
+    };
+    let body = [
+        "<w:p><w:r><w:t>Keep</w:t></w:r>".to_owned(),
+        range("moveFrom", 10, "move1", 11, "Aa"),
+        range("moveFrom", 20, "move2", 21, "Bb"),
+        range("moveFrom", 12, "move1", 13, "Ac"),
+        "</w:p><w:p><w:r><w:t>Middle</w:t></w:r>".to_owned(),
+        range("moveTo", 30, "move1", 31, "AaAc"),
+        range("moveTo", 40, "move2", 41, "Bb"),
+        "</w:p>".to_owned(),
+    ]
+    .concat();
+    let build = || common::load(&common::package(&body, &[]));
+    let second_move = [
+        range("moveFrom", 20, "move2", 21, "Bb"),
+        range("moveTo", 40, "move2", 41, "Bb"),
+    ];
+    for (accept, expected) in [
+        (true, ["KeepBb", "MiddleAaAcBb"]),
+        (false, ["KeepAaBbAc", "MiddleBb"]),
+    ] {
+        for id in ["11", "13", "31"] {
+            for by_set in [false, true] {
+                let command = if by_set {
+                    json!({ "type": decision(accept), "revision_ids": [id] })
+                } else {
+                    json!({ "type": decision(accept), "revision_id": id })
+                };
+                let label = format!("{command}");
+                for fresh in [false, true] {
+                    let mut document = if fresh { reload(&build()) } else { build() };
+                    let mut executor = CommandExecutor::new();
+                    let before = common::document_xml(&document);
+                    try_apply(&mut document, &mut executor, json!([command.clone()]))
+                        .unwrap_or_else(|error| panic!("{label}: {error}"));
+                    let after = common::document_xml(&document);
+                    for document in [&document, &reload(&document)] {
+                        let xml = common::document_xml(document);
+                        let texts: Vec<_> = (0..document.paragraph_count())
+                            .map(|index| text(document, index))
+                            .collect();
+                        assert_eq!(texts, expected, "{label}: {xml}");
+                        assert_eq!(move_markup(&xml), (3, 3), "{label}: {xml}");
+                        for kept in &second_move {
+                            assert!(xml.contains(kept.as_str()), "{label}: {xml}");
+                        }
+                        assert!(!xml.contains("move1"), "{label}: {xml}");
+                        assert_revision_ids_distinct(&xml);
+                    }
+                    let mut selection = None;
+                    let mut ctx = CommandContext::new(&mut document, &mut selection);
+                    assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+                    assert_eq!(
+                        common::document_xml(ctx.document),
+                        before,
+                        "undo of {label}"
+                    );
+                    assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+                    assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+                }
+            }
         }
     }
 }
@@ -480,11 +580,11 @@ fn deciding_a_moved_texts_takes_its_range_markers() {
         (json!({ "type": "reject_revisions" }), (0, 0)),
         (
             json!({ "type": "accept_revisions", "revision_id": "3" }),
-            (0, 3),
+            (0, 0),
         ),
         (
             json!({ "type": "reject_revisions", "revision_id": "4" }),
-            (3, 0),
+            (0, 0),
         ),
     ] {
         for fresh in [false, true] {
@@ -564,7 +664,8 @@ fn revision_decisions_preserve_ranges_already_empty_in_the_input() {
 /// Fable's review of #1171: a decided mark with no paragraph after it to
 /// join (one above a table, the last of a cell or of the body) only loses
 /// its change, as in Word, a move's as an insertion's or a deletion's.
-/// Accept All and Reject All failed whole on one.
+/// Accept All and Reject All failed whole on one. #1181: one above a table
+/// that the decision left with nothing in it goes, as in Word.
 mod marks_with_nothing_to_join {
     use super::*;
 
@@ -659,12 +760,7 @@ mod marks_with_nothing_to_join {
         ]
         .concat();
         let name = "moved from above a table";
-        decide_all(
-            name,
-            &body,
-            true,
-            &["Keep", "", "Cell", "Middle", "Src", "End"],
-        );
+        decide_all(name, &body, true, &["Keep", "Cell", "Middle", "Src", "End"]);
         decide_all(
             name,
             &body,
@@ -690,7 +786,7 @@ mod marks_with_nothing_to_join {
             name,
             &body,
             false,
-            &["Keep", "Src", "Middle", "", "Cell", "End"],
+            &["Keep", "Src", "Middle", "Cell", "End"],
         );
     }
 
@@ -747,4 +843,41 @@ mod marks_with_nothing_to_join {
             }
         }
     }
+}
+
+/// A text box's source half decided in two steps, one mark then the
+/// rest: the join of the first step takes the paragraph the VML copy's
+/// range started in, and the second takes the end left without it too.
+/// The range markers were not linked by name, so each step decides what
+/// it names.
+#[test]
+fn deciding_a_text_box_move_in_two_steps_takes_both_its_range_markers() {
+    let story = Story::TextBox;
+    let xml = common::document_xml(&story.document());
+    let body = &xml[xml.find("<w:body>").unwrap() + 8..xml.rfind("<w:sectPr>").unwrap()];
+    let mut document = common::load(&common::package(
+        &body.replace(r#" w:name="move1""#, ""),
+        &[],
+    ));
+    let mut executor = CommandExecutor::new();
+    let before = common::document_xml(&document);
+    for command in [
+        json!({ "type": "accept_revisions", "revision_id": halves(BASE).0[2] }),
+        json!({ "type": "accept_revisions" }),
+    ] {
+        try_apply(&mut document, &mut executor, json!([command])).unwrap();
+    }
+    let after = common::document_xml(&document);
+    for document in [&document, &reload(&document)] {
+        assert_eq!(story.texts(document), MOVED);
+        assert_left(story, document, Left::Nothing, "two steps");
+    }
+    let mut selection = None;
+    let mut ctx = CommandContext::new(&mut document, &mut selection);
+    assert!(executor.undo(&mut ctx).unwrap());
+    assert!(executor.undo(&mut ctx).unwrap());
+    assert_eq!(common::document_xml(ctx.document), before);
+    assert!(executor.redo(&mut ctx).unwrap());
+    assert!(executor.redo(&mut ctx).unwrap());
+    assert_eq!(common::document_xml(ctx.document), after);
 }

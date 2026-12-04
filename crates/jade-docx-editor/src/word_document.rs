@@ -13891,14 +13891,14 @@ impl WordDocument {
                         "Paragraph-mark revision cannot safely join its next paragraph".into(),
                     );
                 }
-                unjoined.push(ids[0]);
+                unjoined.push((index, ids[0]));
             }
         }
         if range.is_none()
             && joins
                 .iter()
                 .map(|(_, id)| *id)
-                .chain(unjoined.iter().copied())
+                .chain(unjoined.iter().map(|(_, id)| *id))
                 .collect::<HashSet<_>>()
                 != all_ids.into_iter().collect::<HashSet<_>>()
         {
@@ -14500,6 +14500,29 @@ impl WordDocument {
         if start > end || end >= paragraph_count {
             return EditScope::Document;
         }
+        // A move decided there takes its other half too, wherever that is.
+        let decides_moves = kind_filter
+            .is_none_or(|kind| matches!(kind, RevisionKind::MovedFrom | RevisionKind::MovedTo));
+        let is_move = |mark: &RevisionMark| {
+            matches!(mark.kind, RevisionKind::MovedFrom | RevisionKind::MovedTo)
+        };
+        if decides_moves
+            && (start..=end).any(|index| {
+                self.paragraph(index).is_some_and(|paragraph| {
+                    paragraph.runs.iter().any(|run| {
+                        run.revision.as_ref().is_some_and(|mark| {
+                            is_move(mark) || mark.insertion_layer().is_some_and(is_move)
+                        })
+                    }) || paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| properties.mark_revision.as_ref())
+                        .is_some_and(|mark| is_move(mark))
+                })
+            })
+        {
+            return EditScope::Document;
+        }
         // A decided note reference mark can take its note's paragraphs out.
         let decides_note_marks = (start..=end).any(|index| {
             self.paragraph(index).is_some_and(|paragraph| {
@@ -14536,7 +14559,8 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(deletions) if deletions.joins.is_empty() => {
+            // A paragraph left empty above a table goes.
+            Ok(deletions) if deletions.joins.is_empty() && deletions.unjoined.is_empty() => {
                 EditScope::Paragraphs(Some((start, end)))
             }
             _ => EditScope::Document,
@@ -14573,8 +14597,104 @@ impl WordDocument {
         Ok(Some((Some(first), Some(last))))
     }
 
+    /// Decides the revisions the filters select, then the rest of every
+    /// move it decided part of (#1174): Word accepts or rejects a move
+    /// whole from either half, the two linked by the `w:name` of their
+    /// range markers. A move without that link is decided as selected.
     #[allow(clippy::too_many_arguments)]
     fn apply_revision_decision(
+        &mut self,
+        decision: RevisionDecision,
+        kind_filter: Option<RevisionKind>,
+        start_paragraph: Option<usize>,
+        end_paragraph: Option<usize>,
+        id_filter: Option<RevisionIdFilter<'_>>,
+        targets: Option<&RevisionTargets>,
+        snapshot_on_failure: bool,
+    ) -> Result<usize, String> {
+        // A decision by the kind "inserted" or "deleted" leaves moves alone.
+        let decides_moves = kind_filter
+            .as_ref()
+            .is_none_or(|kind| matches!(kind, RevisionKind::MovedFrom | RevisionKind::MovedTo));
+        let moves_before = if decides_moves {
+            self.named_moves()?
+        } else {
+            Vec::new()
+        };
+        if moves_before.iter().all(|part| part.moves.is_empty()) {
+            return self.apply_revision_decision_once(
+                decision,
+                kind_filter,
+                start_paragraph,
+                end_paragraph,
+                id_filter,
+                targets,
+                snapshot_on_failure,
+            );
+        }
+        let snapshot = if snapshot_on_failure {
+            self.snapshot_including_package()
+        } else {
+            None
+        };
+        let result = (|| {
+            let count = self.apply_revision_decision_once(
+                decision,
+                kind_filter,
+                start_paragraph,
+                end_paragraph,
+                id_filter,
+                targets,
+                false,
+            )?;
+            let moves_after = self.named_moves()?;
+            let rest = linked_move_revisions(&moves_before, &moves_after);
+            if rest.is_empty() {
+                return Ok(count);
+            }
+            let linked = self.apply_revision_decision_once(
+                decision,
+                None,
+                None,
+                None,
+                Some(RevisionIdFilter::Set(&rest)),
+                None,
+                false,
+            )?;
+            Ok(count.saturating_add(linked))
+        })();
+        if result.is_err() {
+            if let Some(snapshot) = snapshot {
+                self.restore_snapshot(snapshot);
+            }
+        }
+        result
+    }
+
+    /// The named moves of the document and of each notes part, with the
+    /// move revisions each part holds.
+    fn named_moves(&self) -> Result<Vec<PartMoves>, String> {
+        let mut parts = Vec::new();
+        if let Some(raw) = self.raw_document.as_ref() {
+            parts.push(PartMoves::read(None, raw.root()));
+        }
+        for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+            let Ok(part) = self.resolve_existing_notes_part_path(kind) else {
+                continue;
+            };
+            let Some(content) = self.read_xml_part_content(&part).filter(|content| {
+                content.contains("moveFromRangeStart") || content.contains("moveToRangeStart")
+            }) else {
+                continue;
+            };
+            let raw = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
+            parts.push(PartMoves::read(Some(part), raw.root()));
+        }
+        Ok(parts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_revision_decision_once(
         &mut self,
         decision: RevisionDecision,
         kind_filter: Option<RevisionKind>,
@@ -14667,6 +14787,10 @@ impl WordDocument {
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
             .collect();
+        let unjoined_paragraphs: Vec<_> = unjoined
+            .iter()
+            .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
+            .collect();
         let story_marks = self.story_paragraph_marks_to_decide(
             decision,
             kind_filter.as_ref(),
@@ -14749,7 +14873,7 @@ impl WordDocument {
             ids
         };
         paragraph_mark_ids.extend(joins.iter().map(|(_, id)| *id));
-        paragraph_mark_ids.extend(unjoined);
+        paragraph_mark_ids.extend(unjoined.iter().map(|(_, id)| *id));
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
@@ -15099,6 +15223,7 @@ impl WordDocument {
                 }
                 return Err(error);
             }
+            self.remove_emptied_paragraphs_above_tables(&unjoined_paragraphs);
             self.refresh_revision_counter();
         }
         Ok(changed_runs
@@ -15108,6 +15233,85 @@ impl WordDocument {
             .saturating_add(formatting_count)
             .saturating_add(section_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Takes out the paragraphs of `paragraphs` (by XML id) a decision on
+    /// their mark left with nothing in them, directly above a table, as
+    /// Word does when it accepts a deleted paragraph or rejects an inserted
+    /// one there (#1181). The mark had no paragraph to join, so the
+    /// decision only took its change. A paragraph that holds anything
+    /// else stays: a section break, a bookmark, a comment's anchor. So
+    /// does one after a table, which keeps the two tables apart, and the
+    /// last paragraph of a cell or of the body, which never has a table
+    /// after it.
+    fn remove_emptied_paragraphs_above_tables(&mut self, paragraphs: &[XmlNodeId]) {
+        let Some(raw) = self.raw_document.as_ref() else {
+            return;
+        };
+        fn local(element: &XmlElement) -> &str {
+            element.name.rsplit(':').next().unwrap_or_default()
+        }
+        let blank = |node: &XmlNode| matches!(node, XmlNode::Text(text) if text.trim().is_empty());
+        let emptied = |element: &XmlElement| {
+            element.children.iter().all(|node| match node {
+                XmlNode::Element(child) => match local(child) {
+                    "pPr" => !child.children.iter().any(|node| {
+                        matches!(node, XmlNode::Element(property) if local(property) == "sectPr")
+                    }),
+                    "r" => child.children.iter().all(|node| {
+                        blank(node)
+                            || matches!(node, XmlNode::Element(property) if local(property) == "rPr")
+                    }),
+                    _ => false,
+                },
+                node => blank(node),
+            })
+        };
+        let removable = |id: XmlNodeId| {
+            let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
+                return false;
+            };
+            if !matches!(local(parent), "body" | "tc") {
+                return false;
+            }
+            let siblings: Vec<&XmlElement> = parent
+                .children
+                .iter()
+                .filter_map(|node| match node {
+                    XmlNode::Element(element) => Some(element),
+                    _ => None,
+                })
+                .collect();
+            let Some(at) = siblings.iter().position(|element| element.id == id) else {
+                return false;
+            };
+            emptied(siblings[at])
+                && siblings
+                    .get(at + 1)
+                    .is_some_and(|next| local(next) == "tbl")
+                && at
+                    .checked_sub(1)
+                    .is_none_or(|before| local(siblings[before]) != "tbl")
+        };
+        let mut indices: Vec<usize> = (0..self.paragraph_count())
+            .filter(|&index| {
+                self.paragraph(index).is_some_and(|paragraph| {
+                    paragraph
+                        .node_id
+                        .is_some_and(|id| paragraphs.contains(&id) && removable(id))
+                        && paragraph
+                            .properties
+                            .as_ref()
+                            .is_none_or(|properties| properties.section.is_none())
+                        && paragraph.comment_ranges.is_empty()
+                        && paragraph.comment_markers.is_empty()
+                })
+            })
+            .collect();
+        indices.sort_unstable();
+        for index in indices.into_iter().rev() {
+            self.remove_paragraph_at(index);
+        }
     }
 
     /// Records the move ranges that still contain revisions before the
@@ -47379,12 +47583,12 @@ type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 
 /// What [`WordDocument::revision_join_paragraphs`] finds a decision
 /// deletes: the paragraphs it joins with the next one, each with its
-/// mark's decided change, and the decided changes of marks with no
-/// paragraph after them to join.
+/// mark's decided change, and the paragraphs with no paragraph after them
+/// to join, each with its mark's decided change.
 #[derive(Debug, Default)]
 struct MarkDeletions {
     joins: Vec<(usize, XmlNodeId)>,
-    unjoined: Vec<XmlNodeId>,
+    unjoined: Vec<(usize, XmlNodeId)>,
 }
 
 /// A tracked change on the mark of a note or text box paragraph that a
@@ -47800,6 +48004,166 @@ fn active_move_range_keys(root: &XmlElement) -> HashSet<MoveRangeKey> {
         .collect()
 }
 
+/// The moves of one story part: the move revisions (`w:moveFrom` and
+/// `w:moveTo`, on text and on paragraph marks) between the range markers
+/// of each `w:name`, both halves of the move, and every move revision the
+/// part holds, named or not.
+struct PartMoves {
+    part: Option<String>,
+    moves: Vec<HashSet<String>>,
+    revisions: HashSet<String>,
+}
+
+impl PartMoves {
+    fn read(part: Option<String>, root: &XmlElement) -> Self {
+        #[derive(Default)]
+        struct Walk {
+            /// The ranges open, by direction (`true` for a source) and id,
+            /// with their name.
+            open: HashMap<(bool, String), String>,
+            /// The ranges opened in the paragraph walked, by direction and
+            /// name.
+            opened: Vec<(bool, String)>,
+            moves: HashMap<String, HashSet<String>>,
+            revisions: HashSet<String>,
+        }
+        fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| {
+                    attribute.name.rsplit(':').next() == Some(name) && !attribute.value.is_empty()
+                })
+                .map(|attribute| attribute.value.as_str())
+        }
+        fn local(element: &XmlElement) -> &str {
+            element.name.rsplit(':').next().unwrap_or_default()
+        }
+        impl Walk {
+            fn revision<'a>(
+                &mut self,
+                element: &XmlElement,
+                names: impl Iterator<Item = &'a (bool, String)>,
+            ) {
+                let from = match local(element) {
+                    "moveFrom" => true,
+                    "moveTo" => false,
+                    _ => return,
+                };
+                let Some(id) = attribute(element, "id") else {
+                    return;
+                };
+                self.revisions.insert(id.to_owned());
+                for (_, name) in names.filter(|(direction, _)| *direction == from) {
+                    self.moves
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(id.to_owned());
+                }
+            }
+
+            fn walk(&mut self, element: &XmlElement) {
+                let name = local(element);
+                let from = name.starts_with("moveFrom");
+                match name {
+                    "moveFromRangeStart" | "moveToRangeStart" => {
+                        if let (Some(id), Some(range)) =
+                            (attribute(element, "id"), attribute(element, "name"))
+                        {
+                            self.open.insert((from, id.to_owned()), range.to_owned());
+                            self.opened.push((from, range.to_owned()));
+                        }
+                        return;
+                    }
+                    "moveFromRangeEnd" | "moveToRangeEnd" => {
+                        if let Some(id) = attribute(element, "id") {
+                            self.open.remove(&(from, id.to_owned()));
+                        }
+                        return;
+                    }
+                    "moveFrom" | "moveTo" => {
+                        let open: Vec<_> = self
+                            .open
+                            .iter()
+                            .map(|((from, _), name)| (*from, name.clone()))
+                            .collect();
+                        self.revision(element, open.iter());
+                    }
+                    _ => {}
+                }
+                let children = element.children.iter().filter_map(|node| match node {
+                    XmlNode::Element(child) => Some(child),
+                    _ => None,
+                });
+                if name != "p" {
+                    for child in children {
+                        self.walk(child);
+                    }
+                    return;
+                }
+                // A paragraph's mark is saved before its content but ends
+                // it: it is moved with every range open in the paragraph,
+                // the ones open where it starts and the ones it opens.
+                let mut touched: Vec<_> = self
+                    .open
+                    .iter()
+                    .map(|((from, _), name)| (*from, name.clone()))
+                    .collect();
+                let outer = std::mem::take(&mut self.opened);
+                let is_properties = |child: &&XmlElement| local(child) == "pPr";
+                for child in children.clone().filter(|child| !is_properties(child)) {
+                    self.walk(child);
+                }
+                touched.extend(std::mem::replace(&mut self.opened, outer));
+                for r_pr in children
+                    .filter(is_properties)
+                    .flat_map(|p_pr| &p_pr.children)
+                    .filter_map(|node| match node {
+                        XmlNode::Element(r_pr) if local(r_pr) == "rPr" => Some(r_pr),
+                        _ => None,
+                    })
+                {
+                    for mark in r_pr.children.iter().filter_map(|node| match node {
+                        XmlNode::Element(mark) => Some(mark),
+                        _ => None,
+                    }) {
+                        self.revision(mark, touched.iter());
+                    }
+                }
+            }
+        }
+        let mut walk = Walk::default();
+        walk.walk(root);
+        PartMoves {
+            part,
+            moves: walk.moves.into_values().collect(),
+            revisions: walk.revisions,
+        }
+    }
+}
+
+/// The move revisions still pending, after a decision, of the named moves
+/// it decided part of.
+fn linked_move_revisions(before: &[PartMoves], after: &[PartMoves]) -> HashSet<String> {
+    let mut rest = HashSet::new();
+    for part in before {
+        let pending = after
+            .iter()
+            .find(|candidate| candidate.part == part.part)
+            .map(|candidate| &candidate.revisions);
+        let is_pending = |id: &String| pending.is_some_and(|pending| pending.contains(id));
+        for revisions in &part.moves {
+            if revisions
+                .iter()
+                .any(|id| part.revisions.contains(id) && !is_pending(id))
+            {
+                rest.extend(revisions.iter().filter(|id| is_pending(id)).cloned());
+            }
+        }
+    }
+    rest
+}
+
 fn remove_decided_move_ranges(
     raw: &mut DocxXmlDocument,
     before: &HashSet<MoveRangeKey>,
@@ -47810,8 +48174,17 @@ fn remove_decided_move_ranges(
     let mut paths = move_ranges(raw.root())
         .into_iter()
         .filter(|(key, _)| before.contains(key))
-        .filter_map(|(_, range)| range.markers().filter(|(_, active)| !active))
-        .flat_map(|(ids, _)| ids)
+        .flat_map(|(_, range)| match (range.start, range.end) {
+            (Some(_), Some(_)) => range
+                .markers()
+                .filter(|(_, active)| !active)
+                .map_or_else(Vec::new, |(ids, _)| ids.to_vec()),
+            // A range the decision took one marker of: a join in a text
+            // box's VML copy can take the paragraph its start was in.
+            // Left alone, its other marker was saved without a partner.
+            (Some((id, _)), None) | (None, Some((id, _))) if !range.ambiguous => vec![id],
+            _ => Vec::new(),
+        })
         .filter_map(|id| raw.path(id))
         .collect::<Vec<_>>();
     // Last first, so the paths of those before stay put.

@@ -3550,8 +3550,8 @@ fn note_with_moved_paragraph(kind: Note) -> WordDocument {
 
 /// #1165: accepting a move of a note paragraph takes its source out,
 /// joining as for a deletion, and keeps its destination; rejecting does
-/// the opposite. Neither leaves move markup in the note, and one half's
-/// ids decide that half.
+/// the opposite. Neither leaves move markup in the note, and either
+/// half's ids decide the whole move (#1174).
 fn deciding_a_moved_note_paragraph(kind: Note) {
     let original = note_with_moved_paragraph(kind);
     let texts = note_texts(&original);
@@ -3578,15 +3578,26 @@ fn deciding_a_moved_note_paragraph(kind: Note) {
             &["two", "three", "four"][..],
             (0, 0),
         ),
+        // #1174: either half's ids decide the whole move.
         (
             json!({ "type": "accept_revisions", "revision_ids": ["71", "72"] }),
             &["three", "two", "four"][..],
-            (0, 4),
+            (0, 0),
         ),
         (
             json!({ "type": "reject_revisions", "revision_ids": ["74", "75"] }),
             &["two", "three", "four"][..],
-            (4, 0),
+            (0, 0),
+        ),
+        (
+            json!({ "type": "accept_revisions", "revision_id": "75" }),
+            &["three", "two", "four"][..],
+            (0, 0),
+        ),
+        (
+            json!({ "type": "reject_revisions", "revision_id": "71" }),
+            &["two", "three", "four"][..],
+            (0, 0),
         ),
     ] {
         for fresh in [false, true] {
