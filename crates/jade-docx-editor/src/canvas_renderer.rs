@@ -86993,6 +86993,7 @@ mod tests {
         let mut objects = [
             FloatingPaintObject::Image {
                 run_index: 4,
+                anchor_offset: 12,
                 image: &RunImage {
                     layout: layout(300),
                     ..RunImage::default()
@@ -87007,6 +87008,7 @@ mod tests {
             },
             FloatingPaintObject::Image {
                 run_index: 3,
+                anchor_offset: 6,
                 image: &RunImage {
                     layout: layout(200),
                     ..RunImage::default()
