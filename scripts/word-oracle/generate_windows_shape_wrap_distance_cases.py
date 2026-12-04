@@ -26,6 +26,28 @@ def shape_wrap_control_variants():
         yield name, wrap, x, anchor, {}, kind, mode
 
 
+def shape_wrap_precedence_variants():
+    anchors = (
+        ('square', 'conflict', (0, 12, 18, 6), {'T': 24, 'B': 0, 'L': 0, 'R': 24}),
+        ('square', 'missing', (0, 12, None, None), {'L': 24, 'R': 0}),
+        ('top-bottom', 'conflict', (12, 0, 0, 0), {'T': 0, 'B': 24}),
+        ('top-bottom', 'missing', (None, None, 0, 0), {'T': 24, 'B': 12}),
+    )
+    for (wrap, variant, anchor, local), kind, mode in product(
+        anchors, ('shape', 'textbox'), (14, 15),
+    ):
+        name = f'word-windows-edge-{kind}-wrap-distance-{wrap}-{variant}-compat{mode}'
+        yield name, wrap, 242, anchor, local, kind, mode
+
+
+def shape_contour_vertical_variants():
+    for mode, wrap, contour, (top, bottom) in product(
+        (14, 15), ('Tight', 'Through'), ('rect', 'triangle'), ((0, 0), (18, 12)),
+    ):
+        name = f'word-windows-edge-shape-contour-{wrap.lower()}-{contour}-top{top}-bottom{bottom}-compat{mode}'
+        yield name, mode, wrap, contour, top, bottom
+
+
 def shape_graphic(kind):
     has_text = kind == 'textbox'
     story = (
@@ -65,6 +87,38 @@ def generate_shape_wrap_distance_cases(output, variants, fixtures=FIXTURES):
         xml, count = re.subn(r'<wp:wrapSquare\b[^>]*/>', wrap_element, xml)
         assert count == 1
         xml, count = re.subn(r'<a:graphic\b[^>]*>.*?</a:graphic>', shape_graphic(kind), xml, flags=re.S)
+        assert count == 1
+        parts['word/document.xml'] = xml.encode()
+        if mode == 15:
+            settings = parts['word/settings.xml']
+            assert settings.count(COMPATIBILITY) == 1
+            parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="15"'))
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_contour_vertical_cases(output, fixtures=FIXTURES):
+    contours = {
+        'rect': ((0, 0), (0, 21600), (21600, 21600), (21600, 0), (0, 0)),
+        'triangle': ((10800, 0), (0, 21600), (21600, 21600), (10800, 0)),
+    }
+    for name, mode, wrap, contour, top, bottom in shape_contour_vertical_variants():
+        parts = read_seed(fixtures, SEED)
+        xml = set_page_offset(parts['word/document.xml'].decode(), 'H', 242)
+        xml, count = re.subn(
+            r'distT="[0-9]+" distB="[0-9]+"', f'distT="{top * 12700}" distB="{bottom * 12700}"', xml,
+        )
+        assert count == 1
+        points = ''.join(
+            f'<wp:{"start" if index == 0 else "lineTo"} x="{x}" y="{y}"/>'
+            for index, (x, y) in enumerate(contours[contour])
+        )
+        polygon = f'<wp:wrapPolygon edited="1">{points}</wp:wrapPolygon>'
+        wrap_element = f'<wp:wrap{wrap} wrapText="bothSides">{polygon}</wp:wrap{wrap}>'
+        xml, count = re.subn(r'<wp:wrapSquare\b[^>]*/>', wrap_element, xml)
+        assert count == 1
+        graphic = shape_graphic('shape').replace('prst="rect"', f'prst="{contour}"')
+        xml, count = re.subn(r'<a:graphic\b[^>]*>.*?</a:graphic>', graphic, xml, flags=re.S)
         assert count == 1
         parts['word/document.xml'] = xml.encode()
         if mode == 15:

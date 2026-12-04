@@ -452,7 +452,7 @@ pub struct AnchorOptions {
     /// is zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_extent: Option<EffectExtent>,
-    /// The picture anchor's authored wrap distances, including omitted sides,
+    /// The drawing anchor's authored wrap distances, including omitted sides,
     /// when they cannot be recovered from the effective layout distances.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrap_distances: Option<AnchorWrapDistances>,

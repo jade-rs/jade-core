@@ -1115,17 +1115,25 @@ def compare_wrapping_shape_bounds(word_pdf, native_pdf, name):
 
 
 def check_shape_wrap_distances(output_dir, native_executable, system_fonts):
-    from generate_windows_shape_wrap_distance_cases import shape_wrap_control_variants
-
-    check_capture(
-        CAPTURE_ROOT / 'shape-wrap-anchor-distances' / f'word-{WORD_VERSION}.zip',
-        '0c17d0ef3fd778775782d649a0c6f61ca8e6bb0e7e4dab3a426ff6689610e458',
-        {name for name, *_ in shape_wrap_control_variants()},
-        output_dir, native_executable, system_fonts, ('--without-page-image',),
-        page_size_tolerance=.05, independent_print_layout=True,
-        compare_vector_shapes=compare_wrapping_shape_bounds,
+    from generate_windows_shape_wrap_distance_cases import (
+        shape_wrap_control_variants, shape_wrap_precedence_variants, shape_contour_vertical_variants,
     )
 
+    captures = (
+        ('shape-wrap-anchor-distances', shape_wrap_control_variants,
+         '0c17d0ef3fd778775782d649a0c6f61ca8e6bb0e7e4dab3a426ff6689610e458'),
+        ('shape-wrap-distance-precedence', shape_wrap_precedence_variants,
+         'a360a5b56fff5af1320a9260bb099320d3248e060c2837e8ba2623de08c92276'),
+        ('shape-contour-vertical', shape_contour_vertical_variants,
+         'ed5ec55bb3d803c677be21701e62ecb34121fa831a197e84cacb29fa3f80807d'),
+    )
+    for group, variants, digest in captures:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants()}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=compare_wrapping_shape_bounds,
+        )
 
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial

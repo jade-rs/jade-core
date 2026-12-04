@@ -42375,7 +42375,7 @@ impl WordDocument {
             vec![attr("cx", width_emu), attr("cy", height_emu)],
             Vec::new(),
         );
-        for (name, value) in Self::picture_distance_attributes(layout) {
+        for (name, value) in Self::drawing_distance_attributes(layout) {
             if let Some(value) = value {
                 upsert(&mut attributes, name, px_to_emu(value).to_string());
             } else {
@@ -42830,7 +42830,7 @@ impl WordDocument {
                 ));
             }
             attributes.extend(
-                Self::picture_distance_attributes(&image.layout)
+                Self::drawing_distance_attributes(&image.layout)
                     .into_iter()
                     .filter_map(|(name, value)| value.map(|value| attr(name, px_to_emu(value)))),
             );
@@ -42930,7 +42930,7 @@ impl WordDocument {
         doc.create_element("w:drawing", Vec::new(), vec![XmlNode::Element(container)])
     }
 
-    fn picture_distance_attributes(layout: &RunImageLayout) -> [(&'static str, Option<f64>); 4] {
+    fn drawing_distance_attributes(layout: &RunImageLayout) -> [(&'static str, Option<f64>); 4] {
         let anchor = layout
             .options()
             .wrap_distances
@@ -43098,26 +43098,13 @@ impl WordDocument {
                 ),
             );
         }
-        upsert(
-            &mut attributes,
-            "distT",
-            px_to_emu(layout.dist_top.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distB",
-            px_to_emu(layout.dist_bottom.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distL",
-            px_to_emu(layout.dist_left.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distR",
-            px_to_emu(layout.dist_right.unwrap_or(0.0)).to_string(),
-        );
+        for (name, value) in Self::drawing_distance_attributes(layout) {
+            if let Some(value) = value {
+                upsert(&mut attributes, name, px_to_emu(value).to_string());
+            } else {
+                attributes.retain(|attribute| attribute.name != name);
+            }
+        }
 
         let container = match layout.kind {
             RunImageKind::Inline => {
