@@ -28904,7 +28904,9 @@ where
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
-        let rewrap_after_column_move = self.column_layout.count() > 1
+        let column_origin_can_change = self.column_layout.count() > 1
+            || (self.mirror_margins && self.view_geometry.is_none() && !self.pageless_mode);
+        let rewrap_after_column_move = column_origin_can_change
             && !self.pageless_mode
             && !self.measuring_keep_next
             && !self.rendering_header_footer_story
@@ -28996,7 +28998,8 @@ where
             && self.paragraph_frame_column.is_none()
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
-        let can_measure_column_flow = rewrap_after_column_move
+        let can_measure_column_flow = self.column_layout.count() > 1
+            && rewrap_after_column_move
             && !self.rendering_page_footnotes
             && !keep_lines_enabled
             && !keep_next_enabled
@@ -30753,7 +30756,7 @@ where
                 self.current_page_number == page_before_space
                     && self.column_index == column_before_space
             });
-            if self.column_layout.count() > 1 {
+            if column_origin_can_change {
                 let new_origin = self.current_column_x();
                 if (new_origin - column_origin_x).abs() > COLUMN_EPS {
                     column_origin_x = new_origin;

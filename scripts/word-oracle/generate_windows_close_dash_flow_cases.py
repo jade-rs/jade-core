@@ -618,6 +618,41 @@ def generate_legacy_bar_boxes(output, fixtures=FIXTURES, *, mirrored=False):
         yield name
 
 
+def single_column_mirror_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    for height, right, kind in product((2450, 2600), (960, 1320), ('separate', 'hard', 'explicit')):
+        single = height == 2600 and kind == 'hard'
+        suffix = '-single' if single else ''
+        name = f'{PREFIX}single-column-mirror-{kind}{suffix}-h{height}-right{right}'
+        yield seed, name, height, right, kind, single
+
+
+def generate_single_column_mirrors(output, fixtures=FIXTURES):
+    for seed, name, height, right, kind, single in single_column_mirror_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        source = parts['word/document.xml'].decode()
+        paragraphs = list(re.finditer(r'<w:p\b.*?</w:p>', source, re.S))
+        run = re.search(r'<w:r>.*?</w:r>', paragraphs[0][0])[0]
+        labels = [run.replace('Reference before', f'Mirror line {i}') for i in range(1, 6)]
+        line = ' w:line="240" w:lineRule="auto"' if single else ''
+        properties = f'<w:pPr><w:widowControl w:val="0"/><w:spacing w:after="0"{line}/></w:pPr>'
+        if kind == 'separate':
+            body = ''.join(f'<w:p>{properties}{label}</w:p>' for label in labels)
+        else:
+            line_break = '<w:r><w:br/></w:r>' if kind == 'hard' else '<w:r><w:br w:type="page"/></w:r>'
+            body = f'<w:p>{properties}{line_break.join(labels)}</w:p>'
+        xml = source[:paragraphs[0].start()] + body + source[paragraphs[-1].end():]
+        xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        xml = xml.replace('w:h="3900"', f'w:h="{height}"').replace('w:right="1152"', f'w:right="{right}"')
+        parts['word/document.xml'] = xml.encode()
+        settings = parts['word/settings.xml'].decode()
+        parts['word/settings.xml'] = settings.replace(
+            '<w:proofState', '<w:mirrorMargins/><w:proofState').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -683,3 +718,7 @@ if __name__ == '__main__':
     for generate in (generate_legacy_bar_flow, generate_legacy_bar_boxes):
         for fixture in generate(FIXTURES):
             print(fixture)
+    for fixture in generate_legacy_bar_boxes(FIXTURES, mirrored=True):
+        print(fixture)
+    for fixture in generate_single_column_mirrors(FIXTURES):
+        print(fixture)
