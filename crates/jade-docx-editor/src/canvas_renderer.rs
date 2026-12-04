@@ -46809,32 +46809,46 @@ where
             text_anchor,
         );
         let radians = transform.rotation_deg.to_radians();
-        let rotated_width =
-            transform.width * radians.cos().abs() + transform.height * radians.sin().abs();
-        let rotated_height =
-            transform.width * radians.sin().abs() + transform.height * radians.cos().abs();
         let center_x = transform.x + transform.width / 2.0;
         let center_y = transform.y + transform.height / 2.0;
-        // A picture's effects (`wp:effectExtent`) keep text clear as its
-        // rotated bounds do. Word likely writes a rotation's growth into the
-        // extent too, so each edge reaches the farther of the two, not their
-        // sum (unverified against Word).
+        let windows_picture = target.kind == FloatingObjectKind::Image
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_rectangular_wrap =
+            windows_picture && matches!(layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
+        let (wrap_width, wrap_height) = if windows_rectangular_wrap {
+            // Word for Windows sizes the wrap box using the nearest quarter
+            // turn, then adds the authored effect extents to that box.
+            if (45.0..135.0).contains(&transform.rotation_deg.rem_euclid(180.0)) {
+                (transform.height, transform.width)
+            } else {
+                (transform.width, transform.height)
+            }
+        } else {
+            let sin = radians.sin().abs();
+            let cos = radians.cos().abs();
+            (
+                transform.width * cos + transform.height * sin,
+                transform.width * sin + transform.height * cos,
+            )
+        };
         let (left, top, right, bottom) = effect_extent(layout)
             .filter(|_| target.kind == FloatingObjectKind::Image)
             .map_or((0.0, 0.0, 0.0, 0.0), |extent| {
                 (extent.left, extent.top, extent.right, extent.bottom)
             });
-        // On an axis the rotation widens, the extent is measured from the
-        // unrotated box; on one it narrows, it is added to the rotated
-        // bounds. No extent leaves the rotated bounds exactly.
-        let reach = |extent: f64, half: f64, rotated_half: f64| {
-            rotated_half.max(half.min(rotated_half) + extent)
+        let reach = |extent: f64, unrotated_half: f64, wrap_half: f64| {
+            if windows_rectangular_wrap {
+                wrap_half + extent
+            } else {
+                wrap_half.max(unrotated_half.min(wrap_half) + extent)
+            }
         };
         let (half_width, half_height) = (transform.width / 2.0, transform.height / 2.0);
-        let box_left = center_x - reach(left, half_width, rotated_width / 2.0);
-        let box_top = center_y - reach(top, half_height, rotated_height / 2.0);
-        let box_right = center_x + reach(right, half_width, rotated_width / 2.0);
-        let box_bottom = center_y + reach(bottom, half_height, rotated_height / 2.0);
+        let box_left = center_x - reach(left, half_width, wrap_width / 2.0);
+        let box_top = center_y - reach(top, half_height, wrap_height / 2.0);
+        let box_right = center_x + reach(right, half_width, wrap_width / 2.0);
+        let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
         if layout.wrap == WrapMode::TopAndBottom {
             return Some(FloatExclusion {
                 top: box_top - layout.dist_top.unwrap_or(0.0),
@@ -46846,9 +46860,6 @@ where
                 polygon: None,
             });
         }
-        let windows_picture = target.kind == FloatingObjectKind::Image
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let legacy_contour = windows_picture
             && self
                 .document_east_asian_rules
