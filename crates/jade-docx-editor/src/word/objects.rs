@@ -12,6 +12,7 @@
 use crate::commands::edit_drawing::edit_drawing_command;
 use crate::commands::format_image::{FormatImageCommand, ImageFormatSpec};
 use crate::commands::format_text_box::{FormatTextBoxCommand, TextBoxFormatSpec};
+use crate::commands::snapshot_edit::{EditScope, SnapshotEditCommand};
 use crate::commands::transform_object::TransformObjectCommand;
 use crate::commands::Command;
 use crate::document::{ImagePosition, Run, RunImageKind, RunImageLayout, TextBoxShape, WrapMode};
@@ -316,7 +317,8 @@ pub fn object_format(
         allow_overlap: options.allow_overlap.unwrap_or(true),
         layout_in_cell: options.layout_in_cell.unwrap_or(true),
         hidden: options.hidden,
-        z_order: layout.relative_height.unwrap_or(0),
+        // As the writer saves an object without a height.
+        z_order: layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT),
         behind_text: layout.behind_doc,
     })
 }
@@ -767,15 +769,15 @@ pub trait WordObjects: WordSession + WordPage {
             .enumerate()
             .filter_map(|(index, (target, height))| {
                 let wanted = BASE_RELATIVE_HEIGHT + RELATIVE_HEIGHT_STEP * index as u32;
+                let target = *target;
                 (*height != wanted).then(|| {
-                    Box::new(edit_drawing_command(
+                    Box::new(SnapshotEditCommand::with_scope(
                         "object_arrange",
-                        *target,
-                        move |_, drawing| {
-                            let frame = frame_mut(drawing)?;
-                            set_attr(frame, "relativeHeight", Some(wanted.to_string()));
-                            Ok(())
-                        },
+                        EditScope::Paragraphs(Some((
+                            target.paragraph_index,
+                            target.paragraph_index,
+                        ))),
+                        move |document: &mut WordDocument| document.restack_object(target, wanted),
                     )) as Box<dyn Command>
                 })
             })

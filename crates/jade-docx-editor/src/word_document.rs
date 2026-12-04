@@ -21833,6 +21833,8 @@ impl WordDocument {
         for (annotation, bytes, data_uri) in validated {
             let relationship =
                 self.add_image_media_part(&bytes, InlineImageMime::Png, "aidocsink")?;
+            // Word puts new ink in front of every other object.
+            let relative_height = Some(self.front_relative_height());
             let run = Run {
                 text: String::new(),
                 properties: None,
@@ -21866,6 +21868,7 @@ impl WordDocument {
                         }),
                         wrap: WrapMode::None,
                         behind_doc: false,
+                        relative_height,
                         ..RunImageLayout::default()
                     },
                     ..Default::default()
