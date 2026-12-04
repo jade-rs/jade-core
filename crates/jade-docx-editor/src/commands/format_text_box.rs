@@ -1,4 +1,5 @@
 use crate::commands::format_image::ImageLayoutPreset;
+use crate::commands::raw_xml_undo::RawXmlUndo;
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
     AnchorWrapDistances, ImagePosition, Run, RunImageKind, TextBoxBorderStyle,
@@ -118,6 +119,7 @@ pub struct FormatTextBoxCommand {
     spec: TextBoxFormatSpec,
     previous_runs: Option<Vec<Run>>,
     previous_selection: Option<SelectionRange>,
+    raw_xml_undo: RawXmlUndo,
 }
 
 impl FormatTextBoxCommand {
@@ -127,6 +129,7 @@ impl FormatTextBoxCommand {
             spec,
             previous_runs: None,
             previous_selection: None,
+            raw_xml_undo: RawXmlUndo::default(),
         }
     }
 }
@@ -297,8 +300,16 @@ impl Command for FormatTextBoxCommand {
             text_box.layout.relative_height = Some(front);
         }
 
+        if !ctx
+            .document
+            .is_note_paragraph_surface(self.target.paragraph_index)
+        {
+            // Restore the source frame and fallback XML when undoing a format.
+            self.raw_xml_undo.begin(ctx);
+        }
         ctx.document
             .sync_paragraph_text(self.target.paragraph_index);
+        self.raw_xml_undo.finish(ctx, true);
         ctx.document.rebuild_paragraph_surfaces();
         *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
             self.target.paragraph_index,
@@ -308,17 +319,24 @@ impl Command for FormatTextBoxCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let paragraph = ctx
-            .document
-            .paragraph_mut(self.target.paragraph_index)
-            .ok_or(CommandError::ParagraphUnavailable)?;
-        paragraph.runs = self
-            .previous_runs
-            .as_ref()
-            .ok_or_else(|| CommandError::Custom("missing shape-format backup for undo".into()))?
-            .clone();
-        ctx.document
-            .sync_paragraph_text(self.target.paragraph_index);
+        let undo = std::mem::take(&mut self.raw_xml_undo);
+        let restores_xml = undo.restores_xml();
+        undo.undo(ctx, |ctx| {
+            let paragraph = ctx
+                .document
+                .paragraph_mut(self.target.paragraph_index)
+                .ok_or(CommandError::ParagraphUnavailable)?;
+            paragraph.runs = self
+                .previous_runs
+                .as_ref()
+                .ok_or_else(|| CommandError::Custom("missing shape-format backup for undo".into()))?
+                .clone();
+            if !restores_xml {
+                ctx.document
+                    .sync_paragraph_text(self.target.paragraph_index);
+            }
+            Ok(())
+        })?;
         ctx.document.rebuild_paragraph_surfaces();
         *ctx.selection = self.previous_selection;
         Ok(())

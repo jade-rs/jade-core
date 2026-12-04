@@ -313,16 +313,6 @@ fn assert_copies_agree(bytes: &[u8], context: &str) {
 /// Runs `edit`, then checks the saved package reopens the same and that
 /// undo and redo give it back byte for byte. Returns the objects added.
 fn edit(session: &mut Session, edit: impl FnOnce(&mut Session)) -> Vec<(String, Stacked)> {
-    edit_with(session, true, edit)
-}
-
-/// [`edit`]; with `exact_undo` false, undo need only give back how every
-/// object stacks.
-fn edit_with(
-    session: &mut Session,
-    exact_undo: bool,
-    edit: impl FnOnce(&mut Session),
-) -> Vec<(String, Stacked)> {
     let before = export(&session.document);
     edit(session);
     let after = export(&session.document);
@@ -331,11 +321,7 @@ fn edit_with(
     assert_eq!(stacked(&reopened), stacked(&after), "reopened");
     session.undo();
     let undone = export(&session.document);
-    if exact_undo {
-        assert!(undone == before, "undo");
-    } else {
-        assert_eq!(stacked(&undone), stacked(&before), "undo");
-    }
+    assert!(undone == before, "undo");
     session.redo();
     assert!(export(&session.document) == after, "redo");
     added(&before, &after)
@@ -449,9 +435,7 @@ fn new_ink_annotations_go_in_front() {
 #[test]
 fn a_text_box_taken_out_of_line_goes_in_front() {
     let mut session = Session::new(common::load(&seed()));
-    // Undo restores the inline frame with its namespace declared again on
-    // it, which is not about stacking.
-    let added = edit_with(&mut session, false, |session| {
+    let added = edit(&mut session, |session| {
         let target = target(&session.document, 4);
         session.run(Box::new(FormatTextBoxCommand::new(
             target,
