@@ -865,6 +865,269 @@ fn rejecting_a_tracked_section_break_in_a_table_joins_the_table_again() {
     }
 }
 
+/// The paragraph a break in a table ends its section on.
+fn break_paragraph(document: &WordDocument) -> usize {
+    let index = (0..document.paragraph_count())
+        .rfind(|&index| document.section_index_for_paragraph(index) == Some(0))
+        .expect("the break paragraph");
+    assert!(!document.paragraph_is_in_table(index));
+    index
+}
+
+#[test]
+fn text_typed_into_a_tracked_table_break_goes_with_it_on_reject() {
+    // Reject All takes the typed text out and then the mark: the paragraph
+    // is empty by then, so it goes and the halves join. Judged before the
+    // text went, the break and the split stayed with nothing left to reject.
+    for row in 0..3 {
+        let (mut document, mut executor, with_table) =
+            table_with_tracked_break(row, HeadlessSectionBreakType::NextPage);
+        let at = break_paragraph(&document);
+        run(
+            &mut document,
+            &mut executor,
+            vec![HeadlessCommand::InsertText {
+                paragraph: at,
+                offset: 0,
+                text: "hello".into(),
+            }],
+        );
+        let tracked = document.export_docx().unwrap();
+        run(&mut document, &mut executor, vec![all_revisions(false)]);
+        assert_eq!(document.section_count(), 2, "row {row}");
+        assert_eq!(document_xml(&document), with_table, "row {row}");
+        let mut reopened = load_bytes(&tracked);
+        apply(&mut reopened, None, vec![all_revisions(false)]);
+        assert_eq!(document_xml(&reopened), with_table, "row {row}, reopened");
+    }
+}
+
+#[test]
+fn text_kept_in_a_table_break_keeps_the_break_when_its_mark_is_rejected() {
+    // Untracked text has nowhere to go in front of a table: the paragraph
+    // stays with its section, and its mark only loses the change.
+    let (document, _, _) = table_with_tracked_break(1, HeadlessSectionBreakType::NextPage);
+    let tracked = with_document_xml(&document.export_docx().unwrap(), |xml| {
+        let at = xml.find("<w:p><w:pPr><w:rPr><w:ins ").unwrap();
+        let end = at + xml[at..].find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        format!("{}<w:r><w:t>kept</w:t></w:r>{}", &xml[..end], &xml[end..])
+    });
+    let mut rejected = load_bytes(&tracked);
+    apply(&mut rejected, None, vec![all_revisions(false)]);
+    let xml = document_xml(&rejected);
+    assert_eq!(rejected.section_count(), 3, "{xml}");
+    assert_eq!(xml.matches("<w:tbl>").count(), 2, "{xml}");
+    assert!(xml.contains(">kept</w:t>"), "{xml}");
+    assert!(!xml.contains("<w:ins "), "{xml}");
+}
+
+#[test]
+fn a_bookmark_in_a_rejected_table_break_moves_into_the_table() {
+    // Word moves a bookmark in a deleted empty paragraph (_GoBack, say) on
+    // to what follows: here the first cell after the break.
+    let (document, _, with_table) = table_with_tracked_break(1, HeadlessSectionBreakType::NextPage);
+    let tracked = with_document_xml(&document.export_docx().unwrap(), |xml| {
+        let at = xml.find("<w:p><w:pPr><w:rPr><w:ins ").unwrap();
+        let end = at + xml[at..].find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        format!(
+            r#"{}<w:bookmarkStart w:id="99" w:name="_GoBack"/><w:bookmarkEnd w:id="99"/>{}"#,
+            &xml[..end],
+            &xml[end..]
+        )
+    });
+    let mut rejected = load_bytes(&tracked);
+    apply(&mut rejected, None, vec![all_revisions(false)]);
+    let bookmark = r#"<w:bookmarkStart w:id="99" w:name="_GoBack"/><w:bookmarkEnd w:id="99"/>"#;
+    for (label, decided) in [
+        ("in the session", rejected.export_docx().unwrap()),
+        (
+            "reloaded",
+            load_bytes(&rejected.export_docx().unwrap())
+                .export_docx()
+                .unwrap(),
+        ),
+    ] {
+        let decided = load_bytes(&decided);
+        let xml = document_xml(&decided);
+        assert_eq!(decided.section_count(), 2, "{label}");
+        assert_eq!(xml.matches("<w:tbl>").count(), 1, "{label}: {xml}");
+        // Row 1's first cell paragraph opens with it; the rest is as before.
+        let row1 = xml.match_indices("<w:tr>").nth(1).unwrap().0;
+        let cell_paragraph = row1 + xml[row1..].find("<w:p").unwrap();
+        assert!(
+            xml[cell_paragraph..].starts_with(&format!("<w:p>{bookmark}")),
+            "{label}: {xml}"
+        );
+        assert_eq!(
+            xml.replacen(&format!("<w:p>{bookmark}</w:p>"), "<w:p/>", 1),
+            with_table,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn accepting_a_tracked_deletion_of_a_table_break_joins_the_table_again() {
+    // A deleted mark goes on Accept as an inserted one does on Reject.
+    for row in 0..3 {
+        let (document, _, with_table) =
+            table_with_tracked_break(row, HeadlessSectionBreakType::NextPage);
+        let deleted = with_document_xml(&document.export_docx().unwrap(), |xml| {
+            xml.replace("<w:ins ", "<w:del ")
+        });
+        let mut accepted = load_bytes(&deleted);
+        apply(&mut accepted, None, vec![all_revisions(true)]);
+        assert_eq!(accepted.section_count(), 2, "row {row}");
+        assert_eq!(document_xml(&accepted), with_table, "row {row}");
+        let mut rejected = load_bytes(&deleted);
+        apply(&mut rejected, None, vec![all_revisions(false)]);
+        let xml = document_xml(&rejected);
+        assert_eq!(rejected.section_count(), 3, "row {row}");
+        assert_eq!(
+            xml.matches("<w:tbl>").count(),
+            if row == 0 { 1 } else { 2 },
+            "row {row}"
+        );
+        assert!(!xml.contains("<w:del "), "row {row}: {xml}");
+    }
+}
+
+#[test]
+fn rejecting_only_the_mark_of_a_continuous_table_break_leaves_its_section_change() {
+    // The break's mark and the following section's w:sectPrChange are two
+    // changes. Rejecting the mark alone, by id or over its paragraph, joins
+    // the table and leaves the section change listed; rejecting that too
+    // gives the document back as it was.
+    let (document, _, with_table) =
+        table_with_tracked_break(1, HeadlessSectionBreakType::Continuous);
+    let tracked = document.export_docx().unwrap();
+    let id = inserted_mark_id(&document_xml(&document));
+    let at = break_paragraph(&document);
+    for (label, command) in [
+        ("by id", reject_by_id(&id)),
+        (
+            "by range",
+            HeadlessCommand::RejectRevisions {
+                kind: None,
+                start_paragraph: Some(at),
+                end_paragraph: Some(at),
+                revision_id: None,
+                revision_ids: None,
+                revision_targets: None,
+            },
+        ),
+    ] {
+        let mut decided = load_bytes(&tracked);
+        apply(&mut decided, None, vec![command]);
+        let xml = document_xml(&decided);
+        assert_eq!(decided.section_count(), 2, "{label}");
+        assert_eq!(xml.matches("<w:tbl>").count(), 1, "{label}: {xml}");
+        assert!(!xml.contains("<w:ins "), "{label}: {xml}");
+        let reloaded = load_bytes(&decided.export_docx().unwrap());
+        assert_eq!(
+            document_xml(&reloaded).matches("sectPrChange").count(),
+            xml.matches("sectPrChange").count(),
+            "{label}"
+        );
+        if xml.contains("sectPrChange") {
+            apply(&mut decided, None, vec![all_revisions(false)]);
+        }
+        assert_eq!(
+            document_xml(&decided),
+            with_table,
+            "{label}, then Reject All"
+        );
+    }
+}
+
+#[test]
+fn a_vertical_merge_cut_by_a_tracked_table_break_stays_cut_when_rejected() {
+    // The split ends a merge it cuts in the first half and restarts it in
+    // the second, and the file can no longer tell that restart from one the
+    // table had. With rows 0-2 of column 0 merged and the break in row 1,
+    // row 0 is left alone and rows 1-2 stay merged once the halves join.
+    let mut document = load("header-footer-sections.docx");
+    let mut executor = CommandExecutor::new();
+    run(
+        &mut document,
+        &mut executor,
+        vec![HeadlessCommand::InsertTable {
+            after_paragraph: 0,
+            rows: 3,
+            columns: 2,
+            column_widths: Vec::new(),
+            caret_offset: None,
+        }],
+    );
+    let merged = with_document_xml(&document.export_docx().unwrap(), |xml| {
+        let cell = r#"<w:tcW w:type="dxa" w:w="4513"/></w:tcPr>"#;
+        let mut out = String::new();
+        for (index, piece) in xml.split(cell).enumerate() {
+            if index > 0 {
+                out.push_str(match index {
+                    1 => r#"<w:tcW w:type="dxa" w:w="4513"/><w:vMerge w:val="restart"/></w:tcPr>"#,
+                    3 | 5 => r#"<w:tcW w:type="dxa" w:w="4513"/><w:vMerge/></w:tcPr>"#,
+                    _ => cell,
+                });
+            }
+            out.push_str(piece);
+        }
+        out
+    });
+    let merges = |document: &WordDocument| -> Vec<Option<String>> {
+        document
+            .table_by_order(0)
+            .expect("the table")
+            .rows
+            .iter()
+            .map(|row| row.cells[0].vertical_merge.clone())
+            .collect()
+    };
+    let mut document = load_bytes(&merged);
+    assert_eq!(
+        merges(&document),
+        [
+            Some("restart".to_string()),
+            Some("continue".to_string()),
+            Some("continue".to_string())
+        ]
+    );
+    let cell = (0..document.paragraph_count())
+        .filter(|&index| document.paragraph_is_in_table(index))
+        .nth(2)
+        .unwrap();
+    apply(
+        &mut document,
+        None,
+        vec![
+            HeadlessCommand::StartChangeTracking {
+                author: Some("reviewer".to_string()),
+                initials: None,
+                date: None,
+                date_utc: None,
+            },
+            HeadlessCommand::InsertSectionBreak {
+                paragraph: cell,
+                offset: 0,
+                break_type: HeadlessSectionBreakType::NextPage,
+            },
+        ],
+    );
+    apply(&mut document, None, vec![all_revisions(false)]);
+    let expected = [
+        None,
+        Some("restart".to_string()),
+        Some("continue".to_string()),
+    ];
+    assert_eq!(document.section_count(), 2);
+    assert_eq!(document_xml(&document).matches("<w:tbl>").count(), 1);
+    assert_eq!(merges(&document), expected);
+    assert_eq!(
+        merges(&load_bytes(&document.export_docx().unwrap())),
+        expected
+    );
+}
+
 #[test]
 fn halves_that_no_longer_share_a_grid_stay_apart_when_the_break_is_rejected() {
     // Joined, rows of another grid would be laid out on the wrong columns:

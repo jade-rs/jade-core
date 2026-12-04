@@ -24,13 +24,51 @@ fn table_layout(table: &XmlElement) -> Vec<&XmlElement> {
         .collect()
 }
 
+/// Whether a child of the break paragraph can go with it: its properties,
+/// a run the decision emptied, or a bookmark, which moves on to the table
+/// after it.
+fn leaves_with_the_break(node: &XmlNode) -> bool {
+    match node {
+        XmlNode::Element(element) => match local(&element.name) {
+            "pPr" => true,
+            "r" => element.children.iter().all(
+                |child| matches!(child, XmlNode::Element(child) if local(&child.name) == "rPr"),
+            ),
+            _ => is_bookmark(node),
+        },
+        _ => true,
+    }
+}
+
+fn is_bookmark(node: &XmlNode) -> bool {
+    matches!(node, XmlNode::Element(element)
+        if matches!(local(&element.name), "bookmarkStart" | "bookmarkEnd"))
+}
+
+/// The first paragraph of the first cell of raw `w:tbl` `table`.
+fn first_cell_paragraph(table: &XmlElement) -> Option<XmlNodeId> {
+    let first = |element: &XmlElement, name: &str| {
+        element.children.iter().find_map(|node| match node {
+            XmlNode::Element(child) if local(&child.name) == name => Some(child.clone()),
+            _ => None,
+        })
+    };
+    let row = first(table, "tr")?;
+    let cell = first(&row, "tc")?;
+    first(&cell, "p").map(|paragraph| paragraph.id)
+}
+
 impl WordDocument {
     /// Where deleting the mark of paragraph `index` takes the paragraph out
     /// rather than joining it with the next one: its body index, and whether
-    /// the tables on either side join. That is an empty top-level paragraph
-    /// ending a section, in front of a table, with no table before it or
-    /// one of the same layout. Between tables that do not share one it is
-    /// `None`: the paragraph stays, so the rows keep their own grid.
+    /// the tables on either side join. That is a top-level paragraph ending
+    /// a section, in front of a table, with no table before it or one of the
+    /// same layout. Between tables that do not share one it is `None`: the
+    /// paragraph stays, so the rows keep their own grid.
+    ///
+    /// What the paragraph holds is not looked at: a review decision deletes
+    /// the mark after it has taken out the text it rejects, and
+    /// [`Self::remove_table_break`] keeps a paragraph that still holds some.
     fn table_break_at(&self, index: usize) -> Option<(usize, bool)> {
         let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(index) else {
             return None;
@@ -45,15 +83,6 @@ impl WordDocument {
         };
         paragraph.properties.as_ref()?.section.as_ref()?;
         let raw = self.raw_document.as_ref()?;
-        // Only its properties: no runs, bookmarks or comment anchors that
-        // would have to go somewhere.
-        let only_properties =
-            raw.element(paragraph.node_id?)?.children.iter().all(
-                |node| matches!(node, XmlNode::Element(element) if local(&element.name) == "pPr"),
-            );
-        if !only_properties {
-            return None;
-        }
         let BodyElement::Table(next) = elements.get(body_index + 1)? else {
             return None;
         };
@@ -82,7 +111,8 @@ impl WordDocument {
     }
 
     /// Whether deleting the mark of paragraph `index` takes it out with its
-    /// section ([`Self::remove_table_break`]).
+    /// section ([`Self::remove_table_break`]) rather than joining it with the
+    /// next paragraph.
     pub(super) fn mark_deletion_removes_table_break(&self, index: usize) -> bool {
         self.table_break_at(index).is_some()
     }
@@ -90,12 +120,19 @@ impl WordDocument {
     /// Takes out the section break paragraph `index` in front of a table,
     /// with its section (the following one keeps the headers and footers
     /// it showed), and joins the tables on either side into the first: its
-    /// rows, then the second's, each keeping its properties.
+    /// rows, then the second's, each keeping its properties. Its bookmarks
+    /// move to the start of the table after it, as Word moves them.
+    ///
+    /// A paragraph still holding text or other content stays with its
+    /// section, as a mark that cannot join what follows it does: only the
+    /// mark's change goes, which the caller has already taken out.
+    ///
+    /// Everything that can fail is checked before the first change, and the
+    /// review decision calling this puts the document back if it fails.
     pub(super) fn remove_table_break(&mut self, index: usize) -> Result<(), String> {
         let (body_index, join) = self
             .table_break_at(index)
             .ok_or("the section break is not in front of a table")?;
-        self.remove_section_break_at_paragraph(index)?;
         let (paragraph_id, first_id, second_id) = {
             let elements = self
                 .document
@@ -114,17 +151,55 @@ impl WordDocument {
                 id(body_index + 1),
             )
         };
+        let mut bookmarks_to = None;
+        if let Some(raw) = self.raw_document.as_ref() {
+            let paragraph = paragraph_id
+                .and_then(|id| raw.element(id))
+                .ok_or("section break paragraph has no XML")?;
+            if !paragraph.children.iter().all(leaves_with_the_break) {
+                return Ok(());
+            }
+            let second = second_id
+                .and_then(|id| raw.element(id))
+                .ok_or("table XML is unavailable")?;
+            if paragraph.children.iter().any(is_bookmark) {
+                bookmarks_to = Some(
+                    first_cell_paragraph(second)
+                        .ok_or("the table has no paragraph to hold the bookmarks")?,
+                );
+            }
+            if join && first_id.and_then(|id| raw.element(id)).is_none() {
+                return Err("the tables to join have no XML".into());
+            }
+        }
 
+        self.remove_section_break_at_paragraph(index)?;
         if let Some(raw) = self.raw_document.as_mut() {
             let paragraph_id = paragraph_id.ok_or("section break paragraph has no XML")?;
             let path = raw
                 .path(paragraph_id)
                 .ok_or("section break paragraph is not indexed")?;
-            raw.remove_node(&path).map_err(|error| error.to_string())?;
-            if join {
-                let (first_id, second_id) = first_id
-                    .zip(second_id)
-                    .ok_or("the tables to join have no XML")?;
+            let XmlNode::Element(paragraph) =
+                raw.remove_node(&path).map_err(|error| error.to_string())?
+            else {
+                return Err("section break paragraph is not an element".into());
+            };
+            if let Some(to) = bookmarks_to {
+                let bookmarks: Vec<XmlNode> =
+                    paragraph.children.into_iter().filter(is_bookmark).collect();
+                let at = raw.element(to).map_or(0, |target| {
+                    target
+                        .children
+                        .iter()
+                        .take_while(|node| {
+                            matches!(node, XmlNode::Element(element) if local(&element.name) == "pPr")
+                        })
+                        .count()
+                });
+                raw.insert_nodes_preserving_ids(to, at, bookmarks)
+                    .map_err(|error| error.to_string())?;
+            }
+            if let (true, Some(first_id), Some(second_id)) = (join, first_id, second_id) {
                 let rows: Vec<usize> = raw
                     .element(second_id)
                     .ok_or("table XML is unavailable")?
