@@ -601,11 +601,42 @@ impl WordDocument {
         if let Some(mut raw) = self.raw_document.take() {
             let result = (|| -> Result<(), String> {
                 let mut nodes: Vec<Option<XmlNode>> = vec![None; total];
-                for (piece, id) in piece_ids.iter().enumerate().rev() {
-                    let Some(id) = id else { continue };
-                    let Some(path) = raw.path(*id) else { continue };
-                    nodes[piece] = Some(raw.remove_node(&path).map_err(|error| error.to_string())?);
-                    raw.rebuild_index();
+                // Body paragraphs usually share one XML parent. Detach them
+                // before moving any into the table so the body is reindexed
+                // once, with the paragraphs' node IDs preserved.
+                let siblings = (|| {
+                    let mut parent = None;
+                    let mut positions = Vec::with_capacity(total);
+                    for (piece, id) in piece_ids.iter().enumerate() {
+                        let Some(id) = *id else { continue };
+                        let Some(path) = raw.path(id) else { continue };
+                        let container = raw.parent_id(id)?;
+                        let index = *path.as_slice().last()?;
+                        if *parent.get_or_insert(container) != container
+                            || positions.last().is_some_and(|&(_, last)| last >= index)
+                        {
+                            return None;
+                        }
+                        positions.push((piece, index));
+                    }
+                    Some((parent?, positions))
+                })();
+                if let Some((parent, positions)) = siblings {
+                    let indices: Vec<_> = positions.iter().map(|&(_, index)| index).collect();
+                    let detached = raw
+                        .remove_child_nodes(parent, &indices)
+                        .map_err(|error| error.to_string())?;
+                    for ((piece, _), node) in positions.into_iter().zip(detached) {
+                        nodes[piece] = Some(node);
+                    }
+                } else {
+                    for (piece, id) in piece_ids.iter().enumerate().rev() {
+                        let Some(id) = id else { continue };
+                        let Some(path) = raw.path(*id) else { continue };
+                        nodes[piece] =
+                            Some(raw.remove_node(&path).map_err(|error| error.to_string())?);
+                        raw.rebuild_index();
+                    }
                 }
                 for (row, pieces) in grid.iter().enumerate() {
                     for (column, piece) in pieces.iter().enumerate() {
@@ -2737,6 +2768,39 @@ mod tests {
             cell_texts(&document, 0),
             vec![vec!["1", "2"], vec!["3", ""]]
         );
+    }
+
+    #[test]
+    fn converting_paragraphs_to_table_rebuilds_the_xml_index_a_fixed_number_of_times() {
+        let rebuilds = |count: usize| {
+            let mut body = String::new();
+            for index in 0..count {
+                body.push_str(&format!("<w:p><w:r><w:t>cell {index}</w:t></w:r></w:p>"));
+            }
+            body.push_str("<w:p><w:r><w:t>tail</w:t></w:r></w:p>");
+            let mut document = load(&package(&body, None));
+            let before = DocxXmlDocument::full_index_rebuilds();
+            apply(
+                &mut document,
+                HeadlessCommand::ConvertTextToTable {
+                    start_paragraph: 0,
+                    end_paragraph: count - 1,
+                    separator: "paragraph".to_string(),
+                    columns: Some(3),
+                },
+            );
+            let walks = DocxXmlDocument::full_index_rebuilds() - before;
+            let output = document.export_docx().unwrap();
+            let reloaded = load(&output);
+            assert_eq!(cell_texts(&reloaded, 0).len(), count / 3);
+            assert_eq!(
+                cell_texts(&reloaded, 0).last().unwrap().last().unwrap(),
+                &format!("cell {}", count - 1)
+            );
+            assert_eq!(texts(&reloaded).last().map(String::as_str), Some("tail"));
+            walks
+        };
+        assert_eq!(rebuilds(24), rebuilds(96));
     }
 
     /// `rows` rows of three cells, every seventh with its middle cell empty.
