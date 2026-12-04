@@ -523,13 +523,13 @@ class NativeMacosWorkflowTest < Minitest::Test
 
   def test_workspace_and_release_audit_have_bounded_individual_time_budgets
     job = @workflow.fetch("jobs").fetch("test")
-    assert_equal 60, job.fetch("timeout-minutes")
+    assert_equal 120, job.fetch("timeout-minutes")
     refute job.fetch("continue-on-error", false)
     steps = job.fetch("steps")
     {
       "Install Rust toolchain" => 10,
-      "Cargo test" => 45,
-      "Audit edited DOCX fixture corpus" => 15
+      "Cargo test" => 90,
+      "Audit edited DOCX fixture corpus" => 30
     }.each do |name, minutes|
       step = steps.find { |item| item["name"] == name }
       refute_nil step, name

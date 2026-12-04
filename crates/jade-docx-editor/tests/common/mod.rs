@@ -161,3 +161,38 @@ pub fn floating_picture(name: &str, sp_pr_extra: &str, blip_extra: &str) -> Stri
         r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="952500" cy="476250"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="{name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId10">{blip_extra}</a:blip><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{sp_pr_extra}</pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
     )
 }
+
+/// One Backspace (`backward`) or Delete at `at`, sent as the editor sends
+/// it. When it changes what `xml` reads, undo and redo must give that back
+/// byte for byte. Returns where the caret is left.
+pub fn delete_key(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    at: (usize, usize),
+    backward: bool,
+    xml: &dyn Fn(&WordDocument) -> String,
+) -> (usize, usize) {
+    let before = xml(document);
+    let request: jade_docx_headless_api::HeadlessEditRequest =
+        serde_json::from_value(serde_json::json!({ "commands": [{
+            "type": "delete_text", "paragraph": at.0, "offset": at.1,
+            "direction": if backward { "backward" } else { "forward" }, "count": 1,
+        }] }))
+        .unwrap();
+    let caret = jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document(
+        document, executor, None, &request,
+    )
+    .unwrap_or_else(|error| panic!("delete at {at:?}: {error:?}"))
+    .expect("a caret")
+    .focus;
+    let after = xml(document);
+    if after != before {
+        let mut selection = None;
+        let mut ctx = CommandContext::new(document, &mut selection);
+        assert!(executor.undo(&mut ctx).unwrap());
+        assert_eq!(xml(ctx.document), before, "undo of the delete at {at:?}");
+        assert!(executor.redo(&mut ctx).unwrap());
+        assert_eq!(xml(ctx.document), after, "redo of the delete at {at:?}");
+    }
+    (caret.paragraph, caret.offset)
+}

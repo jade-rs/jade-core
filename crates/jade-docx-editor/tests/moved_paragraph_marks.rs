@@ -1,0 +1,710 @@
+//! #1165: paragraphs moved with change tracking on carry the move on their
+//! marks too (`w:pPr/w:rPr/w:moveFrom` at the source, `w:moveTo` at the
+//! destination), between the move's range markers. Word decides those marks
+//! as it decides the moved text: accepting a move takes its source out,
+//! text and marks, joining as for a deletion, and keeps the destination as
+//! plain text; rejecting does the opposite. The range markers go with the
+//! half they bracket. A decision by id, range or targets takes the half it
+//! names, and one by the kind "inserted" or "deleted" leaves a move alone,
+//! as it does the moved text.
+
+use jade_docx_editor::commands::{CommandContext, CommandExecutor};
+use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
+use jade_docx_editor::word_document::WordDocument;
+use jade_docx_headless_api::HeadlessEditRequest;
+use serde_json::{json, Value};
+
+mod common;
+
+const CHANGE: &str = r#"w:author="A" w:date="2026-01-01T00:00:00Z""#;
+
+fn try_apply(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    commands: Value,
+) -> Result<(), String> {
+    let request: HeadlessEditRequest =
+        serde_json::from_value(json!({ "commands": commands })).unwrap();
+    apply_headless_commands_with_executor_to_document(document, executor, None, &request)
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn reload(document: &WordDocument) -> WordDocument {
+    common::load(&document.export_docx().unwrap())
+}
+
+fn text(document: &WordDocument, index: usize) -> String {
+    document
+        .paragraph(index)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect()
+}
+
+/// "One" and "Two" moved from after "Keep" to after "Middle", as Word
+/// saves a move of whole paragraphs: the text and the marks of both
+/// carry the move, the source between `w:moveFromRangeStart`/`End` and
+/// the destination between `w:moveToRangeStart`/`End`. The ids run from
+/// `base`: the source range, its marks and text, then the destination's.
+/// `inside` puts the range ends in the last moved paragraph; otherwise
+/// they follow it, between the paragraphs.
+fn moved_paragraphs(base: u32, inside: bool) -> String {
+    let id = |offset: u32| base + offset;
+    let plain = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let half = |change: &str, range: u32, marks: [u32; 2], texts: [u32; 2]| {
+        let end = format!(r#"<w:{change}RangeEnd w:id="{range}"/>"#);
+        let (end_inside, end_after) = if inside {
+            (end.as_str(), "")
+        } else {
+            ("", end.as_str())
+        };
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="{}" {CHANGE}/></w:rPr></w:pPr><w:{change}RangeStart w:id="{range}" {CHANGE} w:name="move1"/><w:{change} w:id="{}" {CHANGE}><w:r><w:t>One</w:t></w:r></w:{change}></w:p><w:p><w:pPr><w:rPr><w:{change} w:id="{}" {CHANGE}/></w:rPr></w:pPr><w:{change} w:id="{}" {CHANGE}><w:r><w:t>Two</w:t></w:r></w:{change}>{end_inside}</w:p>{end_after}"#,
+            marks[0], texts[0], marks[1], texts[1]
+        )
+    };
+    [
+        plain("Keep"),
+        half("moveFrom", id(0), [id(1), id(3)], [id(2), id(4)]),
+        plain("Middle"),
+        half("moveTo", id(5), [id(6), id(8)], [id(7), id(9)]),
+        plain("End"),
+    ]
+    .concat()
+}
+
+/// The ids of the source half's changes, and of the destination's.
+fn halves(base: u32) -> ([String; 4], [String; 4]) {
+    let ids = |offsets: [u32; 4]| offsets.map(|offset| (base + offset).to_string());
+    (ids([1, 2, 3, 4]), ids([6, 7, 8, 9]))
+}
+
+const BASE: u32 = 10;
+/// The ids of a text box's VML copy, apart from its DrawingML copy's.
+const FALLBACK_BASE: u32 = 40;
+
+#[derive(Clone, Copy, Debug)]
+enum Story {
+    Body,
+    /// In the body, the range ends between the paragraphs.
+    BodyRangeEndsBetween,
+    Cell,
+    TextBox,
+}
+
+impl Story {
+    const ALL: [Story; 4] = [
+        Story::Body,
+        Story::BodyRangeEndsBetween,
+        Story::Cell,
+        Story::TextBox,
+    ];
+
+    fn document(self) -> WordDocument {
+        let body = match self {
+            Story::Body => moved_paragraphs(BASE, true),
+            Story::BodyRangeEndsBetween => moved_paragraphs(BASE, false),
+            Story::Cell => format!(
+                r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{}</w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p>"#,
+                moved_paragraphs(BASE, true)
+            ),
+            Story::TextBox => {
+                let drawing = format!(
+                    r#"<w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#,
+                    moved_paragraphs(BASE, true)
+                );
+                format!(
+                    r#"<w:p><w:r><w:t>Host</w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires="wps">{drawing}</mc:Choice><mc:Fallback><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape id="Box1" style="width:72pt;height:36pt"><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p><w:p><w:r><w:t>After</w:t></w:r></w:p>"#,
+                    moved_paragraphs(FALLBACK_BASE, true)
+                )
+            }
+        };
+        common::load(&common::package(&body, &[]))
+    }
+
+    /// The paragraphs of the story the move is in.
+    fn paragraphs(self, document: &WordDocument) -> Vec<usize> {
+        let all = 0..document.paragraph_count();
+        match self {
+            Story::Body | Story::BodyRangeEndsBetween => all.collect(),
+            Story::Cell => all
+                .filter(|&index| !matches!(text(document, index).as_str(), "Before" | "After"))
+                .collect(),
+            Story::TextBox => all
+                .filter(|&index| document.is_text_box_paragraph_surface(index))
+                .collect(),
+        }
+    }
+
+    fn texts(self, document: &WordDocument) -> Vec<String> {
+        self.paragraphs(document)
+            .into_iter()
+            .map(|index| text(document, index))
+            .collect()
+    }
+
+    /// The story's XML, each copy of it: a text box's two must agree but
+    /// for their ids.
+    fn xml(self, document: &WordDocument) -> Vec<String> {
+        let xml = common::document_xml(document);
+        match self {
+            Story::TextBox => {
+                let copies: Vec<String> = xml
+                    .split("<w:txbxContent>")
+                    .skip(1)
+                    .map(|rest| rest[..rest.find("</w:txbxContent>").unwrap()].to_owned())
+                    .collect();
+                assert_eq!(copies.len(), 2, "{xml}");
+                assert_eq!(without_ids(&copies[0]), without_ids(&copies[1]), "{xml}");
+                copies
+            }
+            _ => vec![xml],
+        }
+    }
+}
+
+/// `xml` without its `w:id` attributes.
+fn without_ids(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find(r#" w:id=""#) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 7..];
+        rest = &rest[rest.find('"').unwrap() + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every tracked change saved has an id of its own (a move range's start
+/// and end share theirs).
+fn assert_revision_ids_distinct(xml: &str) {
+    let mut ids = Vec::new();
+    for tag in ["<w:ins ", "<w:del ", "<w:moveFrom ", "<w:moveTo "] {
+        for (at, _) in xml.match_indices(tag) {
+            let element = &xml[at..at + xml[at..].find('>').unwrap()];
+            let id = &element[element.find(r#"w:id=""#).unwrap() + 6..];
+            ids.push(id[..id.find('"').unwrap()].to_owned());
+        }
+    }
+    let mut distinct = ids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}: {xml}");
+}
+
+/// What is left of the move after a decision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Nothing,
+    Source,
+    Destination,
+}
+
+/// How many of the source's changes (marks and text, both 2) and range
+/// markers (2) `xml` holds, and the same for the destination.
+fn move_markup(xml: &str) -> (usize, usize) {
+    let count = |change: &str| {
+        xml.matches(&format!("<w:{change} ")).count()
+            + xml.matches(&format!("<w:{change}RangeStart ")).count()
+            + xml.matches(&format!("<w:{change}RangeEnd ")).count()
+    };
+    (count("moveFrom"), count("moveTo"))
+}
+
+fn assert_left(story: Story, document: &WordDocument, left: Left, label: &str) {
+    for xml in story.xml(document) {
+        let expected = match left {
+            Left::Nothing => (0, 0),
+            Left::Source => (6, 0),
+            Left::Destination => (0, 6),
+        };
+        assert_eq!(move_markup(&xml), expected, "{label}: {xml}");
+        assert_revision_ids_distinct(&xml);
+    }
+}
+
+const MOVED: [&str; 5] = ["Keep", "Middle", "One", "Two", "End"];
+const UNMOVED: [&str; 5] = ["Keep", "One", "Two", "Middle", "End"];
+const BOTH: [&str; 7] = ["Keep", "One", "Two", "Middle", "One", "Two", "End"];
+
+/// Takes `command` on `story`'s move, live and in a fresh session on the
+/// saved file, and checks the paragraphs and the move markup left, live
+/// and reloaded, and that undo and redo give the XML back byte for byte.
+fn decide(story: Story, command: Value, expected: &[&str], left: Left) {
+    let label = format!("{story:?} {command}");
+    let original = story.document();
+    assert_eq!(story.texts(&original), BOTH, "{label}");
+    for fresh in [false, true] {
+        let mut document = if fresh {
+            reload(&original)
+        } else {
+            story.document()
+        };
+        let mut executor = CommandExecutor::new();
+        let before = common::document_xml(&document);
+        try_apply(&mut document, &mut executor, json!([command.clone()]))
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let after = common::document_xml(&document);
+        for document in [&document, &reload(&document)] {
+            assert_eq!(story.texts(document), expected, "{label}: {after}");
+            assert_left(story, document, left, &label);
+        }
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+        assert_eq!(
+            common::document_xml(ctx.document),
+            before,
+            "undo of {label}"
+        );
+        assert_eq!(story.texts(ctx.document), BOTH, "undo of {label}");
+        assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+        assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+    }
+}
+
+#[test]
+fn accepting_every_change_takes_a_moved_paragraphs_source_out() {
+    for story in Story::ALL {
+        decide(
+            story,
+            json!({ "type": "accept_revisions" }),
+            &MOVED,
+            Left::Nothing,
+        );
+    }
+}
+
+#[test]
+fn rejecting_every_change_takes_a_moved_paragraphs_destination_out() {
+    for story in Story::ALL {
+        decide(
+            story,
+            json!({ "type": "reject_revisions" }),
+            &UNMOVED,
+            Left::Nothing,
+        );
+    }
+}
+
+/// The ids of one half decide that half alone: the other is left as it
+/// was, range markers and all.
+#[test]
+fn a_decision_by_the_ids_of_one_half_decides_that_half() {
+    let (source, destination) = halves(BASE);
+    for story in Story::ALL {
+        for (accept, ids, expected, left) in [
+            (true, &source, &MOVED[..], Left::Destination),
+            (false, &source, &BOTH[..], Left::Destination),
+            (true, &destination, &BOTH[..], Left::Source),
+            (false, &destination, &UNMOVED[..], Left::Source),
+        ] {
+            let decision = if accept {
+                "accept_revisions"
+            } else {
+                "reject_revisions"
+            };
+            decide(
+                story,
+                json!({ "type": decision, "revision_ids": ids }),
+                expected,
+                left,
+            );
+        }
+    }
+}
+
+/// One moved mark, by its id: rejecting the destination's first mark
+/// joins its paragraph with the next, as rejecting an inserted mark does,
+/// and leaves the rest of the move.
+#[test]
+fn a_decision_by_one_moved_marks_id_decides_that_mark() {
+    let (source, destination) = halves(BASE);
+    for story in [Story::Body, Story::Cell, Story::TextBox] {
+        for (decision, id, expected) in [
+            (
+                "reject_revisions",
+                &destination[0],
+                ["Keep", "One", "Two", "Middle", "OneTwo", "End"],
+            ),
+            (
+                "accept_revisions",
+                &source[2],
+                ["Keep", "One", "TwoMiddle", "One", "Two", "End"],
+            ),
+        ] {
+            let label = format!("{story:?} {decision} {id}");
+            for fresh in [false, true] {
+                let mut document = story.document();
+                if fresh {
+                    document = reload(&document);
+                }
+                let mut executor = CommandExecutor::new();
+                let before = common::document_xml(&document);
+                try_apply(
+                    &mut document,
+                    &mut executor,
+                    json!([{ "type": decision, "revision_id": id }]),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+                let after = common::document_xml(&document);
+                for document in [&document, &reload(&document)] {
+                    assert_eq!(story.texts(document), expected, "{label}: {after}");
+                    for xml in story.xml(document) {
+                        assert!(!xml.contains(&format!(r#"w:id="{id}""#)), "{label}: {xml}");
+                        assert_revision_ids_distinct(&xml);
+                    }
+                }
+                let mut selection = None;
+                let mut ctx = CommandContext::new(&mut document, &mut selection);
+                assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+                assert_eq!(
+                    common::document_xml(ctx.document),
+                    before,
+                    "undo of {label}"
+                );
+                assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+                assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+            }
+        }
+    }
+}
+
+/// A paragraph range over one half decides that half.
+#[test]
+fn a_decision_over_the_paragraphs_of_one_half_decides_that_half() {
+    for story in Story::ALL {
+        let paragraphs = story.paragraphs(&story.document());
+        let (source, destination) = (
+            (paragraphs[1], paragraphs[2]),
+            (paragraphs[4], paragraphs[5]),
+        );
+        for (accept, (start, end), expected, left) in [
+            (true, source, &MOVED[..], Left::Destination),
+            (false, source, &BOTH[..], Left::Destination),
+            (true, destination, &BOTH[..], Left::Source),
+            (false, destination, &UNMOVED[..], Left::Source),
+        ] {
+            let decision = if accept {
+                "accept_revisions"
+            } else {
+                "reject_revisions"
+            };
+            decide(
+                story,
+                json!({ "type": decision, "start_paragraph": start, "end_paragraph": end }),
+                expected,
+                left,
+            );
+        }
+    }
+}
+
+/// Targets naming one half's text and marks, as a selection over it
+/// gives them, decide that half.
+#[test]
+fn a_decision_by_targets_over_one_half_decides_that_half() {
+    let (source, destination) = halves(BASE);
+    for story in [Story::Body, Story::Cell] {
+        let paragraphs = story.paragraphs(&story.document());
+        let targets = |first: usize, ids: &[String; 4]| {
+            json!([
+                { "paragraph": paragraphs[first], "start_offset": 0, "end_offset": 3, "id": ids[1] },
+                { "paragraph": paragraphs[first], "start_offset": 3, "end_offset": 3,
+                  "paragraph_mark": true, "id": ids[0] },
+                { "paragraph": paragraphs[first + 1], "start_offset": 0, "end_offset": 3, "id": ids[3] },
+                { "paragraph": paragraphs[first + 1], "start_offset": 3, "end_offset": 3,
+                  "paragraph_mark": true, "id": ids[2] },
+            ])
+        };
+        for (accept, first, ids, expected, left) in [
+            (true, 1, &source, &MOVED[..], Left::Destination),
+            (false, 4, &destination, &UNMOVED[..], Left::Source),
+        ] {
+            let decision = if accept {
+                "accept_revisions"
+            } else {
+                "reject_revisions"
+            };
+            decide(
+                story,
+                json!({ "type": decision, "revision_targets": targets(first, ids) }),
+                expected,
+                left,
+            );
+        }
+    }
+}
+
+/// A move is neither an insertion nor a deletion: a decision by either
+/// kind leaves its marks as it leaves its text.
+#[test]
+fn a_decision_by_kind_leaves_a_move_alone() {
+    for story in Story::ALL {
+        for decision in ["accept_revisions", "reject_revisions"] {
+            for kind in ["inserted", "deleted"] {
+                let label = format!("{story:?} {decision} {kind}");
+                let mut document = story.document();
+                let before = common::document_xml(&document);
+                try_apply(
+                    &mut document,
+                    &mut CommandExecutor::new(),
+                    json!([{ "type": decision, "kind": kind }]),
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(common::document_xml(&document), before, "{label}");
+                assert_eq!(story.texts(&document), BOTH, "{label}");
+            }
+        }
+    }
+}
+
+/// A move of text within paragraphs, as Word saves it (review-kinds.docx):
+/// a decision takes its range markers with it, which it left behind.
+#[test]
+fn deciding_a_moved_texts_takes_its_range_markers() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/review-kinds.docx"),
+    )
+    .unwrap();
+    let original = common::load(&bytes);
+    let original_xml = common::document_xml(&original);
+    assert_eq!(move_markup(&original_xml), (3, 3), "{original_xml}");
+    for (command, left) in [
+        (json!({ "type": "accept_revisions" }), (0, 0)),
+        (json!({ "type": "reject_revisions" }), (0, 0)),
+        (
+            json!({ "type": "accept_revisions", "revision_id": "3" }),
+            (0, 3),
+        ),
+        (
+            json!({ "type": "reject_revisions", "revision_id": "4" }),
+            (3, 0),
+        ),
+    ] {
+        for fresh in [false, true] {
+            let mut document = common::load(&bytes);
+            if fresh {
+                document = reload(&document);
+            }
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(&mut document, &mut executor, json!([command.clone()]))
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+            let after = common::document_xml(&document);
+            assert_eq!(move_markup(&after), left, "{command}: {after}");
+            assert_eq!(
+                move_markup(&common::document_xml(&reload(&document))),
+                left,
+                "{command}"
+            );
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap(), "{command}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                before,
+                "undo of {command}"
+            );
+            assert!(executor.redo(&mut ctx).unwrap(), "{command}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                after,
+                "redo of {command}"
+            );
+        }
+    }
+}
+
+/// Fable's review of #1171: a decided mark with no paragraph after it to
+/// join (one above a table, the last of a cell or of the body) only loses
+/// its change, as in Word, a move's as an insertion's or a deletion's.
+/// Accept All and Reject All failed whole on one.
+mod marks_with_nothing_to_join {
+    use super::*;
+
+    fn plain(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    /// "Src" moved, its mark and text carrying `change` ("moveFrom" or
+    /// "moveTo") with ids from `base`, between its range markers.
+    fn moved(change: &str, base: u32) -> String {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="{}" {CHANGE}/></w:rPr></w:pPr><w:{change}RangeStart w:id="{base}" {CHANGE} w:name="move1"/><w:{change} w:id="{}" {CHANGE}><w:r><w:t>Src</w:t></w:r></w:{change}><w:{change}RangeEnd w:id="{base}"/></w:p>"#,
+            base + 1,
+            base + 2
+        )
+    }
+
+    /// A paragraph whose mark carries `change` ("ins" or "del").
+    fn marked(change: &str, text: &str) -> String {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:{change} w:id="90" {CHANGE}/></w:rPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    }
+
+    fn table(cell: &str) -> String {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+        )
+    }
+
+    fn texts(document: &WordDocument) -> Vec<String> {
+        (0..document.paragraph_count())
+            .map(|index| text(document, index))
+            .collect()
+    }
+
+    fn tracks_changes(xml: &str) -> bool {
+        ["<w:ins ", "<w:del ", "<w:delText", "moveFrom", "moveTo"]
+            .iter()
+            .any(|tag| xml.contains(tag))
+    }
+
+    /// Accept All (`accept`) or Reject All on `body`, live and in a fresh
+    /// session on the saved file: it leaves `expected` and no change, and
+    /// undo and redo give the XML back byte for byte.
+    fn decide_all(name: &str, body: &str, accept: bool, expected: &[&str]) {
+        let decision = if accept {
+            "accept_revisions"
+        } else {
+            "reject_revisions"
+        };
+        let label = format!("{name} {decision}");
+        let original = common::load(&common::package(body, &[]));
+        for fresh in [false, true] {
+            let mut document = if fresh {
+                reload(&original)
+            } else {
+                common::load(&common::package(body, &[]))
+            };
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(&mut document, &mut executor, json!([{ "type": decision }]))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let after = common::document_xml(&document);
+            for document in [&document, &reload(&document)] {
+                let xml = common::document_xml(document);
+                assert_eq!(texts(document), expected, "{label}: {xml}");
+                assert!(!tracks_changes(&xml), "{label}: {xml}");
+            }
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                before,
+                "undo of {label}"
+            );
+            assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_moved_away_from_above_a_table() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            table(&plain("Cell")),
+            plain("Middle"),
+            moved("moveTo", 20),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved from above a table";
+        decide_all(
+            name,
+            &body,
+            true,
+            &["Keep", "", "Cell", "Middle", "Src", "End"],
+        );
+        decide_all(
+            name,
+            &body,
+            false,
+            &["Keep", "Src", "Cell", "Middle", "End"],
+        );
+    }
+
+    #[test]
+    fn a_paragraph_moved_to_above_a_table() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            plain("Middle"),
+            moved("moveTo", 20),
+            table(&plain("Cell")),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved to above a table";
+        decide_all(name, &body, true, &["Keep", "Middle", "Src", "Cell", "End"]);
+        decide_all(
+            name,
+            &body,
+            false,
+            &["Keep", "Src", "Middle", "", "Cell", "End"],
+        );
+    }
+
+    #[test]
+    fn a_paragraph_moved_away_from_the_end_of_a_cell() {
+        let body = [
+            table(&[plain("A"), moved("moveFrom", 10)].concat()),
+            plain("Middle"),
+            moved("moveTo", 20),
+            plain("End"),
+        ]
+        .concat();
+        let name = "moved from a cell's end";
+        decide_all(name, &body, true, &["A", "", "Middle", "Src", "End"]);
+        decide_all(name, &body, false, &["A", "Src", "Middle", "End"]);
+    }
+
+    #[test]
+    fn a_paragraph_moved_to_the_end_of_the_body() {
+        let body = [
+            plain("Keep"),
+            moved("moveFrom", 10),
+            plain("Middle"),
+            moved("moveTo", 20),
+        ]
+        .concat();
+        let name = "moved to the body's end";
+        decide_all(name, &body, true, &["Keep", "Middle", "Src"]);
+        decide_all(name, &body, false, &["Keep", "Src", "Middle", ""]);
+    }
+
+    #[test]
+    fn an_inserted_or_deleted_mark_above_a_table() {
+        for change in ["ins", "del"] {
+            let body = [marked(change, "Aaa"), table(&plain("Cell")), plain("End")].concat();
+            let name = format!("{change} above a table");
+            for accept in [true, false] {
+                decide_all(&name, &body, accept, &["Aaa", "Cell", "End"]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_inserted_or_deleted_mark_at_the_end_of_a_cell() {
+        for change in ["ins", "del"] {
+            let body = [
+                table(&[plain("A"), marked(change, "B")].concat()),
+                plain("After"),
+            ]
+            .concat();
+            let name = format!("{change} at a cell's end");
+            for accept in [true, false] {
+                decide_all(&name, &body, accept, &["A", "B", "After"]);
+            }
+        }
+    }
+}

@@ -376,9 +376,9 @@ pub fn normal_template_from(docx: &[u8]) -> Result<Vec<u8>, String> {
         .rfind("</w:body>")
         .ok_or("the document has no body")?;
     let body = &document[body_start..body_end];
-    // The last section's properties are the page.
-    let section = body
-        .rfind("<w:sectPr")
+    // The last section's properties are the page: the last `w:sectPr` that
+    // is not the earlier properties a `w:sectPrChange` records.
+    let section = last_section_properties_start(body)
         .map(|start| &body[start..])
         .unwrap_or("");
     let emptied = format!(
@@ -390,6 +390,37 @@ pub fn normal_template_from(docx: &[u8]) -> Result<Vec<u8>, String> {
     let bytes = package.write().map_err(|error| error.to_string())?;
     let bytes = detach_template(&bytes)?;
     super::formats::template_from_document(&bytes, false).map_err(|error| error.to_string())
+}
+
+/// Where the last `w:sectPr` in `body` opens, skipping any inside a
+/// `w:sectPrChange`.
+fn last_section_properties_start(body: &str) -> Option<usize> {
+    let opens = |at: usize| {
+        body[at + "<w:sectPr".len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| matches!(next, '>' | '/' | ' '))
+    };
+    let mut end = body.len();
+    while let Some(start) = body[..end].rfind("<w:sectPr") {
+        let before = &body[..start];
+        // Opened `w:sectPrChange`s, less those closed: by an end tag, or
+        // by `/>` on one that records nothing.
+        let opened = before
+            .match_indices("<w:sectPrChange")
+            .filter(|(at, _)| {
+                !before[*at..]
+                    .find('>')
+                    .is_some_and(|end| before[*at..*at + end].ends_with('/'))
+            })
+            .count();
+        let recorded = opened > before.matches("</w:sectPrChange>").count();
+        if opens(start) && !recorded {
+            return Some(start);
+        }
+        end = start;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -500,5 +531,18 @@ mod tests {
             .unwrap();
         assert!(!xml.contains("text"));
         assert!(xml.contains(r#"w:w="11906""#), "the page stays");
+    }
+
+    #[test]
+    fn the_page_is_the_section_not_its_recorded_change() {
+        let body = r#"<w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:sectPrChange w:id="1"><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:sectPrChange></w:sectPr>"#;
+        let start = last_section_properties_start(body).unwrap();
+        assert!(body[start..].starts_with(r#"<w:sectPr><w:pgSz w:w="11906""#));
+        assert_eq!(last_section_properties_start("<w:p/>"), None);
+        // One that records nothing closes itself.
+        let paragraph =
+            r#"<w:p><w:pPr><w:sectPr><w:sectPrChange w:id="1"/></w:sectPr></w:pPr></w:p>"#;
+        let body = format!(r#"{paragraph}<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#);
+        assert_eq!(last_section_properties_start(&body), Some(paragraph.len()));
     }
 }

@@ -8,6 +8,8 @@ changes to visible, deleted, or field-instruction text. It cannot establish
 Word rendering fidelity or equivalence of all non-text XML.
 """
 
+from __future__ import annotations
+
 from collections import Counter
 from pathlib import Path
 import posixpath
@@ -53,8 +55,11 @@ RELATIONSHIP = "{http://schemas.openxmlformats.org/package/2006/relationships}Re
 CONTENT_TYPE = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 
 
-def text_sequence(xml: bytes, tag: str) -> list[str]:
-    root = ET.fromstring(xml)
+def document_root(document: bytes | ET.Element) -> ET.Element:
+    return ET.fromstring(document) if isinstance(document, bytes) else document
+
+
+def text_sequence(root: ET.Element, tag: str) -> list[str]:
     return [
         element.text or "" if element.get(XML + "space") == "preserve"
         else (element.text or "").strip(" \t\r\n")
@@ -62,7 +67,7 @@ def text_sequence(xml: bytes, tag: str) -> list[str]:
     ]
 
 
-def story_text_sequences(xml: bytes) -> tuple[list[str], list[str]]:
+def story_text_sequences(document: bytes | ET.Element) -> tuple[list[str], list[str]]:
     """`w:t` text outside text boxes, and inside them, each in document order.
 
     The edit types at the start of the first paragraph's text. A box anchored
@@ -81,19 +86,19 @@ def story_text_sequences(xml: bytes) -> tuple[list[str], list[str]]:
         for child in element:
             visit(child, in_box or element.tag == WORD + "txbxContent")
 
-    visit(ET.fromstring(xml), False)
+    visit(document_root(document), False)
     return body, boxes
 
 
-def marker_sequence(xml: bytes, tag: str) -> list[tuple[tuple[str, str], ...]]:
+def marker_sequence(root: ET.Element, tag: str) -> list[tuple[tuple[str, str], ...]]:
     return [
         tuple(sorted(element.attrib.items()))
-        for element in ET.fromstring(xml).iter(WORD + tag)
+        for element in root.iter(WORD + tag)
     ]
 
 
 def structural_sequence(
-    xml: bytes, include_run_properties: bool = True, *, source: bool = False
+    document: bytes | ET.Element, include_run_properties: bool = True, *, source: bool = False
 ) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
     """Non-text elements with their attributes, in document order.
 
@@ -104,10 +109,9 @@ def structural_sequence(
     must be written with the standard value.
     """
 
-    def visit(element: ET.Element) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
+    def visit(element: ET.Element, sequence: list[tuple[str, tuple[tuple[str, str], ...]]]) -> None:
         if element.tag == WORD + "rPr" and not include_run_properties:
-            return []
-        sequence: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+            return
         if element.tag in (WORD + "r", WORD + "t"):
             pass
         elif (
@@ -132,19 +136,27 @@ def structural_sequence(
             if element.tag in BOOLEAN_TAGS and WORD + "val" not in element.attrib:
                 attributes.append((WORD + "val", "true"))
             sequence.append((element.tag, tuple(sorted(attributes))))
-        ordered_children = list(element)
+        children = iter(element)
         if source and not include_run_properties and element.tag == WORD + "p":
             # The exporter places paragraph properties before all inline content.
             # Preserve the relative order of every other paragraph child.
-            ordered_children.sort(key=lambda child: child.tag != WORD + "pPr")
-        children = [visit(child) for child in ordered_children]
-        if element.tag in PROPERTY_CONTAINERS and not include_run_properties:
-            children.sort()
-        for child in children:
-            sequence.extend(child)
-        return sequence
+            children = iter(sorted(children, key=lambda child: child.tag != WORD + "pPr"))
+        if not include_run_properties and element.tag in PROPERTY_CONTAINERS:
+            child_sequences = []
+            for child in children:
+                child_sequence = []
+                visit(child, child_sequence)
+                child_sequences.append(child_sequence)
+            child_sequences.sort()
+            for child_sequence in child_sequences:
+                sequence.extend(child_sequence)
+        else:
+            for child in children:
+                visit(child, sequence)
 
-    return visit(ET.fromstring(xml))
+    sequence = []
+    visit(document_root(document), sequence)
+    return sequence
 
 
 # What a run holds besides text: typed beside one of these, text takes a run of
@@ -158,10 +170,14 @@ OBJECT_TAGS = {
 
 
 def without_run_typed_beside_object(xml: bytes, typed: str) -> bytes:
-    """`xml` without the one run that holds exactly `typed` right after a run
+    root = ET.fromstring(xml)
+    return ET.tostring(root) if remove_run_typed_beside_object(root, typed) else xml
+
+
+def remove_run_typed_beside_object(root: ET.Element, typed: str) -> bool:
+    """Remove the one run that holds exactly `typed` right after a run
     holding an object, the run the edit may add; any other new run is still
     a structural change."""
-    root = ET.fromstring(xml)
     for parent in root.iter():
         children = list(parent)
         for previous, run in zip(children, children[1:]):
@@ -173,11 +189,17 @@ def without_run_typed_beside_object(xml: bytes, typed: str) -> bytes:
             )
             if holds_typed and any(element.tag in OBJECT_TAGS for element in previous.iter()):
                 parent.remove(run)
-                return ET.tostring(root)
-    return xml
+                return True
+    return False
 
 
 def without_new_tracked_insertion(before: bytes, after: bytes, typed: str) -> bytes:
+    source = ET.fromstring(before)
+    root = ET.fromstring(after)
+    return ET.tostring(root) if remove_new_tracked_insertion(source, root, typed) else after
+
+
+def remove_new_tracked_insertion(before: ET.Element, after: ET.Element, typed: str) -> bool:
     """Remove only the new text-only insertion produced by the audited edit.
 
     Existing revision IDs, other text and embedded objects remain subject to
@@ -185,11 +207,10 @@ def without_new_tracked_insertion(before: bytes, after: bytes, typed: str) -> by
     """
     source_ids = {
         element.get(WORD + "id")
-        for element in ET.fromstring(before).iter()
+        for element in before.iter()
         if element.tag in REVISION_ELEMENTS
     }
-    root = ET.fromstring(after)
-    for parent in root.iter():
+    for parent in after.iter():
         for insertion in list(parent):
             if (
                 insertion.tag != WORD + "ins"
@@ -203,18 +224,18 @@ def without_new_tracked_insertion(before: bytes, after: bytes, typed: str) -> by
             content = [child for child in runs[0] if child.tag != WORD + "rPr"]
             if len(content) == 1 and content[0].tag == WORD + "t" and content[0].text == typed:
                 parent.remove(insertion)
-                return ET.tostring(root)
-    return after
+                return True
+    return False
 
 
-def revision_id_errors(before: bytes, after: bytes) -> list[str]:
+def revision_id_errors(before: bytes | ET.Element, after: bytes | ET.Element) -> list[str]:
     """Revision ids must survive an edit, except that a source which repeats
     one gets the repeats renumbered, and every id in the export is unique."""
 
-    def ids(xml: bytes) -> list[tuple[str, str]]:
+    def ids(document: bytes | ET.Element) -> list[tuple[str, str]]:
         return [
             (element.tag, element.attrib[WORD + "id"])
-            for element in ET.fromstring(xml).iter()
+            for element in document_root(document).iter()
             if element.tag in REVISION_ELEMENTS and WORD + "id" in element.attrib
         ]
 
@@ -230,10 +251,10 @@ def revision_id_errors(before: bytes, after: bytes) -> list[str]:
     return failures
 
 
-def attribute_sequence(xml: bytes, attribute: str) -> list[str]:
+def attribute_sequence(root: ET.Element, attribute: str) -> list[str]:
     return [
         element.attrib[WORD + attribute]
-        for element in ET.fromstring(xml).iter()
+        for element in root.iter()
         if WORD + attribute in element.attrib
     ]
 
@@ -290,27 +311,31 @@ def parts_without_content_type(package: ZipFile) -> set[str]:
     }
 
 
-def package_structure_errors(package: ZipFile, label: str) -> list[str]:
+def validate_package_structure(package: ZipFile, label: str) -> tuple[list[str], ET.Element | None]:
     names = package.namelist()
     errors = []
+    document = None
     if duplicates := sorted(name for name, count in Counter(names).items() if count > 1):
         errors.append(f"{label} duplicate parts: {duplicates}")
     for name in sorted(set(names)):
         if name.endswith((".xml", ".rels")) or name == "[Content_Types].xml":
             try:
-                ET.fromstring(package.read(name))
+                if name == "word/document.xml":
+                    document = ET.fromstring(package.read(name))
+                else:
+                    ET.fromstring(package.read(name))
             except ET.ParseError as error:
                 errors.append(f"{label} invalid XML in {name}: {error}")
-    return errors
+    return errors, document
 
 
 def audit(source: Path, exported: Path) -> list[str]:
     failures = []
     with ZipFile(source) as original, ZipFile(exported) as edited:
-        failures.extend(package_structure_errors(original, "source"))
-        failures.extend(package_structure_errors(edited, "edited"))
-        if failures:
-            return failures
+        source_errors, before = validate_package_structure(original, "source")
+        edited_errors, after = validate_package_structure(edited, "edited")
+        if source_errors or edited_errors:
+            return source_errors + edited_errors
         failures.extend(missing_relationship_targets(edited))
         if untyped_source := parts_without_content_type(original):
             failures.append(f"source parts without content types: {sorted(untyped_source)}")
@@ -324,9 +349,7 @@ def audit(source: Path, exported: Path) -> list[str]:
             if not (part.endswith(".xml") or part.endswith(".rels") or part == "[Content_Types].xml"):
                 if original.read(part) != edited.read(part):
                     failures.append(f"changed opaque part: {part}")
-        if "word/document.xml" in original_parts & edited_parts:
-            before = original.read("word/document.xml")
-            after = edited.read("word/document.xml")
+        if before is not None and after is not None:
             for tag in ("delText", "instrText"):
                 if text_sequence(before, tag) != text_sequence(after, tag):
                     failures.append(f"changed {tag}")
@@ -337,16 +360,17 @@ def audit(source: Path, exported: Path) -> list[str]:
             for tag in ("cr", "br", "tab", "ptab", "softHyphen", "noBreakHyphen"):
                 if marker_sequence(before, tag) != marker_sequence(after, tag):
                     failures.append(f"changed {tag} marker sequence or attributes")
-            structure = without_new_tracked_insertion(before, after, "Z")
-            structure = without_run_typed_beside_object(structure, "Z")
-            if Counter(structural_sequence(before, source=True)) != Counter(structural_sequence(structure)):
-                failures.append("changed non-text document structure or attributes")
-            if structural_sequence(before, False, source=True) != structural_sequence(structure, False):
-                failures.append("changed non-text document order outside run properties")
-            failures.extend(revision_id_errors(before, after))
+            full_export_errors = revision_id_errors(before, after)
             for attribute in ("rsidR", "rsidRPr", "rsidDel"):
                 if attribute_sequence(before, attribute) != attribute_sequence(after, attribute):
-                    failures.append(f"changed {attribute} run attributes")
+                    full_export_errors.append(f"changed {attribute} run attributes")
+            remove_new_tracked_insertion(before, after, "Z")
+            remove_run_typed_beside_object(after, "Z")
+            if Counter(structural_sequence(before, source=True)) != Counter(structural_sequence(after)):
+                failures.append("changed non-text document structure or attributes")
+            if structural_sequence(before, False, source=True) != structural_sequence(after, False):
+                failures.append("changed non-text document order outside run properties")
+            failures.extend(full_export_errors)
     return failures
 
 
