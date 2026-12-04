@@ -3334,7 +3334,7 @@ pub struct WordPdfCloseDashAnchors(FxHashMap<(usize, usize, bool), f64>);
 struct WordPdfCloseDashPass {
     anchors: WordPdfCloseDashAnchors,
     replay: bool,
-    group: Option<(usize, usize)>,
+    group: Option<(usize, (usize, usize))>,
 }
 
 /// Renderer-ready paragraph borders, including the incoming edge of a group.
@@ -28091,16 +28091,20 @@ where
         } else {
             0.0
         };
-        let resumed_pdf_group = if let Some(pass) = self.word_pdf_close_dashes.as_mut()
+        let word_pdf_group = if let Some(pass) = self.word_pdf_close_dashes.as_mut()
             .filter(|_| windows_box && !self.measuring_keep_next
                 && !self.rendering_header_footer_story && !self.rendering_note_story)
         {
+            let flow = (self.current_page_number, self.column_index);
             if is_first_line && borders.incoming.is_none() {
                 pass.group = borders.outgoing.and_then(|outgoing| outgoing.separator)
-                    .map(|_| (paragraph_index, self.current_page_number));
+                    .map(|_| (paragraph_index, flow));
             }
-            pass.group.filter(|&(_, first_page)| self.current_page_number > first_page)
-                .map(|(group, _)| group)
+            // A column break shares the page's mask with the part of the
+            // same box in the preceding column. Record after the flow break,
+            // then apply the page's anchor to both columns on the replay.
+            pass.group.filter(|&(_, first_flow)| pass.replay || flow != first_flow)
+                .map(|(group, first_flow)| (group, flow.0 == first_flow.0))
         } else {
             None
         };
@@ -28167,9 +28171,10 @@ where
             let start = top - top_gap;
             let length = line_box_height + top_gap + bottom_gap;
             if edge.kind == BorderKind::DashSmallGap {
-                if let Some(group) = resumed_pdf_group {
-                    if self.paint_word_pdf_resumed_close_dashes(
-                        group, edge, side, start, length, outer, trim_subdot_end, commands_out,
+                if let Some((group, shared_with_leading_column)) = word_pdf_group {
+                    if self.paint_word_pdf_close_dash_tiles(
+                        group, shared_with_leading_column, edge, side, start, length, outer,
+                        trim_subdot_end, commands_out,
                     ) {
                         continue;
                     }
@@ -28316,9 +28321,10 @@ where
     /// band edge away from the text — inwards.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn paint_word_pdf_resumed_close_dashes(
+    fn paint_word_pdf_close_dash_tiles(
         &mut self,
         group: usize,
+        shared_with_leading_column: bool,
         edge: &ResolvedBorderEdge,
         side: border_styles::BorderSide,
         start: f64,
@@ -28354,7 +28360,10 @@ where
             return false;
         };
         let full_end = tile_start + tiles * period;
-        let phase = (2.0 * dot - anchor).rem_euclid(period);
+        // The shared mask in the box's first page is one printer dot
+        // later when a second column supplies the repeat phase.
+        let phase_dots = if shared_with_leading_column { 3.0 } else { 2.0 };
+        let phase = (phase_dots * dot - anchor).rem_euclid(period);
         let left = match side {
             BorderSide::Right => outer - (edge.width_px + width) * 0.5,
             _ => outer + (edge.width_px - width) * 0.5,
