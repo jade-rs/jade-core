@@ -3319,6 +3319,7 @@ struct ParagraphBorderContinuation {
 struct ParagraphBorderAfter {
     spacing: f64,
     separator: Option<(f64, f64)>,
+    extends_open_bottom: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -22620,7 +22621,7 @@ where
                         || windows_paragraph_dash_pattern(kind).is_some()
                 })
             });
-        // Without a bottom rule, Word extends the patterned sides through the
+        // Without a bottom rule, Word extends the side ink through the
         // space after the paragraph. An explicit nil bottom stops at the line.
         let windows_open_bottom = windows_word
             && paragraph_box_borders.is_some_and(|borders| {
@@ -22632,7 +22633,13 @@ where
                     && [&borders.left, &borders.right]
                         .into_iter()
                         .flatten()
-                        .any(|edge| vector_pattern(parse_border_kind(edge.val.as_ref())))
+                        .any(|edge| {
+                            let kind = parse_border_kind(edge.val.as_ref());
+                            edge.is_visible()
+                                && (vector_pattern(kind)
+                                    || borders.bottom.is_none()
+                                        && matches!(kind, BorderKind::Single | BorderKind::Double))
+                        })
             });
         let prefix_replay = self
             .prefix_replay_until
@@ -23969,7 +23976,11 @@ where
                             points_to_px(separator.space.unwrap_or_default() as f32),
                         )
                     });
-                ParagraphBorderAfter { spacing, separator }
+                ParagraphBorderAfter {
+                    spacing,
+                    separator,
+                    extends_open_bottom: windows_open_bottom,
+                }
             });
         let incoming_border = paragraph_box_borders
             .filter(|_| windows_grouped_border && border_box_continues_from_previous)
@@ -28261,7 +28272,9 @@ where
                 }
             }
             if let Some(outgoing) = borders.outgoing.filter(|outgoing| {
-                windows_box && is_last_line && (patterned || outgoing.separator.is_some())
+                windows_box
+                    && is_last_line
+                    && (patterned || outgoing.separator.is_some() || outgoing.extends_open_bottom)
             }) {
                 let line_bottom = top + line_box_height;
                 // Space after stops at the body foot. The side still crosses
