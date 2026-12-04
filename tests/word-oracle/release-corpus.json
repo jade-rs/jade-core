@@ -60006,6 +60006,54 @@
     {
       "fixture": "word-windows-edge-vertical-override-top-bottom-missing-top-t24-b0",
       "docx_sha256": "3d6f0474a4baa92b30afdec4b8fab5a8da463f137f4c2c77d81d5ec518aafe53"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-square-center-compat14",
+      "docx_sha256": "a339964625b50ea482cbb806b2651ad642b47d8fa57448669883e3c3a8844c93"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-square-center-compat15",
+      "docx_sha256": "43bb7239e7c4931c0f08627c7a973f89fc7cc0457d974893f1f80de343e55543"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-square-left-compat14",
+      "docx_sha256": "c57d5b37ed95e41ce2e78ba16e43329b215e5513bf9538fd510cc7cd901867f7"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-square-left-compat15",
+      "docx_sha256": "b2d18ebb0ed8c7a4250aca739382621fcb3ba7e63d68761f843a0ac6d5403d4e"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-top-bottom-center-compat14",
+      "docx_sha256": "78063d50ee1e2a7c078a06244571d72aaca1901e26c3a19d0e98094366a5a658"
+    },
+    {
+      "fixture": "word-windows-edge-shape-wrap-distance-top-bottom-center-compat15",
+      "docx_sha256": "6c1cec7a58403cbfcbf4aa6a0cd40ec13d6042b70de7559c1c892056867b8d4f"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-square-center-compat14",
+      "docx_sha256": "44ad36ea1811d68ba9b779432c7e33d44a6041540dfdef567ca96982da51ea2c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-square-center-compat15",
+      "docx_sha256": "37be5beb3d14d41f06b1d99edc4c2f097d2b156ed5f4745242aacbf37af1df3b"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-square-left-compat14",
+      "docx_sha256": "b7bc0de7bd529466cd0954e4644c710dfcce8a61e9b4558cb32fd95975a8fbcd"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-square-left-compat15",
+      "docx_sha256": "425ad7917c1318e9780beea81743d8522e0a547545abf6b18c8e40a4d266dde8"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-top-bottom-center-compat14",
+      "docx_sha256": "b82e266ea2c73e52a34e3622c7495f8bce86f8ef223b38633ac762eae04e181c"
+    },
+    {
+      "fixture": "word-windows-edge-textbox-wrap-distance-top-bottom-center-compat15",
+      "docx_sha256": "1e99de03b5665d3fa0e8ccf5c9cfa1014e146c89e6272792b1f67b7d76a3c1e7"
     }
   ]
 }

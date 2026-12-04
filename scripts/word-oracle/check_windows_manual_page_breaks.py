@@ -1091,6 +1091,42 @@ def check_picture_distance_precedence(output_dir, native_executable, system_font
         )
 
 
+def compare_wrapping_shape_bounds(word_pdf, native_pdf, name):
+    color = (98 / 255, 191 / 255, 162 / 255)
+
+    def shape_bounds(path):
+        with pymupdf.open(path) as document:
+            return [
+                (page.number, tuple(drawing['rect']))
+                for page in document for drawing in page.get_drawings()
+                if drawing.get('fill')
+                and len(drawing['fill']) == len(color)
+                and all(abs(actual - expected) <= .002
+                        for actual, expected in zip(drawing['fill'], color))
+            ]
+
+    word = shape_bounds(word_pdf)
+    native = shape_bounds(native_pdf)
+    require(len(word) == len(native) == 1, f'{name}: expected one filled shape in each PDF')
+    (word_page, word_bounds), (native_page, native_bounds) = word[0], native[0]
+    require(word_page == native_page and all(
+        abs(actual - expected) <= .05 for actual, expected in zip(native_bounds, word_bounds)
+    ), f'{name}: Word shape {word[0]} differs from native shape {native[0]}')
+
+
+def check_shape_wrap_distances(output_dir, native_executable, system_fonts):
+    from generate_windows_shape_wrap_distance_cases import shape_wrap_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'shape-wrap-anchor-distances' / f'word-{WORD_VERSION}.zip',
+        '0c17d0ef3fd778775782d649a0c6f61ca8e6bb0e7e4dab3a426ff6689610e458',
+        {name for name, *_ in shape_wrap_control_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1243,6 +1279,7 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_picture_distances(output_dir, native_executable, system_fonts)
     check_horizontal_contour_distances(output_dir, native_executable, system_fonts)
     check_picture_distance_precedence(output_dir, native_executable, system_fonts)
+    check_shape_wrap_distances(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
