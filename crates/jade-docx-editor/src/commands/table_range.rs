@@ -59,6 +59,8 @@ pub(super) fn delete_range_with_tables(
     let mut partial_rows: Vec<(XmlNodeId, std::ops::Range<usize>)> = Vec::new();
     let mut covered = HashSet::new();
     let mut whole_tables = HashSet::new();
+    // The ends that lie in a table's cells.
+    let mut ends_in_tables = HashSet::new();
     for order in 0.. {
         let Some(table) = ctx.document.table_by_order(order) else {
             break;
@@ -87,12 +89,17 @@ pub(super) fn delete_range_with_tables(
         // Word: those from the table's edge to the row the range ends (or
         // starts) in. Rows a deletion selects go, or with changes tracked
         // are marked deleted, rather than having just part of their text
-        // cleared.
+        // cleared. Both ends are exclusive: a range ending at the start of a
+        // row, or starting at the end of one, does not reach that row.
         let start_inside = paragraphs.contains(&start.paragraph);
         let end_inside = paragraphs.contains(&end.paragraph);
-        if start_inside == end_inside
-            || (end_inside && end.offset == 0 && end.paragraph == paragraphs[0])
-        {
+        if start_inside {
+            ends_in_tables.insert(start.paragraph);
+        }
+        if end_inside {
+            ends_in_tables.insert(end.paragraph);
+        }
+        if start_inside == end_inside {
             continue;
         }
         let rows = ctx.document.table_row_paragraphs(order);
@@ -105,10 +112,22 @@ pub(super) fn delete_range_with_tables(
             continue;
         };
         let selected = if end_inside {
-            0..row + 1
+            let at_row_start = rows[row].first() == Some(&end.paragraph)
+                && only_deleted_text(ctx.document, end.paragraph, 0, end.offset);
+            0..row + usize::from(!at_row_start)
         } else {
-            row..rows.len()
+            let at_row_end = rows[row].last() == Some(&start.paragraph)
+                && only_deleted_text(
+                    ctx.document,
+                    start.paragraph,
+                    start.offset,
+                    len(ctx.document, start.paragraph),
+                );
+            row + usize::from(at_row_end)..rows.len()
         };
+        if selected.is_empty() {
+            continue;
+        }
         if selected.len() == rows.len() {
             whole_tables.extend(paragraphs.iter().copied());
             covered.extend(paragraphs);
@@ -127,19 +146,22 @@ pub(super) fn delete_range_with_tables(
     let outside: Vec<_> = (start.paragraph..=end.paragraph)
         .filter(|p| !covered.contains(p))
         .filter_map(|p| {
-            Some((
-                ctx.document.paragraph(p)?.node_id?,
-                if p == start.paragraph {
-                    start.offset
-                } else {
-                    0
-                },
-                if p == end.paragraph {
-                    end.offset
-                } else {
-                    len(ctx.document, p)
-                },
-            ))
+            let from = if p == start.paragraph {
+                start.offset
+            } else {
+                0
+            };
+            let to = if p == end.paragraph {
+                end.offset
+            } else {
+                len(ctx.document, p)
+            };
+            // An end at a row's edge that reaches no further into its cell
+            // leaves the cell alone.
+            if from == to && ends_in_tables.contains(&p) {
+                return None;
+            }
+            Some((ctx.document.paragraph(p)?.node_id?, from, to))
         })
         .collect();
     let following = whole_tables

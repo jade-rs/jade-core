@@ -106,6 +106,19 @@ impl InsertTextCommand {
             .snapshot_including_package()
             .ok_or(CommandError::DocumentUnavailable)?;
         let first = cells[0][0];
+        // The comments whose reference marks the cells hold go with them, as
+        // in Word, rather than staying on an emptied cell.
+        let comments: Vec<String> = if ctx.document.revision_session().is_none() {
+            cells
+                .iter()
+                .flatten()
+                .filter_map(|index| ctx.document.paragraph(*index))
+                .flat_map(|paragraph| &paragraph.runs)
+                .flat_map(|run| run.comment_reference_ids.iter().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let result = (|| -> CommandResult<()> {
             for paragraphs in cells.iter().rev() {
                 let (from, to) = (paragraphs[0], paragraphs[paragraphs.len() - 1]);
@@ -147,6 +160,12 @@ impl InsertTextCommand {
                     DeleteInlineObjectsCommand::new(objects, inner, text_start).apply(ctx)?;
                 }
             }
+            let comments: Vec<&String> = comments
+                .iter()
+                .filter(|id| ctx.document.comments.contains_key(*id))
+                .collect();
+            super::snapshot_edit::delete_orphaned_comments(ctx.document, &comments)
+                .map_err(CommandError::Custom)?;
             let start = ctx
                 .document
                 .model_to_rendered_text_position(TextPosition::new(first, 0));

@@ -325,8 +325,7 @@ impl PackageSnapshotCommand {
                     .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?,
             )
         };
-        let before = ctx.document.referenced_comment_ids();
-        let marks_before = ctx.document.comment_reference_mark_ids();
+        let before = ctx.document.comment_anchors();
 
         if redo {
             self.inner.redo(ctx)?;
@@ -334,18 +333,12 @@ impl PackageSnapshotCommand {
             self.inner.apply(ctx)?;
         }
 
-        let after = ctx.document.referenced_comment_ids();
-        let marks_after = ctx.document.comment_reference_mark_ids();
-        // Unanchored altogether, or with its reference mark gone though a
-        // range marker outside what the edit removed is left (a comment from
-        // the text before a table into a deleted row): Word deletes the
-        // comment with its mark.
-        let mut orphaned: Vec<&String> = before
-            .difference(&after)
-            .chain(marks_before.difference(&marks_after))
+        let orphaned = before.orphaned_by(&ctx.document.comment_anchors());
+        // The inner command may have deleted a comment itself.
+        let orphaned: Vec<&String> = orphaned
+            .iter()
+            .filter(|id| ctx.document.comments.contains_key(*id))
             .collect();
-        orphaned.sort();
-        orphaned.dedup();
         let undo = match snapshot {
             Some(snapshot) => {
                 delete_orphaned_comments(ctx.document, &orphaned).map_err(CommandError::Custom)?;

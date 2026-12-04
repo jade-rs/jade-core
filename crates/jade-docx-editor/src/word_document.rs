@@ -926,6 +926,36 @@ mod table_breaks;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
+
+/// The comments the body points at, taken before and after an edit.
+#[derive(Debug, Default)]
+pub struct CommentAnchors {
+    /// Comments any marker of which (range start or end, reference mark) the
+    /// body holds.
+    referenced: HashSet<String>,
+    /// Comments whose reference mark (`w:commentReference`) the body holds.
+    marked: HashSet<String>,
+}
+
+impl CommentAnchors {
+    /// The comments an edit from `self` to `after` orphaned, sorted: those it
+    /// unanchored altogether, and those whose reference mark it removed
+    /// though a range marker is left (a comment from the text before a table
+    /// into a deleted row). Word deletes a comment with its mark. A comment
+    /// that lives outside the body (a header story, say) is in neither set,
+    /// so it is never taken for an orphan.
+    pub fn orphaned_by(&self, after: &CommentAnchors) -> Vec<String> {
+        let mut orphaned: Vec<String> = self
+            .referenced
+            .difference(&after.referenced)
+            .chain(self.marked.difference(&after.marked))
+            .cloned()
+            .collect();
+        orphaned.sort();
+        orphaned.dedup();
+        orphaned
+    }
+}
 #[path = "word_document/cell_rect.rs"]
 mod cell_rect;
 #[path = "word_document/page_fill.rs"]
@@ -22644,22 +22674,31 @@ impl WordDocument {
         }
     }
 
+    /// What in the body anchors each comment, to tell which comments an edit
+    /// leaves orphaned; see [`CommentAnchors::orphaned_by`].
+    pub fn comment_anchors(&self) -> CommentAnchors {
+        let mut anchors = CommentAnchors::default();
+        for paragraph in (0..self.paragraph_count()).filter_map(|index| self.paragraph(index)) {
+            let ranges = paragraph.comment_ranges.iter().map(|range| &range.id);
+            let markers = paragraph.comment_markers.iter().map(|marker| &marker.id);
+            anchors.referenced.extend(ranges.chain(markers).cloned());
+            for run in &paragraph.runs {
+                anchors
+                    .referenced
+                    .extend(run.comment_reference_ids.iter().cloned());
+                anchors
+                    .marked
+                    .extend(run.comment_reference_ids.iter().cloned());
+            }
+        }
+        anchors
+    }
+
     /// Ids of every comment the body currently points at.
     ///
     /// Used to tell which comments an edit unanchored; a comment that lives
     /// outside the body (a header story, say) is in neither the before nor the
     /// after set, so it is never taken for an orphan.
-    /// The comments whose reference marks (`w:commentReference`) the body
-    /// holds. A comment lives where its mark is: once the mark goes, so does
-    /// the comment, whatever range markers are left around it.
-    pub fn comment_reference_mark_ids(&self) -> HashSet<String> {
-        (0..self.paragraph_count())
-            .filter_map(|index| self.paragraph(index))
-            .flat_map(|paragraph| &paragraph.runs)
-            .flat_map(|run| run.comment_reference_ids.iter().cloned())
-            .collect()
-    }
-
     pub fn referenced_comment_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         for index in 0..self.paragraph_count() {

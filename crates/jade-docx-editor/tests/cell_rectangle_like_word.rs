@@ -415,3 +415,78 @@ fn reaching_the_whole_table_from_outside_takes_the_table() {
     let after = edit_xml(&body(), false, replace((0, 2), (9, 1), ""));
     assert!(!after.contains("<w:tbl>"), "{after}");
 }
+
+/// The full 3×3 table of [`body`], untouched.
+fn untouched() -> Vec<Vec<String>> {
+    grid(&[
+        &["a1", "b1", "c1"],
+        &["a2", "b2", "c2"],
+        &["a3", "b3", "c3"],
+    ])
+}
+
+#[test]
+fn a_range_from_the_end_of_the_last_cell_to_the_paragraph_after_reaches_no_row() {
+    // c3| to |after: nothing is selected.
+    for tracked in [false, true] {
+        let after = edit_xml(&body(), tracked, replace((9, 2), (10, 0), ""));
+        assert_eq!(cells(&after), untouched(), "tracked: {tracked}");
+        assert_eq!(deleted_rows(&after), 0, "{after}");
+        assert_eq!(outside(&after).1, "after", "{after}");
+    }
+}
+
+#[test]
+fn a_range_from_the_end_of_a_table_to_the_text_between_two_tables_reaches_no_row() {
+    let two = |rows: [[&str; 2]; 2]| table(&[&rows[0], &rows[1]]);
+    // "before", a1 b1 / a2 b2, "mid", c1 d1 / c2 d2, "after".
+    let body = format!(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>mid</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",
+        two([["a1", "b1"], ["a2", "b2"]]),
+        two([["c1", "d1"], ["c2", "d2"]]),
+    );
+    for tracked in [false, true] {
+        // b2| to |mid.
+        let after = edit_xml(&body, tracked, replace((4, 2), (5, 0), ""));
+        assert_eq!(
+            cells(&after),
+            grid(&[&["a1", "b1"], &["a2", "b2"], &["c1", "d1"], &["c2", "d2"]]),
+            "tracked: {tracked}"
+        );
+        assert_eq!(deleted_rows(&after), 0, "{after}");
+        assert!(after.contains("<w:t>mid</w:t>"), "{after}");
+    }
+}
+
+#[test]
+fn a_range_ending_at_the_start_of_a_row_stops_at_the_row_before() {
+    // be|fore to |a2: the first row, as far as the range reaches.
+    let after = edit_xml(&body(), false, replace((0, 2), (4, 0), ""));
+    assert_eq!(
+        cells(&after),
+        grid(&[&["a2", "b2", "c2"], &["a3", "b3", "c3"]])
+    );
+    assert_eq!(outside(&after).0, "be");
+
+    let after = edit_xml(&body(), true, replace((0, 2), (4, 0), ""));
+    assert_eq!(deleted_rows(&after), 1, "{after}");
+    assert_eq!(cells(&after), untouched());
+
+    // be|fore to |a1 reaches no row at all.
+    let after = edit_xml(&body(), false, replace((0, 2), (1, 0), ""));
+    assert_eq!(cells(&after), untouched());
+}
+
+#[test]
+fn a_range_starting_at_the_end_of_a_row_starts_at_the_row_after() {
+    // c2| to af|ter: the last row only.
+    let after = edit_xml(&body(), false, replace((6, 2), (10, 2), ""));
+    assert_eq!(
+        cells(&after),
+        grid(&[&["a1", "b1", "c1"], &["a2", "b2", "c2"]])
+    );
+    assert_eq!(outside(&after).1, "ter");
+    // From inside the row's last cell, the row goes too.
+    let after = edit_xml(&body(), false, replace((6, 1), (10, 2), ""));
+    assert_eq!(cells(&after), grid(&[&["a1", "b1", "c1"]]));
+}

@@ -469,7 +469,7 @@ impl WordDocument {
         let count = rows.len();
         let comments_before = (!self.comments.is_empty()
             && rows.iter().any(|(_, _, removes, _)| *removes))
-        .then(|| self.referenced_comment_ids());
+        .then(|| self.comment_anchors());
         let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (table, row, removes, deletion) in rows {
             grouped
@@ -511,9 +511,10 @@ impl WordDocument {
             }
         }
         if let Some(comments_before) = comments_before {
-            let comments_after = self.referenced_comment_ids();
-            let mut orphaned: Vec<_> = comments_before.difference(&comments_after).collect();
-            orphaned.sort();
+            // A row taken out with a comment's reference mark takes the
+            // comment, whatever range markers are left outside it.
+            let orphaned = comments_before.orphaned_by(&self.comment_anchors());
+            let orphaned: Vec<&String> = orphaned.iter().collect();
             crate::commands::snapshot_edit::delete_orphaned_comments(self, &orphaned)?;
         }
         Ok(count)
