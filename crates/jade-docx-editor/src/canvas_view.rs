@@ -8453,10 +8453,11 @@ impl OffscreenDocumentView {
             })
         });
         let edited_paragraph_index = selection_before.focus.paragraph;
-        let dirty_from = {
-            let (start, _) = selection_before.normalized();
-            start.paragraph
-        };
+        let (text_start, _) = selection_before.normalized();
+        let replacement_start = self
+            .table_replacement_start(selection_before)
+            .unwrap_or(text_start);
+        let dirty_from = replacement_start.paragraph;
         let old_height = {
             let renderer = self.renderer.borrow();
             renderer.cached_paragraph_height(edited_paragraph_index)
@@ -8497,6 +8498,11 @@ impl OffscreenDocumentView {
         } else {
             text
         };
+        let replacement_start = if grouped_autoformat {
+            selection_start
+        } else {
+            replacement_start
+        };
         // The armed-format commands below select the range they format, like
         // their ribbon counterparts. Typing must leave the caret collapsed
         // after the new text (Word), or the next command and keystroke would
@@ -8504,8 +8510,8 @@ impl OffscreenDocumentView {
         let caret_after_formatted_insert =
             (inline_properties.is_some() && !text.is_empty()).then(|| {
                 SelectionRange::collapsed(TextPosition::new(
-                    selection_start.paragraph,
-                    selection_start.offset.saturating_add(text.len()),
+                    replacement_start.paragraph,
+                    replacement_start.offset.saturating_add(text.len()),
                 ))
             });
         // Route text edits through the headless command contract so UI and CLI use identical logic.
@@ -8525,7 +8531,7 @@ impl OffscreenDocumentView {
             });
         }
         if !text.is_empty() {
-            let insert_end = selection_start.offset.saturating_add(text.len());
+            let insert_end = replacement_start.offset.saturating_add(text.len());
             if let Some(props) = inline_properties.as_ref() {
                 // Pending formatting carries explicit OFF states too (Word:
                 // toggle bold off at the end of bold text, then type — the
@@ -8534,27 +8540,27 @@ impl OffscreenDocumentView {
                 // ones.
                 if let Some(enabled) = props.bold {
                     commands.push(HeadlessCommand::ApplyBold {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         enabled,
                     });
                 }
                 if let Some(enabled) = props.italic {
                     commands.push(HeadlessCommand::ApplyItalic {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         enabled,
                     });
                 }
                 if let Some(enabled) = props.underline {
                     commands.push(HeadlessCommand::ApplyUnderline {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         kind: enabled
                             .then(|| props.underline_kind.as_deref().map(str::to_owned))
@@ -8565,9 +8571,9 @@ impl OffscreenDocumentView {
                 if props.strike.is_some() || props.double_strike.is_some() {
                     let enabled = props.strike == Some(true) || props.double_strike == Some(true);
                     commands.push(HeadlessCommand::ApplyStrike {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         double: props.double_strike == Some(true),
                         enabled,
@@ -8576,18 +8582,18 @@ impl OffscreenDocumentView {
                 match props.baseline.as_deref() {
                     Some("superscript") => {
                         commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: selection_start.paragraph,
-                            start_offset: selection_start.offset,
-                            end_paragraph: selection_start.paragraph,
+                            start_paragraph: replacement_start.paragraph,
+                            start_offset: replacement_start.offset,
+                            end_paragraph: replacement_start.paragraph,
                             end_offset: insert_end,
                             enabled: true,
                         });
                     }
                     Some("subscript") => {
                         commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: selection_start.paragraph,
-                            start_offset: selection_start.offset,
-                            end_paragraph: selection_start.paragraph,
+                            start_paragraph: replacement_start.paragraph,
+                            start_offset: replacement_start.offset,
+                            end_paragraph: replacement_start.paragraph,
                             end_offset: insert_end,
                             enabled: true,
                         });
@@ -8596,16 +8602,16 @@ impl OffscreenDocumentView {
                     // vertical alignment the split run would hand down.
                     Some(_) => {
                         commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: selection_start.paragraph,
-                            start_offset: selection_start.offset,
-                            end_paragraph: selection_start.paragraph,
+                            start_paragraph: replacement_start.paragraph,
+                            start_offset: replacement_start.offset,
+                            end_paragraph: replacement_start.paragraph,
                             end_offset: insert_end,
                             enabled: false,
                         });
                         commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: selection_start.paragraph,
-                            start_offset: selection_start.offset,
-                            end_paragraph: selection_start.paragraph,
+                            start_paragraph: replacement_start.paragraph,
+                            start_offset: replacement_start.offset,
+                            end_paragraph: replacement_start.paragraph,
                             end_offset: insert_end,
                             enabled: false,
                         });
@@ -8614,18 +8620,18 @@ impl OffscreenDocumentView {
                 }
                 if let Some(font_size) = props.font_size {
                     commands.push(HeadlessCommand::SetFontSize {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         font_size,
                     });
                 }
                 if let Some(font_family) = props.font_family.as_deref().map(str::to_string) {
                     commands.push(HeadlessCommand::SetFontFamily {
-                        start_paragraph: selection_start.paragraph,
-                        start_offset: selection_start.offset,
-                        end_paragraph: selection_start.paragraph,
+                        start_paragraph: replacement_start.paragraph,
+                        start_offset: replacement_start.offset,
+                        end_paragraph: replacement_start.paragraph,
                         end_offset: insert_end,
                         font_family,
                     });
@@ -16754,6 +16760,13 @@ impl OffscreenDocumentView {
         }
     }
 
+    fn table_replacement_start(&self, selection: SelectionRange) -> Option<TextPosition> {
+        let state = self.state.borrow();
+        let document = state.word_doc.as_ref()?;
+        let rectangle = document.table_cell_rectangle(selection)?;
+        rectangle.cell_range(document, 0).map(|range| range.anchor)
+    }
+
     #[wasm_bindgen]
     pub fn delete_text(&self, direction: String) -> Result<JsValue, JsValue> {
         if self.state.borrow().preview_mode {
@@ -16915,10 +16928,9 @@ impl OffscreenDocumentView {
                 .and_then(|word_doc| word_doc.story_neighbor(focus, false))
                 .unwrap_or(focus)
         } else {
-            selection_before
-                .anchor
+            self.table_replacement_start(selection_before)
+                .unwrap_or_else(|| selection_before.normalized().0)
                 .paragraph
-                .min(selection_before.focus.paragraph)
         };
 
         let old_height = {

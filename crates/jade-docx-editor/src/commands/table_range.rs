@@ -2,12 +2,189 @@
 //! rather than leaving an empty grid. Partial-cell selections keep their cells.
 
 use super::delete_table::DeleteTableCommand;
+use super::inline_objects::{inline_objects_in_range, InlineObject};
 use super::insert_text::InsertTextCommand;
+use super::range_notes::{note_marks_in_rendered_range, DeleteRangeNotesCommand};
+use super::snapshot_edit::{delete_orphaned_comments, EditScope, SnapshotEditCommand};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::docx_xml::XmlNodeId;
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::word_document::{TableCellRectangle, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::collections::{HashMap, HashSet};
+
+/// Clears the cells in the rectangle, then puts replacement text in its
+/// first cell. Children keep their normal undo records, and the whole edit is
+/// one history step.
+pub(crate) struct ReplaceTableCellContentsCommand {
+    rectangle: TableCellRectangle,
+    text: String,
+    applied: Vec<Box<dyn Command>>,
+    previous_selection: Option<SelectionRange>,
+}
+
+impl ReplaceTableCellContentsCommand {
+    pub(crate) fn new(rectangle: TableCellRectangle, text: String) -> Self {
+        Self {
+            rectangle,
+            text,
+            applied: Vec::new(),
+            previous_selection: None,
+        }
+    }
+
+    fn execute_child(
+        &mut self,
+        mut command: Box<dyn Command>,
+        ctx: &mut CommandContext<'_>,
+    ) -> CommandResult<()> {
+        command.apply(ctx)?;
+        self.applied.push(command);
+        Ok(())
+    }
+
+    fn replace_cell(&mut self, ctx: &mut CommandContext<'_>, cell: usize) -> CommandResult<()> {
+        let cell_range = |document: &WordDocument, rectangle: &TableCellRectangle| {
+            rectangle
+                .cell_range(document, cell)
+                .ok_or(CommandError::ParagraphUnavailable)
+        };
+        let range = cell_range(ctx.document, &self.rectangle)?;
+        let tracking = ctx.document.revision_session().is_some();
+        let objects = inline_objects_in_range(ctx.document, range);
+        // Work from the end. Removing an inline text box can remove its
+        // surfaces too, without moving any of the earlier object targets.
+        for object in objects.into_iter().rev() {
+            let (paragraph, run) = object.key();
+            if !ctx.document.is_body_paragraph_surface(paragraph)
+                || (tracking && matches!(object, InlineObject::Equation { .. }))
+                || (tracking
+                    && ctx
+                        .document
+                        .paragraph(paragraph)
+                        .and_then(|p| p.runs.get(run))
+                        .and_then(|run| run.revision.as_ref())
+                        .is_some_and(|mark| mark.is_deletion()))
+            {
+                continue;
+            }
+            self.execute_child(object.command(), ctx)?;
+        }
+
+        let range = cell_range(ctx.document, &self.rectangle)?;
+        let nested = self.rectangle.has_nested_tables(ctx.document, cell);
+        let text = if cell == 0 && !nested {
+            self.text.clone()
+        } else {
+            String::new()
+        };
+        let (start, end) = range.normalized();
+        if start != end || !text.is_empty() {
+            let insert = InsertTextCommand::new(range, text, None);
+            let command: Box<dyn Command> = if nested {
+                Box::new(insert.deleting_selected_tables())
+            } else {
+                Box::new(insert)
+            };
+            let marks = if (start.paragraph..=end.paragraph)
+                .any(|index| !ctx.document.reference_marker_spans(index).is_empty())
+            {
+                note_marks_in_rendered_range(ctx.document, range)
+            } else {
+                Vec::new()
+            };
+            let command = if marks.is_empty() {
+                command
+            } else {
+                Box::new(DeleteRangeNotesCommand::new(command, marks))
+            };
+            *ctx.selection = Some(range);
+            self.execute_child(command, ctx)?;
+        } else {
+            *ctx.selection = Some(SelectionRange::collapsed(start));
+        }
+
+        if cell == 0 {
+            // Deleting a nested table can remove the original first paragraph.
+            // Removing a note can also shift the first cell's surface index.
+            let (start, _) = cell_range(ctx.document, &self.rectangle)?.normalized();
+            let offset = ctx
+                .selection
+                .filter(|_| !nested)
+                .map_or(0, |selection| selection.focus.offset);
+            let caret = SelectionRange::collapsed(TextPosition::new(start.paragraph, offset));
+            *ctx.selection = Some(caret);
+            if nested && !self.text.is_empty() {
+                self.execute_child(
+                    Box::new(InsertTextCommand::new(caret, self.text.clone(), None)),
+                    ctx,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Command for ReplaceTableCellContentsCommand {
+    fn name(&self) -> &'static str {
+        "insert_text"
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.previous_selection = *ctx.selection;
+        // The comments whose reference marks the cells hold go with them, as
+        // in Word, rather than staying on an emptied cell. With changes
+        // tracked they stay until the deletion is accepted.
+        if ctx.document.revision_session().is_none() {
+            let mut comments: Vec<String> = self
+                .rectangle
+                .paragraphs(ctx.document)
+                .filter_map(|index| ctx.document.paragraph(index))
+                .flat_map(|paragraph| &paragraph.runs)
+                .flat_map(|run| run.comment_reference_ids.iter().cloned())
+                .collect();
+            comments.sort();
+            comments.dedup();
+            if !comments.is_empty() {
+                let command = SnapshotEditCommand::with_scope(
+                    "delete_comment",
+                    EditScope::Document,
+                    move |document| {
+                        let comments: Vec<&String> = comments
+                            .iter()
+                            .filter(|id| document.comments.contains_key(*id))
+                            .collect();
+                        delete_orphaned_comments(document, &comments)
+                    },
+                );
+                if let Err(error) = self.execute_child(Box::new(command), ctx) {
+                    self.undo(ctx)?;
+                    return Err(error);
+                }
+            }
+        }
+        // Right to left keeps every earlier cell address stable. The first
+        // selected cell runs last so its caret becomes the result.
+        for cell in (0..self.rectangle.len()).rev() {
+            if let Err(error) = self.replace_cell(ctx, cell) {
+                self.undo(ctx)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        while let Some(mut command) = self.applied.pop() {
+            command.undo(ctx)?;
+        }
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+
+    fn should_record_history(&self) -> bool {
+        !self.applied.is_empty()
+    }
+}
 
 fn len(document: &WordDocument, paragraph: usize) -> usize {
     document

@@ -325,7 +325,7 @@ impl PackageSnapshotCommand {
                     .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?,
             )
         };
-        let before = ctx.document.comment_anchors();
+        let before = (!ctx.document.comments.is_empty()).then(|| ctx.document.comment_anchor_ids());
 
         if redo {
             self.inner.redo(ctx)?;
@@ -333,15 +333,18 @@ impl PackageSnapshotCommand {
             self.inner.apply(ctx)?;
         }
 
-        let orphaned = before.orphaned_by(&ctx.document.comment_anchors());
+        let mut orphaned = before.as_ref().map_or_else(Vec::new, |before| {
+            before.removed_after(&ctx.document.comment_anchor_ids())
+        });
         // The inner command may have deleted a comment itself.
-        let orphaned: Vec<&String> = orphaned
-            .iter()
-            .filter(|id| ctx.document.comments.contains_key(*id))
-            .collect();
+        orphaned.retain(|id| ctx.document.comments.contains_key(*id));
         let undo = match snapshot {
             Some(snapshot) => {
-                delete_orphaned_comments(ctx.document, &orphaned).map_err(CommandError::Custom)?;
+                if let Err(error) = delete_orphaned_comments(ctx.document, &orphaned) {
+                    ctx.document.restore_snapshot(snapshot);
+                    *ctx.selection = previous_selection;
+                    return Err(CommandError::Custom(error));
+                }
                 PackageUndo::Snapshot(Box::new(snapshot))
             }
             None if orphaned.is_empty() => PackageUndo::Comments(None),
@@ -407,6 +410,12 @@ impl Command for PackageSnapshotCommand {
 
     fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.run(ctx, true)
+    }
+
+    fn should_record_history(&self) -> bool {
+        !self.inner_undo_is_exact
+            || self.inner.should_record_history()
+            || matches!(self.undo, Some(PackageUndo::Comments(Some(_))))
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {

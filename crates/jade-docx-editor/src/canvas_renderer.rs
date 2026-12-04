@@ -1753,6 +1753,7 @@ enum FloatingPaintObject<'a> {
     TextBox {
         run_index: usize,
         text_box: &'a RunTextBox,
+        anchor_offset: usize,
     },
 }
 
@@ -1781,7 +1782,7 @@ struct FloatingImageAnchors {
     resolved: Option<FloatingObjectTransform>,
 }
 
-struct PictureOverlapFrame {
+struct DrawingOverlapFrame {
     transform: FloatingObjectTransform,
     allow_overlap: bool,
     left_inset: f64,
@@ -1790,7 +1791,22 @@ struct PictureOverlapFrame {
     height: f64,
 }
 
-impl PictureOverlapFrame {
+impl DrawingOverlapFrame {
+    fn from_region(region: &RegisteredObjectRegion) -> Option<Self> {
+        let (allow_overlap, effects) = region.drawing_collision?;
+        Some(Self::new(
+            FloatingObjectTransform {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                rotation_deg: region.rotation_deg,
+            },
+            allow_overlap,
+            effects,
+        ))
+    }
+
     fn new(
         transform: FloatingObjectTransform,
         allow_overlap: bool,
@@ -1817,32 +1833,55 @@ impl PictureOverlapFrame {
         (left, top, left + self.width, top + self.height)
     }
 
-    fn place_after(&mut self, placed: &[Self], page_width: f64, contact: f64) {
+    fn place_after(&mut self, placed: &[Self], page_width: f64, legacy: bool) {
+        let contact = if legacy { points_to_px(0.05) } else { 0.0 };
         loop {
             let (left, top, right, bottom) = self.bounds();
-            let blocker = placed
-                .iter()
-                .filter(|placed| !placed.allow_overlap || !self.allow_overlap)
-                .map(Self::bounds)
-                .find(|&(x0, y0, x1, y1)| {
-                    (right.min(x1) - left.max(x0)) > contact + 1.0e-7
-                        && (bottom.min(y1) - top.max(y0)) > contact + 1.0e-7
-                });
-            let Some((_, _, blocked_right, blocked_bottom)) = blocker else {
+            let blocker = |left: f64, right: f64| {
+                placed
+                    .iter()
+                    .filter(|placed| !placed.allow_overlap || !self.allow_overlap)
+                    .map(Self::bounds)
+                    .find(|&(x0, y0, x1, y1)| {
+                        (right.min(x1) - left.max(x0)) > contact + 1.0e-7
+                            && (bottom.min(y1) - top.max(y0)) > contact + 1.0e-7
+                    })
+            };
+            let Some((blocked_left, _, blocked_right, blocked_bottom)) = blocker(left, right)
+            else {
                 break;
             };
             let next_left = blocked_right - contact;
             if next_left + self.width <= page_width {
                 self.transform.x += next_left - left;
-            } else {
-                self.transform.y += blocked_bottom - contact - top;
+                continue;
             }
+            if !legacy {
+                // Word 15 can move left at the page edge. Search only to the
+                // left here so several blockers cannot send the drawing back
+                // and forth between two occupied positions.
+                let mut trial_right = blocked_left;
+                while trial_right >= self.width {
+                    let trial_left = trial_right - self.width;
+                    if let Some((previous_left, _, _, _)) = blocker(trial_left, trial_right) {
+                        trial_right = previous_left;
+                    } else {
+                        self.transform.x += trial_left - left;
+                        return;
+                    }
+                }
+            }
+            self.transform.y += blocked_bottom - contact - top;
         }
     }
 }
 
-/// The anchor position and paragraph bottom before wrapping around a picture.
-type FixedLinePictureAnchor = ((f64, f64), f64);
+/// Drawing anchor geometry before applying the drawing's effect on text wrap.
+struct NaturalDrawingAnchor {
+    position: (f64, f64),
+    line_height: f64,
+    paragraph_bottom: f64,
+}
 
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
@@ -1952,7 +1991,7 @@ struct RegisteredObjectRegion {
     #[serde(skip)]
     inline_picture: bool,
     #[serde(skip)]
-    picture_collision: Option<(bool, jade_docx_reader::document::EffectExtent)>,
+    drawing_collision: Option<(bool, jade_docx_reader::document::EffectExtent)>,
 }
 
 impl std::ops::Deref for RegisteredObjectRegion {
@@ -24674,7 +24713,7 @@ where
         let initial_first_line_indent = paragraph_style.first_line_indent;
         let first_line_consumed = false;
         let numbering_consumed = pending_numbering.is_none();
-        let mut floating_text_boxes: Vec<(usize, &RunTextBox)> = Vec::new();
+        let mut floating_text_boxes: Vec<(usize, &RunTextBox, usize)> = Vec::new();
         // Keep image metadata (including potentially large data URIs) in the runs.
         let mut floating_images: Vec<(usize, &RunImage, usize)> = Vec::new();
         let mut inline_images: HashMap<usize, (usize, &RunImage)> = HashMap::new();
@@ -24952,7 +24991,7 @@ where
             if let Some(text_box) = run.text_box.as_ref().filter(|_| field_code.is_none()) {
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
-                    floating_text_boxes.push((run_index, text_box));
+                    floating_text_boxes.push((run_index, text_box, current_pos));
                     continue;
                 }
 
@@ -25345,6 +25384,25 @@ where
             }
         }
         let run_layout_end = layout_text.len();
+        if layout_text.ends_with('\n')
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+        {
+            if let Some(multiple) =
+                jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+            {
+                let mark = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|properties| properties.mark_run_properties.as_ref());
+                let effective = self.effective_run_properties(paragraph, mark);
+                let style = self.resolve_applied_run_style_cached(effective.as_ref());
+                paragraph_style.windows_empty_end_line_height_px =
+                    word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                        .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+            }
+        }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
         // by its order among the run's breaks, which case and field display
         // transforms keep.
@@ -25433,13 +25491,50 @@ where
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
         let float_anchor_page = self.current_page_number;
-        let position_square_anchors = floating_images.len() > 1
-            && floating_images.iter().all(|(_, image, _)| {
-                matches!(image.layout.wrap, WrapMode::Square | WrapMode::None)
-            });
-        let collision_transforms = self.plan_windows_picture_overlap(
+        let mut floating_paint_objects = floating_images
+            .iter()
+            .map(
+                |&(run_index, image, anchor_offset)| FloatingPaintObject::Image {
+                    run_index,
+                    image,
+                    anchor_offset,
+                },
+            )
+            .chain(
+                floating_text_boxes
+                    .iter()
+                    .map(
+                        |&(run_index, text_box, anchor_offset)| FloatingPaintObject::TextBox {
+                            run_index,
+                            text_box,
+                            anchor_offset,
+                        },
+                    ),
+            )
+            .collect::<Vec<_>>();
+        floating_paint_objects.sort_by_key(FloatingPaintObject::run_index);
+        let mut fitted_shape_heights = HashMap::new();
+        for &(run_index, text_box, _) in &floating_text_boxes {
+            if text_box.extras().fits_shape_to_text
+                && self.windows_shape_overlap_option(text_box).is_some()
+            {
+                let run_id = paragraph.runs.get(run_index).and_then(|run| run.node_id);
+                let fitted = run_id
+                    .and_then(|id| self.fitted_text_box_heights.get(&id).copied())
+                    .or_else(|| self.fitted_text_box_height(text_box, run_id));
+                if let Some(height) = fitted {
+                    fitted_shape_heights.insert(run_index, height);
+                }
+            }
+        }
+        let pin_line_anchors = floating_paint_objects.len() > 1
+            && floating_paint_objects
+                .iter()
+                .all(|drawing| matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None));
+        let collision_transforms = self.plan_windows_drawing_overlap(
             paragraph_index,
-            &floating_images,
+            &floating_paint_objects,
+            &fitted_shape_heights,
             FloatingImageAnchors {
                 paragraph_top: float_anchor_top,
                 line_height,
@@ -25447,19 +25542,18 @@ where
                 text: None,
                 resolved: None,
             },
-            position_square_anchors,
+            pin_line_anchors,
             |anchor_offset| {
                 // With no text exclusions, this line-relative position can
-                // be measured before either picture is painted.
+                // be measured before the drawings are painted.
                 if self.active_float_exclusions.is_empty()
                     && !wraps_future_table
-                    && floating_text_boxes.is_empty()
-                    && (position_square_anchors
-                        || floating_images
+                    && (pin_line_anchors
+                        || floating_paint_objects
                             .iter()
-                            .all(|(_, image, _)| image.layout.wrap == WrapMode::None))
+                            .all(|drawing| drawing.layout().wrap == WrapMode::None))
                 {
-                    self.natural_fixed_line_picture_anchor(
+                    self.natural_drawing_anchor(
                         anchor_offset,
                         &layout_text,
                         &run_styles,
@@ -25470,7 +25564,10 @@ where
                         true,
                     )
                     .map(|anchor| {
-                        anchor.map(|((x, y), _)| (x, y - (paragraph_top_y - float_anchor_top)))
+                        anchor.map(|mut anchor| {
+                            anchor.position.1 -= paragraph_top_y - float_anchor_top;
+                            anchor
+                        })
                     })
                 } else {
                     Ok(None)
@@ -25529,22 +25626,27 @@ where
                     text_anchor,
                 )
             };
-            let natural_anchor =
-                if uses_text_anchor && rectangular_wrap && unobstructed_picture_paragraph {
-                    self.natural_fixed_line_picture_anchor(
-                        *anchor_offset,
-                        &layout_text,
-                        &run_styles,
-                        &paragraph_style,
-                        x,
-                        column_right,
-                        line_height,
-                        false,
-                    )?
-                } else {
-                    None
-                };
-            let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
+            let natural_anchor = if uses_text_anchor
+                && rectangular_wrap
+                && unobstructed_picture_paragraph
+                && paragraph_style.exact_line_spacing
+            {
+                self.natural_drawing_anchor(
+                    *anchor_offset,
+                    &layout_text,
+                    &run_styles,
+                    &paragraph_style,
+                    x,
+                    column_right,
+                    line_height,
+                    false,
+                )?
+            } else {
+                None
+            };
+            let resolved = natural_anchor.and_then(|anchor| {
+                let position = anchor.position;
+                let natural_bottom = anchor.paragraph_bottom;
                 let mut bounds = exclusion(Some(position))?;
                 if bounds.square_drawing {
                     // Word still wraps a band that touches the lower edge.
@@ -25571,12 +25673,23 @@ where
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&image.layout)));
             }
         }
-        for (run_index, text_box) in &floating_text_boxes {
+        for (run_index, text_box, _) in &floating_text_boxes {
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
                 kind: FloatingObjectKind::TextBox,
             };
+            if let Some(&transform) = collision_transforms.get(run_index) {
+                if let Some(bounds) = self.floating_wrap_exclusion_for_transform(
+                    target.kind,
+                    &text_box.layout,
+                    transform,
+                    float_anchor_column,
+                ) {
+                    paragraph_float_exclusions.push((bounds, anchored_to_line(&text_box.layout)));
+                }
+                continue;
+            }
             let width = text_box.width_px.unwrap_or(line_height).max(1.0);
             let saved_height = text_box.height_px.unwrap_or(line_height).max(1.0);
             // The height the box is drawn at; a box text runs over has no
@@ -26095,8 +26208,8 @@ where
             });
             let mut exclusions = current_float_exclusions.clone();
             if let Some(lookahead) = lookahead {
-                let lookahead_exclusions = if lookahead.needs_windows_picture_measurement() {
-                    self.measure_windows_picture_lookahead(
+                let lookahead_exclusions = if lookahead.needs_windows_drawing_measurement() {
+                    self.measure_windows_drawing_lookahead(
                         &lookahead,
                         natural_height,
                         bottom_border,
@@ -26107,6 +26220,20 @@ where
                         section_index,
                     )?
                 } else {
+                    let next_transforms = self.windows_lookahead_collision_transforms(
+                        &lookahead,
+                        paragraph_index,
+                        &floating_paint_objects,
+                        &collision_transforms,
+                        &fitted_shape_heights,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: None,
+                            resolved: None,
+                        },
+                    );
                     self.float_lookahead_exclusions(
                         &lookahead,
                         paragraph_index,
@@ -26119,6 +26246,7 @@ where
                         natural_height,
                         bottom_border,
                         line_height,
+                        &next_transforms,
                     )
                 };
                 // Most next-paragraph shapes never overlap this paragraph. Only
@@ -26171,24 +26299,6 @@ where
         // Pictures and WordprocessingShapes share the same floating layer.
         // Stable run-index ordering preserves document
         // order when producers reuse the same layer value.
-        let mut floating_paint_objects = floating_images
-            .into_iter()
-            .map(
-                |(run_index, image, anchor_offset)| FloatingPaintObject::Image {
-                    run_index,
-                    image,
-                    anchor_offset,
-                },
-            )
-            .chain(
-                floating_text_boxes
-                    .into_iter()
-                    .map(|(run_index, text_box)| FloatingPaintObject::TextBox {
-                        run_index,
-                        text_box,
-                    }),
-            )
-            .collect::<Vec<_>>();
         floating_paint_objects.sort_by_key(FloatingPaintObject::paint_order_key);
 
         // アンカー: the paragraph a floating object is anchored to carries an
@@ -26285,6 +26395,7 @@ where
                 FloatingPaintObject::TextBox {
                     run_index,
                     text_box,
+                    ..
                 } => {
                     let _ = self.render_floating_text_box_in_column(
                         text_box,
@@ -26294,6 +26405,9 @@ where
                         line_height,
                         render_changes,
                         float_anchor_column,
+                        (self.current_page_number == float_anchor_page)
+                            .then(|| collision_transforms.get(run_index).copied())
+                            .flatten(),
                     )?;
                 }
             }
@@ -26899,6 +27013,7 @@ where
                 FloatingPaintObject::TextBox {
                     run_index,
                     text_box,
+                    ..
                 } => {
                     let _ = self.render_floating_text_box_in_column(
                         text_box,
@@ -26908,6 +27023,9 @@ where
                         line_height,
                         render_changes,
                         float_anchor_column,
+                        (self.current_page_number == float_anchor_page)
+                            .then(|| collision_transforms.get(&run_index).copied())
+                            .flatten(),
                     )?;
                 }
             }
@@ -32453,7 +32571,7 @@ where
                     .borrow_mut()
                     .extend((!image.layout.hidden()).then_some(RegisteredObjectRegion {
                         inline_picture: image.shape_group.is_none(),
-                        picture_collision: None,
+                        drawing_collision: None,
                         region: ObjectDebugInfo {
                             kind: FloatingObjectKind::Image,
                             paragraph_index,
@@ -33479,7 +33597,7 @@ where
                 anchors.text,
             )
         });
-        let picture_collision = self
+        let drawing_collision = self
             .windows_picture_overlap_option(image)
             .map(|allow| (allow, effect_extent(&image.layout).unwrap_or_default()));
 
@@ -33489,7 +33607,7 @@ where
             .borrow_mut()
             .extend((!image.layout.hidden()).then_some(RegisteredObjectRegion {
                 inline_picture: false,
-                picture_collision,
+                drawing_collision,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::Image,
                     paragraph_index,
@@ -36295,6 +36413,7 @@ where
             line_height,
             render_changes,
             None,
+            None,
         )
     }
 
@@ -36311,6 +36430,7 @@ where
         line_height: f64,
         render_changes: bool,
         anchor_column: Option<(f64, f64)>,
+        resolved: Option<FloatingObjectTransform>,
     ) -> Result<Option<f64>, JsValue> {
         if !matches!(text_box.layout.kind, RunImageKind::Floating) || text_box.layout.hidden() {
             return Ok(None);
@@ -36342,35 +36462,18 @@ where
             run_index,
             kind: FloatingObjectKind::TextBox,
         };
-        // A text box is at least a line tall. A line shape is its own extent:
-        // a perfectly horizontal one (`cy` of a pixel, or none) made a line
-        // tall is drawn as a slope across that height.
-        let height = if text_box.shape.is_line() {
-            text_box.height_px.unwrap_or(0.0).max(0.0)
-        } else {
-            text_box
-                .height_px
-                .unwrap_or(line_height * 2.0)
-                .max(line_height)
-        };
-        let width = if text_box.shape.is_line() {
-            text_box.width_px.unwrap_or(0.0).max(0.0)
-        } else {
-            text_box.width_px.unwrap_or(200.0).max(1.0)
-        };
-        let height = self
-            .fitted_text_box_height(text_box, None)
-            .unwrap_or(height);
-        let transform = self.resolve_floating_object_transform(
-            target,
-            width,
-            height,
-            &text_box.layout,
-            paragraph_start_y,
-            line_height,
-            anchor_column,
-            None,
-        );
+        let transform = resolved.unwrap_or_else(|| {
+            let fitted_height = self.fitted_text_box_height(text_box, None);
+            self.floating_text_box_transform(
+                text_box,
+                target,
+                paragraph_start_y,
+                line_height,
+                anchor_column,
+                fitted_height,
+                None,
+            )
+        });
         let result = self.render_floating_text_box_inner(
             text_box,
             paragraph_index,
@@ -36381,6 +36484,50 @@ where
         self.dark_mode_text_suppressed = previous_suppression;
         self.automatic_text_background = previous_background;
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn floating_text_box_transform(
+        &self,
+        text_box: &RunTextBox,
+        target: FloatingObjectTarget,
+        paragraph_start_y: f64,
+        line_height: f64,
+        anchor_column: Option<(f64, f64)>,
+        fitted_height: Option<f64>,
+        text_anchor: Option<(f64, f64)>,
+    ) -> FloatingObjectTransform {
+        // A line shape keeps its extent so a horizontal line stays horizontal.
+        // Windows Word also keeps the saved height of a fixed-size floating shape.
+        let height = if text_box.shape.is_line() {
+            text_box.height_px.unwrap_or(0.0).max(0.0)
+        } else {
+            let height = text_box.height_px.unwrap_or(line_height * 2.0);
+            if height > 0.0
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                height
+            } else {
+                height.max(line_height)
+            }
+        };
+        let width = if text_box.shape.is_line() {
+            text_box.width_px.unwrap_or(0.0).max(0.0)
+        } else {
+            text_box.width_px.unwrap_or(200.0).max(1.0)
+        };
+        let height = fitted_height.unwrap_or(height);
+        self.resolve_floating_object_transform(
+            target,
+            width,
+            height,
+            &text_box.layout,
+            paragraph_start_y,
+            line_height,
+            anchor_column,
+            text_anchor,
+        )
     }
 
     /// The height of a "Resize shape to fit text" box whose content changed
@@ -37010,11 +37157,14 @@ where
                 content_x: content_left,
                 content_y,
             });
+        let drawing_collision = self
+            .windows_shape_overlap_option(text_box)
+            .map(|allow| (allow, effect_extent(&text_box.layout).unwrap_or_default()));
         self.object_debug_regions
             .borrow_mut()
             .push(RegisteredObjectRegion {
                 inline_picture: false,
-                picture_collision: None,
+                drawing_collision,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::TextBox,
                     paragraph_index,
@@ -46753,10 +46903,9 @@ where
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
     }
 
-    /// Resolve an ordinary fixed-pitch line before applying the exclusion of
-    /// its own picture. Word pins that origin while the body wraps around it.
+    /// Measure the anchor against the text before applying its drawing's wrap.
     #[allow(clippy::too_many_arguments)]
-    fn natural_fixed_line_picture_anchor(
+    fn natural_drawing_anchor(
         &self,
         offset: usize,
         text: &str,
@@ -46766,9 +46915,8 @@ where
         column_right: f64,
         line_height: f64,
         allow_hard_breaks: bool,
-    ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
-        if !style.exact_line_spacing
-            || style.bidi
+    ) -> Result<Option<NaturalDrawingAnchor>, JsValue> {
+        if style.bidi
             || style.word_grid_line_sizing.is_some()
             || style.hyphenation.is_some()
             || !matches!(
@@ -46783,7 +46931,6 @@ where
         }
         let lines =
             self.wrap_text_into_lines_cached(text, run_styles, x, style, 0, column_right)?;
-        let natural_bottom = self.current_y + line_height * lines.len() as f64;
         let anchor_line = lines.iter().enumerate().find(|(_, line)| {
             line.clusters.last().is_some_and(|last| offset <= last.end)
                 || (allow_hard_breaks
@@ -46803,8 +46950,23 @@ where
             .map(|cluster| cluster.width)
             .sum::<f64>();
         let left = style.line_base_x(x, index) + style.line_indent(index);
-        let top = self.current_y + line_height * index as f64;
-        Ok(Some(((left + advance, top), natural_bottom)))
+        let height_before_line = |end: usize| {
+            if style.exact_line_spacing {
+                line_height * end as f64
+            } else {
+                WrappedLine::physical_height_px(&lines[..end], style, line_height, None, None, None)
+            }
+        };
+        let preceding_height = height_before_line(index);
+        Ok(Some(NaturalDrawingAnchor {
+            position: (left + advance, self.current_y + preceding_height),
+            line_height: if style.exact_line_spacing {
+                line_height
+            } else {
+                height_before_line(index + 1) - preceding_height
+            },
+            paragraph_bottom: self.current_y + height_before_line(lines.len()),
+        }))
     }
 
     /// Use the actual drawing rectangle for subsequent paragraphs when both
@@ -46857,107 +47019,157 @@ where
         Some(text_anchor)
     }
 
-    fn windows_picture_overlap_option(&self, image: &RunImage) -> Option<bool> {
+    fn windows_drawing_overlap_option(&self, layout: &RunImageLayout) -> Option<bool> {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-
         (word_layout_platform() == WordLayoutPlatform::Windows
-            && image.data_uri.is_some()
-            && image.chart.is_none()
-            && !image.layout.hidden()
+            && !layout.hidden()
             && !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none())
-        .then(|| image.layout.options().allow_overlap.unwrap_or(true))
+        .then(|| layout.options().allow_overlap.unwrap_or(true))
     }
 
-    fn plan_windows_picture_overlap(
+    fn windows_picture_overlap_option(&self, image: &RunImage) -> Option<bool> {
+        if image.data_uri.is_some() && image.chart.is_none() {
+            self.windows_drawing_overlap_option(&image.layout)
+        } else {
+            None
+        }
+    }
+
+    fn windows_shape_overlap_option(&self, text_box: &RunTextBox) -> Option<bool> {
+        let options = text_box.layout.options();
+        if !text_box.shape.is_line()
+            && (options.object_id.is_some() || options.allow_overlap.is_some())
+        {
+            self.windows_drawing_overlap_option(&text_box.layout)
+        } else {
+            None
+        }
+    }
+
+    fn windows_floating_overlap_option(&self, drawing: &FloatingPaintObject<'_>) -> Option<bool> {
+        match drawing {
+            FloatingPaintObject::Image { image, .. } => self.windows_picture_overlap_option(image),
+            FloatingPaintObject::TextBox { text_box, .. } => {
+                self.windows_shape_overlap_option(text_box)
+            }
+        }
+    }
+
+    fn windows_drawing_anchor_offset(drawing: &FloatingPaintObject<'_>) -> Option<usize> {
+        match drawing {
+            FloatingPaintObject::Image {
+                image,
+                anchor_offset,
+                ..
+            } => Self::windows_picture_uses_text_anchor(&image.layout).then_some(*anchor_offset),
+            FloatingPaintObject::TextBox {
+                text_box,
+                anchor_offset,
+                ..
+            } => {
+                let layout = &text_box.layout;
+                (Self::windows_picture_uses_text_anchor(layout)
+                    && layout
+                        .position_v
+                        .as_ref()
+                        .is_some_and(|position| position.relative_from.as_deref() == Some("line")))
+                .then_some(*anchor_offset)
+            }
+        }
+    }
+
+    fn plan_windows_drawing_overlap(
         &self,
         paragraph_index: usize,
-        pictures: &[(usize, &RunImage, usize)],
+        drawings: &[FloatingPaintObject<'_>],
+        fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
-        position_square_anchors: bool,
-        natural_anchor: impl Fn(usize) -> Result<Option<(f64, f64)>, JsValue>,
+        pin_line_anchors: bool,
+        natural_anchor: impl Fn(usize) -> Result<Option<NaturalDrawingAnchor>, JsValue>,
     ) -> Result<HashMap<usize, FloatingObjectTransform>, JsValue> {
         let mut result = HashMap::new();
-        if pictures.is_empty() || self.object_transform_preview.is_some() {
+        if drawings.is_empty() || self.object_transform_preview.is_some() {
             return Ok(result);
         }
         let already_painted = self.object_debug_regions.borrow();
         let previous = || {
-            already_painted
-                .iter()
-                .filter(|picture| {
-                    picture.page == self.current_page_number
-                        && picture.paragraph_index < paragraph_index
-                })
-                .filter_map(|picture| {
-                    picture
-                        .picture_collision
-                        .map(|collision| (picture, collision))
-                })
+            already_painted.iter().filter(|drawing| {
+                drawing.page == self.current_page_number
+                    && drawing.paragraph_index < paragraph_index
+            })
         };
-        let current_forbids_overlap = pictures
+        let current_forbids_overlap = drawings
             .iter()
-            .any(|(_, picture, _)| self.windows_picture_overlap_option(picture) == Some(false));
-        let has_line_relative_square = position_square_anchors
-            && pictures.iter().any(|(_, image, _)| {
-                image.layout.wrap == WrapMode::Square
-                    && Self::windows_picture_uses_text_anchor(&image.layout)
+            .any(|drawing| self.windows_floating_overlap_option(drawing) == Some(false));
+        let pin_resolved_lines = pin_line_anchors
+            && drawings.iter().any(|drawing| {
+                (drawing.layout().wrap == WrapMode::Square
+                    || matches!(drawing, FloatingPaintObject::TextBox { .. }))
+                    && Self::windows_drawing_anchor_offset(drawing).is_some()
             });
         if !current_forbids_overlap
-            && !has_line_relative_square
-            && !previous().any(|(_, (allow, _))| !allow)
+            && !pin_resolved_lines
+            && !previous().any(|region| region.drawing_collision.is_some_and(|(allow, _)| !allow))
         {
             return Ok(result);
         }
         let mut frames: Vec<_> = previous()
-            .map(|(picture, (allow_overlap, effects))| {
-                let transform = FloatingObjectTransform {
-                    x: picture.x,
-                    y: picture.y,
-                    width: picture.width,
-                    height: picture.height,
-                    rotation_deg: picture.rotation_deg,
-                };
-                PictureOverlapFrame::new(transform, allow_overlap, effects)
-            })
+            .filter_map(DrawingOverlapFrame::from_region)
             .collect();
-        for &(run_index, picture, offset) in pictures {
-            let Some(allow_overlap) = self.windows_picture_overlap_option(picture) else {
+        let legacy = self
+            .document_east_asian_rules
+            .compatibility_mode
+            .is_some_and(|mode| mode < 15);
+        for drawing in drawings {
+            let Some(allow_overlap) = self.windows_floating_overlap_option(drawing) else {
                 continue;
             };
-            let text_anchor = if Self::windows_picture_uses_text_anchor(&picture.layout) {
-                let Some(position) = natural_anchor(offset)? else {
-                    continue;
+            let run_index = drawing.run_index();
+            let (line_height, text_anchor) =
+                if let Some(offset) = Self::windows_drawing_anchor_offset(drawing) {
+                    let Some(anchor) = natural_anchor(offset)? else {
+                        continue;
+                    };
+                    (anchor.line_height, Some(anchor.position))
+                } else {
+                    (anchors.line_height, None)
                 };
-                Some(position)
-            } else {
-                None
+            let transform = match drawing {
+                FloatingPaintObject::Image { image, .. } => self.resolve_floating_object_transform(
+                    FloatingObjectTarget {
+                        paragraph_index,
+                        run_index,
+                        kind: FloatingObjectKind::Image,
+                    },
+                    image.width_px.unwrap_or(anchors.line_height).max(1.0),
+                    image.height_px.unwrap_or(anchors.line_height).max(1.0),
+                    &image.layout,
+                    anchors.paragraph_top,
+                    line_height,
+                    anchors.column,
+                    text_anchor,
+                ),
+                FloatingPaintObject::TextBox { text_box, .. } => self.floating_text_box_transform(
+                    text_box,
+                    FloatingObjectTarget {
+                        paragraph_index,
+                        run_index,
+                        kind: FloatingObjectKind::TextBox,
+                    },
+                    anchors.paragraph_top,
+                    line_height,
+                    anchors.column,
+                    fitted_shape_heights.get(&run_index).copied(),
+                    text_anchor,
+                ),
             };
-            let transform = self.resolve_floating_object_transform(
-                FloatingObjectTarget {
-                    paragraph_index,
-                    run_index,
-                    kind: FloatingObjectKind::Image,
-                },
-                picture.width_px.unwrap_or(anchors.line_height).max(1.0),
-                picture.height_px.unwrap_or(anchors.line_height).max(1.0),
-                &picture.layout,
-                anchors.paragraph_top,
-                anchors.line_height,
-                anchors.column,
-                text_anchor,
-            );
-            let effects = effect_extent(&picture.layout).unwrap_or_default();
-            let mut frame = PictureOverlapFrame::new(transform, allow_overlap, effects);
-            let contact = self
-                .document_east_asian_rules
-                .compatibility_mode
-                .filter(|mode| *mode < 15)
-                .map_or(0.0, |_| points_to_px(0.05));
-            frame.place_after(&frames, self.page_width, contact);
-            if (has_line_relative_square && text_anchor.is_some())
+            let effects = effect_extent(drawing.layout()).unwrap_or_default();
+            let mut frame = DrawingOverlapFrame::new(transform, allow_overlap, effects);
+            frame.place_after(&frames, self.page_width, legacy);
+            if (pin_resolved_lines && text_anchor.is_some())
                 || frame.transform.x != transform.x
                 || frame.transform.y != transform.y
             {
@@ -47048,10 +47260,21 @@ where
                                 if let Some(offset) = pos.offset_px {
                                     return top + offset;
                                 }
+                                let line_extent = if self
+                                    .document_east_asian_rules
+                                    .compatibility_mode
+                                    .is_some_and(|mode| mode >= 15)
+                                    && jade_docx_layout::line_metrics::word_layout_platform()
+                                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                                {
+                                    line_height
+                                } else {
+                                    0.0
+                                };
                                 match pos.align.as_deref() {
                                     Some("top") => return top,
-                                    Some("center") => return top - position_height * 0.5,
-                                    Some("bottom") => return top - position_height,
+                                    Some("center") => return top + (line_extent - position_height) * 0.5,
+                                    Some("bottom") => return top + line_extent - position_height,
                                     _ => {}
                                 }
                             }
@@ -47151,9 +47374,21 @@ where
         let radians = transform.rotation_deg.to_radians();
         let center_x = transform.x + transform.width / 2.0;
         let center_y = transform.y + transform.height / 2.0;
-        let windows_picture = kind == FloatingObjectKind::Image
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_layout = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_picture = windows_layout && kind == FloatingObjectKind::Image;
+        let mut distances = layout.wrap_distances();
+        if let Some(anchor) = layout.options().wrap_distances.filter(|_| windows_layout) {
+            // Word uses the anchor clearances, with a 9 pt horizontal default
+            // when an attribute is omitted.
+            distances = anchor;
+            distances.left = Some(anchor.left.unwrap_or(points_to_px(9.0)));
+            distances.right = Some(anchor.right.unwrap_or(points_to_px(9.0)));
+        }
+        let distance_left = distances.left.unwrap_or(0.0);
+        let distance_right = distances.right.unwrap_or(0.0);
+        let distance_top = distances.top.unwrap_or(0.0);
+        let distance_bottom = distances.bottom.unwrap_or(0.0);
         let windows_rectangular_wrap =
             windows_picture && matches!(layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
         let (wrap_width, wrap_height) = if windows_rectangular_wrap {
@@ -47189,8 +47424,8 @@ where
         let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
         if layout.wrap == WrapMode::TopAndBottom {
             return Some(FloatExclusion {
-                top: box_top - layout.dist_top.unwrap_or(0.0),
-                bottom: box_bottom + layout.dist_bottom.unwrap_or(0.0),
+                top: box_top - distance_top,
+                bottom: box_bottom + distance_bottom,
                 left: f64::NEG_INFINITY,
                 right: f64::INFINITY,
                 wrap_text: WrapTextSide::BothSides,
@@ -47198,7 +47433,7 @@ where
                 polygon: None,
             });
         }
-        let legacy_contour = windows_picture
+        let legacy_contour = windows_layout
             && self
                 .document_east_asian_rules
                 .compatibility_mode
@@ -47230,26 +47465,25 @@ where
                         })
                         .collect::<Vec<_>>()
                         .into();
-                    // Legacy Word ignores vertical distances on picture
-                    // contours. Mode 15 applies both and keeps a line that
-                    // touches the padded lower edge in the wrap band.
+                    // Legacy Word ignores vertical distances on contours.
+                    // Modern Word applies both. On pictures it keeps a line
+                    // that touches the padded lower edge in the wrap band.
                     let (distance_top, distance_bottom) = if legacy_contour {
                         (0.0, 0.0)
                     } else {
-                        let bottom = layout.dist_bottom.unwrap_or(0.0);
-                        let contact = if windows_picture && bottom > 0.0 {
+                        let contact = if windows_picture && distance_bottom > 0.0 {
                             points_to_px(0.05)
                         } else {
                             0.0
                         };
-                        (layout.dist_top.unwrap_or(0.0), bottom + contact)
+                        (distance_top, distance_bottom + contact)
                     };
                     FloatWrapPolygon {
                         points,
                         distance_top,
                         distance_bottom,
-                        distance_left: layout.dist_left.unwrap_or(0.0),
-                        distance_right: layout.dist_right.unwrap_or(0.0),
+                        distance_left,
+                        distance_right,
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
                     }
                 })
@@ -47282,15 +47516,13 @@ where
         });
         let (object_left, object_right, object_top, object_bottom) =
             polygon_bounds.unwrap_or((box_left, box_right, box_top, box_bottom));
-        let (distance_top, distance_bottom) = polygon.as_ref().map_or(
-            (
-                layout.dist_top.unwrap_or(0.0),
-                layout.dist_bottom.unwrap_or(0.0),
-            ),
-            |polygon| (polygon.distance_top, polygon.distance_bottom),
-        );
-        let left = object_left - layout.dist_left.unwrap_or(0.0);
-        let right = object_right + layout.dist_right.unwrap_or(0.0);
+        let (distance_top, distance_bottom) = polygon
+            .as_ref()
+            .map_or((distance_top, distance_bottom), |polygon| {
+                (polygon.distance_top, polygon.distance_bottom)
+            });
+        let left = object_left - distance_left;
+        let right = object_right + distance_right;
         let wrap_text = if windows_picture
             && !legacy_contour
             && polygon.is_some()
@@ -79278,7 +79510,7 @@ mod tests {
             .borrow_mut()
             .push(RegisteredObjectRegion {
                 inline_picture: false,
-                picture_collision: None,
+                drawing_collision: None,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::Image,
                     paragraph_index: 5,
@@ -87911,6 +88143,7 @@ mod tests {
             },
             FloatingPaintObject::TextBox {
                 run_index: 2,
+                anchor_offset: 0,
                 text_box: &RunTextBox {
                     layout: layout(100),
                     ..RunTextBox::default()

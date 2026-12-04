@@ -332,42 +332,28 @@ pub trait WordClipboard: WordSession {
             .selection_range()
             .filter(|range| !range.is_collapsed())?;
         let (start, end) = range.normalized();
-        // Across cells Word copies its rectangle of cells, whole; the cells
-        // between the ends in text order but outside it stay out.
-        let (selected, start, end) = match self
-            .word_document()
-            .selected_cells(start.paragraph, end.paragraph)
-        {
-            Some(cells) => {
-                let selected: Vec<usize> = cells.into_iter().flatten().collect();
-                let (first, last) = (*selected.first()?, *selected.last()?);
-                (
-                    selected,
-                    jade_docx_layout::selection::TextPosition::new(first, 0),
-                    jade_docx_layout::selection::TextPosition::new(last, usize::MAX),
-                )
-            }
-            None => ((start.paragraph..=end.paragraph).collect(), start, end),
+        let document = self.word_document();
+        let rectangle = document.table_cell_rectangle(range);
+        let selected = match &rectangle {
+            Some(rectangle) => rectangle.paragraphs(document).collect(),
+            None => (start.paragraph..=end.paragraph).collect::<Vec<_>>(),
         };
         let mut paragraphs = Vec::new();
         for index in selected {
             let Some(HeadlessQueryResult::Paragraph {
                 value: Some(snapshot),
                 ..
-            }) = query(
-                self.word_document(),
-                HeadlessQuery::Paragraph { paragraph: index },
-            )
+            }) = query(document, HeadlessQuery::Paragraph { paragraph: index })
             else {
                 continue;
             };
-            let from = if index == start.paragraph {
+            let from = if rectangle.is_none() && index == start.paragraph {
                 start.offset
             } else {
                 0
             };
-            let to = if index == end.paragraph {
-                end.offset.min(snapshot.text.len())
+            let to = if rectangle.is_none() && index == end.paragraph {
+                end.offset
             } else {
                 snapshot.text.len()
             };
@@ -401,6 +387,9 @@ pub trait WordClipboard: WordSession {
                 alignment: snapshot.alignment.clone(),
                 runs,
             });
+        }
+        if rectangle.is_some_and(|rectangle| rectangle.includes_trailing_break()) {
+            paragraphs.push(ClipParagraph::default());
         }
         Some(RichClip { paragraphs })
     }
