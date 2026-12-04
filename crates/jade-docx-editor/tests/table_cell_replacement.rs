@@ -170,6 +170,28 @@ fn clearing_an_outer_cell_removes_its_nested_table() {
 }
 
 #[test]
+fn clearing_an_outer_cell_removes_its_nested_table_ending_in_an_empty_cell() {
+    let nested = table(&[format!("{}{}", cell("inside"), cell(""))]);
+    let untouched = format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", cell("keep nested"));
+    let body = table(&[
+        format!(
+            "<w:tc>{}{nested}</w:tc>{}<w:tc>{untouched}<w:p/></w:tc>",
+            paragraph("before"),
+            cell("b1")
+        ),
+        [cell("a2"), cell("b2"), cell("c2")].concat(),
+    ]);
+    let document = edit(&body, (0, 1), (7, 1), "X", false);
+    assert_eq!(document.table_dimensions(0), Some((2, 3)));
+    assert_eq!(document.table_dimensions(1), Some((1, 1)));
+    assert!(document.table_by_order(2).is_none());
+    assert_eq!(
+        contents(&document),
+        ["X", "", "keep nested", "", "", "", "c2"]
+    );
+}
+
+#[test]
 fn snapshot_edits_can_follow_a_rectangle_without_touching_its_cells() {
     use jade_docx_editor::headless_api::apply_snapshot_headless_commands_with_executor_to_document;
 
