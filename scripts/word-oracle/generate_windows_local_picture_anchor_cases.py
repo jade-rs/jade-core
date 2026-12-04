@@ -1,0 +1,76 @@
+"""Generate paragraph-relative pictures and pictures aligned in cell padding."""
+from itertools import product
+import re
+from zipfile import ZipFile
+
+from generate_windows_patterned_box_cases import FIXTURES
+from generate_windows_script_cases import write
+
+
+def paragraph_relative_picture_variants():
+    for alignment, line, height in product(('top', 'center', 'bottom', 'offset'), (1, 2), (18, 30)):
+        if alignment != 'offset' or height == 18:
+            yield f'word-windows-edge-text-relative-picture-paragraph-{alignment}-line{line}-height{height}', alignment, line, height
+
+
+def read_seed(fixtures, name):
+    with ZipFile(fixtures / f'{name}.docx') as archive:
+        return {item: archive.read(item) for item in archive.namelist()}
+
+
+def text_relative_picture_seed(fixtures):
+    seed = read_seed(fixtures, 'word-windows-edge-vertical-picture-align-inside-page-start1')
+    document = seed['word/document.xml'].decode()
+    opening = document[:document.index('<w:body>') + len('<w:body>')]
+    section = re.search(r'<w:sectPr\b.*?</w:sectPr>', document, re.S)[0]
+    anchor = re.search(r'<wp:anchor\b.*?</wp:anchor>', document, re.S)[0]
+    return seed, opening, section, anchor
+
+
+LABEL = ('<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr>'
+         '<w:t>{}</w:t></w:r>')
+DRAWING = '<w:r><w:drawing>{}</w:drawing></w:r>'
+PRECEDING = ('<w:p><w:pPr><w:spacing w:after="0"/></w:pPr>'
+             + LABEL.format('Before the anchor') + '</w:p>')
+
+
+def generate_paragraph_relative_pictures(output, fixtures=FIXTURES):
+    seed, opening, section, anchor = text_relative_picture_seed(fixtures)
+    for name, alignment, placement, height in paragraph_relative_picture_variants():
+        parts = seed.copy()
+        vertical = ('<wp:posOffset>152400</wp:posOffset>' if alignment == 'offset'
+                    else f'<wp:align>{alignment}</wp:align>')
+        shaped = re.sub(r'<wp:positionV\b.*?</wp:positionV>',
+                        f'<wp:positionV relativeFrom="paragraph">{vertical}</wp:positionV>', anchor)
+        shaped = shaped.replace('cy="533400"', 'cy="152400"')
+        paragraph = f'<w:p><w:pPr><w:spacing w:after="0" w:line="{height * 20}" w:lineRule="exact"/></w:pPr>'
+        for line in (1, 2):
+            if line == 2:
+                paragraph += '<w:r><w:br/></w:r>'
+            paragraph += LABEL.format(f'Anchor line {line}')
+            if line == placement:
+                paragraph += DRAWING.format(shaped)
+        parts['word/document.xml'] = (
+            opening + PRECEDING + paragraph + '</w:p>' + section + '</w:body></w:document>'
+        ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def cell_padding_alignment_variants():
+    for side, alignment, width in product(('left', 'right', 'inside', 'outside'), ('center', 'right'), ('narrow', 'wide')):
+        yield f'word-windows-edge-cell-padding-align-picture-{side}-{alignment}-{width}', side, alignment, width
+
+
+def generate_cell_padding_alignments(output, fixtures=FIXTURES):
+    seed = read_seed(fixtures, 'word-windows-edge-facing-cell-margin-picture-inside-start0-mirror1')
+    for name, side, alignment, width in cell_padding_alignment_variants():
+        parts = seed.copy()
+        document = parts['word/document.xml'].decode()
+        horizontal = f'<wp:positionH relativeFrom="{side}Margin"><wp:align>{alignment}</wp:align></wp:positionH>'
+        document = re.sub(r'<wp:positionH\b.*?</wp:positionH>', horizontal, document)
+        if width == 'narrow':
+            document = document.replace('cx="533400"', 'cx="152400"')
+        parts['word/document.xml'] = document.encode()
+        write(output / f'{name}.docx', parts)
+        yield name

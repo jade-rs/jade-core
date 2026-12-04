@@ -46532,6 +46532,15 @@ where
         }
         let relative = pos.relative_from.as_deref();
         let alignment = pos.align.as_deref();
+        if relative == Some("paragraph")
+            && matches!(alignment, Some("top" | "center" | "bottom"))
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            // Word anchors these vertical alignments to the paragraph top,
+            // including when the drawing run is on a later line.
+            return paragraph_start_y;
+        }
         let (mut box_start, mut box_extent) = self.vertical_reference_box(relative);
         if matches!(alignment, Some("inside" | "outside"))
             && !self.pageless_mode
