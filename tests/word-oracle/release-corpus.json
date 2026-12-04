@@ -61134,6 +61134,54 @@
     {
       "fixture": "word-windows-edge-mixed-line-align-shape-picture-first-top-compat-omitted",
       "docx_sha256": "1c4c36947e784b61b95dfb31fc2c573b0162f171d6fec17bc70d0e664ded4620"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-line-none",
+      "docx_sha256": "fa582a6f8900cc685ef74afa96710b65afb629b4ed48508c918a64d942823cab"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-line-square",
+      "docx_sha256": "a83bd31417a076ef5ab760cbff2e3c2cceaabb306cb07ddcb8067205bbc02f8f"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-page-none",
+      "docx_sha256": "12dc0788e87635d743413a5f1613ad81d8cdef58b31e1979e8b4e291a97c009e"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-page-square",
+      "docx_sha256": "b712c959cdf0016a1e216d35e57212a3943cea05cdb5a0cbfaf21e94f41e1521"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-paragraph-none",
+      "docx_sha256": "ad0131d6417dd5bbeacad9895c1c48fcb636487081cad7eeb1b41472f455b40a"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-shape-paragraph-square",
+      "docx_sha256": "ff009837cc8223f47308e21a39549e1a97ad41a498f044bebd0b73342c231807"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-line-none",
+      "docx_sha256": "451b9d4350cdebbf04e0cf48a915d97228ee933208e5a4f89e122a7c9c6d0daa"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-line-square",
+      "docx_sha256": "26b4f14a4afd409057a6e80e8f3ecd0e8d9761be164b2274fd36718357f04b7c"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-page-none",
+      "docx_sha256": "4a8c25d3704923584a7cbba151e01e62a34d72f0e8f5f957ad5d4419256d20f5"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-page-square",
+      "docx_sha256": "b75c8ba76a5402a4083417a29e6255f6ced3702b3207dd9949079faa7e420e56"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-paragraph-none",
+      "docx_sha256": "5edccb9d1718f0816b818a603a9334f6715be3789aafd3d84e4d636471f670e0"
+    },
+    {
+      "fixture": "word-windows-edge-small-floating-textbox-paragraph-square",
+      "docx_sha256": "09fdc5cfb6f939071cc1b9afe1d172f7618e7ca1553a579188a7b22499017099"
     }
   ]
 }

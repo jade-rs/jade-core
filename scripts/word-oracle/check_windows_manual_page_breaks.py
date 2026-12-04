@@ -1257,6 +1257,7 @@ def check_line_alignment_boundaries(output_dir, native_executable, system_fonts)
     from functools import partial
     from generate_windows_mixed_line_cases import (
         omitted_line_compatibility_variants, shape_line_pitch_variants, single_picture_alignment_variants,
+        small_floating_shape_variants,
     )
 
     for group, variants, digest, compare_bounds in (
@@ -1269,6 +1270,9 @@ def check_line_alignment_boundaries(output_dir, native_executable, system_fonts)
                  allow_transparent_padding=True, grid_edge_tolerance=.06)),
         ('line-align-unspecified-compatibility', omitted_line_compatibility_variants,
          '1b3df2081fed7b31b90b970cdb70d71cf3296c092ac40ab964a2e513a05010af',
+         compare_mixed_drawing_bounds),
+        ('small-floating-shapes', small_floating_shape_variants,
+         '2bb291fdccbb24e9c1a63177695f2f294b8eb06ca8918bb021579c3eeb341b1b',
          compare_mixed_drawing_bounds),
     ):
         check_capture(
