@@ -1493,6 +1493,12 @@ pub struct WordDocument {
     rendered_field_lengths: RenderedFieldLengths,
     #[serde(skip)]
     revision_session: Option<RevisionSession>,
+    /// The pictures, shapes and text boxes a tracked deletion being recorded
+    /// covers, by paragraph, each by its place among the paragraph's object
+    /// runs: [`Self::apply_deletion_revision`] marks them deleted with the
+    /// text. Set only while a command records one.
+    #[serde(skip)]
+    objects_in_tracked_deletion: HashMap<usize, BTreeSet<usize>>,
     /// 保護の中止 with the password: the restriction does not hold until
     /// the document is opened again.
     #[serde(skip)]
@@ -2829,6 +2835,7 @@ impl WordDocument {
             text_metrics_cache: RefCell::new(DocumentTextMetricsCache::default()),
             rendered_field_lengths: RenderedFieldLengths::default(),
             revision_session: None,
+            objects_in_tracked_deletion: HashMap::new(),
             protection_lifted: false,
             opened_read_only: false,
             next_revision_id: 1,
@@ -5799,6 +5806,7 @@ impl WordDocument {
             text_metrics_cache: RefCell::new(DocumentTextMetricsCache::default()),
             rendered_field_lengths: RenderedFieldLengths::default(),
             revision_session: None,
+            objects_in_tracked_deletion: HashMap::new(),
             protection_lifted: false,
             opened_read_only: false,
             next_revision_id: 1,
@@ -35785,7 +35793,196 @@ impl WordDocument {
     /// Annotates the provided span as a deletion revision when track changes is
     /// active. Own insertions are canceled; other text is preserved with
     /// `<w:del>` / `<w:delText>` nodes for review.
+    ///
+    /// The pictures, shapes and text boxes the deletion being recorded covers
+    /// ([`Self::cover_objects_in_tracked_deletion`]) go into the same
+    /// deletion, as Word puts them: the model holds no text for them, so the
+    /// span alone cannot say whether one right at its edge is in it.
     pub fn apply_deletion_revision(
+        &mut self,
+        paragraph_index: usize,
+        start: usize,
+        length: usize,
+    ) -> bool {
+        let text = self.apply_text_deletion_revision(paragraph_index, start, length);
+        let objects = self.mark_covered_objects_deleted(paragraph_index);
+        text || objects
+    }
+
+    /// Notes the pictures, shapes and text boxes inside `range` (rendered
+    /// offsets) for the tracked deletion about to be recorded over it: the
+    /// inline ones whose character it holds, and the floating ones anchored
+    /// in it. Nothing is noted when nothing records or the range is empty.
+    pub(crate) fn cover_objects_in_tracked_deletion(&mut self, range: SelectionRange) {
+        self.objects_in_tracked_deletion.clear();
+        let (start, end) = range.normalized();
+        if start == end || self.revision_session.is_none() {
+            return;
+        }
+        let ordinal = |document: &Self, paragraph: usize, run_index: usize| {
+            document.paragraph(paragraph).map(|paragraph| {
+                paragraph.runs[..run_index]
+                    .iter()
+                    .filter(|run| run.image.is_some() || run.text_box.is_some())
+                    .count()
+            })
+        };
+        let mut covered: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+        for object in self.inline_objects_in_rendered_range(range) {
+            if let Some(ordinal) = ordinal(self, object.paragraph_index, object.run_index) {
+                covered
+                    .entry(object.paragraph_index)
+                    .or_default()
+                    .insert(ordinal);
+            }
+        }
+        let model_start = self.rendered_to_model_text_position(start);
+        let model_end = self.rendered_to_model_text_position(end);
+        for paragraph_index in start.paragraph..=end.paragraph {
+            let Some(paragraph) = self.paragraph(paragraph_index) else {
+                continue;
+            };
+            let from = if paragraph_index == start.paragraph {
+                model_start.offset
+            } else {
+                0
+            };
+            let to = if paragraph_index == end.paragraph {
+                model_end.offset
+            } else {
+                usize::MAX
+            };
+            let mut offset = 0usize;
+            let mut ordinal = 0usize;
+            for run in &paragraph.runs {
+                let layout = run
+                    .image
+                    .as_ref()
+                    .map(|image| &image.layout)
+                    .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout));
+                if let Some(layout) = layout {
+                    if layout.kind == RunImageKind::Floating && from <= offset && offset < to {
+                        covered.entry(paragraph_index).or_default().insert(ordinal);
+                    }
+                    ordinal += 1;
+                }
+                offset += run.text.len();
+            }
+        }
+        self.objects_in_tracked_deletion = covered;
+    }
+
+    /// Forgets what [`Self::cover_objects_in_tracked_deletion`] noted.
+    pub(crate) fn clear_objects_in_tracked_deletion(&mut self) {
+        self.objects_in_tracked_deletion.clear();
+    }
+
+    /// Marks the objects noted for `paragraph_index` deleted, joining the
+    /// deletion beside each, as the text around them was just marked. One
+    /// the author inserted with changes tracked goes outright, as own
+    /// inserted text does. Whether anything changed.
+    fn mark_covered_objects_deleted(&mut self, paragraph_index: usize) -> bool {
+        let Some(ordinals) = self.objects_in_tracked_deletion.remove(&paragraph_index) else {
+            return false;
+        };
+        let Some(session) = self.recording_revision_session() else {
+            return false;
+        };
+        let Some(paragraph) = self.paragraph(paragraph_index) else {
+            return false;
+        };
+        let targets: Vec<FloatingObjectTarget> = paragraph
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(run_index, run)| {
+                let kind = if run.image.is_some() {
+                    FloatingObjectKind::Image
+                } else if run.text_box.is_some() {
+                    FloatingObjectKind::TextBox
+                } else {
+                    return None;
+                };
+                Some(FloatingObjectTarget {
+                    paragraph_index,
+                    run_index,
+                    kind,
+                })
+            })
+            .enumerate()
+            .filter(|(ordinal, _)| ordinals.contains(ordinal))
+            .map(|(_, target)| target)
+            .collect();
+        let matches_session = |mark: &RevisionMark| {
+            mark.kind == RevisionKind::Deleted
+                && mark.id.is_some()
+                && mark.author == session.author
+                && mark.date == session.date
+                && mark.date_utc == session.date_utc
+        };
+        let mut changed = false;
+        // Back to front, so a run taken out leaves the ones before in place
+        // and an object joins the deletion of the one after it.
+        for target in targets.into_iter().rev() {
+            let Some(runs) = self.paragraph(paragraph_index).map(|p| &p.runs) else {
+                break;
+            };
+            let run = &runs[target.run_index];
+            if run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                continue;
+            }
+            if run.revision.as_ref().is_some_and(|mark| {
+                mark.kind == RevisionKind::Inserted && mark.author == session.author
+            }) {
+                self.clear_object_run_drawing(target);
+                if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
+                    paragraph.runs.remove(target.run_index);
+                }
+                changed = true;
+                continue;
+            }
+            // The deletion beside it, past the field characters and other
+            // runs without text that the text's deletion leaves out.
+            let passed = |run: &&Run| {
+                run.text.is_empty()
+                    && run.revision.is_none()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+            };
+            let neighbor = runs[..target.run_index]
+                .iter()
+                .rev()
+                .find(|run| !passed(run))
+                .into_iter()
+                .chain(runs[target.run_index + 1..].iter().find(|run| !passed(run)))
+                .filter_map(|run| run.revision.as_ref())
+                .find(|mark| matches_session(mark))
+                .cloned();
+            let mut mark = match neighbor {
+                Some(mark) => mark,
+                None => RevisionMark {
+                    kind: RevisionKind::Deleted,
+                    id: Some(self.allocate_revision_id().to_string()),
+                    author: session.author.clone(),
+                    date: session.date.clone(),
+                    date_utc: session.date_utc.clone(),
+                    insertion: None,
+                },
+            };
+            mark.insertion = None;
+            if let Some(run) = self
+                .paragraph_mut(paragraph_index)
+                .and_then(|paragraph| paragraph.runs.get_mut(target.run_index))
+            {
+                run.revision = Some(deleted_over(run.revision.take(), &mark));
+                run.revision_node_id = None;
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_text_deletion_revision(
         &mut self,
         paragraph_index: usize,
         start: usize,
@@ -47147,16 +47344,93 @@ impl WordDocument {
 
     fn update_run_in_container(
         doc: &mut DocxXmlDocument,
-        mut container: XmlElement,
+        container: XmlElement,
         run: &Run,
         preserve_drawings: bool,
         in_field_instruction: bool,
     ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
+        Self::update_run_in_revised_container(
+            doc,
+            container,
+            run,
+            preserve_drawings,
+            in_field_instruction,
+            false,
+        )
+    }
+
+    /// [`Self::update_run_in_container`], `revised` when a revision element
+    /// (`w:ins`, `w:del`, a move) already holds `container`.
+    ///
+    /// A run marked deleted in place keeps its element, so it is not written
+    /// afresh in a `w:del` as a new run is: a picture in a link, marked
+    /// deleted with the text around it, was saved outside the deletion. It
+    /// goes into one here, unless a revision element around it already says
+    /// what it is.
+    fn update_run_in_revised_container(
+        doc: &mut DocxXmlDocument,
+        mut container: XmlElement,
+        run: &Run,
+        preserve_drawings: bool,
+        in_field_instruction: bool,
+        revised: bool,
+    ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
         let run_id = run.node_id?;
+        let revised = revised
+            || matches!(
+                container.name.as_str(),
+                "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+            );
         for child in container.children.iter_mut() {
             if let XmlNode::Element(child_element) = child {
                 if child_element.name == "w:r" && child_element.id == run_id {
                     let existing = child_element.clone();
+                    let (updated, text_id) = Self::update_run_element(
+                        doc,
+                        existing,
+                        run,
+                        preserve_drawings,
+                        in_field_instruction,
+                    )?;
+                    let updated_id = updated.id;
+                    let newly_deleted =
+                        !revised && run.revision.as_ref().is_some_and(RevisionMark::is_deletion);
+                    *child = XmlNode::Element(if newly_deleted {
+                        Self::wrap_run_element(doc, run, updated)
+                    } else {
+                        updated
+                    });
+                    return Some((container, updated_id, text_id));
+                }
+                // And the other way: a revision element that holds just this
+                // run, which is no longer marked (its deletion rejected, its
+                // insertion accepted), goes, leaving the run.
+                let lone_run = matches!(
+                    child_element.name.as_str(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) && run.revision.is_none()
+                    && !revised
+                    && match child_element
+                        .children
+                        .iter()
+                        .filter_map(|node| match node {
+                            XmlNode::Element(element) => Some(element),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()[..]
+                    {
+                        [only] => only.name == "w:r" && only.id == run_id,
+                        _ => false,
+                    };
+                if lone_run {
+                    let existing = child_element
+                        .children
+                        .iter()
+                        .find_map(|node| match node {
+                            XmlNode::Element(element) => Some(element.clone()),
+                            _ => None,
+                        })
+                        .expect("the revision element holds the run");
                     let (updated, text_id) = Self::update_run_element(
                         doc,
                         existing,
@@ -47170,13 +47444,15 @@ impl WordDocument {
                 }
                 if Self::element_contains_run_id(child_element, run_id) {
                     let existing = child_element.clone();
-                    let (updated_container, updated_id, text_id) = Self::update_run_in_container(
-                        doc,
-                        existing,
-                        run,
-                        preserve_drawings,
-                        in_field_instruction,
-                    )?;
+                    let (updated_container, updated_id, text_id) =
+                        Self::update_run_in_revised_container(
+                            doc,
+                            existing,
+                            run,
+                            preserve_drawings,
+                            in_field_instruction,
+                            revised,
+                        )?;
                     *child = XmlNode::Element(updated_container);
                     return Some((container, updated_id, text_id));
                 }

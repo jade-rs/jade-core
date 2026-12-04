@@ -525,7 +525,12 @@ impl Command for DeleteTextCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        self.apply_with_body_removals(ctx, None)
+        // The pictures, shapes and text boxes in a tracked deletion's range
+        // are marked deleted with its text, as Word marks them.
+        ctx.document.cover_objects_in_tracked_deletion(self.range);
+        let result = self.apply_with_body_removals(ctx, None);
+        ctx.document.clear_objects_in_tracked_deletion();
+        result
     }
 
     fn history_render_footprint(&self) -> HistoryRenderFootprint {

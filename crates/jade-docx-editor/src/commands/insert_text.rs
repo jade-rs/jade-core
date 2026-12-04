@@ -1229,7 +1229,11 @@ impl Command for InsertTextCommand {
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(text_len = self.text.len(), paragraph = self.paragraph_index)))]
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.previous_revision_id = Some(ctx.document.revision_id_counter());
+        // As for a deletion: the objects in a tracked replacement's range are
+        // marked deleted with its text.
+        ctx.document.cover_objects_in_tracked_deletion(self.range);
         let result = self.apply_edit(ctx);
+        ctx.document.clear_objects_in_tracked_deletion();
         self.raw_xml_undo.finish(ctx, result.is_ok());
         if result.is_err() {
             if let Some(snapshot) = self.previous_snapshot.take() {
