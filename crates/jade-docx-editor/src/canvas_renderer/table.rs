@@ -3648,6 +3648,9 @@ where
         } else {
             self.margin_left
         };
+        let windows_facing_alignment = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && floating_table_facing_alignment(table).is_some();
         let floating_table_x = compute_floating_body_table_x(
             self.margin_left,
             page_content_width,
@@ -3658,6 +3661,7 @@ where
             self.document_east_asian_rules.compatibility_mode,
         );
         let floating_paint_shift = floating_table_x.map_or(0.0, |_| floating_paint_shift);
+        let facing_anchor_x = std::cell::Cell::new(floating_table_x);
         let text_inset = pre_2013_table_text_inset_px(table, compatibility_mode, true)
             - modern_leading_border_half_px(table, layout_config.word_modern_border_insets);
         let edges_with_jc = |renderer: &Self,
@@ -3680,6 +3684,25 @@ where
                 }
             } else {
                 table_width
+            };
+            let floating_table_x = if windows_facing_alignment {
+                // Once anchored, a flowing table keeps that horizontal
+                // position when a row continues onto another page.
+                if opening_page {
+                    facing_anchor_x.set(compute_floating_body_table_x(
+                        renderer.margin_left,
+                        (renderer.page_width - renderer.margin_left - renderer.margin_right)
+                            .max(1.0),
+                        renderer.page_width,
+                        table_width,
+                        table,
+                        renderer.page_number_value(renderer.current_page_number),
+                        compatibility_mode,
+                    ));
+                }
+                facing_anchor_x.get()
+            } else {
+                floating_table_x
             };
             let x = floating_table_x.map_or_else(
                 || {
@@ -11821,6 +11844,26 @@ fn compute_floating_body_table_x(
     )?;
     let windows = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    if let Some(inside) = floating_table_facing_alignment(table).filter(|_| {
+        windows
+            && matches!(compatibility_mode, Some(12 | 14))
+            && !table.bidi_visual
+            && !table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
+            && table
+                .style
+                .get("table-position-horizontal-anchor")
+                .is_none_or(|anchor| {
+                    anchor.trim().eq_ignore_ascii_case("page")
+                        || anchor.trim().eq_ignore_ascii_case("margin")
+                })
+    }) {
+        // Legacy Word places the near cell's text margin on the facing edge.
+        return Some(if inside != page_number.is_multiple_of(2) {
+            x - floating_table_leading_padding(table)
+        } else {
+            x + pre_2013_table_trailing_text_inset_px(table)
+        });
+    }
     if compatibility_mode.is_none_or(|mode| mode >= 15)
         || (windows && !matches!(compatibility_mode, Some(12 | 14)))
         || table.bidi_visual
@@ -11850,6 +11893,17 @@ fn compute_floating_body_table_x(
         return Some(x);
     }
     Some(x - floating_table_leading_padding(table))
+}
+
+fn floating_table_facing_alignment(table: &Table) -> Option<bool> {
+    let value = table.style.get("table-position-x-align")?.trim();
+    if value.eq_ignore_ascii_case("inside") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("outside") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn floating_table_leading_padding(table: &Table) -> f64 {
@@ -12251,7 +12305,22 @@ fn windows_floating_table_text_exclusion(
         ((0.85, 1.25), (0.85, 1.25))
     };
     bounds.left = frame.left - clearance(frame.left - bounds.left, left.0, left.1);
-    bounds.right = frame.right + clearance(bounds.right - frame.right, right.0, right.1);
+    let distance = bounds.right - frame.right;
+    let trailing_rule = if !displaced_by_overlap
+        && matches!(compatibility_mode, Some(12 | 14))
+        && floating_table_facing_alignment(table).is_some()
+    {
+        trailing_cell_border_half_px(table)
+    } else {
+        0.0
+    };
+    bounds.right = frame.right
+        + if trailing_rule > 0.0 {
+            // The legacy facing frame measures the clearance from its rule.
+            distance.max(points_to_px(0.5)) + trailing_rule
+        } else {
+            clearance(distance, right.0, right.1)
+        };
     bounds
 }
 
