@@ -521,6 +521,46 @@ fn deciding_a_moved_texts_takes_its_range_markers() {
     }
 }
 
+#[test]
+fn revision_decisions_preserve_ranges_already_empty_in_the_input() {
+    let orphan_source = format!(
+        r#"<w:moveFromRangeStart w:id="70" w:name="orphan" {CHANGE}/><w:r><w:t>Source</w:t></w:r><w:moveFromRangeEnd w:id="70"/>"#,
+    );
+    let orphan_destination = format!(
+        r#"<w:moveToRangeStart w:id="71" w:name="orphan" {CHANGE}/><w:r><w:t>Destination</w:t></w:r><w:moveToRangeEnd w:id="71"/>"#,
+    );
+    let body = format!(
+        r#"{}<w:p>{orphan_source}{orphan_destination}<w:ins w:id="72" {CHANGE}><w:r><w:t>Inserted</w:t></w:r></w:ins></w:p>"#,
+        moved_paragraphs(BASE, false),
+    );
+    let mut document = common::load(&common::package(&body, &[]));
+    let before = common::document_xml(&document);
+    let mut executor = CommandExecutor::new();
+    for command in [
+        json!({ "type": "accept_revisions", "revision_id": "72" }),
+        json!({ "type": "accept_revisions" }),
+    ] {
+        try_apply(&mut document, &mut executor, json!([command])).unwrap();
+        for xml in [
+            common::document_xml(&document),
+            common::document_xml(&reload(&document)),
+        ] {
+            assert!(xml.contains(&orphan_source), "{xml}");
+            assert!(xml.contains(&orphan_destination), "{xml}");
+        }
+    }
+    let after = common::document_xml(&document);
+    assert_eq!(move_markup(&after), (2, 2));
+    let mut selection = None;
+    let mut context = CommandContext::new(&mut document, &mut selection);
+    assert!(executor.undo(&mut context).unwrap());
+    assert!(executor.undo(&mut context).unwrap());
+    assert_eq!(common::document_xml(context.document), before);
+    assert!(executor.redo(&mut context).unwrap());
+    assert!(executor.redo(&mut context).unwrap());
+    assert_eq!(common::document_xml(context.document), after);
+}
+
 /// Fable's review of #1171: a decided mark with no paragraph after it to
 /// join (one above a table, the last of a cell or of the body) only loses
 /// its change, as in Word, a move's as an insertion's or a deletion's.
