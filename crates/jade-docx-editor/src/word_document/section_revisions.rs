@@ -29,7 +29,7 @@ fn recordable_children(sect_pr: &XmlElement) -> impl Iterator<Item = &XmlElement
 }
 
 /// Whether two elements say the same, node ids aside.
-fn same_markup(a: &XmlElement, b: &XmlElement) -> bool {
+pub(super) fn same_markup(a: &XmlElement, b: &XmlElement) -> bool {
     a.name == b.name
         && a.attributes.len() == b.attributes.len()
         && a.attributes

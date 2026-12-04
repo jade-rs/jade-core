@@ -921,6 +921,8 @@ mod revision_dates;
 mod section_revisions;
 #[path = "word_document/signature_lines.rs"]
 mod signature_lines;
+#[path = "word_document/table_breaks.rs"]
+mod table_breaks;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
@@ -13857,6 +13859,7 @@ impl WordDocument {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
             let joinable = self.joins_next_paragraph(index)
+                || self.mark_deletion_removes_table_break(index)
                 || (index + 1 < self.paragraph_count()
                     && self
                         .paragraph_after_removed_tables(index, &removed_tables)
@@ -15142,9 +15145,14 @@ impl WordDocument {
     }
 
     /// Joins paragraph `index` with the next one by deleting its mark, as
-    /// accepting a deleted mark or rejecting an inserted one does. The caller
-    /// takes the revision session away first, so the join is not tracked.
+    /// accepting a deleted mark or rejecting an inserted one does; a section
+    /// break between the halves of a split table goes, and the halves join
+    /// ([`Self::remove_table_break`]). The caller takes the revision session
+    /// away first, so the join is not tracked.
     fn join_reviewed_paragraph(&mut self, index: usize) -> Result<(), String> {
+        if self.mark_deletion_removes_table_break(index) {
+            return self.remove_table_break(index);
+        }
         let model_offset = self
             .paragraph(index)
             .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())

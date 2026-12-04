@@ -662,12 +662,12 @@ fn undo(document: &mut WordDocument, executor: &mut CommandExecutor) {
         .expect("undo");
 }
 
-#[test]
-fn a_tracked_section_break_in_a_table_still_lets_reject_all_run() {
-    // In a cell the break splits the table and ends its section on an empty
-    // paragraph between the halves. Marked inserted, that mark was followed
-    // by a table and Reject All failed outright; until reject can join the
-    // tables again (#1252) the split stays untracked.
+/// The fixture with a 3x2 table after paragraph 0, and that document with a
+/// tracked section break typed in the first cell of `row`.
+fn table_with_tracked_break(
+    row: usize,
+    break_type: HeadlessSectionBreakType,
+) -> (WordDocument, CommandExecutor, String) {
     let mut document = load("header-footer-sections.docx");
     let mut executor = CommandExecutor::new();
     run(
@@ -681,11 +681,11 @@ fn a_tracked_section_break_in_a_table_still_lets_reject_all_run() {
             caret_offset: None,
         }],
     );
+    let with_table = document_xml(&document);
     let cell = (0..document.paragraph_count())
         .filter(|&index| document.paragraph_is_in_table(index))
-        .nth(2)
-        .expect("row 2's first cell");
-    let with_table = part(&document.export_docx().unwrap(), "word/document.xml");
+        .nth(row * 2)
+        .expect("the row's first cell");
     run(
         &mut document,
         &mut executor,
@@ -693,49 +693,200 @@ fn a_tracked_section_break_in_a_table_still_lets_reject_all_run() {
             HeadlessCommand::StartChangeTracking {
                 author: Some("reviewer".to_string()),
                 initials: None,
-                date: None,
+                date: Some("2026-12-04T00:00:00Z".to_string()),
                 date_utc: None,
             },
             HeadlessCommand::InsertSectionBreak {
                 paragraph: cell,
                 offset: 0,
-                break_type: HeadlessSectionBreakType::NextPage,
+                break_type,
             },
         ],
     );
-    assert_eq!(document.section_count(), 3);
-    let split = document.export_docx().unwrap();
-    let xml = part(&split, "word/document.xml").unwrap();
+    (document, executor, with_table)
+}
+
+/// The id of the one tracked insertion on a paragraph mark.
+fn inserted_mark_id(xml: &str) -> String {
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    let marks: Vec<_> = parsed
+        .descendants()
+        .filter(|node| {
+            node.tag_name().name() == "ins"
+                && node.parent().is_some_and(|parent| {
+                    parent.tag_name().name() == "rPr"
+                        && parent
+                            .parent()
+                            .is_some_and(|p_pr| p_pr.tag_name().name() == "pPr")
+                })
+        })
+        .collect();
+    assert_eq!(marks.len(), 1, "{xml}");
+    marks[0]
+        .attributes()
+        .find(|attribute| attribute.name() == "id")
+        .unwrap()
+        .value()
+        .to_string()
+}
+
+fn reject_by_id(id: &str) -> HeadlessCommand {
+    HeadlessCommand::RejectRevisions {
+        kind: None,
+        start_paragraph: None,
+        end_paragraph: None,
+        revision_id: Some(id.to_string()),
+        revision_ids: None,
+        revision_targets: None,
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_section_break_in_a_table_joins_the_table_again() {
+    // In a cell the break splits the table and ends its section on an empty
+    // paragraph between the halves (in front of the table from the first
+    // row). Word tracks that mark as inserted, and rejecting it takes the
+    // paragraph and its section out and joins the halves into one table
+    // again. The break went in untracked and survived Reject All.
+    for row in 0..3 {
+        for (break_type, w_type) in [
+            (HeadlessSectionBreakType::NextPage, "nextPage"),
+            (HeadlessSectionBreakType::Continuous, "continuous"),
+        ] {
+            let context = format!("row {row}, {w_type}");
+            let (mut document, mut executor, with_table) =
+                table_with_tracked_break(row, break_type);
+            assert_eq!(document.section_count(), 3, "{context}");
+            let xml = document_xml(&document);
+            let halves = if row == 0 { 1 } else { 2 };
+            assert_eq!(xml.matches("<w:tbl>").count(), halves, "{context}: {xml}");
+            let mark_id = inserted_mark_id(&xml);
+            assert!(
+                xml.contains(&format!(
+                    r#"<w:p><w:pPr><w:rPr><w:ins w:id="{mark_id}" w:author="reviewer" w:date="2026-12-04T00:00:00Z"/></w:rPr><w:sectPr>"#
+                )),
+                "{context}: the new section's mark is an insertion: {xml}"
+            );
+            // The following section took the break's start type: Word keeps
+            // what it said before in w:sectPrChange.
+            assert_eq!(
+                xml.contains("sectPrChange"),
+                w_type != "nextPage",
+                "{context}: {xml}"
+            );
+            let tracked = document.export_docx().unwrap();
+
+            let joined = |decided: &WordDocument, label: &str| {
+                let decided_xml = document_xml(decided);
+                assert_eq!(decided.section_count(), 2, "{label}");
+                assert_eq!(
+                    decided_xml, with_table,
+                    "{label}: one table with all its rows, sections as before"
+                );
+            };
+            // Reject All, in the session and on the reopened file.
+            run(&mut document, &mut executor, vec![all_revisions(false)]);
+            joined(&document, &format!("{context}, Reject All"));
+            let rejected = document_xml(&document);
+            joined(
+                &load_bytes(&document.export_docx().unwrap()),
+                &format!("{context}, Reject All reloaded"),
+            );
+            // Undo and redo, byte for byte.
+            undo(&mut document, &mut executor);
+            assert_eq!(document_xml(&document), xml, "{context}: undo");
+            executor
+                .redo(&mut CommandContext::new(&mut document, &mut None))
+                .expect("redo");
+            assert_eq!(document_xml(&document), rejected, "{context}: redo");
+            undo(&mut document, &mut executor);
+
+            let mut reopened = load_bytes(&tracked);
+            apply(&mut reopened, None, vec![all_revisions(false)]);
+            joined(&reopened, &format!("{context}, reopened, Reject All"));
+
+            // Rejecting the mark by its id, or over a range holding it.
+            if w_type == "nextPage" {
+                let mut by_id = load_bytes(&tracked);
+                apply(&mut by_id, None, vec![reject_by_id(&mark_id)]);
+                joined(&by_id, &format!("{context}, by id"));
+                // The section the break ends ends on its paragraph.
+                let tracked_document = load_bytes(&tracked);
+                let break_paragraph = (0..tracked_document.paragraph_count())
+                    .rfind(|&index| tracked_document.section_index_for_paragraph(index) == Some(0))
+                    .expect("the break paragraph");
+                assert!(!tracked_document.paragraph_is_in_table(break_paragraph));
+                let mut by_range = load_bytes(&tracked);
+                apply(
+                    &mut by_range,
+                    None,
+                    vec![HeadlessCommand::RejectRevisions {
+                        kind: None,
+                        start_paragraph: Some(break_paragraph),
+                        end_paragraph: Some(break_paragraph),
+                        revision_id: None,
+                        revision_ids: None,
+                        revision_targets: None,
+                    }],
+                );
+                joined(&by_range, &format!("{context}, by range"));
+            }
+
+            // Accept All keeps the break and the split, without the record.
+            run(&mut document, &mut executor, vec![all_revisions(true)]);
+            for (label, accepted) in [
+                ("in the session", document_xml(&document)),
+                (
+                    "reloaded",
+                    document_xml(&load_bytes(&document.export_docx().unwrap())),
+                ),
+            ] {
+                assert_eq!(
+                    load_bytes(&document.export_docx().unwrap()).section_count(),
+                    3,
+                    "{context}, Accept All {label}"
+                );
+                assert_eq!(accepted.matches("<w:tbl>").count(), halves, "{context}");
+                assert!(!accepted.contains("<w:ins "), "{context}: {accepted}");
+                assert!(!accepted.contains("sectPrChange"), "{context}: {accepted}");
+            }
+            assert_eq!(document.section_count(), 3, "{context}, Accept All");
+            undo(&mut document, &mut executor);
+            assert_eq!(document_xml(&document), xml, "{context}: undo accept");
+
+            // The break itself undoes and redoes byte for byte.
+            undo(&mut document, &mut executor);
+            assert_eq!(document_xml(&document), with_table, "{context}: undo break");
+            executor
+                .redo(&mut CommandContext::new(&mut document, &mut None))
+                .expect("redo the break");
+            assert_eq!(document_xml(&document), xml, "{context}: redo break");
+        }
+    }
+}
+
+#[test]
+fn halves_that_no_longer_share_a_grid_stay_apart_when_the_break_is_rejected() {
+    // Joined, rows of another grid would be laid out on the wrong columns:
+    // the paragraph between the tables stays, and only its mark loses the
+    // change, as for any mark that cannot join what follows it.
+    let (document, _, _) = table_with_tracked_break(1, HeadlessSectionBreakType::NextPage);
+    let tracked = document.export_docx().unwrap();
+    let edited = with_document_xml(&tracked, |xml| {
+        let second = xml.rfind("<w:tblGrid>").expect("the second table's grid");
+        let at = second + xml[second..].find("w:w=\"").unwrap() + "w:w=\"".len();
+        let end = at + xml[at..].find('"').unwrap();
+        format!("{}1234{}", &xml[..at], &xml[end..])
+    });
+    let mut rejected = load_bytes(&edited);
+    apply(&mut rejected, None, vec![all_revisions(false)]);
+    let xml = document_xml(&rejected);
     assert_eq!(xml.matches("<w:tbl>").count(), 2, "{xml}");
     assert!(!xml.contains("<w:ins "), "{xml}");
-
-    // Both decisions run, in the session and on the reopened file.
-    for accept in [false, true] {
-        run(&mut document, &mut executor, vec![all_revisions(accept)]);
-        assert_eq!(document.section_count(), 3, "accept={accept}");
-        undo(&mut document, &mut executor);
-        let mut reopened = load_bytes(&split);
-        apply(&mut reopened, None, vec![all_revisions(accept)]);
-        assert_eq!(reopened.section_count(), 3, "accept={accept}");
-        let saved = reopened.export_docx().unwrap();
-        assert_eq!(load_bytes(&saved).section_count(), 3, "accept={accept}");
-    }
+    assert_eq!(rejected.section_count(), 3);
     assert_eq!(
-        part(&document.export_docx().unwrap(), "word/document.xml"),
-        Some(xml.clone())
-    );
-
-    undo(&mut document, &mut executor);
-    assert_eq!(
-        part(&document.export_docx().unwrap(), "word/document.xml"),
-        with_table
-    );
-    executor
-        .redo(&mut CommandContext::new(&mut document, &mut None))
-        .expect("redo");
-    assert_eq!(
-        part(&document.export_docx().unwrap(), "word/document.xml"),
-        Some(xml)
+        load_bytes(&rejected.export_docx().unwrap()).section_count(),
+        3
     );
 }
 
