@@ -910,6 +910,8 @@ mod review_tools;
 pub use protection::{
     hash_password, EditableRange, EditingKind, EditingRestriction, PasswordHash, WriteProtection,
 };
+#[path = "word_document/move_revisions.rs"]
+mod move_revisions;
 #[path = "word_document/ole_objects.rs"]
 pub mod ole_objects;
 #[cfg(test)]

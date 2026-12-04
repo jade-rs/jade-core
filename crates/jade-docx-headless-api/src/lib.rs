@@ -1676,14 +1676,14 @@ pub enum HeadlessCommand {
         kind: Option<HeadlessRevisionKindFilter>,
         start_paragraph: Option<usize>,
         end_paragraph: Option<usize>,
-        /// Accept only the revision carrying this `w:id`, as reported by the
-        /// `revisions` query — how a reviewer takes one specific change
-        /// instead of a whole range.
+        /// Select a revision by the `w:id` reported by the `revisions` query.
+        /// Without kind, paragraph or positional filters, an ID in a complete
+        /// named move in the main document selects both halves of that move.
         #[serde(default)]
         revision_id: Option<String>,
-        /// Accept only revisions whose `w:id` is in this list — the changes a
-        /// selection touches, or the ones a kind/author filter shows. An empty
-        /// list decides nothing (and records no undo step).
+        /// Select revisions by these IDs, following the same rules as
+        /// `AcceptRevisions::revision_id`. An empty list decides nothing and
+        /// records no undo step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision_ids: Option<Vec<String>>,
         /// Decide exactly these revisions, addressed by position as the
@@ -1699,12 +1699,10 @@ pub enum HeadlessCommand {
         kind: Option<HeadlessRevisionKindFilter>,
         start_paragraph: Option<usize>,
         end_paragraph: Option<usize>,
-        /// Reject only the revision carrying this `w:id`, as reported by the
-        /// `revisions` query.
+        /// Select a revision by its ID, as for `AcceptRevisions::revision_id`.
         #[serde(default)]
         revision_id: Option<String>,
-        /// Reject only revisions whose `w:id` is in this list; see
-        /// `AcceptRevisions::revision_ids`.
+        /// Select revisions by their IDs, as for `AcceptRevisions::revision_ids`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision_ids: Option<Vec<String>>,
         /// Decide exactly these revisions, addressed by position as the
