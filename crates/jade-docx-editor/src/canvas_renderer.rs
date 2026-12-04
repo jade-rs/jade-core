@@ -28327,22 +28327,30 @@ where
             } else {
                 Self::fill_border_rect
             };
+            let device_dot = windows_word_dash_width_px(0.0);
+            // Round to a hundredth of a dot before resolving half-dot ties.
+            let pixel = |position: f64| {
+                let dots = position / device_dot;
+                ((dots * 100.0).round() / 100.0).round()
+            };
+            let clip_to_dot = !horizontal && edge.kind == BorderKind::DashSmallGap;
+            // The vertical close-dash masks in Word's print layout clip at
+            // whole printer dots, including the start and end of each band.
+            let clip = |position| {
+                if clip_to_dot { pixel(position) * device_dot } else { position }
+            };
             for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
                 let mark = pattern_start + offset * width;
-                let visible_start = start.max(mark);
-                let span = (mark + run * width).min(end) - visible_start;
-                let device_dot = windows_word_dash_width_px(0.0);
-                if trim_subdot_end && span < device_dot * 0.5 {
-                    // A fragment within one printer pixel vanishes, while
-                    // one crossing a pixel boundary remains visible. Round
-                    // to a hundredth of a dot before resolving half-dot ties.
-                    let pixel = |position: f64| {
-                        let dots = position / device_dot;
-                        ((dots * 100.0).round() / 100.0).round()
-                    };
-                    if pixel(visible_start) == pixel(end) {
-                        continue;
-                    }
+                let visible_start = clip(start.max(mark));
+                let visible_end = clip((mark + run * width).min(end));
+                let span = visible_end - visible_start;
+                if span <= 0.0 {
+                    continue;
+                }
+                if trim_subdot_end && span < device_dot * 0.5
+                    && pixel(visible_start) == pixel(end)
+                {
+                    continue;
                 }
                 let band = center - width * 0.5;
                 let (x, y, w, h) = if horizontal {
