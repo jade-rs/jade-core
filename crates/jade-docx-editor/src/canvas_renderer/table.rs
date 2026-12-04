@@ -3668,7 +3668,7 @@ where
             let (left, width) = if use_column_frame {
                 (renderer.current_column_x(), renderer.current_column_width())
             } else {
-                (inline_left, available_width)
+                (renderer.margin_left, available_width)
             };
             let alignment_width = alignment_width.unwrap_or(width);
             let frame_width = if unequal_auto_percentage.is_some() {
@@ -3749,7 +3749,11 @@ where
                 && compatibility_mode.is_some_and(|mode| matches!(mode, 12 | 14))
             {
                 compute_inline_body_table_x_inner(
-                    inline_left,
+                    if use_column_frame {
+                        inline_left
+                    } else {
+                        renderer.margin_left
+                    },
                     available_width,
                     table_width,
                     table,
@@ -10056,15 +10060,19 @@ where
         if self.pageless_mode {
             return Ok(false);
         }
-        if jade_docx_layout::line_metrics::word_layout_platform()
+        let windows_body_frame = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self.paragraph_frame_column.is_none()
-        {
+            && self.paragraph_frame_column.is_none();
+        if windows_body_frame {
             self.finish_column_separators();
         }
         self.render_footer_simple()?;
         let previous_page_height = self.page_height;
         self.advance_page_offset(previous_page_height);
+        let next_page = self.current_page_number + 1;
+        if windows_body_frame && !self.rendering_note_story {
+            self.apply_mirrored_margins_for_page(next_page, None);
+        }
         // `switch_host_page` releases a band-redraw clip left on the page we
         // are leaving. Calling the host directly here once left the caret
         // page clipped for every later repaint.
@@ -10072,7 +10080,6 @@ where
             (self.page_width, self.page_height, self.margin_top);
         self.switch_host_page(|host| host.start_new_page(page_width, page_height, margin_top))?;
         self.invalidate_context_state_tracking();
-        let next_page = self.current_page_number + 1;
         let story_number = self.header_footer_selection_number(self.current_page_number) + 1;
         self.clear_current_page_for_render(next_page, Some(story_number))?;
         self.draw_content_crop_marks_for_page(next_page);
