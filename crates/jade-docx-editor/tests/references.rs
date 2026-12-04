@@ -1746,16 +1746,6 @@ fn a_range_into_a_cell_leaves_notes_outside_it(
     assert_eq!(part(&document, Note::Foot.part()), original_notes);
 }
 
-/// From "a¹a|aa" in the first cell to "bb|bb" in the second.
-fn cell_to_cell(
-    _: &WordDocument,
-    _: usize,
-    first: usize,
-    second: usize,
-) -> ((usize, usize), (usize, usize)) {
-    ((first, 3), (second, 2))
-}
-
 /// From "B¹e|fore" to "a|¹aaa" in the first cell.
 fn body_to_cell(
     _: &WordDocument,
@@ -1764,24 +1754,6 @@ fn body_to_cell(
     _: usize,
 ) -> ((usize, usize), (usize, usize)) {
     ((before, 3), (first, 1))
-}
-
-#[test]
-fn replacing_from_cell_to_cell_leaves_a_footnote_outside_the_range() {
-    a_range_into_a_cell_leaves_notes_outside_it(
-        false,
-        cell_to_cell,
-        ["Before", "aaX", "bb", "After"],
-    );
-}
-
-#[test]
-fn a_tracked_replacement_from_cell_to_cell_leaves_a_footnote_outside_the_range() {
-    a_range_into_a_cell_leaves_notes_outside_it(
-        true,
-        cell_to_cell,
-        ["Before", "aaX", "bb", "After"],
-    );
 }
 
 #[test]
@@ -1802,9 +1774,11 @@ fn a_tracked_replacement_from_the_body_into_a_cell_leaves_footnotes_outside_the_
     );
 }
 
-/// From "a|¹aaa" in the first cell to "bb|bb" in the second: the cell's
-/// footnote mark is inside the range. Untracked, the mark and its note go;
-/// tracked, the mark is marked deleted and the note stays until accepted.
+/// From "a|¹aaa" in the first cell to "bb|bb" in the second: a range across
+/// cells selects both cells whole (#1337), so the first cell's footnote mark
+/// is selected wherever in the cell the range starts. Untracked, the mark and
+/// its note go; tracked, the mark is marked deleted and the note stays until
+/// accepted.
 fn a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(tracked: bool) {
     let mut executor = CommandExecutor::new();
     let (mut document, before, first, second) = table_with_footnotes(&mut executor);
@@ -1836,7 +1810,7 @@ fn a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(tracked: bool) {
             assert!(!xml.contains(&footnote_reference(&cell_note)), "{xml}");
             assert!(!notes.contains("cellnote"), "{notes}");
             assert_eq!(Note::Foot.texts(document), ["bodynote"]);
-            assert_eq!(&body_texts(document)[..4], ["Before", "aX", "bb", "After"]);
+            assert_eq!(&body_texts(document)[..4], ["Before", "X", "", "After"]);
         }
     }
     if tracked {
@@ -1847,7 +1821,7 @@ fn a_range_from_cell_to_cell_takes_the_note_whose_mark_it_holds(tracked: bool) {
             json!([{ "type": "accept_revisions" }]),
         );
         assert_eq!(Note::Foot.texts(&accepted), ["bodynote"]);
-        assert_eq!(&body_texts(&accepted)[..4], ["Before", "aX", "bb", "After"]);
+        assert_eq!(&body_texts(&accepted)[..4], ["Before", "X", "", "After"]);
     }
 
     let replaced = body_xml(&document);

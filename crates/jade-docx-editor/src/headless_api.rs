@@ -2127,12 +2127,11 @@ fn try_apply_headless_text_command(
             // A range across cells works on Word's rectangle of cells, which
             // the replacement itself resolves; the objects and notes between
             // its ends in text order may lie in cells outside it.
-            let across_cells = word_doc
-                .selected_cells(
-                    range.normalized().0.paragraph,
-                    range.normalized().1.paragraph,
-                )
-                .is_some();
+            let selected_cells = word_doc.selected_cells(
+                range.normalized().0.paragraph,
+                range.normalized().1.paragraph,
+            );
+            let across_cells = selected_cells.is_some();
             let objects = if word_doc.revision_session().is_none() && !across_cells {
                 crate::commands::inline_objects::inline_objects_in_range(word_doc, range)
             } else {
@@ -2199,10 +2198,23 @@ fn try_apply_headless_text_command(
             };
             // The notes whose reference marks the range holds go with
             // them, as in Word.
-            let marks = if across_cells {
-                Vec::new()
-            } else {
-                crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range)
+            let marks = match &selected_cells {
+                // The notes whose marks the selected cells hold, whole.
+                Some(cells) => cells
+                    .iter()
+                    .flat_map(|paragraphs| {
+                        let (first, last) = (paragraphs[0], paragraphs[paragraphs.len() - 1]);
+                        let len = word_doc.paragraph(last).map_or(0, |paragraph| {
+                            paragraph.runs.iter().map(|run| run.text.len()).sum()
+                        });
+                        let cell = SelectionRange::new(
+                            word_doc.model_to_rendered_text_position(TextPosition::new(first, 0)),
+                            word_doc.model_to_rendered_text_position(TextPosition::new(last, len)),
+                        );
+                        crate::commands::range_notes::note_marks_in_rendered_range(word_doc, cell)
+                    })
+                    .collect(),
+                None => crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range),
             };
             let command: Box<dyn Command> = if marks.is_empty() {
                 command
@@ -13996,9 +14008,11 @@ mod tests {
                         end_offset: 8,
                         text: "x".to_string(),
                     },
+                    // The replacement spans cells, so it empties every cell
+                    // it selects and paragraph 5 is left empty.
                     HeadlessCommand::InsertSectionBreak {
                         paragraph: 5,
-                        offset: 15,
+                        offset: 0,
                         break_type: jade_docx_headless_api::HeadlessSectionBreakType::Continuous,
                     },
                 ],

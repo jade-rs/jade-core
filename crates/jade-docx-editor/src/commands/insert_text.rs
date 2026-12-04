@@ -2193,26 +2193,8 @@ mod tests {
             doc,
             SelectionRange::new(TextPosition::new(0, 2), TextPosition::new(1, 3)),
         ));
-        for tracking in [false, true] {
-            let mut doc = load();
-            doc.insert_table_after_paragraph(0, 1, 2, &[])
-                .expect("insert table");
-            for (paragraph, text) in [(1usize, "AB"), (2usize, "CD")] {
-                let range = SelectionRange::collapsed(TextPosition::new(paragraph, 0));
-                let mut selection = Some(range);
-                let mut ctx = CommandContext::new(&mut doc, &mut selection);
-                InsertTextCommand::new(range, text.to_string(), None)
-                    .apply(&mut ctx)
-                    .expect("fill cell");
-            }
-            if tracking {
-                doc.set_revision_session(session());
-            }
-            cases.push((
-                doc,
-                SelectionRange::new(TextPosition::new(1, 1), TextPosition::new(2, 1)),
-            ));
-        }
+        // A range across cells is Word's rectangle of cells, which keeps a
+        // package snapshot (see `apply_to_cells`), so it is not a case here.
 
         for (case, (mut doc, range)) in cases.into_iter().enumerate() {
             let original = doc.export_docx().expect("export");
@@ -2300,11 +2282,13 @@ mod tests {
             before,
             "every cell keeps its paragraph"
         );
-        assert_eq!(text(&word_doc, 1), "AX");
-        assert_eq!(text(&word_doc, 2), "D");
+        // Both cells are selected whole, as in Word; the text goes into the
+        // first.
+        assert_eq!(text(&word_doc, 1), "X");
+        assert_eq!(text(&word_doc, 2), "");
         assert_eq!(
             selection,
-            Some(SelectionRange::collapsed(TextPosition::new(1, 2)))
+            Some(SelectionRange::collapsed(TextPosition::new(1, 1)))
         );
         {
             let mut selection = None;
