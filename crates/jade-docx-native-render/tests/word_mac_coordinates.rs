@@ -726,7 +726,7 @@ fn rows_of_every_story(document: &mut NativeDocument) -> (usize, Vec<(usize, f64
 }
 
 #[test]
-fn mac_inline_integral_preserves_the_following_grid_line() {
+fn mac_body_and_text_box_equations_follow_the_document_grid() {
     let bytes = std::fs::read(repo_path("public/fixtures/math.docx")).unwrap();
     let reference: Value = serde_json::from_slice(
         &std::fs::read(repo_path(
@@ -756,6 +756,20 @@ fn mac_inline_integral_preserves_the_following_grid_line() {
         2,
         "headings after legacy and inline equations"
     );
+    let expected_boxed_baseline = reference["pages"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|row| {
+            row["characters"].as_array()?.iter().find_map(|glyph| {
+                (glyph["text"] == "𝑃" && glyph["x_pt"].as_f64()? > 350.0).then(|| {
+                    glyph["baseline_pt"]
+                        .as_f64()
+                        .unwrap_or_else(|| row["baseline_pt"].as_f64().unwrap())
+                })
+            })
+        })
+        .expect("Word's boxed display equation");
 
     let mut document = open_with_bundled_faces(&bytes);
     document
@@ -764,6 +778,16 @@ fn mac_inline_integral_preserves_the_following_grid_line() {
     document.set_formatting_marks(false).unwrap();
     let (pages, rows) = rows_of_every_story(&mut document);
     assert_eq!(pages, 1);
+    let actual_boxed_baseline = rows
+        .iter()
+        .find_map(|(_, baseline, text)| {
+            (text.starts_with("𝑃(") && (580.0..620.0).contains(baseline)).then_some(*baseline)
+        })
+        .expect("Jade's boxed display equation");
+    assert!(
+        (actual_boxed_baseline - expected_boxed_baseline).abs() <= 0.375,
+        "Word text box baseline {expected_boxed_baseline:.3} pt, Jade {actual_boxed_baseline:.3} pt"
+    );
     let actual: Vec<_> = rows
         .into_iter()
         .filter_map(|(_, baseline, text)| (text == heading).then_some(baseline))
