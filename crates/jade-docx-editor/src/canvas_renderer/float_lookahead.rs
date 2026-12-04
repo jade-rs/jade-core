@@ -45,6 +45,20 @@ impl FloatLookahead {
     pub(super) fn anchor_element(&self) -> usize {
         self.anchor_element
     }
+
+    pub(super) fn needs_windows_picture_measurement(&self) -> bool {
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.objects.len() > 1
+            && self.objects.iter().any(|object| {
+                object.kind == FloatingObjectKind::Image
+                    && (object.layout.options().allow_overlap == Some(false)
+                        || (object.layout.simple_position.is_none()
+                            && object.layout.position_v.as_ref().is_some_and(|position| {
+                                position.relative_from.as_deref() == Some("line")
+                            })))
+            })
+    }
 }
 
 /// Holds an anchor paragraph's objects where the first pass put them after
@@ -218,6 +232,93 @@ where
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
             objects,
         })
+    }
+
+    /// Resolve the next paragraph's square pictures against their anchor
+    /// lines and apply collision placement before wrapping the text above
+    /// them. The unadjusted anchors can give the previous paragraph a
+    /// different wrap band.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn measure_windows_picture_lookahead(
+        &mut self,
+        lookahead: &FloatLookahead,
+        natural_height: f64,
+        bottom_border: f64,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        counter: &NumberingCounter,
+        deleted: &HashMap<String, Vec<u32>>,
+        section: usize,
+    ) -> Result<Option<Vec<FloatExclusion>>, JsValue> {
+        let natural_end = self.current_y + natural_height + bottom_border;
+        if natural_end >= self.effective_body_bottom() {
+            return Ok(None);
+        }
+        let Some(document) = self.last_document.clone() else {
+            return Ok(None);
+        };
+        let Some(anchor) = document
+            .body
+            .as_ref()
+            .and_then(|body| body.elements.get(lookahead.anchor_element))
+        else {
+            return Ok(None);
+        };
+        let saved_y = self.current_y;
+        let saved_spacing = self.trailing_spacing_after;
+        self.current_y = natural_end + lookahead.space_after;
+        self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
+            self.current_page_number,
+            self.column_index,
+            self.current_y,
+            lookahead.space_after,
+        ));
+        let measured = self.measure_elements_height(
+            std::slice::from_ref(anchor),
+            options,
+            numbering_part,
+            counter,
+            deleted,
+            lookahead.anchor_element,
+            section,
+            super::keep_next::Measure::Whole {
+                past: f64::INFINITY,
+            },
+        );
+        self.current_y = saved_y;
+        self.trailing_spacing_after = saved_spacing;
+        measured?;
+        let Some(measurer) = self.keep_next_measurer.as_ref() else {
+            return Ok(None);
+        };
+        let registered = measurer.object_debug_regions.borrow();
+        let column = Some((self.current_column_x(), self.current_column_width()));
+        let exclusions = lookahead
+            .objects
+            .iter()
+            .filter_map(|object| {
+                let region = registered.iter().find(|region| {
+                    region.run_index == object.run_index
+                        && !region.inline_picture
+                        && region.kind == object.kind
+                        && region.page == self.current_page_number
+                })?;
+                let bounds = self.floating_wrap_exclusion_for_transform(
+                    object.kind,
+                    &object.layout,
+                    FloatingObjectTransform {
+                        x: region.x,
+                        y: region.y,
+                        width: region.width,
+                        height: region.height,
+                        rotation_deg: region.rotation_deg,
+                    },
+                    column,
+                )?;
+                (bounds.top < natural_end && bounds.bottom > saved_y).then_some(bounds)
+            })
+            .collect::<Vec<_>>();
+        Ok((!exclusions.is_empty()).then_some(exclusions))
     }
 
     /// Reserve the same indivisible leading bands (and keepNext group) as

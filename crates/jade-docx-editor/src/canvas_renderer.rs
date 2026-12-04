@@ -1763,6 +1763,7 @@ struct DeferredTextAnchoredPicture<'a> {
     preceding_offset: usize,
     sequence: usize,
     painted: bool,
+    resolved: Option<(usize, FloatingObjectTransform)>,
 }
 
 struct TextRelativePictures<'a> {
@@ -1777,6 +1778,67 @@ struct FloatingImageAnchors {
     line_height: f64,
     column: Option<(f64, f64)>,
     text: Option<(f64, f64)>,
+    resolved: Option<FloatingObjectTransform>,
+}
+
+struct PictureOverlapFrame {
+    transform: FloatingObjectTransform,
+    allow_overlap: bool,
+    left_inset: f64,
+    top_inset: f64,
+    width: f64,
+    height: f64,
+}
+
+impl PictureOverlapFrame {
+    fn new(
+        transform: FloatingObjectTransform,
+        allow_overlap: bool,
+        effects: jade_docx_reader::document::EffectExtent,
+    ) -> Self {
+        let (width, height) = windows_floating_picture_frame_size(
+            transform.width,
+            transform.height,
+            transform.rotation_deg,
+        );
+        Self {
+            transform,
+            allow_overlap,
+            left_inset: (transform.width - width) / 2.0 - effects.left,
+            top_inset: (transform.height - height) / 2.0 - effects.top,
+            width: width + effects.left + effects.right,
+            height: height + effects.top + effects.bottom,
+        }
+    }
+
+    fn bounds(&self) -> (f64, f64, f64, f64) {
+        let left = self.transform.x + self.left_inset;
+        let top = self.transform.y + self.top_inset;
+        (left, top, left + self.width, top + self.height)
+    }
+
+    fn place_after(&mut self, placed: &[Self], page_width: f64, contact: f64) {
+        loop {
+            let (left, top, right, bottom) = self.bounds();
+            let blocker = placed
+                .iter()
+                .filter(|placed| !placed.allow_overlap || !self.allow_overlap)
+                .map(Self::bounds)
+                .find(|&(x0, y0, x1, y1)| {
+                    (right.min(x1) - left.max(x0)) > contact + 1.0e-7
+                        && (bottom.min(y1) - top.max(y0)) > contact + 1.0e-7
+                });
+            let Some((_, _, blocked_right, blocked_bottom)) = blocker else {
+                break;
+            };
+            let next_left = blocked_right - contact;
+            if next_left + self.width <= page_width {
+                self.transform.x += next_left - left;
+            } else {
+                self.transform.y += blocked_bottom - contact - top;
+            }
+        }
+    }
 }
 
 /// The anchor position and paragraph bottom before wrapping around a picture.
@@ -1889,6 +1951,8 @@ struct RegisteredObjectRegion {
     region: ObjectDebugInfo,
     #[serde(skip)]
     inline_picture: bool,
+    #[serde(skip)]
+    picture_collision: Option<(bool, jade_docx_reader::document::EffectExtent)>,
 }
 
 impl std::ops::Deref for RegisteredObjectRegion {
@@ -25369,6 +25433,50 @@ where
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
         let float_anchor_page = self.current_page_number;
+        let position_square_anchors = floating_images.len() > 1
+            && floating_images.iter().all(|(_, image, _)| {
+                matches!(image.layout.wrap, WrapMode::Square | WrapMode::None)
+            });
+        let collision_transforms = self.plan_windows_picture_overlap(
+            paragraph_index,
+            &floating_images,
+            FloatingImageAnchors {
+                paragraph_top: float_anchor_top,
+                line_height,
+                column: float_anchor_column,
+                text: None,
+                resolved: None,
+            },
+            position_square_anchors,
+            |anchor_offset| {
+                // With no text exclusions, this line-relative position can
+                // be measured before either picture is painted.
+                if self.active_float_exclusions.is_empty()
+                    && !wraps_future_table
+                    && floating_text_boxes.is_empty()
+                    && (position_square_anchors
+                        || floating_images
+                            .iter()
+                            .all(|(_, image, _)| image.layout.wrap == WrapMode::None))
+                {
+                    self.natural_fixed_line_picture_anchor(
+                        anchor_offset,
+                        &layout_text,
+                        &run_styles,
+                        &paragraph_style,
+                        x,
+                        column_right,
+                        line_height,
+                        true,
+                    )
+                    .map(|anchor| {
+                        anchor.map(|((x, y), _)| (x, y - (paragraph_top_y - float_anchor_top)))
+                    })
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
         let mut paragraph_float_exclusions = Vec::new();
         let mut text_anchored_picture_exclusions = HashMap::new();
         let mut early_picture_anchor = None;
@@ -25402,6 +25510,14 @@ where
                 && (rectangular_wrap || contour_wrap)
                 && Self::windows_picture_uses_text_anchor(&image.layout);
             let exclusion = |text_anchor| {
+                if let Some(&transform) = collision_transforms.get(run_index) {
+                    return self.floating_wrap_exclusion_for_transform(
+                        target.kind,
+                        &image.layout,
+                        transform,
+                        float_anchor_column,
+                    );
+                }
                 self.floating_object_wrap_exclusion_in_column(
                     target,
                     width,
@@ -25423,6 +25539,7 @@ where
                         x,
                         column_right,
                         line_height,
+                        false,
                     )?
                 } else {
                     None
@@ -25978,19 +26095,32 @@ where
             });
             let mut exclusions = current_float_exclusions.clone();
             if let Some(lookahead) = lookahead {
-                let lookahead_exclusions = self.float_lookahead_exclusions(
-                    &lookahead,
-                    paragraph_index,
-                    &natural_lines,
-                    x,
-                    column_right - paragraph_style.right_indent,
-                    &paragraph_style,
-                    paragraph_top_y,
-                    self.current_y,
-                    natural_height,
-                    bottom_border,
-                    line_height,
-                );
+                let lookahead_exclusions = if lookahead.needs_windows_picture_measurement() {
+                    self.measure_windows_picture_lookahead(
+                        &lookahead,
+                        natural_height,
+                        bottom_border,
+                        options,
+                        numbering_part,
+                        numbering_counter,
+                        deleted_numbering_offsets,
+                        section_index,
+                    )?
+                } else {
+                    self.float_lookahead_exclusions(
+                        &lookahead,
+                        paragraph_index,
+                        &natural_lines,
+                        x,
+                        column_right - paragraph_style.right_indent,
+                        &paragraph_style,
+                        paragraph_top_y,
+                        self.current_y,
+                        natural_height,
+                        bottom_border,
+                        line_height,
+                    )
+                };
                 // Most next-paragraph shapes never overlap this paragraph. Only
                 // measure anchor pagination when geometry could change its wrap.
                 let same_flow = lookahead_exclusions.is_some()
@@ -26117,6 +26247,9 @@ where
                             preceding_offset,
                             sequence,
                             painted: false,
+                            resolved: collision_transforms
+                                .get(&run_index)
+                                .map(|&transform| (float_anchor_page, transform)),
                         });
                     continue;
                 }
@@ -26142,6 +26275,9 @@ where
                             line_height,
                             column: float_anchor_column,
                             text: None,
+                            resolved: (self.current_page_number == float_anchor_page)
+                                .then(|| collision_transforms.get(run_index).copied())
+                                .flatten(),
                         },
                         Some(&mut cache_hyperlink_regions),
                     )?;
@@ -26753,6 +26889,9 @@ where
                             line_height,
                             column: float_anchor_column,
                             text: text_anchor,
+                            resolved: (self.current_page_number == float_anchor_page)
+                                .then(|| collision_transforms.get(&run_index).copied())
+                                .flatten(),
                         },
                         Some(&mut cache_hyperlink_regions),
                     )?;
@@ -32314,6 +32453,7 @@ where
                     .borrow_mut()
                     .extend((!image.layout.hidden()).then_some(RegisteredObjectRegion {
                         inline_picture: image.shape_group.is_none(),
+                        picture_collision: None,
                         region: ObjectDebugInfo {
                             kind: FloatingObjectKind::Image,
                             paragraph_index,
@@ -33296,6 +33436,10 @@ where
                     line_height: anchors.line_height,
                     column: anchors.column,
                     text: text_anchor,
+                    resolved: picture
+                        .resolved
+                        .filter(|(page, _)| *page == self.current_page_number)
+                        .map(|(_, transform)| transform),
                 },
                 hyperlinks.as_deref_mut(),
             );
@@ -33323,16 +33467,21 @@ where
             run_index,
             kind: FloatingObjectKind::Image,
         };
-        let transform = self.resolve_floating_object_transform(
-            target,
-            image.width_px.unwrap_or(anchors.line_height).max(1.0),
-            image.height_px.unwrap_or(anchors.line_height).max(1.0),
-            &image.layout,
-            anchors.paragraph_top,
-            anchors.line_height,
-            anchors.column,
-            anchors.text,
-        );
+        let transform = anchors.resolved.unwrap_or_else(|| {
+            self.resolve_floating_object_transform(
+                target,
+                image.width_px.unwrap_or(anchors.line_height).max(1.0),
+                image.height_px.unwrap_or(anchors.line_height).max(1.0),
+                &image.layout,
+                anchors.paragraph_top,
+                anchors.line_height,
+                anchors.column,
+                anchors.text,
+            )
+        });
+        let picture_collision = self
+            .windows_picture_overlap_option(image)
+            .map(|allow| (allow, effect_extent(&image.layout).unwrap_or_default()));
 
         // Always record the object region for hit-testing and selection
         // even when drawing is skipped (e.g. page not in dirty set).
@@ -33340,6 +33489,7 @@ where
             .borrow_mut()
             .extend((!image.layout.hidden()).then_some(RegisteredObjectRegion {
                 inline_picture: false,
+                picture_collision,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::Image,
                     paragraph_index,
@@ -36864,6 +37014,7 @@ where
             .borrow_mut()
             .push(RegisteredObjectRegion {
                 inline_picture: false,
+                picture_collision: None,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::TextBox,
                     paragraph_index,
@@ -46614,6 +46765,7 @@ where
         x: f64,
         column_right: f64,
         line_height: f64,
+        allow_hard_breaks: bool,
     ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
         if !style.exact_line_spacing
             || style.bidi
@@ -46623,19 +46775,23 @@ where
                 resolve_physical_paragraph_alignment(&style.alignment, style.bidi),
                 PhysicalParagraphAlignment::Left
             )
-            || !text
-                .bytes()
-                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+            || !text.bytes().all(|byte| {
+                byte == b' ' || byte.is_ascii_graphic() || (allow_hard_breaks && byte == b'\n')
+            })
         {
             return Ok(None);
         }
         let lines =
             self.wrap_text_into_lines_cached(text, run_styles, x, style, 0, column_right)?;
         let natural_bottom = self.current_y + line_height * lines.len() as f64;
-        let anchor_line = lines
-            .iter()
-            .enumerate()
-            .find(|(_, line)| line.clusters.last().is_some_and(|last| offset <= last.end));
+        let anchor_line = lines.iter().enumerate().find(|(_, line)| {
+            line.clusters.last().is_some_and(|last| offset <= last.end)
+                || (allow_hard_breaks
+                    && line.break_range.is_some_and(|(start, end)| {
+                        offset < end
+                            || (line.break_kind == LineBreakKind::ParagraphEnd && offset == start)
+                    }))
+        });
         let Some((index, line)) = anchor_line else {
             return Ok(None);
         };
@@ -46699,6 +46855,117 @@ where
             })?;
         entry.bounds = bounds;
         Some(text_anchor)
+    }
+
+    fn windows_picture_overlap_option(&self, image: &RunImage) -> Option<bool> {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+        (word_layout_platform() == WordLayoutPlatform::Windows
+            && image.data_uri.is_some()
+            && image.chart.is_none()
+            && !image.layout.hidden()
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none())
+        .then(|| image.layout.options().allow_overlap.unwrap_or(true))
+    }
+
+    fn plan_windows_picture_overlap(
+        &self,
+        paragraph_index: usize,
+        pictures: &[(usize, &RunImage, usize)],
+        anchors: FloatingImageAnchors,
+        position_square_anchors: bool,
+        natural_anchor: impl Fn(usize) -> Result<Option<(f64, f64)>, JsValue>,
+    ) -> Result<HashMap<usize, FloatingObjectTransform>, JsValue> {
+        let mut result = HashMap::new();
+        if pictures.is_empty() || self.object_transform_preview.is_some() {
+            return Ok(result);
+        }
+        let already_painted = self.object_debug_regions.borrow();
+        let previous = || {
+            already_painted
+                .iter()
+                .filter(|picture| {
+                    picture.page == self.current_page_number
+                        && picture.paragraph_index < paragraph_index
+                })
+                .filter_map(|picture| {
+                    picture
+                        .picture_collision
+                        .map(|collision| (picture, collision))
+                })
+        };
+        let current_forbids_overlap = pictures
+            .iter()
+            .any(|(_, picture, _)| self.windows_picture_overlap_option(picture) == Some(false));
+        let has_line_relative_square = position_square_anchors
+            && pictures.iter().any(|(_, image, _)| {
+                image.layout.wrap == WrapMode::Square
+                    && Self::windows_picture_uses_text_anchor(&image.layout)
+            });
+        if !current_forbids_overlap
+            && !has_line_relative_square
+            && !previous().any(|(_, (allow, _))| !allow)
+        {
+            return Ok(result);
+        }
+        let mut frames: Vec<_> = previous()
+            .map(|(picture, (allow_overlap, effects))| {
+                let transform = FloatingObjectTransform {
+                    x: picture.x,
+                    y: picture.y,
+                    width: picture.width,
+                    height: picture.height,
+                    rotation_deg: picture.rotation_deg,
+                };
+                PictureOverlapFrame::new(transform, allow_overlap, effects)
+            })
+            .collect();
+        for &(run_index, picture, offset) in pictures {
+            let Some(allow_overlap) = self.windows_picture_overlap_option(picture) else {
+                continue;
+            };
+            let text_anchor = if Self::windows_picture_uses_text_anchor(&picture.layout) {
+                let Some(position) = natural_anchor(offset)? else {
+                    continue;
+                };
+                Some(position)
+            } else {
+                None
+            };
+            let transform = self.resolve_floating_object_transform(
+                FloatingObjectTarget {
+                    paragraph_index,
+                    run_index,
+                    kind: FloatingObjectKind::Image,
+                },
+                picture.width_px.unwrap_or(anchors.line_height).max(1.0),
+                picture.height_px.unwrap_or(anchors.line_height).max(1.0),
+                &picture.layout,
+                anchors.paragraph_top,
+                anchors.line_height,
+                anchors.column,
+                text_anchor,
+            );
+            let effects = effect_extent(&picture.layout).unwrap_or_default();
+            let mut frame = PictureOverlapFrame::new(transform, allow_overlap, effects);
+            let contact = self
+                .document_east_asian_rules
+                .compatibility_mode
+                .filter(|mode| *mode < 15)
+                .map_or(0.0, |_| points_to_px(0.05));
+            frame.place_after(&frames, self.page_width, contact);
+            if (has_line_relative_square && text_anchor.is_some())
+                || frame.transform.x != transform.x
+                || frame.transform.y != transform.y
+            {
+                result.insert(run_index, frame.transform);
+            }
+            frames.push(frame);
+        }
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -46865,10 +47132,26 @@ where
             anchor_column,
             text_anchor,
         );
+        self.floating_wrap_exclusion_for_transform(target.kind, layout, transform, anchor_column)
+    }
+
+    fn floating_wrap_exclusion_for_transform(
+        &self,
+        kind: FloatingObjectKind,
+        layout: &RunImageLayout,
+        transform: FloatingObjectTransform,
+        anchor_column: Option<(f64, f64)>,
+    ) -> Option<FloatExclusion> {
+        if !matches!(
+            layout.wrap,
+            WrapMode::Square | WrapMode::Tight | WrapMode::Through | WrapMode::TopAndBottom
+        ) {
+            return None;
+        }
         let radians = transform.rotation_deg.to_radians();
         let center_x = transform.x + transform.width / 2.0;
         let center_y = transform.y + transform.height / 2.0;
-        let windows_picture = target.kind == FloatingObjectKind::Image
+        let windows_picture = kind == FloatingObjectKind::Image
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let windows_rectangular_wrap =
@@ -46888,7 +47171,7 @@ where
             )
         };
         let (left, top, right, bottom) = effect_extent(layout)
-            .filter(|_| target.kind == FloatingObjectKind::Image)
+            .filter(|_| kind == FloatingObjectKind::Image)
             .map_or((0.0, 0.0, 0.0, 0.0), |extent| {
                 (extent.left, extent.top, extent.right, extent.bottom)
             });
@@ -78996,6 +79279,7 @@ mod tests {
             .borrow_mut()
             .push(RegisteredObjectRegion {
                 inline_picture: false,
+                picture_collision: None,
                 region: ObjectDebugInfo {
                     kind: FloatingObjectKind::Image,
                     paragraph_index: 5,
