@@ -36805,15 +36805,25 @@ impl WordDocument {
 
     /// How many text box paragraphs body paragraph `index` hosts: removing
     /// it takes their surfaces too.
+    fn surface_text_box_host(surface: &ParagraphSurface) -> Option<&[PathEntry]> {
+        match surface {
+            ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
+            ParagraphSurface::Math {
+                text_box: Some(location),
+                ..
+            } => Some(&location.host_path),
+            _ => None,
+        }
+    }
+
     pub(crate) fn hosted_text_box_surface_count(&self, index: usize) -> usize {
         let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(index) else {
             return 0;
         };
-        self.paragraph_surfaces
+        self.paragraph_surfaces[index + 1..]
             .iter()
-            .filter(|surface| {
-                matches!(surface, ParagraphSurface::TextBox { host_path, .. } if host_path == path)
-            })
+            .take_while(|surface| Self::surface_text_box_host(surface) == Some(path.as_slice()))
+            .filter(|surface| matches!(surface, ParagraphSurface::TextBox { .. }))
             .count()
     }
 
@@ -36823,9 +36833,38 @@ impl WordDocument {
             None => return false,
         };
 
+        let mut removed_top_level = None;
         let removed = match surface {
             ParagraphSurface::Math { .. } => false,
             ParagraphSurface::Body { path } => {
+                // A plain top-level removal leaves the existing surface order
+                // intact. Notes may change their placement or cross-references,
+                // and a host can have additional surfaces even when its runs
+                // have already been moved to another paragraph by a join.
+                if let [PathEntry::Element(body_index)] = path.as_slice() {
+                    if self
+                        .document
+                        .as_ref()
+                        .is_some_and(|doc| doc.footnotes.is_empty() && doc.endnotes.is_empty())
+                        && self
+                            .paragraph_surfaces
+                            .get(index + 1)
+                            .and_then(Self::surface_text_box_host)
+                            != Some(path.as_slice())
+                        && self.paragraph(index).is_some_and(|paragraph| {
+                            paragraph
+                                .properties
+                                .as_ref()
+                                .is_none_or(|properties| properties.section.is_none())
+                                && paragraph.runs.iter().all(|run| {
+                                    run.footnote_reference_ids.is_empty()
+                                        && run.endnote_reference_ids.is_empty()
+                                })
+                        })
+                    {
+                        removed_top_level = Some(*body_index);
+                    }
+                }
                 let Some(doc) = self.document_mut() else {
                     return false;
                 };
@@ -36962,10 +37001,52 @@ impl WordDocument {
             }
         };
 
-        if removed {
+        if removed
+            && !removed_top_level.is_some_and(|body_index| {
+                self.update_surfaces_after_top_level_removal(index, body_index)
+            })
+        {
             self.rebuild_paragraph_surfaces();
         }
         removed
+    }
+
+    fn update_surfaces_after_top_level_removal(
+        &mut self,
+        surface_index: usize,
+        body_index: usize,
+    ) -> bool {
+        let Ok(body_surface) = self.body_surface_indices.binary_search(&surface_index) else {
+            return false;
+        };
+        self.paragraph_surfaces.remove(surface_index);
+        for surface in &mut self.paragraph_surfaces[surface_index..] {
+            let path = match surface {
+                ParagraphSurface::Body { path }
+                | ParagraphSurface::Math {
+                    path: Some(path),
+                    text_box: None,
+                    note: None,
+                } => path,
+                ParagraphSurface::TextBox { host_path, .. } => host_path,
+                ParagraphSurface::Math {
+                    text_box: Some(location),
+                    ..
+                } => &mut location.host_path,
+                _ => continue,
+            };
+            if let Some(PathEntry::Element(index)) = path.first_mut() {
+                if *index > body_index {
+                    *index -= 1;
+                }
+            }
+        }
+        self.body_surface_indices.remove(body_surface);
+        for index in &mut self.body_surface_indices[body_surface..] {
+            *index -= 1;
+        }
+        self.text_metrics_cache.get_mut().invalidate_all();
+        true
     }
 
     pub fn remove_paragraph_range_at(&mut self, start: usize, end_inclusive: usize) -> bool {
