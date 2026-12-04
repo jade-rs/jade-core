@@ -319,6 +319,35 @@ def generate_close_tail_width_controls(output, fixtures=FIXTURES):
         yield name
 
 
+def close_interior_tile_origin_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size16-space4-line360'
+    for offset in (-144, -108, -72, -36, -13, -5, 3, 11, 36, 72, 108, 144):
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-shift{direction}{abs(offset)}', offset
+
+
+def generate_close_interior_tile_origins(output, fixtures=FIXTURES):
+    for seed, name, offset in close_interior_tile_origin_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+
+        def move(match):
+            margins = match[0]
+            if 'w:top="1008"' not in margins or 'w:bottom="1008"' not in margins:
+                raise ValueError(f'Unexpected section margins in {seed}')
+            return margins.replace('w:top="1008"', f'w:top="{1008 + offset}"').replace(
+                'w:bottom="1008"', f'w:bottom="{1008 - offset}"',
+            )
+
+        xml, count = re.subn(r'<w:pgMar\b[^>]*/>', move, xml)
+        if count != 1:
+            raise ValueError(f'Expected one section in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -355,4 +384,6 @@ if __name__ == '__main__':
     for fixture in generate_close_closing_tails(FIXTURES):
         print(fixture)
     for fixture in generate_close_tail_width_controls(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_interior_tile_origins(FIXTURES):
         print(fixture)
