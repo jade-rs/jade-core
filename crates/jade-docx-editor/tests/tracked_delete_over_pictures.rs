@@ -894,3 +894,77 @@ fn a_selection_of_only_a_picture_deletes_only_it() {
         );
     }
 }
+
+#[test]
+fn tracked_deletion_splits_mixed_floating_picture_runs_without_duplicating_the_picture() {
+    let picture = floating_picture(1, "rId10");
+    let drawing = picture
+        .strip_prefix("<w:r>")
+        .unwrap()
+        .strip_suffix("</w:r>")
+        .unwrap();
+    let body = format!(
+        "<w:p><w:r><w:t>AB</w:t>{drawing}<w:t>CD</w:t></w:r>{}</w:p>",
+        text("EF")
+    );
+    let seed = common::package(&body, &[("a.png", common::png())]);
+
+    for how in [How::Delete, How::Replace] {
+        for (from, to, removes_picture) in [(0, 1, false), (1, 3, true), (3, 4, false)] {
+            let mut session = common::Session::new(tracking(&seed));
+            let before = document_xml(&export(&session.document));
+            let at = surface(&session.document, 0);
+            delete(
+                &mut session,
+                SelectionRange::new(TextPosition::new(at, from), TextPosition::new(at, to)),
+                how,
+            );
+            let after = export(&session.document);
+            let after_xml = document_xml(&after);
+            let context = format!("{how:?}, [{from}, {to})");
+            assert_eq!(
+                objects(&session.document, 0)
+                    .into_iter()
+                    .map(|revision| revision.is_some())
+                    .collect::<Vec<_>>(),
+                [removes_picture],
+                "{context}: live model must contain one picture"
+            );
+            let output = saved(&after_xml, 0);
+            assert_eq!(output.drawings_deleted, [removes_picture], "{context}");
+            assert_eq!(output.drawings, saved(&before, 0).drawings, "{context}");
+            assert_eq!(output.deleted, &"ABCD"[from..to], "{context}");
+            let parsed = roxmltree::Document::parse(&after_xml).unwrap();
+            let before_drawing: String = body_paragraph(&parsed, 0)
+                .descendants()
+                .take_while(|node| !node.has_tag_name((W, "drawing")))
+                .filter(|node| node.has_tag_name((W, "t")) || node.has_tag_name((W, "delText")))
+                .filter_map(|node| node.text())
+                .collect();
+            assert_eq!(before_drawing, "AB", "{context}: anchor order");
+
+            let accepted = saved(&document_xml(&decided(&after, true)), 0);
+            assert_eq!(
+                accepted.drawings.len(),
+                usize::from(!removes_picture),
+                "{context}"
+            );
+            let rejected = saved(&document_xml(&decided(&after, false)), 0);
+            assert_eq!(rejected.drawings, output.drawings, "{context}");
+            assert_eq!(rejected.shown, "ABCDEF", "{context}");
+
+            session.undo();
+            assert_eq!(
+                document_xml(&export(&session.document)),
+                before,
+                "{context}"
+            );
+            session.redo();
+            assert_eq!(
+                document_xml(&export(&session.document)),
+                after_xml,
+                "{context}"
+            );
+        }
+    }
+}

@@ -36161,6 +36161,174 @@ impl WordDocument {
         text || objects
     }
 
+    /// The drawing child and its byte offset in an editable source run that
+    /// contains both text and a floating drawing.
+    fn mixed_floating_drawing(raw: Option<&DocxXmlDocument>, run: &Run) -> Option<(usize, usize)> {
+        if run.text.is_empty()
+            || run.field.is_some()
+            || !run
+                .image
+                .as_ref()
+                .is_some_and(|image| image.layout.kind == RunImageKind::Floating)
+        {
+            return None;
+        }
+        let source = raw?.element(run.node_id?)?;
+        let mut drawing = None;
+        let mut text_offset = 0;
+        for (index, child) in source.children.iter().enumerate() {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            match child.name.as_str() {
+                "w:rPr" => {}
+                "w:t" | "w:delText" => {
+                    text_offset += child
+                        .children
+                        .iter()
+                        .map(|node| match node {
+                            XmlNode::Text(text) | XmlNode::CData(text) => text.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>();
+                }
+                "w:tab" | "w:ptab" | "w:br" | "w:cr" => text_offset += 1,
+                "w:softHyphen" => text_offset += '\u{00AD}'.len_utf8(),
+                "w:noBreakHyphen" => text_offset += '\u{2011}'.len_utf8(),
+                "w:sym" => {
+                    text_offset += Self::symbol_char_from_element(child).map_or(0, char::len_utf8);
+                }
+                "w:drawing" | "mc:AlternateContent" if drawing.is_none() => {
+                    drawing = Some((index, text_offset));
+                }
+                _ => return None,
+            }
+        }
+        drawing.filter(|&(_, offset)| {
+            text_offset == run.text.len() && run.text.is_char_boundary(offset)
+        })
+    }
+
+    pub(crate) fn has_mixed_floating_drawing_in_range(
+        &self,
+        paragraph_index: usize,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        self.mixed_floating_drawings_in_range(paragraph_index, start, end)
+            .next()
+            .is_some()
+    }
+
+    fn mixed_floating_drawings_in_range(
+        &self,
+        paragraph_index: usize,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let mut seen = 0;
+        self.paragraph(paragraph_index)
+            .into_iter()
+            .flat_map(|paragraph| &paragraph.runs)
+            .enumerate()
+            .map(move |(index, run)| {
+                let offset = seen;
+                seen += run.text.len();
+                (index, offset, seen, run)
+            })
+            .take_while(move |&(_, offset, _, _)| offset < end)
+            .filter(move |&(_, _, run_end, _)| start <= run_end)
+            .filter_map(move |(index, _, _, run)| {
+                let (child, offset) =
+                    Self::mixed_floating_drawing(self.raw_document.as_ref(), run)?;
+                Some((index, child, offset))
+            })
+    }
+
+    /// Gives the floating drawing a run of its own at its source position.
+    /// Text revision splits can then move or mark that run once and preserve
+    /// the original DrawingML, including any compatibility fallback.
+    fn separate_mixed_floating_drawings(
+        &mut self,
+        paragraph_index: usize,
+        start: usize,
+        end: usize,
+    ) {
+        let drawings: Vec<_> = self
+            .mixed_floating_drawings_in_range(paragraph_index, start, end)
+            .collect();
+        for (index, drawing, offset) in drawings.into_iter().rev() {
+            let run = self
+                .paragraph(paragraph_index)
+                .expect("bound paragraph")
+                .runs[index]
+                .clone();
+            let id = run.node_id.expect("bound run");
+            let raw = self.raw_document.as_mut().expect("bound source document");
+            let Some((parent, position)) = raw.parent_with_child_position(id) else {
+                continue;
+            };
+            let parent_id = parent.id;
+            let XmlNode::Element(source) = &parent.children[position] else {
+                continue;
+            };
+            let mut source = source.clone();
+            let after_children = source.children.split_off(drawing + 1);
+            let drawing = source.children.pop().expect("source drawing");
+            let properties = source.children.iter().find_map(|node| match node {
+                XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
+                _ => None,
+            });
+            source.children.retain(
+                |node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"),
+            );
+            let mut elements = Vec::with_capacity(3);
+            let mut runs = Vec::with_capacity(3);
+            for (range, children, is_drawing) in [
+                (0..offset, source.children, false),
+                (offset..offset, vec![drawing], true),
+                (offset..run.text.len(), after_children, false),
+            ] {
+                if range.is_empty() && !is_drawing {
+                    continue;
+                }
+                let mut piece = run.with_text_range(range);
+                let mut element = raw.create_element_preserving_child_ids(
+                    "w:r",
+                    source.attributes.clone(),
+                    children,
+                );
+                if let Some(properties) = &properties {
+                    element.children.insert(
+                        0,
+                        XmlNode::Element(Self::clone_element_fresh(raw, properties)),
+                    );
+                }
+                if !is_drawing {
+                    piece.image = None;
+                }
+                piece.node_id = Some(element.id);
+                piece.text_node_id = element.children.iter().find_map(|node| match node {
+                    XmlNode::Element(element)
+                        if matches!(element.name.as_str(), "w:t" | "w:delText") =>
+                    {
+                        Some(element.id)
+                    }
+                    _ => None,
+                });
+                elements.push(XmlNode::Element(element));
+                runs.push(piece);
+            }
+            let parent = raw.element_mut(parent_id).expect("source run parent");
+            parent.children.splice(position..=position, elements);
+            raw.rebuild_index_for_subtree(parent_id);
+            self.paragraph_mut(paragraph_index)
+                .expect("bound paragraph")
+                .runs
+                .splice(index..=index, runs);
+        }
+    }
+
     /// Notes the pictures, shapes and text boxes inside `range` (rendered
     /// offsets) for the tracked deletion about to be recorded over it: the
     /// inline ones whose character it holds, and the floating ones anchored
@@ -36213,7 +36381,10 @@ impl WordDocument {
                     .map(|image| &image.layout)
                     .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout));
                 if let Some(layout) = layout {
-                    if layout.kind == RunImageKind::Floating && from <= offset && offset < to {
+                    let anchor = offset
+                        + Self::mixed_floating_drawing(self.raw_document.as_ref(), run)
+                            .map_or(0, |(_, offset)| offset);
+                    if layout.kind == RunImageKind::Floating && from <= anchor && anchor < to {
                         covered.entry(paragraph_index).or_default().insert(ordinal);
                     }
                     ordinal += 1;
@@ -36356,6 +36527,7 @@ impl WordDocument {
             return false;
         };
 
+        self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
         let zero_width = self.zero_width_runs(paragraph_index);
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
