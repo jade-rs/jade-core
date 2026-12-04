@@ -22,7 +22,7 @@ from generate_windows_hairline_pattern_cases import (
 )
 from compare_windows_close_dash_print import compare_close_dash_sides
 from generate_windows_close_dash_flow_cases import (
-    close_divider_spacing_variants, close_side_column_variants,
+    close_divider_spacing_variants, close_side_column_variants, close_side_origin_variants,
 )
 from generate_windows_close_dash_join_cases import (
     close_dash_divider_variants, close_dash_side_variants, close_side_spacing_variants,
@@ -149,6 +149,7 @@ CLOSE_DASH_SIDES_CAPTURE_SHA256 = 'bf2f6b6c779d6e5c52d471e062a378007363025673497
 CLOSE_SIDE_SPACING_CAPTURE_SHA256 = '0d69bda4d13c6a0a08f82bde0cc12c9a15e1806c8c1b44bdc68e0cd18e8eb280'
 CLOSE_DIVIDER_SPACE_CAPTURE_SHA256 = '59327f1bd7a96e6f609d2404c6b5c9653d498bf1a6482b786e7f3b36702b712d'
 CLOSE_SIDE_COLUMN_CAPTURE_SHA256 = '5b6b9c1a20ca00ab5e9c7867b155951b1792ce4e2e312627aad1d8b1a84f7bda'
+CLOSE_SIDE_ORIGINS_CAPTURE_SHA256 = 'e5ec74a94f6764edefc92baba47cc4633b70148427f7a8598894f26ed912f9b1'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -700,6 +701,14 @@ if __name__ == '__main__':
 
     capture = CAPTURE_ROOT / 'paragraph-close-side-column' / f'word-{WORD_VERSION}.zip'
     check_capture(capture, CLOSE_SIDE_COLUMN_CAPTURE_SHA256, {name for _, name, _ in close_side_column_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True,
+                  compare_vector_shapes=partial(compare_close_dash_sides, capture))
+
+    capture = CAPTURE_ROOT / 'paragraph-close-side-origins' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, CLOSE_SIDE_ORIGINS_CAPTURE_SHA256,
+                  {name for _, name, _ in close_side_origin_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True,

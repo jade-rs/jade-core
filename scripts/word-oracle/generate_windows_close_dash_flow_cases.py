@@ -1,9 +1,12 @@
 """Generate Word close-dash borders at different flow locations."""
 from itertools import product
+import re
+from zipfile import ZipFile
 
 from generate_windows_close_dash_join_cases import generate_close_dash_sides
 from generate_windows_patterned_box_cases import FIXTURES, PREFIX
 from generate_windows_paragraph_border_property_cases import generate_variants, update_edge
+from generate_windows_script_cases import write
 
 
 def close_divider_spacing_variants():
@@ -30,8 +33,30 @@ def generate_close_side_columns(output, fixtures=FIXTURES):
     yield from generate_close_dash_sides(output, fixtures, variants=close_side_column_variants)
 
 
+def close_side_origin_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (3, 9, 15, 21)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-margin-plus{offset}', offset
+
+
+def generate_close_side_origins(output, fixtures=FIXTURES):
+    for seed, name, offset in close_side_origin_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:top=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) + offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_columns(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_origins(FIXTURES):
         print(fixture)
