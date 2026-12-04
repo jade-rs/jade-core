@@ -22,8 +22,6 @@ from generate_windows_hairline_pattern_cases import (
 from generate_windows_hairline_join_cases import (
     hairline_shared_side_variants, hairline_solid_side_variants, nominal_mixed_join_variants,
 )
-    hairline_solid_side_variants, nominal_mixed_join_variants,
-)
 from generate_windows_hairline_keep_cases import (
     hairline_dot_grid_variants,
     same_flow_keep_variants,
