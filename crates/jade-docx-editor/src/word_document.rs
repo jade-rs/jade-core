@@ -2075,16 +2075,13 @@ impl TableCellRectangle {
         Some(&surfaces[first..after_last])
     }
 
-    pub(crate) fn has_nested_tables(&self, document: &WordDocument, index: usize) -> bool {
-        let (row, cell) = self.cells[index];
-        document
-            .body_table_at_path(&self.table_path)
-            .is_some_and(|table| {
-                table.rows[row].cells[cell]
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, BodyElement::Table(_)))
-            })
+    pub(crate) fn cell<'a>(
+        &self,
+        document: &'a WordDocument,
+        index: usize,
+    ) -> Option<&'a TableCell> {
+        let (row, cell) = *self.cells.get(index)?;
+        self.table(document)?.rows.get(row)?.cells.get(cell)
     }
 }
 
