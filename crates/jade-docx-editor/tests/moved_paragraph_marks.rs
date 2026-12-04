@@ -756,12 +756,7 @@ mod marks_with_nothing_to_join {
         ]
         .concat();
         let name = "moved from above a table";
-        decide_all(
-            name,
-            &body,
-            true,
-            &["Keep", "", "Cell", "Middle", "Src", "End"],
-        );
+        decide_all(name, &body, true, &["Keep", "Cell", "Middle", "Src", "End"]);
         decide_all(
             name,
             &body,
@@ -787,7 +782,7 @@ mod marks_with_nothing_to_join {
             name,
             &body,
             false,
-            &["Keep", "Src", "Middle", "", "Cell", "End"],
+            &["Keep", "Src", "Middle", "Cell", "End"],
         );
     }
 
