@@ -37687,11 +37687,16 @@ impl WordDocument {
                 let Some(body) = doc.body.as_mut() else {
                     return false;
                 };
+                let previous_body_len = body.elements.len();
                 let removed_id = Self::remove_paragraph_by_path(&mut body.elements, &path);
-                // A top-level paragraph shifts every later section range and
-                // takes any section break on its mark along, so rebuild the
-                // ranges as a split does.
-                if path.len() == 1 {
+                // An ordinary paragraph shifts the existing ranges. If a
+                // section break or the last block of a section went away,
+                // derive the new sections and their inherited properties.
+                if path.len() == 1
+                    && !removed_top_level.is_some_and(|body_index| {
+                        Self::shift_sections_after_body_removal(doc, body_index, previous_body_len)
+                    })
+                {
                     Self::rebuild_section_ranges(doc);
                 }
                 if let Some(node_id) = removed_id {
@@ -39108,6 +39113,40 @@ impl WordDocument {
     pub(crate) fn rebuild_section_ranges(document: &mut Document) {
         document.sections = Self::section_ranges(document);
         document.sync_page_settings_with_first_section();
+    }
+
+    fn shift_sections_after_body_removal(
+        document: &mut Document,
+        body_index: usize,
+        previous_body_len: usize,
+    ) -> bool {
+        if document
+            .sections
+            .last()
+            .is_none_or(|section| section.end != previous_body_len)
+        {
+            return false;
+        }
+        let index = document
+            .sections
+            .partition_point(|section| section.end <= body_index);
+        let Some((section, following)) = document
+            .sections
+            .get_mut(index..)
+            .and_then(|ranges| ranges.split_first_mut())
+        else {
+            return false;
+        };
+        if section.start > body_index || section.end - section.start == 1 {
+            return false;
+        }
+        section.end -= 1;
+        for range in following {
+            range.start -= 1;
+            range.end -= 1;
+        }
+        document.sync_page_settings_with_first_section();
+        true
     }
 
     fn section_ranges(document: &Document) -> Vec<SectionRange> {
@@ -65774,6 +65813,33 @@ mod tests {
             reopened.page_number_format(Some(1))
         );
         assert_eq!(reopened.export_docx().unwrap(), before_read);
+    }
+
+    #[test]
+    fn removing_a_body_paragraph_keeps_the_same_ranges_as_rebuilding() {
+        for fixture in ["header-footer-sections.docx", "hello.docx"] {
+            let data = std::fs::read(fixture_path(fixture)).unwrap();
+            let load =
+                || executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            let source = load();
+            for index in 0..source.paragraph_count() {
+                if !source.is_top_level_body_paragraph_surface(index) {
+                    continue;
+                }
+                let mut edited = load();
+                assert!(edited.remove_paragraph_at(index), "{fixture} {index}");
+                let edited = edited.document.as_ref().unwrap();
+                let expected = WordDocument::section_ranges(edited);
+                assert_eq!(edited.sections.len(), expected.len(), "{fixture} {index}");
+                for (actual, expected) in edited.sections.iter().zip(expected) {
+                    assert_eq!(
+                        (actual.start, actual.end, &actual.properties),
+                        (expected.start, expected.end, &expected.properties),
+                        "{fixture} {index}"
+                    );
+                }
+            }
+        }
     }
 
     /// The final section range mirrors the body-level `w:sectPr`. A toggle
