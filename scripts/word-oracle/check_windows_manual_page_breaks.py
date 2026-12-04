@@ -924,6 +924,23 @@ def check_modern_contour_pictures(output_dir, native_executable, system_fonts):
     )
 
 
+
+def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_rotated_contour_cases import rotated_contour_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'rotated-picture-contours' / f'word-{WORD_VERSION}.zip',
+        '9208bf9538f3e57ff4f38b1ce4c1dfa4fec3774909b97e928eba6de655b0047d',
+        {name for name, *_ in rotated_contour_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1051,6 +1068,7 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
     check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
+    check_rotated_picture_contours(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
