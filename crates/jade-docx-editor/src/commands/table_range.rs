@@ -6,6 +6,7 @@ use super::inline_objects::{inline_objects_in_range, InlineObject};
 use super::insert_text::InsertTextCommand;
 use super::range_notes::{note_marks_in_rendered_range, DeleteRangeNotesCommand};
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::document::BodyElement;
 use crate::docx_xml::XmlNodeId;
 use crate::word_document::{TableCellRectangle, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -70,17 +71,26 @@ impl ReplaceTableCellContentsCommand {
         }
 
         let range = cell_range(ctx.document, &self.rectangle)?;
-        let nested = self.rectangle.has_nested_tables(ctx.document, cell);
+        let model = self
+            .rectangle
+            .cell(ctx.document, cell)
+            .ok_or(CommandError::ParagraphUnavailable)?;
+        let nested = model
+            .blocks
+            .iter()
+            .any(|block| matches!(block, BodyElement::Table(_)));
+        let cell_id = model.node_id;
         let text = if cell == 0 && !nested {
             self.text.clone()
         } else {
             String::new()
         };
         let (start, end) = range.normalized();
-        if start != end || !text.is_empty() {
+        if nested || start != end || !text.is_empty() {
             let insert = InsertTextCommand::new(range, text, None);
             let command: Box<dyn Command> = if nested {
-                Box::new(insert.deleting_selected_tables())
+                let scope = cell_id.map_or(TableDeletion::Range, TableDeletion::Cell);
+                Box::new(insert.with_table_deletion(scope))
             } else {
                 Box::new(insert)
             };
@@ -186,12 +196,19 @@ fn only_deleted_text(document: &WordDocument, paragraph: usize, from: usize, to:
     to <= offset
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TableDeletion {
+    Range,
+    Cell(XmlNodeId),
+}
+
 pub(super) fn delete_range_with_tables(
     ctx: &mut CommandContext<'_>,
     start: TextPosition,
     end: TextPosition,
+    scope: TableDeletion,
 ) -> CommandResult<Option<WordDocumentSnapshot>> {
-    if start.paragraph == end.paragraph && start.offset == end.offset {
+    if matches!(scope, TableDeletion::Range) && start == end {
         return Ok(None);
     }
     // A top-level body paragraph cannot belong to a table. This also
@@ -201,14 +218,33 @@ pub(super) fn delete_range_with_tables(
     {
         return Ok(None);
     }
+    let raw = ctx.document.raw_document.as_ref();
+    let cell_path = match scope {
+        TableDeletion::Range => None,
+        TableDeletion::Cell(cell) => raw.and_then(|raw| raw.path(cell)),
+    };
     let mut tables = Vec::new();
     let mut covered = HashSet::new();
     ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
             return;
         }
-        if paragraphs.iter().all(|p| {
-            *p >= start.paragraph
+        let selected = match scope {
+            // An explicit cell rectangle includes all nested tables, even
+            // when its last paragraph is empty and the range ends at zero.
+            TableDeletion::Cell(_) => cell_path.as_ref().is_some_and(|cell| {
+                raw.and_then(|raw| raw.path(id))
+                    .is_some_and(|table| table.as_slice().starts_with(cell.as_slice()))
+            }),
+            // Selecting just the text inside a table does not select its grid.
+            TableDeletion::Range
+                if paragraphs.first() == Some(&start.paragraph)
+                    && paragraphs.last() == Some(&end.paragraph) =>
+            {
+                false
+            }
+            TableDeletion::Range => paragraphs.iter().all(|p| {
+                *p >= start.paragraph
                 && *p <= end.paragraph
                 && (*p != start.paragraph || only_deleted_text(ctx.document, *p, 0, start.offset))
                 // The range end is exclusive. Reaching an empty cell at offset
@@ -216,7 +252,9 @@ pub(super) fn delete_range_with_tables(
                 && (*p != end.paragraph
                     || (end.offset > 0
                         && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
-        }) {
+            }),
+        };
+        if selected {
             covered.extend(paragraphs.iter().copied());
             tables.push(id);
         }

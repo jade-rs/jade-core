@@ -139,6 +139,21 @@ fn deleting_inside_a_table_clears_whole_cells_and_keeps_the_table() {
 }
 
 #[test]
+fn cutting_the_text_inside_a_one_cell_table_keeps_its_grid() {
+    let body = format!(
+        "<w:tbl><w:tr>{}</w:tr></w:tbl>{}",
+        cell("inside"),
+        paragraph("after")
+    );
+    for tracked in [false, true] {
+        let document = edit(&body, (0, 0), (0, "inside".len()), "", tracked);
+        assert_eq!(document.table_dimensions(0), Some((1, 1)));
+        assert_eq!(contents(&document), ["", "after"]);
+        assert!(document.table_row_revisions().is_empty());
+    }
+}
+
+#[test]
 fn rectangle_uses_grid_columns_and_keeps_one_paragraph_per_cleared_cell() {
     let merged = format!(
         r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>{}{}</w:tc>"#,
@@ -167,6 +182,28 @@ fn clearing_an_outer_cell_removes_its_nested_table() {
     let document = edit(&body, (0, 1), (5, 1), "X", false);
     assert!(document.table_by_order(1).is_none());
     assert_eq!(contents(&document), ["X", "", "c1", "", "", "c2"]);
+}
+
+#[test]
+fn clearing_an_outer_cell_removes_its_nested_table_ending_in_an_empty_cell() {
+    let nested = table(&[format!("{}{}", cell("inside"), cell(""))]);
+    let untouched = format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", cell("keep nested"));
+    let body = table(&[
+        format!(
+            "<w:tc>{}{nested}</w:tc>{}<w:tc>{untouched}<w:p/></w:tc>",
+            paragraph("before"),
+            cell("b1")
+        ),
+        [cell("a2"), cell("b2"), cell("c2")].concat(),
+    ]);
+    let document = edit(&body, (0, 1), (7, 1), "X", false);
+    assert_eq!(document.table_dimensions(0), Some((2, 3)));
+    assert_eq!(document.table_dimensions(1), Some((1, 1)));
+    assert!(document.table_by_order(2).is_none());
+    assert_eq!(
+        contents(&document),
+        ["X", "", "keep nested", "", "", "", "c2"]
+    );
 }
 
 #[test]

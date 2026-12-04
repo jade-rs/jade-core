@@ -5,6 +5,7 @@ use super::delete_text::{
 };
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
 use super::raw_xml_undo::RawXmlUndo;
+use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
     insert_after_inline_objects, insert_after_note_references, normalize_break_runs,
@@ -22,7 +23,7 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 pub struct InsertTextCommand {
     range: SelectionRange,
     text: String,
-    delete_selected_tables: bool,
+    table_deletion: Option<TableDeletion>,
     retained_suffix_len: usize,
     inline_properties: Option<RunProperties>,
     previous_runs: Option<Vec<Run>>,
@@ -59,7 +60,7 @@ impl InsertTextCommand {
         Self {
             range,
             text,
-            delete_selected_tables: false,
+            table_deletion: None,
             retained_suffix_len: 0,
             inline_properties,
             previous_runs: None,
@@ -77,8 +78,12 @@ impl InsertTextCommand {
 
     /// Server range deletion includes tables whose complete content is selected.
     /// Browser text selections retain their existing cell-clearing behavior.
-    pub(crate) fn deleting_selected_tables(mut self) -> Self {
-        self.delete_selected_tables = true;
+    pub(crate) fn deleting_selected_tables(self) -> Self {
+        self.with_table_deletion(TableDeletion::Range)
+    }
+
+    pub(super) fn with_table_deletion(mut self, scope: TableDeletion) -> Self {
+        self.table_deletion = Some(scope);
         self
     }
 
@@ -135,8 +140,8 @@ impl InsertTextCommand {
         let start_offset = start.offset.min(start_len);
         let end_offset = end.offset.min(end_len);
 
-        if self.delete_selected_tables && self.text.is_empty() {
-            if let Some(snapshot) = super::table_range::delete_range_with_tables(ctx, start, end)? {
+        if let Some(scope) = self.table_deletion.filter(|_| self.text.is_empty()) {
+            if let Some(snapshot) = delete_range_with_tables(ctx, start, end, scope)? {
                 self.previous_snapshot = Some(snapshot);
                 self.previous_selection = previous_selection;
                 self.in_place = None;

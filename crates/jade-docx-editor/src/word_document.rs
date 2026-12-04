@@ -54,7 +54,7 @@ use crate::Options;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use jade_docx_headless_api::HeadlessChangeCaseMode;
-use jade_docx_layout::selection::{SelectionRange, TextPosition};
+use jade_docx_layout::selection::{CellRectSelection, SelectionRange, TextPosition};
 use jade_docx_writer::{self, DocxWriteError};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -2075,16 +2075,13 @@ impl TableCellRectangle {
         Some(&surfaces[first..after_last])
     }
 
-    pub(crate) fn has_nested_tables(&self, document: &WordDocument, index: usize) -> bool {
-        let (row, cell) = self.cells[index];
-        document
-            .body_table_at_path(&self.table_path)
-            .is_some_and(|table| {
-                table.rows[row].cells[cell]
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, BodyElement::Table(_)))
-            })
+    pub(crate) fn cell<'a>(
+        &self,
+        document: &'a WordDocument,
+        index: usize,
+    ) -> Option<&'a TableCell> {
+        let (row, cell) = *self.cells.get(index)?;
+        self.table(document)?.rows.get(row)?.cells.get(cell)
     }
 }
 
@@ -22770,37 +22767,16 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
-        let grid = Self::table_grid_cells(table);
-        let at = |row: usize, cell: usize| {
-            grid.iter()
-                .find(|(r, c, _)| (*r, *c) == (row, cell))
-                .map(|(_, _, place)| *place)
-        };
-        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
-        let rect = jade_docx_layout::selection::CellRectSelection::between(
-            0,
-            &places,
-            at(first_row, first_cell)?,
-            at(last_row, last_cell)?,
-        );
-        let cells = grid
-            .iter()
-            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
-            .map(|(row, cell, _)| (*row, *cell))
-            .collect();
-        let mut rectangle = TableCellRectangle {
-            table_path: table_path.to_vec(),
-            cells,
-            trailing_break: false,
-        };
+        let (mut rectangle, rect) = Self::rectangle_between_cells(
+            table_path,
+            table,
+            (first_row, first_cell),
+            (last_row, last_cell),
+        )?;
         if start.offset == 0
             && first_cell == 0
             && last_cell + 1 == table.rows[last_row].cells.len()
-            && rectangle.len()
-                == table.rows[rect.rows.0..=rect.rows.1]
-                    .iter()
-                    .map(|row| row.cells.len())
-                    .sum::<usize>()
+            && rectangle.len() == Self::cells_in_grid_rows(table, rect)
         {
             rectangle.trailing_break = rectangle
                 .cell_range(self, 0)
@@ -22810,6 +22786,66 @@ impl WordDocument {
                     .is_some_and(|range| range.focus == end);
         }
         Some(rectangle)
+    }
+
+    /// Builds the rectangle for a cell selected explicitly in the layout,
+    /// including an empty cell and the continuations of a vertical merge.
+    pub fn explicit_body_cell_rectangle(
+        &self,
+        table_order: usize,
+        paragraph: usize,
+    ) -> Option<TableCellRectangle> {
+        let ParagraphSurface::Body { path } = self.paragraph_surfaces.get(paragraph)? else {
+            return None;
+        };
+        let table = self.table_by_order(table_order)?;
+        let (depth, cell) = path.iter().enumerate().rev().find_map(|(depth, entry)| {
+            let PathEntry::TableCell { row, cell } = *entry else {
+                return None;
+            };
+            let candidate = self.body_table_at_path(&path[..depth])?;
+            std::ptr::eq(candidate, table).then_some((depth, (row, cell)))
+        })?;
+        let (mut rectangle, rect) =
+            Self::rectangle_between_cells(&path[..depth], table, cell, cell)?;
+        rectangle.trailing_break = rectangle.len() == Self::cells_in_grid_rows(table, rect);
+        Some(rectangle)
+    }
+
+    fn cells_in_grid_rows(table: &Table, rect: CellRectSelection) -> usize {
+        table.rows[rect.rows.0..=rect.rows.1]
+            .iter()
+            .map(|row| row.cells.len())
+            .sum()
+    }
+
+    fn rectangle_between_cells(
+        table_path: &[PathEntry],
+        table: &Table,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Option<(TableCellRectangle, CellRectSelection)> {
+        let grid = Self::table_grid_cells(table);
+        let at = |position| {
+            grid.iter()
+                .find(|(row, cell, _)| (*row, *cell) == position)
+                .map(|(_, _, place)| *place)
+        };
+        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
+        let rect = CellRectSelection::between(0, &places, at(start)?, at(end)?);
+        let cells = grid
+            .iter()
+            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
+            .map(|(row, cell, _)| (*row, *cell))
+            .collect();
+        Some((
+            TableCellRectangle {
+                table_path: table_path.to_vec(),
+                cells,
+                trailing_break: false,
+            },
+            rect,
+        ))
     }
 
     /// Where each original editable paragraph lands after a cell edit. Body
@@ -30894,11 +30930,14 @@ impl WordDocument {
             .rows
             .iter()
             .map(|row| {
-                let cell_end = Self::row_cell_boundaries(row)
-                    .last()
-                    .map(|boundary| boundary.end)
-                    .unwrap_or(row.grid_before.unwrap_or(0) as usize);
-                cell_end + row.grid_after.unwrap_or(0) as usize
+                let cell_columns: usize = row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.span.unwrap_or(1).max(1) as usize)
+                    .sum();
+                row.grid_before.unwrap_or(0) as usize
+                    + cell_columns
+                    + row.grid_after.unwrap_or(0) as usize
             })
             .max()
             .unwrap_or(0)
