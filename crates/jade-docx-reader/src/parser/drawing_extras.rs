@@ -407,13 +407,6 @@ impl DrawingExtras {
     /// Puts what was read onto a picture.
     pub fn apply_to_image(self, image: &mut RunImage, mut format: PictureFormat) {
         self.apply_to_layout(&mut image.layout);
-        if let Some(distances) = self.anchor_wrap_distances.filter(|distances| {
-            distances.left.is_none()
-                || distances.right.is_none()
-                || *distances != image.layout.wrap_distances()
-        }) {
-            image.layout.options_mut().wrap_distances = Some(distances);
-        }
         format.blip_effects = self.blip_effects;
         format.corrections = (!self.corrections.is_empty()
             || self.corrections.original_relationship_id.is_some())
@@ -443,6 +436,11 @@ impl DrawingExtras {
     }
 
     fn apply_to_layout(&self, layout: &mut RunImageLayout) {
+        let wrap_distances = self.anchor_wrap_distances.filter(|distances| {
+            distances.left.is_none()
+                || distances.right.is_none()
+                || *distances != layout.wrap_distances()
+        });
         let options = AnchorOptions {
             object_id: self.object_id,
             name: self.name.clone(),
@@ -451,7 +449,7 @@ impl DrawingExtras {
             allow_overlap: self.allow_overlap,
             layout_in_cell: self.layout_in_cell,
             effect_extent: layout.options().effect_extent,
-            wrap_distances: None,
+            wrap_distances,
         };
         layout.options = (options != AnchorOptions::default()).then(|| Box::new(options));
     }

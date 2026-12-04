@@ -22582,7 +22582,7 @@ where
                         .borrow_mut()
                         .push(RegisteredObjectRegion {
                             inline_picture: false,
-                            picture_collision: None,
+                            drawing_collision: None,
                             region: ObjectDebugInfo {
                                 kind: FloatingObjectKind::Image,
                                 paragraph_index,
@@ -22692,6 +22692,7 @@ where
                         frame.paragraph_top,
                         frame.line_height,
                         true,
+                        None,
                         None,
                     )
                     .map(|_| ())

@@ -92,10 +92,8 @@ fn stack_vml_copy(drawing: &mut XmlElement, relative_height: u32) {
             let XmlNode::Element(child) = node else {
                 continue;
             };
-            if in_fallback && element.name == "w:pict" && child.name.starts_with("v:") {
-                if vml_z_index(child).is_some() {
-                    set_vml_z_index(child, z_index);
-                }
+            if in_fallback && element.name == "w:pict" && is_vml_shape(child) {
+                set_vml_z_index(child, z_index);
                 continue;
             }
             walk(child, z_index, in_fallback);
@@ -104,12 +102,20 @@ fn stack_vml_copy(drawing: &mut XmlElement, relative_height: u32) {
     walk(drawing, z_index, false);
 }
 
-/// A VML shape's `z-index`, from its `style`.
-fn vml_z_index(shape: &XmlElement) -> Option<i64> {
-    crate::drawing_xml::get_attr(shape, "style")?
-        .split(';')
-        .find_map(|part| part.trim().strip_prefix("z-index:"))
-        .and_then(|value| value.trim().parse().ok())
+fn is_vml_shape(element: &XmlElement) -> bool {
+    matches!(
+        element.name.as_str(),
+        "v:shape"
+            | "v:group"
+            | "v:rect"
+            | "v:roundrect"
+            | "v:oval"
+            | "v:line"
+            | "v:polyline"
+            | "v:curve"
+            | "v:arc"
+            | "v:image"
+    )
 }
 
 /// Sets a VML shape's `z-index` in its `style`, adding one if it has none.
@@ -255,8 +261,8 @@ impl WordDocument {
             );
             stack_vml_copy(run, relative_height);
         } else {
-            // The shape itself: Word writes the `v:shapetype` it draws from
-            // before it in the same `w:pict`.
+            // The shape itself, not the `v:shapetype` Word writes before it
+            // in the same `w:pict`.
             let shape = run
                 .children
                 .iter_mut()
@@ -266,11 +272,7 @@ impl WordDocument {
                 })
                 .flat_map(|pict| pict.children.iter_mut())
                 .find_map(|node| match node {
-                    XmlNode::Element(element)
-                        if element.name.starts_with("v:") && element.name != "v:shapetype" =>
-                    {
-                        Some(element)
-                    }
+                    XmlNode::Element(element) if is_vml_shape(element) => Some(element),
                     _ => None,
                 })
                 .ok_or("the object has no drawing")?;

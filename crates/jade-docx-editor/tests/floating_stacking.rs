@@ -338,16 +338,6 @@ fn assert_copies_agree(bytes: &[u8], context: &str) {
 /// Runs `edit`, then checks the saved package reopens the same and that
 /// undo and redo give it back byte for byte. Returns the objects added.
 fn edit(session: &mut Session, edit: impl FnOnce(&mut Session)) -> Vec<(String, Stacked)> {
-    edit_with(session, true, edit)
-}
-
-/// [`edit`]; with `exact_undo` false, undo need only give back how every
-/// object stacks.
-fn edit_with(
-    session: &mut Session,
-    exact_undo: bool,
-    edit: impl FnOnce(&mut Session),
-) -> Vec<(String, Stacked)> {
     let before = export(&session.document);
     edit(session);
     let after = export(&session.document);
@@ -356,11 +346,7 @@ fn edit_with(
     assert_eq!(stacked(&reopened), stacked(&after), "reopened");
     session.undo();
     let undone = export(&session.document);
-    if exact_undo {
-        assert!(undone == before, "undo");
-    } else {
-        assert_eq!(stacked(&undone), stacked(&before), "undo");
-    }
+    assert!(undone == before, "undo");
     session.redo();
     assert!(export(&session.document) == after, "redo");
     added(&before, &after)
@@ -483,9 +469,7 @@ fn new_ink_annotations_go_in_front() {
 #[test]
 fn a_text_box_taken_out_of_line_goes_in_front() {
     let mut session = Session::new(common::load(&seed()));
-    // Undo restores the inline frame with its namespace declared again on
-    // it, which is not about stacking.
-    let added = edit_with(&mut session, false, |session| {
+    let added = edit(&mut session, |session| {
         let target = target(&session.document, 4);
         session.run(Box::new(FormatTextBoxCommand::new(
             target,
@@ -735,4 +719,60 @@ fn arrange_restacks_the_vml_copy_too() {
         let expected = i64::from(height) - if copy.behind { BEHIND } else { 0 };
         assert_eq!(copy.z_index, Some(expected), "{name}: {saved:?}");
     }
+}
+
+#[test]
+fn arranging_a_vml_shape_keeps_the_type_definition_unmodified() {
+    let drawing = vml_shape("Typed", Some(FRONT.into())).replacen(
+        "<w:pict>",
+        &format!(r#"<w:pict><v:shapetype xmlns:v="{V}" id="_x0000_t202"/>"#),
+        1,
+    );
+    let seed = common::package(
+        &format!(
+            "<w:p>{drawing}</w:p><w:p>{}</w:p>",
+            alternate_box("Other", 2, 251_660_288, false)
+        ),
+        &[],
+    );
+    let mut session = Session::new(common::load(&seed));
+    let original = export(&session.document);
+    let object = target(&session.document, 0);
+    session.arrange_object(object, Arrange::ToBack).unwrap();
+    let after = export(&session.document);
+    let xml = common::part(&after, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let definition = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((V, "shapetype")))
+        .unwrap();
+    assert_eq!(definition.attribute("style"), None);
+    let reopened = common::load(&after);
+    let height = relative_height(&session.document, 0).unwrap();
+    assert_ne!(height, FRONT);
+    assert_eq!(relative_height(&reopened, 0), Some(height));
+    session.undo();
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        common::part(&original, "word/document.xml")
+    );
+    session.redo();
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        xml
+    );
+}
+
+#[test]
+fn pasting_a_floating_box_sets_the_vml_z_index_when_it_was_missing() {
+    let drawing =
+        alternate_box("Fallback", 2, 251_660_288, false).replace(";z-index:251660288", "");
+    let body = format!("<w:p>{drawing}</w:p>{}", "<w:p/>".repeat(7));
+    let mut session = Session::new(common::load(&common::package(&body, &[])));
+    paste(&mut session, 0);
+    let saved = stacked(&export(&session.document));
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].1.z_index, None);
+    let pasted = &saved[1].1;
+    assert_eq!(pasted.z_index, pasted.height.map(i64::from));
 }

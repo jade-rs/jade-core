@@ -436,3 +436,87 @@ fn deleting_an_object_already_deleted_changes_nothing() {
     let _ = session.try_run(Box::new(DeleteObjectCommand::new(target)));
     assert!(export(&session.document) == once);
 }
+
+/// A selected picture in a link, or in another author's insertion in a link,
+/// is saved inside a `w:del` (within that `w:ins`, as Word writes it), never
+/// in a deletion nested in another; rejecting gives the link back as it was.
+#[test]
+fn deleting_a_selected_picture_in_a_link_is_saved_in_a_deletion() {
+    let inserted = format!(
+        r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">{}</w:ins>"#,
+        inline_picture(1, "rId10")
+    );
+    for (name, inner, revisions) in [
+        ("link", inline_picture(1, "rId10"), vec!["del"]),
+        ("insertion in a link", inserted, vec!["del", "ins"]),
+    ] {
+        let body = format!(
+            r#"<w:p><w:r><w:t>AB</w:t></w:r><w:hyperlink w:anchor="x"><w:r><w:t>li</w:t></w:r>{inner}<w:r><w:t>nk</w:t></w:r></w:hyperlink><w:r><w:t>CD</w:t></w:r></w:p>"#
+        );
+        let seed = common::package(&body, &[("inline.png", common::png())]);
+        let mut session = common::Session::new(tracking(&seed));
+        let before = export(&session.document);
+        let (target, _) = objects(&session.document)[0];
+        delete_object(&mut session, target);
+        let after = export(&session.document);
+        let xml = document_xml(&after);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let drawing = parsed
+            .descendants()
+            .find(|node| node.has_tag_name((W, "drawing")))
+            .unwrap();
+        let around: Vec<&str> = drawing
+            .ancestors()
+            .filter(|node| node.has_tag_name((W, "ins")) || node.has_tag_name((W, "del")))
+            .map(|node| node.tag_name().name())
+            .collect();
+        assert_eq!(around, revisions, "{name}: {xml}");
+        assert!(
+            drawing
+                .ancestors()
+                .any(|node| node.has_tag_name((W, "hyperlink"))),
+            "{name}: {xml}"
+        );
+        let deletion = drawing
+            .ancestors()
+            .find(|node| node.has_tag_name((W, "del")))
+            .unwrap();
+        assert_eq!(deletion.attribute((W, "author")), Some(AUTHOR), "{name}");
+        assert!(
+            !deletion
+                .ancestors()
+                .skip(1)
+                .any(|node| node.has_tag_name((W, "del"))),
+            "{name}: a w:del inside a w:del: {xml}"
+        );
+        assert_references_resolve(&after, name);
+        assert_eq!(
+            objects(&common::load(&after))
+                .iter()
+                .map(|(_, deleted)| *deleted)
+                .collect::<Vec<_>>(),
+            [true],
+            "{name}: reopened"
+        );
+
+        // Rejecting only the deletion leaves the link as it was.
+        let mut document = common::load(&after);
+        document
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        let mut original = common::load(&seed);
+        original
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        assert_eq!(
+            common::document_xml(&document),
+            common::document_xml(&original),
+            "{name}: rejected"
+        );
+
+        session.undo();
+        assert!(export(&session.document) == before, "{name}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{name}: redo");
+    }
+}
