@@ -107,7 +107,7 @@ use jade_docx_headless_api::{
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use jade_docx_reader::docx_xml::{XmlElement, XmlNode};
 use jade_docx_reader::styles::StyleDefinition;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -4062,13 +4062,17 @@ fn apply_headless_command(
                 revision_targets,
             } => {
                 let accept = matches!(command, HeadlessCommand::AcceptRevisions { .. });
+                let groups = (revision_id.is_some()
+                    || revision_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+                    || revision_targets.is_some())
+                .then(|| revision_groups(word_doc));
+                let groups = groups.as_deref().unwrap_or_default();
                 let ids = RevisionIdSelection::new(
-                    word_doc,
+                    groups,
                     revision_id.as_deref(),
                     revision_ids.as_deref(),
                 );
                 let targets = revision_targets.as_ref().map(|targets| {
-                    let groups = revision_groups(word_doc);
                     let mut set = RevisionTargets::default();
                     for target in targets {
                         if let Some(kind) = target.format_change.as_ref() {
@@ -4082,7 +4086,7 @@ fn apply_headless_command(
                         } else if target.paragraph_mark {
                             set.add_paragraph_mark(target.paragraph, target.id.clone());
                         } else {
-                            for id in revision_target_run_ids(&groups, target) {
+                            for id in revision_target_run_ids(groups, target) {
                                 set.add_run(
                                     target.paragraph,
                                     target.start_offset,
@@ -7687,39 +7691,70 @@ fn char_index_to_byte_offset(text: &str, char_index: usize) -> usize {
 enum RevisionIdSelection {
     Any,
     One(String),
-    Set(std::collections::HashSet<String>),
+    Set(HashSet<String>),
 }
 
 impl RevisionIdSelection {
     /// A listed revision's id stands for every piece of that change (see
     /// [`revision_groups`]), so deciding it decides all of them.
     fn new(
-        word_doc: &WordDocument,
+        groups: &[(HeadlessRevisionSnapshot, Vec<Option<String>>)],
         revision_id: Option<&str>,
         revision_ids: Option<&[String]>,
     ) -> Self {
-        let expanded = revision_ids.map(|ids| {
-            ids.iter()
-                .flat_map(|id| revision_id_group(word_doc, id))
-                .collect::<Vec<_>>()
-        });
-        let revision_ids = expanded.as_deref();
-        match (revision_id, revision_ids) {
-            (None, None) => Self::Any,
-            (Some(id), None) => match revision_id_group(word_doc, id).as_slice() {
-                [single] => Self::One(single.clone()),
-                group => Self::Set(group.iter().cloned().collect()),
-            },
-            (one, Some(ids)) => {
-                let one = one.map(|id| revision_id_group(word_doc, id));
-                Self::Set(
-                    ids.iter()
-                        .filter(|id| one.as_ref().is_none_or(|group| group.contains(id)))
-                        .cloned()
-                        .collect(),
-                )
+        let Some(ids) = revision_ids else {
+            return match revision_id {
+                None => Self::Any,
+                Some(id) => {
+                    let pieces = groups.iter().find_map(|(_, pieces)| {
+                        pieces
+                            .iter()
+                            .flatten()
+                            .any(|piece| piece == id)
+                            .then_some(pieces)
+                    });
+                    match pieces {
+                        Some(pieces) if pieces.len() > 1 => {
+                            Self::Set(pieces.iter().flatten().cloned().collect())
+                        }
+                        _ => Self::One(id.to_string()),
+                    }
+                }
+            };
+        };
+        if ids.is_empty() {
+            return Self::Set(HashSet::new());
+        }
+
+        let mut by_id = HashMap::new();
+        for (index, (_, pieces)) in groups.iter().enumerate() {
+            for id in pieces.iter().flatten() {
+                // Preserve the first group when an input reuses an id.
+                by_id.entry(id.as_str()).or_insert(index);
             }
         }
+        let mut expanded = HashSet::new();
+        let mut seen_groups = HashSet::new();
+        for id in ids {
+            match by_id.get(id.as_str()) {
+                Some(&index) if seen_groups.insert(index) => {
+                    expanded.extend(groups[index].1.iter().flatten().cloned());
+                }
+                Some(_) => {}
+                None => {
+                    expanded.insert(id.clone());
+                }
+            }
+        }
+        if let Some(id) = revision_id {
+            if let Some(&index) = by_id.get(id) {
+                let pieces: HashSet<_> = groups[index].1.iter().flatten().collect();
+                expanded.retain(|candidate| pieces.contains(candidate));
+            } else {
+                expanded.retain(|candidate| candidate == id);
+            }
+        }
+        Self::Set(expanded)
     }
 
     fn is_empty(&self) -> bool {
@@ -8060,18 +8095,6 @@ pub(crate) fn revision_snapshots(word_doc: &WordDocument) -> Vec<HeadlessRevisio
         .collect()
 }
 
-/// Every `w:id` listed under the same revision as `id`: the pieces of one
-/// change that [`revision_groups`] shows as one. An id no group lists stands
-/// for itself.
-fn revision_id_group(word_doc: &WordDocument, id: &str) -> Vec<String> {
-    revision_groups(word_doc)
-        .into_iter()
-        .map(|(_, ids)| ids)
-        .find(|ids| ids.iter().any(|candidate| candidate.as_deref() == Some(id)))
-        .map(|ids| ids.into_iter().flatten().collect())
-        .unwrap_or_else(|| vec![id.to_string()])
-}
-
 /// The `w:id`s a run target decides inside its span: its own, and every
 /// piece of a change listed there under that id. A word typed with changes
 /// tracked is one listed change stored as one `w:ins` and `w:id` a keystroke,
@@ -8109,6 +8132,8 @@ fn revision_target_run_ids(
 /// its own id, so a change split by a comment boundary or by formatting part
 /// of it arrives in several elements, jade's own export renumbers such pieces
 /// the same way, and typing with changes tracked stores one a keystroke.
+/// Separate move elements can belong to different named ranges, even when
+/// their reviewer and timestamp match.
 fn revision_groups(
     word_doc: &WordDocument,
 ) -> Vec<(HeadlessRevisionSnapshot, Vec<Option<String>>)> {
@@ -8178,6 +8203,8 @@ fn revision_groups(
                     && !last.paragraph_mark
                     && last.end_offset == run_start
                     && last.kind == kind
+                    && (!matches!(kind.as_str(), "movedFrom" | "movedTo")
+                        || mark.id.is_some() && last.id == mark.id)
                     && last.author == mark.author
                     && last.date == mark.date
                     && last.date_utc == mark.date_utc
@@ -9409,6 +9436,48 @@ mod tests {
             "accepting the listed id accepts every piece"
         );
         assert_eq!(paragraph_text(&word_doc, 0), "甲は、乙に対し通知する。");
+    }
+
+    #[test]
+    fn an_id_decision_leaves_adjacent_moves_with_other_ids_pending() {
+        for (kind, accept) in [
+            (DocumentRevisionKind::MovedFrom, true),
+            (DocumentRevisionKind::MovedTo, false),
+        ] {
+            for use_id_set in [false, true] {
+                let mut word_doc = split_run_revision_document();
+                let paragraph = word_doc.paragraph_mut(0).expect("paragraph");
+                for (run, id) in paragraph.runs.iter_mut().zip(["7", "8", "9"]) {
+                    let mark = run.revision.as_mut().expect("tracked");
+                    mark.kind = kind.clone();
+                    mark.id = Some(id.to_string());
+                }
+                let preserved_text: String = paragraph
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != 1)
+                    .map(|(_, run)| run.text.as_str())
+                    .collect();
+
+                assert_eq!(revision_ids(&word_doc), ["7", "8", "9"]);
+                let command = serde_json::from_value(serde_json::json!({
+                    "type": if accept { "accept_revisions" } else { "reject_revisions" },
+                    "revision_id": (!use_id_set).then_some("8"),
+                    "revision_ids": use_id_set.then_some(["8"]),
+                }))
+                .expect("headless command");
+                apply_headless_commands_to_document(
+                    &mut word_doc,
+                    &HeadlessEditRequest {
+                        commands: vec![command],
+                    },
+                )
+                .expect("decide one move element");
+                assert_eq!(revision_ids(&word_doc), ["7", "9"]);
+                assert_eq!(paragraph_text(&word_doc, 0), preserved_text);
+            }
+        }
     }
 
     #[test]
