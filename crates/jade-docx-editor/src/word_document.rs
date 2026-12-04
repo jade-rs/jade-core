@@ -30894,11 +30894,14 @@ impl WordDocument {
             .rows
             .iter()
             .map(|row| {
-                let cell_end = Self::row_cell_boundaries(row)
-                    .last()
-                    .map(|boundary| boundary.end)
-                    .unwrap_or(row.grid_before.unwrap_or(0) as usize);
-                cell_end + row.grid_after.unwrap_or(0) as usize
+                let cell_columns: usize = row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.span.unwrap_or(1).max(1) as usize)
+                    .sum();
+                row.grid_before.unwrap_or(0) as usize
+                    + cell_columns
+                    + row.grid_after.unwrap_or(0) as usize
             })
             .max()
             .unwrap_or(0)
