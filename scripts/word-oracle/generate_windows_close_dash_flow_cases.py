@@ -53,10 +53,53 @@ def generate_close_side_origins(output, fixtures=FIXTURES):
         yield name
 
 
+def close_side_exact_line_variants():
+    for width, padding, line in product((8, 16), (0, 4), (280, 315, 350)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-line{line}', line
+
+
+def generate_close_side_exact_lines(output, fixtures=FIXTURES):
+    for seed, name, line in close_side_exact_line_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = '<w:spacing w:before="160" w:after="200"/>'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected the spacing of three bordered paragraphs in {seed}')
+        xml = xml.replace(spacing, f'<w:spacing w:before="160" w:after="200" w:line="{line}" w:lineRule="exact"/>')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_box_foot_variants():
+    for width, edge in product((8, 16), ('space0', 'space2', 'space4', 'none')):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-line350'
+        name = f'{PREFIX}hairline-join-dashed-box-size{width}-bottom-{edge}-line350'
+        yield seed, name, edge
+
+
+def generate_close_box_foot(output, fixtures=FIXTURES):
+    def change(box, index, edge):
+        for side in ('left', 'right'):
+            box = update_edge(box, side, lambda value: value.replace('w:val="dashSmallGap"', 'w:val="dashed"'))
+        return update_edge(box, 'bottom', lambda value: (
+            '<w:bottom w:val="nil"/>' if edge == 'none'
+            else value.replace('w:space="4"', f'w:space="{edge.removeprefix("space")}"')
+        ))
+
+    yield from generate_variants(output, fixtures, close_box_foot_variants, change)
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_columns(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_origins(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_exact_lines(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_box_foot(FIXTURES):
         print(fixture)

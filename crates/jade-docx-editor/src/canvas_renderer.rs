@@ -30226,11 +30226,23 @@ where
                 let outgoing_extent = paragraph_borders.as_ref()
                     .filter(|_| line_index + 1 == lines_len
                         && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
-                    .and_then(|borders| borders.outgoing)
-                    .and_then(|outgoing| outgoing.separator)
-                    // Word fits the last line, the divider's leading padding,
-                    // and the divider itself in the same column or page.
-                    .map_or(0.0, |(width, padding)| width + padding);
+                    .and_then(|borders| {
+                        // Word fits the divider with the last line of a
+                        // continuing box. A closing edge also reserves space
+                        // when the Word line has an exact height.
+                        borders.outgoing.and_then(|outgoing| outgoing.separator)
+                            .map(|(width, padding)| width + padding)
+                            .or_else(|| {
+                                if paragraph_style.exact_line_spacing {
+                                    borders.incoming
+                                        .and(borders.bottom.as_ref())
+                                        .map(|edge| edge.width_px + edge.space_px)
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .unwrap_or(0.0);
                 let fit_height = fit_height + outgoing_extent;
                 self.ensure_space(fit_height)?;
                 if line_index == 0 && leading_page_breaks == 0 {
