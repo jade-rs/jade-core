@@ -1935,19 +1935,21 @@ impl SkiaPainter {
             // Visible substitutions do not always map back to the source
             // scalars. Keep the original text alongside the ink.
             if let Some(scale) = recording_scale.filter(|_| !decorative) {
-                let left = clusters
-                    .iter()
-                    .map(|&(_, x)| x)
-                    .reduce(f64::min)
-                    .unwrap_or(0.0);
-                self.record_pdf_text(
-                    canvas,
-                    font,
-                    text,
-                    (origin.0 + left as f32, origin.1),
-                    scale,
-                    pdf_text::Widths::Scalars(shaped.scalar_advances(font, text)),
-                );
+                let (text_origin, widths) =
+                    if let Some(positions) = shaped.pdf_scalar_positions(font, text, clusters) {
+                        (origin, pdf_text::Widths::Positioned(positions))
+                    } else {
+                        let left = clusters
+                            .iter()
+                            .map(|&(_, x)| x)
+                            .reduce(f64::min)
+                            .unwrap_or(0.0);
+                        (
+                            (origin.0 + left as f32, origin.1),
+                            pdf_text::Widths::Scalars(shaped.scalar_advances(font, text)),
+                        )
+                    };
+                self.record_pdf_text(canvas, font, text, text_origin, scale, widths);
             }
             if use_outline {
                 shaped.draw_outline(canvas, font, origin, paint, clusters);

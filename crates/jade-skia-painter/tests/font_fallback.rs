@@ -226,3 +226,44 @@ fn positioned_arabic_keeps_its_logical_text_in_pdf() {
     let doc = lopdf_text_reader::Document::load_mem(&pdf).unwrap();
     assert_eq!(doc.extract_text(&[1]).unwrap().trim(), text);
 }
+
+#[test]
+fn searchable_arabic_uses_the_positions_of_the_painted_glyphs() {
+    let bytes = font("Noto_Sans_Arabic/NotoSansArabic-Regular.ttf");
+    let text = "مرحبا";
+    let painter = SkiaPainter::new_recording(200.0, 100.0).unwrap();
+    painter.register_font_bytes("Arabic", 400, &bytes).unwrap();
+    painter.set_font("40px Arabic");
+    let positions = [(0, 73.0), (2, 60.0), (4, 45.0), (6, 30.0), (8, 17.0)];
+    assert!(painter
+        .try_fill_shaped_text(text, &positions, 60.0)
+        .unwrap());
+    let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
+    let document = lopdf_text_reader::Document::load_mem(&pdf).unwrap();
+    assert_eq!(document.extract_text(&[1]).unwrap().trim(), text);
+    let page = document.get_page_content(document.get_pages()[&1]).unwrap();
+    let operations = lopdf_text_reader::content::Content::decode(&page)
+        .unwrap()
+        .operations;
+    let origins: Vec<_> = operations
+        .iter()
+        .filter(|operator| operator.operator == "Tm")
+        .map(|operator| f64::from(operator.operands[4].as_float().unwrap()))
+        .collect();
+    let face = rustybuzz::Face::from_slice(&bytes, 0).unwrap();
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    let shaped = rustybuzz::shape(&face, &[], buffer);
+    assert_eq!(origins.len(), positions.len(), "{origins:?}");
+    for (origin, (byte, x)) in origins.into_iter().zip(positions) {
+        let advancing_glyph = shaped
+            .glyph_infos()
+            .iter()
+            .zip(shaped.glyph_positions())
+            .find(|(glyph, position)| glyph.cluster as usize == byte && position.x_advance != 0)
+            .unwrap();
+        let x = x + f64::from(advancing_glyph.1.x_offset) * 40.0 / f64::from(face.units_per_em());
+        assert!((origin - x * 0.75).abs() < 0.01, "{origin} versus {x}");
+    }
+}
