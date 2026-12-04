@@ -49,7 +49,7 @@ def matches_ink(color, ink):
         abs(component - target) < tolerance for component, target in zip(color, ink))
 
 
-def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False):
+def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False, dash_rectangles=None):
     result = []
     with pymupdf.open(path) as document:
         for page in document:
@@ -98,8 +98,13 @@ def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False):
                     apply((rect(item[1]) for item in drawing['items']), selected_fill)
                 selected_stroke = matches_ink(drawing['color'], ink)
                 if drawing['color'] is not None and (selected_stroke or visible_ink_only):
-                    if drawing['stroke_opacity'] != 1 or drawing['dashes'] != '[] 0':
-                        raise ValueError('Transparent or patterned stroke requires explicit support')
+                    if drawing['stroke_opacity'] != 1:
+                        raise ValueError('Transparent stroke requires explicit support')
+                    if drawing['dashes'] != '[] 0':
+                        if dash_rectangles is None:
+                            raise ValueError('Patterned stroke requires explicit support')
+                        apply(dash_rectangles(drawing), selected_stroke)
+                        continue
                     if tuple(drawing['lineCap']) != (0, 0, 0):
                         raise ValueError('Non-butt cap requires explicit support')
                     half = drawing['width'] * .5
