@@ -28666,9 +28666,8 @@ where
         // segments after a divider in the same column. At the start of a
         // period, a three-dot sample begins exactly at the clipped edge.
         let period_dots = (period / dot).round() as usize;
-        let starts_at_period = ((tile_start / dot).round() as i64)
-            .rem_euclid(period_dots as i64)
-            == 0;
+        let starts_at_period =
+            ((tile_start / dot).round() as i64).rem_euclid(period_dots as i64) == 0;
         let shift = if starts_at_period && period_dots.is_multiple_of(3) {
             1.5 * dot
         } else {
