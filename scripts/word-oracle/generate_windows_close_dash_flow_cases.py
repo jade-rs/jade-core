@@ -276,6 +276,49 @@ def generate_close_leading_tails(output, fixtures=FIXTURES):
         yield name
 
 
+def close_closing_tail_variants():
+    for width, padding, bottom in product((8, 16), (0, 4), (1, 2, 3, 5)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-closing-pad{bottom}', bottom
+
+
+def generate_close_closing_tails(output, fixtures=FIXTURES):
+    for seed, name, bottom in close_closing_tail_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:bottom\b[^>]* w:space=)"\d+"',
+                             lambda match: f'{match[1]}"{bottom}"', xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching bottom borders in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_tail_width_variants():
+    for width, padding, bottom in product((6, 12), (0, 4), (1, 3)):
+        base = f'{PREFIX}hairline-join-close-side-double-size'
+        seed = f'{base}8-space{padding}-line330'
+        yield seed, f'{base}{width}-space{padding}-line330-closing-pad{bottom}', width, bottom
+
+
+def generate_close_tail_width_controls(output, fixtures=FIXTURES):
+    for seed, name, width, bottom in close_tail_width_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, sides = re.subn(r'(<w:(?:left|right)\b[^>]* w:sz=)"8"',
+                             lambda match: f'{match[1]}"{width}"', xml)
+        xml, bottoms = re.subn(r'(<w:bottom\b[^>]* w:space=)"\d+"',
+                               lambda match: f'{match[1]}"{bottom}"', xml)
+        if (sides, bottoms) != (6, 3):
+            raise ValueError(f'Expected the sides and bottoms of three boxes in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -308,4 +351,8 @@ if __name__ == '__main__':
     for fixture in generate_close_side_divider_paddings(FIXTURES):
         print(fixture)
     for fixture in generate_close_leading_tails(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_closing_tails(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_tail_width_controls(FIXTURES):
         print(fixture)
