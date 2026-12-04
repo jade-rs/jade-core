@@ -15,18 +15,33 @@ pub(crate) struct RecordedText {
 pub(crate) enum Widths {
     Scalars(Vec<f32>),
     Cluster(f32),
+    Positioned(Vec<PositionedScalar>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PositionedScalar {
+    pub advance: f32,
+    pub offset: (f32, f32),
 }
 
 impl RecordedText {
-    fn units(&self) -> impl Iterator<Item = (&str, f32)> {
-        let (widths, cluster) = match &self.widths {
-            Widths::Scalars(widths) => (widths.as_slice(), None),
-            Widths::Cluster(width) => (&[][..], Some((self.text.as_str(), *width))),
+    fn units(&self) -> impl Iterator<Item = (&str, f32, Option<(f32, f32)>)> {
+        let (widths, positioned, cluster) = match &self.widths {
+            Widths::Scalars(widths) => (widths.as_slice(), &[][..], None),
+            Widths::Cluster(width) => (&[][..], &[][..], Some((self.text.as_str(), *width, None))),
+            Widths::Positioned(scalars) => (&[][..], scalars.as_slice(), None),
         };
         self.text
             .char_indices()
             .map(|(at, ch)| &self.text[at..at + ch.len_utf8()])
-            .zip(widths.iter().copied())
+            .zip(
+                widths.iter().map(|&width| (width, None)).chain(
+                    positioned
+                        .iter()
+                        .map(|scalar| (scalar.advance, Some(scalar.offset))),
+                ),
+            )
+            .map(|(text, (width, position))| (text, width, position))
             .chain(cluster)
     }
 }
@@ -68,7 +83,7 @@ pub(crate) fn append(
     }
     let mut keys = BTreeMap::new();
     for run in runs {
-        for (text, width) in run.units() {
+        for (text, width, _) in run.units() {
             let key = text_key(text, width, run);
             keys.insert(
                 key.clone(),
@@ -187,8 +202,9 @@ pub(crate) fn append(
         ));
         let [a, b, c, d, e, f] = run.transform.map(f64::from);
         let mut advance = 0.0_f64;
-        for (text, width) in run.units() {
+        for (text, width, position) in run.units() {
             let (name, code) = &codes[&text_key(text, width, run)];
+            let (dx, dy) = position.map_or((advance, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
             commands.push_str(&format!(
                 "/{name} {} Tf\n{} {} {} {} {} {} Tm\n<{code:02X}> Tj\n",
                 run.font_size,
@@ -196,8 +212,8 @@ pub(crate) fn append(
                 -b * 0.75,
                 -c * 0.75,
                 d * 0.75,
-                (e + a * advance) * 0.75,
-                height - (f + b * advance) * 0.75
+                (e + a * dx + c * dy) * 0.75,
+                height - (f + b * dx + d * dy) * 0.75
             ));
             advance += f64::from(width);
         }
