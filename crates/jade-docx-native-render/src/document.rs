@@ -956,7 +956,13 @@ impl NativeDocument {
         if !prepared.has_page_total_fields() {
             let options = prepared.pdf_view_options(pdf_options);
             let page_size = (prepared.page_width, prepared.page_height);
-            let recording = prepared.record_pdf(&options, pdf_options, page_size, 1, WordPdfCloseDashPass::Print)?;
+            let recording = prepared.record_pdf(
+                &options,
+                pdf_options,
+                page_size,
+                1,
+                WordPdfCloseDashPass::Print,
+            )?;
             if !recording.renderer.rendered_page_total_field()
                 && recording.renderer.layout_page_size() == page_size
             {
@@ -1034,7 +1040,8 @@ impl NativeDocument {
         &self,
         pdf_options: PdfExportOptions,
     ) -> Result<Vec<u8>, String> {
-        self.export_pdf_with_word_patterns(pdf_options, false).map(|(pdf, _)| pdf)
+        self.export_pdf_with_word_patterns(pdf_options, false)
+            .map(|(pdf, _)| pdf)
     }
 
     fn export_pdf_with_page_count(
@@ -1079,7 +1086,10 @@ impl NativeDocument {
                 if let Some(anchors) = recording.renderer.take_word_pdf_close_dash_anchors() {
                     drop(recording);
                     recording = self.record_pdf(
-                        &options, pdf_options, self.layout_page_size(), page_count_hint,
+                        &options,
+                        pdf_options,
+                        self.layout_page_size(),
+                        page_count_hint,
                         WordPdfCloseDashPass::Replay(anchors),
                     )?;
                 }
