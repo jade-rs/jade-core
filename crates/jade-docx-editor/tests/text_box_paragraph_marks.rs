@@ -549,6 +549,142 @@ fn enter_keeps_a_bookmarked_simple_field_in_both_text_box_copies() {
     }
 }
 
+/// How many `w:p` elements `copy` holds.
+fn paragraph_count(copy: &str) -> usize {
+    ["<w:p>", "<w:p ", "<w:p/>"]
+        .iter()
+        .map(|tag| copy.matches(tag).count())
+        .sum()
+}
+
+/// The bookmark tags inside each `w:fldSimple` of `copy`, field by field.
+fn bookmarks_by_field(copy: &str) -> Vec<Vec<&str>> {
+    copy.split("<w:fldSimple ")
+        .skip(1)
+        .map(|field| {
+            let field = &field[..field.find("</w:fldSimple>").unwrap()];
+            field
+                .match_indices("<w:bookmark")
+                .map(|(at, _)| &field[at..at + field[at..].find("/>").unwrap() + 2])
+                .collect()
+        })
+        .collect()
+}
+
+/// Enter at every offset of a text box paragraph holding a simple field
+/// with a bookmark in it, alone or after a plain simple field, and two
+/// plain fields as a control, as AUTHOR and QUOTE, tracked or not, then
+/// Backspace to join the paragraphs again. In both copies of the box each
+/// field stays a field, holding its own bookmark, written once; a reload
+/// gives back the same XML and text, and undo and redo are byte-exact.
+#[test]
+fn enter_and_backspace_keep_simple_fields_and_their_markers_in_both_text_box_copies() {
+    let bookmarked = |instr: &str, id: u32| {
+        format!(
+            r#"<w:fldSimple w:instr=" {instr} "><w:bookmarkStart w:id="{id}" w:name="mark"/><w:r><w:t>uvw</w:t></w:r><w:bookmarkEnd w:id="{id}"/></w:fldSimple>"#
+        )
+    };
+    let plain = |instr: &str| {
+        format!(r#"<w:fldSimple w:instr=" {instr} "><w:r><w:t>pqr</w:t></w:r></w:fldSimple>"#)
+    };
+    let text = |text: &str| format!(r#"<w:r><w:t>{text}</w:t></w:r>"#);
+    for instr in ["AUTHOR", "QUOTE &quot;q&quot;"] {
+        let shapes: [&dyn Fn(u32) -> String; 3] = [
+            &|id| [text("ab"), bookmarked(instr, id), text("cd")].concat(),
+            &|id| [text("ab"), plain(instr), bookmarked(instr, id), text("cd")].concat(),
+            &|_| [text("ab"), plain(instr), plain(instr), text("cd")].concat(),
+        ];
+        for shape in shapes {
+            let body = format!(
+                "<w:p><w:r><w:t>Host</w:t></w:r>{}</w:p>",
+                text_box_run(
+                    &format!("<w:p>{}</w:p>", shape(7)),
+                    Some(&format!("<w:p>{}</w:p>", shape(8)))
+                )
+            );
+            let data = common::package(&body, &[]);
+            let loaded = common::load(&data);
+            let original = xml(&loaded);
+            let original_fields: Vec<_> = copies(&original)
+                .into_iter()
+                .map(|copy| {
+                    bookmarks_by_field(copy)
+                        .into_iter()
+                        .map(|tags| tags.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(original_fields.len(), 2);
+            let original_texts = box_texts(&loaded);
+            let first = first_box_paragraph(&loaded);
+            let length: usize = loaded
+                .paragraph(first)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.len())
+                .sum();
+            let check = |document: &WordDocument, paragraphs: usize, at: &str| {
+                let saved = xml(document);
+                let parts = copies(&saved);
+                assert_eq!(parts.len(), 2, "{at}: {saved}");
+                for (part, fields) in parts.iter().zip(&original_fields) {
+                    assert_eq!(paragraph_count(part), paragraphs, "{at}: {part}");
+                    assert_eq!(&bookmarks_by_field(part), fields, "{at}: {part}");
+                    for tag in fields.iter().flatten() {
+                        assert_eq!(part.matches(tag.as_str()).count(), 1, "{at}: {part}");
+                    }
+                }
+                let reopened = reload(document);
+                assert_eq!(xml(&reopened), saved, "{at}: reload");
+                assert_eq!(box_texts(&reopened), box_texts(document), "{at}: reload");
+            };
+            for tracked in [false, true] {
+                for offset in 0..=length {
+                    let at = format!("{} tracked={tracked} Enter at {offset}", shape(7));
+                    let mut document = common::load(&data);
+                    let mut executor = CommandExecutor::new();
+                    if tracked {
+                        start_tracking(&mut document, &mut executor, "reviewer");
+                    }
+                    let before = xml(&document);
+                    let rendered = document
+                        .model_to_rendered_text_position(TextPosition::new(first, offset))
+                        .offset;
+                    apply(
+                        &mut document,
+                        &mut executor,
+                        json!([{ "type": "insert_paragraph_break", "paragraph": first, "offset": rendered }]),
+                    );
+                    check(&document, 2, &at);
+                    let after = xml(&document);
+                    undo(&mut document, &mut executor);
+                    assert_eq!(xml(&document), before, "{at}: undo");
+                    redo(&mut document, &mut executor);
+                    assert_eq!(xml(&document), after, "{at}: redo");
+
+                    apply(
+                        &mut document,
+                        &mut executor,
+                        json!([{ "type": "delete_text", "paragraph": first + 1, "offset": 0,
+                                 "direction": "backward", "count": 1 }]),
+                    );
+                    let joined = format!("{at} and Backspace");
+                    if tracked {
+                        // A tracked Backspace may mark the new paragraph mark
+                        // deleted rather than remove it.
+                        let paragraphs = paragraph_count(copies(&xml(&document))[0]);
+                        check(&document, paragraphs, &joined);
+                    } else {
+                        check(&document, 1, &joined);
+                        assert_eq!(box_texts(&document), original_texts, "{joined}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A group of one text box around `content`, with a VML group around
 /// `fallback`: the editor gives its paragraphs no surface of their own.
 fn grouped_box_run(content: &str, fallback: &str) -> String {
