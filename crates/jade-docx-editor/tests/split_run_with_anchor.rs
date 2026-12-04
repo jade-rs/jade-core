@@ -1,0 +1,608 @@
+//! #1368 follow-up: the drawings that share a run with text, one of them
+//! floating, stay exactly once, where they were among the run's children,
+//! when an edit splits that run (typing, Enter, a partial deletion,
+//! formatting part of the text) or when the run is only written again. That
+//! holds with text whose characters take several UTF-8 bytes, with two
+//! drawings in one run, and with changes tracked.
+
+use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
+use jade_docx_editor::word_document::WordDocument;
+use jade_docx_headless_api::HeadlessEditRequest;
+use serde_json::{json, Value};
+
+mod common;
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+fn graphic(id: u32) -> String {
+    format!(
+        r#"<wp:docPr id="{id}" name="Picture {id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="Picture {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId10"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="457200" cy="304800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"#
+    )
+}
+
+/// A floating picture whose `wp:docPr` id is `id`.
+fn floating(id: u32) -> String {
+    format!(
+        r#"<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="457200" cy="304800"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/>{}</wp:anchor></w:drawing>"#,
+        251659264 + id * 1024,
+        graphic(id)
+    )
+}
+
+/// An inline picture whose `wp:docPr` id is `id`.
+fn inline(id: u32) -> String {
+    format!(
+        r#"<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="457200" cy="304800"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{}</wp:inline></w:drawing>"#,
+        graphic(id)
+    )
+}
+
+fn vml() -> String {
+    r##"<w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" id="vml1" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:251670528" fillcolor="red"/></w:pict>"##.to_string()
+}
+
+/// Picture 7 as Word writes a shape: a DrawingML choice, a VML fallback.
+fn alternate() -> String {
+    format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(7),
+        vml()
+    )
+}
+
+fn t(text: &str) -> String {
+    format!("<w:t>{text}</w:t>")
+}
+
+/// One paragraph: a run of `children`, then a run `EF`.
+fn body(children: &[String]) -> String {
+    format!(
+        "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+        children.concat(),
+        t("EF")
+    )
+}
+
+/// `AB`, picture 1, `CD`, then `EF`.
+fn one() -> String {
+    body(&[t("AB"), floating(1), t("CD")])
+}
+
+/// `AB`, picture 1, `CD`, picture 2, `GH`, then `EF`.
+fn two() -> String {
+    body(&[t("AB"), floating(1), t("CD"), floating(2), t("GH")])
+}
+
+/// As [`two`], with picture 1 inline.
+fn inline_then_floating() -> String {
+    body(&[t("AB"), inline(1), t("CD"), floating(2), t("GH")])
+}
+
+/// `あい`, picture 1, `うえ`, then `EF`: three bytes a character.
+fn japanese() -> String {
+    body(&[t("あい"), floating(1), t("うえ")])
+}
+
+/// `😀😁`, picture 1, `😂`, then `EF`: four bytes, two UTF-16 units, a
+/// character.
+fn emoji() -> String {
+    body(&[t("😀😁"), floating(1), t("😂")])
+}
+
+/// `ABCD`, picture 1, then `EF`.
+fn at_end() -> String {
+    body(&[t("ABCD"), floating(1)])
+}
+
+/// Picture 1, `ABCD`, then `EF`.
+fn at_start() -> String {
+    body(&[floating(1), t("ABCD")])
+}
+
+fn seeds() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        ("one", one(), "AB|1CDEF"),
+        ("two", two(), "AB|1CD|2GHEF"),
+        (
+            "inline only",
+            body(&[t("AB"), inline(1), t("CD")]),
+            "AB|1CDEF",
+        ),
+        (
+            "inline then floating",
+            inline_then_floating(),
+            "AB|1CD|2GHEF",
+        ),
+        ("VML", body(&[t("AB"), vml(), t("CD")]), "AB{V}CDEF"),
+        (
+            "alternate content",
+            body(&[t("AB"), alternate(), t("CD")]),
+            "AB|7<F>{V}CDEF",
+        ),
+        ("japanese", japanese(), "あい|1うえEF"),
+        ("emoji", emoji(), "😀😁|1😂EF"),
+        ("at start", at_start(), "|1ABCDEF"),
+        ("at end", at_end(), "ABCD|1EF"),
+        (
+            "tab and break",
+            body(&[
+                t("A"),
+                "<w:tab/>".into(),
+                floating(1),
+                "<w:br/>".into(),
+                t("B"),
+            ]),
+            "A\\t|1\\nBEF",
+        ),
+    ]
+}
+
+fn load(body: &str) -> WordDocument {
+    common::load(&common::package(body, &[("a.png", common::png())]))
+}
+
+fn export(document: &WordDocument) -> Vec<u8> {
+    document.export_docx().expect("export")
+}
+
+/// The body paragraph by paragraph: text, `|N` for the drawing whose
+/// `wp:docPr` id is N, `{V}` for a VML shape, `<F>` where a compatibility
+/// fallback starts, `+(...)` for a tracked insertion, `[...]` for a tracked
+/// deletion, `\t` and `\n` for tabs and breaks.
+fn layout(bytes: &[u8]) -> Vec<String> {
+    fn walk(node: roxmltree::Node, out: &mut String) {
+        let name = node.tag_name();
+        let children = |out: &mut String| {
+            for child in node.children() {
+                walk(child, out);
+            }
+        };
+        match (name.namespace(), name.name()) {
+            (Some(W), "t" | "delText") => out.push_str(node.text().unwrap_or("")),
+            (Some(W), "tab") => out.push_str("\\t"),
+            (Some(W), "br") => out.push_str("\\n"),
+            (Some(W), "pict") => out.push_str("{V}"),
+            (Some(WP), "docPr") => {
+                out.push('|');
+                out.push_str(node.attribute("id").unwrap_or("?"));
+            }
+            (Some(W), "ins") => {
+                out.push_str("+(");
+                children(out);
+                out.push(')');
+            }
+            (Some(W), "del") => {
+                out.push('[');
+                children(out);
+                out.push(']');
+            }
+            (Some(MC), "Fallback") => {
+                out.push_str("<F>");
+                children(out);
+            }
+            _ => children(out),
+        }
+    }
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name((W, "p")))
+        .map(|paragraph| {
+            let mut out = String::new();
+            walk(paragraph, &mut out);
+            out
+        })
+        .collect()
+}
+
+fn apply(session: &mut common::Session, commands: Value) {
+    let request: HeadlessEditRequest =
+        serde_json::from_value(json!({ "commands": commands })).unwrap();
+    apply_headless_commands_with_executor_to_document(
+        &mut session.document,
+        &mut session.executor,
+        None,
+        &request,
+    )
+    .unwrap();
+}
+
+fn decided(bytes: &[u8], accept: bool) -> Vec<String> {
+    let mut document = common::load(bytes);
+    if accept {
+        document.accept_revisions(None, None, None, None).unwrap();
+    } else {
+        document.reject_revisions(None, None, None, None).unwrap();
+    }
+    layout(&export(&document))
+}
+
+/// What an edit should give: the body live and reopened, and, with changes
+/// tracked, once they are accepted and once they are rejected.
+struct Expected<'a> {
+    edited: &'a [&'a str],
+    decided: Option<(&'a [&'a str], &'a [&'a str])>,
+}
+
+/// An untracked edit's result.
+fn gives<'a>(edited: &'a [&'a str]) -> Expected<'a> {
+    Expected {
+        edited,
+        decided: None,
+    }
+}
+
+/// A tracked edit's result, then accepted and rejected.
+fn tracked<'a>(
+    edited: &'a [&'a str],
+    accepted: &'a [&'a str],
+    rejected: &'a [&'a str],
+) -> Expected<'a> {
+    Expected {
+        edited,
+        decided: Some((accepted, rejected)),
+    }
+}
+
+/// Applies `commands` to `seed`, with changes tracked when `expected` says
+/// what accepting and rejecting give, and checks the drawings live and
+/// reopened, accepted and rejected, and that undo and redo give the package
+/// back byte for byte.
+fn check(context: &str, seed: &str, commands: Value, expected: Expected) {
+    let mut session = common::Session::new(load(seed));
+    if expected.decided.is_some() {
+        apply(
+            &mut session,
+            json!([{ "type": "start_change_tracking", "author": "Me" }]),
+        );
+    }
+    let before = export(&session.document);
+    apply(&mut session, commands);
+    let after = export(&session.document);
+    assert_eq!(layout(&after), expected.edited, "{context}: live");
+    let reopened = export(&common::load(&after));
+    assert_eq!(layout(&reopened), expected.edited, "{context}: reopened");
+    if let Some((accepted, rejected)) = expected.decided {
+        assert_eq!(decided(&after, true), accepted, "{context}: accepted");
+        assert_eq!(decided(&after, false), rejected, "{context}: rejected");
+    }
+    session.undo();
+    assert!(export(&session.document) == before, "{context}: undo");
+    session.redo();
+    assert!(export(&session.document) == after, "{context}: redo");
+}
+
+fn typing(offset: usize) -> Value {
+    json!([{ "type": "insert_text", "paragraph": 0, "offset": offset, "text": "x" }])
+}
+
+fn enter(offset: usize) -> Value {
+    json!([{ "type": "insert_paragraph_break", "paragraph": 0, "offset": offset }])
+}
+
+fn backspace(offset: usize) -> Value {
+    json!([{ "type": "delete_text", "paragraph": 0, "offset": offset, "direction": "backward" }])
+}
+
+fn bold(from: usize, to: usize) -> Value {
+    json!([{
+        "type": "apply_bold", "start_paragraph": 0, "start_offset": from,
+        "end_paragraph": 0, "end_offset": to,
+    }])
+}
+
+fn replace(from: usize, to: usize, text: &str) -> Value {
+    json!([{
+        "type": "replace_range", "start_paragraph": 0, "start_offset": from,
+        "end_paragraph": 0, "end_offset": to, "text": text,
+    }])
+}
+
+fn upper(from: usize, to: usize) -> Value {
+    json!([{
+        "type": "change_case", "start_paragraph": 0, "start_offset": from,
+        "end_paragraph": 0, "end_offset": to, "mode": "upper",
+    }])
+}
+
+/// Every seed opens and saves with its drawings where they were, and saves
+/// the same again once reopened.
+#[test]
+fn an_unedited_run_saves_its_drawings_in_place() {
+    for (name, seed, expected) in seeds() {
+        let saved = export(&load(&seed));
+        assert_eq!(layout(&saved), [expected], "{name}");
+        let again = export(&common::load(&saved));
+        assert!(again == saved, "{name}: saved again");
+    }
+}
+
+/// Writing the run again for an edit elsewhere in the paragraph (typing at
+/// its end) leaves every drawing where it was.
+#[test]
+fn an_edit_elsewhere_leaves_the_drawings_in_place() {
+    for (name, seed, expected) in seeds() {
+        let len = load(&seed).rendered_paragraph_len(0);
+        let edited = format!("{expected}x");
+        check(
+            &format!("{name}: typing at the paragraph's end"),
+            &seed,
+            typing(len),
+            gives(&[edited.as_str()]),
+        );
+    }
+}
+
+#[test]
+fn typing_in_the_run_keeps_the_drawing_once() {
+    for (offset, expected) in [(1, "AxB|1CDEF"), (2, "ABx|1CDEF"), (3, "AB|1CxDEF")] {
+        check(
+            &format!("typing at {offset}"),
+            &one(),
+            typing(offset),
+            gives(&[expected]),
+        );
+    }
+}
+
+#[test]
+fn enter_in_the_run_keeps_the_drawing_once() {
+    for (offset, expected) in [
+        (1, ["A", "B|1CDEF"]),
+        (2, ["AB", "|1CDEF"]),
+        (3, ["AB|1C", "DEF"]),
+    ] {
+        check(
+            &format!("Enter at {offset}"),
+            &one(),
+            enter(offset),
+            gives(&expected),
+        );
+    }
+}
+
+#[test]
+fn deleting_part_of_the_run_keeps_the_drawing_once() {
+    for (from, to, expected) in [(0, 1, "B|1CDEF"), (3, 4, "AB|1CEF"), (0, 5, "|1F")] {
+        check(
+            &format!("deleting [{from}, {to})"),
+            &one(),
+            replace(from, to, ""),
+            gives(&[expected]),
+        );
+    }
+    check("Backspace", &one(), backspace(1), gives(&["B|1CDEF"]));
+}
+
+#[test]
+fn formatting_part_of_the_run_keeps_the_drawing_once() {
+    for (from, to) in [(0, 1), (3, 4), (1, 3)] {
+        check(
+            &format!("bold [{from}, {to})"),
+            &one(),
+            bold(from, to),
+            gives(&["AB|1CDEF"]),
+        );
+    }
+}
+
+/// Typing with changes tracked splits the run around the insertion: the
+/// drawing stays once, in place, and accepting or rejecting keeps it there.
+#[test]
+fn tracked_typing_in_the_run_keeps_the_drawing_once() {
+    for (offset, typed, accepted) in [
+        (1, "A+(x)B|1CDEF", "AxB|1CDEF"),
+        (2, "AB+(x)|1CDEF", "ABx|1CDEF"),
+        (3, "AB|1C+(x)DEF", "AB|1CxDEF"),
+    ] {
+        check(
+            &format!("tracked typing at {offset}"),
+            &one(),
+            typing(offset),
+            tracked(&[typed], &[accepted], &["AB|1CDEF"]),
+        );
+    }
+}
+
+/// `object_offsets` are byte offsets, as the run's text is edited by; the
+/// run's children are written a character at a time. Text of several bytes
+/// a character kept the drawing at its byte offset, which no character
+/// boundary of the written text matched, and it went to the end of the run.
+#[test]
+fn text_of_several_bytes_a_character_keeps_the_drawing_in_place() {
+    for (offset, expected) in [
+        (0, "xあい|1うえEF"),
+        (3, "あxい|1うえEF"),
+        (6, "あいx|1うえEF"),
+        (9, "あい|1うxえEF"),
+        (12, "あい|1うえxEF"),
+    ] {
+        check(
+            &format!("typing at {offset}"),
+            &japanese(),
+            typing(offset),
+            gives(&[expected]),
+        );
+    }
+    for (offset, expected) in [
+        (3, ["あ", "い|1うえEF"]),
+        (9, ["あい|1う", "えEF"]),
+        (12, ["あい|1うえ", "EF"]),
+    ] {
+        check(
+            &format!("Enter at {offset}"),
+            &japanese(),
+            enter(offset),
+            gives(&expected),
+        );
+    }
+    for (offset, expected) in [(3, "い|1うえEF"), (6, "あ|1うえEF"), (9, "あい|1えEF")] {
+        check(
+            &format!("Backspace at {offset}"),
+            &japanese(),
+            backspace(offset),
+            gives(&[expected]),
+        );
+    }
+    check(
+        "bold over all",
+        &japanese(),
+        bold(0, 14),
+        gives(&["あい|1うえEF"]),
+    );
+    check(
+        "upper case over all",
+        &japanese(),
+        upper(0, 14),
+        gives(&["あい|1うえEF"]),
+    );
+    check(
+        "tracked typing at 9",
+        &japanese(),
+        typing(9),
+        tracked(&["あい|1う+(x)えEF"], &["あい|1うxえEF"], &["あい|1うえEF"]),
+    );
+
+    // Characters outside the Basic Multilingual Plane: four UTF-8 bytes,
+    // two UTF-16 units.
+    for (offset, expected) in [(4, "😀x😁|1😂EF"), (12, "😀😁|1😂xEF")] {
+        check(
+            &format!("typing at {offset}"),
+            &emoji(),
+            typing(offset),
+            gives(&[expected]),
+        );
+    }
+    check(
+        "Enter at 12",
+        &emoji(),
+        enter(12),
+        gives(&["😀😁|1😂", "EF"]),
+    );
+    check(
+        "Backspace at 4",
+        &emoji(),
+        backspace(4),
+        gives(&["😁|1😂EF"]),
+    );
+    check(
+        "tracked typing at 4",
+        &emoji(),
+        typing(4),
+        tracked(&["😀+(x)😁|1😂EF"], &["😀x😁|1😂EF"], &["😀😁|1😂EF"]),
+    );
+}
+
+/// Each drawing of a run has its own offset: written again, the second
+/// was put at the first's, and a tracked deletion over both kept one.
+#[test]
+fn two_drawings_in_one_run_keep_their_places() {
+    for (name, seed) in [
+        ("two floating", two()),
+        ("inline then floating", inline_then_floating()),
+    ] {
+        for (offset, expected) in [
+            (1, "AxB|1CD|2GHEF"),
+            (3, "AB|1CxD|2GHEF"),
+            (5, "AB|1CD|2GxHEF"),
+        ] {
+            check(
+                &format!("{name}: typing at {offset}"),
+                &seed,
+                typing(offset),
+                gives(&[expected]),
+            );
+        }
+        check(
+            &format!("{name}: Backspace at 4"),
+            &seed,
+            backspace(4),
+            gives(&["AB|1C|2GHEF"]),
+        );
+        check(
+            &format!("{name}: deleting [1, 5)"),
+            &seed,
+            replace(1, 5, ""),
+            gives(&["A|1|2HEF"]),
+        );
+        for (from, to) in [(0, 1), (1, 5), (0, 8)] {
+            check(
+                &format!("{name}: bold [{from}, {to})"),
+                &seed,
+                bold(from, to),
+                gives(&["AB|1CD|2GHEF"]),
+            );
+        }
+        for (offset, expected) in [(1, ["A", "B|1CD|2GHEF"]), (5, ["AB|1CD|2G", "HEF"])] {
+            check(
+                &format!("{name}: Enter at {offset}"),
+                &seed,
+                enter(offset),
+                gives(&expected),
+            );
+        }
+        // The run's one XML element holds both drawings and goes to one
+        // piece: a split between them keeps the second once, in order, at
+        // the end of the first piece.
+        check(
+            &format!("{name}: Enter at 3"),
+            &seed,
+            enter(3),
+            gives(&["AB|1C|2", "DGHEF"]),
+        );
+        check(
+            &format!("{name}: tracked typing at 5"),
+            &seed,
+            typing(5),
+            tracked(&["AB|1CD|2G+(x)HEF"], &["AB|1CD|2GxHEF"], &["AB|1CD|2GHEF"]),
+        );
+        check(
+            &format!("{name}: tracked deletion over both"),
+            &seed,
+            replace(1, 5, ""),
+            tracked(&["A[B][|1][CD][|2][G]HEF"], &["AHEF"], &["AB|1CD|2GHEF"]),
+        );
+        check(
+            &format!("{name}: tracked deletion of everything"),
+            &seed,
+            replace(0, 8, ""),
+            tracked(&["[AB][|1][CD][|2][GH][EF]"], &[""], &["AB|1CD|2GHEF"]),
+        );
+    }
+}
+
+/// Typed with changes tracked next to a drawing at an end of its run, the
+/// text is new and the drawing stays the run's: given to the insertion,
+/// it was written again with a new id, and rejecting the typing took it.
+#[test]
+fn tracked_typing_next_to_a_drawing_at_an_end_of_its_run_leaves_it_to_the_run() {
+    check(
+        "after the drawing at the end",
+        &at_end(),
+        typing(4),
+        tracked(&["ABCD|1+(x)EF"], &["ABCD|1xEF"], &["ABCD|1EF"]),
+    );
+    check(
+        "untracked, after the drawing at the end",
+        &at_end(),
+        typing(4),
+        gives(&["ABCD|1xEF"]),
+    );
+    check(
+        "before the drawing at the start",
+        &at_start(),
+        typing(0),
+        tracked(&["+(x)|1ABCDEF"], &["x|1ABCDEF"], &["|1ABCDEF"]),
+    );
+    for (offset, expected) in [(2, ["AB", "CD|1EF"]), (4, ["ABCD|1", "EF"])] {
+        check(
+            &format!("Enter at {offset}"),
+            &at_end(),
+            enter(offset),
+            gives(&expected),
+        );
+    }
+}

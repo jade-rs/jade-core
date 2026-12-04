@@ -18,6 +18,16 @@ enum DrawingObject {
     TextBox(RunTextBox),
 }
 
+impl DrawingObject {
+    fn is_floating(&self) -> bool {
+        let layout = match self {
+            Self::Image(image) => &image.layout,
+            Self::TextBox(text_box) => &text_box.layout,
+        };
+        layout.kind == RunImageKind::Floating
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ShapeThemeColorTarget {
     Fill,
@@ -418,6 +428,10 @@ impl DocumentParser {
         let mut current_paragraph_is_math_wrapper = false;
         let mut current_run: Option<Run> = None;
         let mut current_run_image: Option<RunImage> = None;
+        // Where each of the run's drawings came among its text, and
+        // whether one of them floats.
+        let mut current_run_object_offsets: Vec<usize> = Vec::new();
+        let mut current_run_has_floating_object = false;
         let mut current_run_text_box: Option<RunTextBox> = None;
         let mut current_text = String::new();
         let mut in_text = false;
@@ -1233,6 +1247,8 @@ impl DocumentParser {
                             current_run_props = Some(RunProperties::default());
                             current_run_image = None;
                             current_run_text_box = None;
+                            current_run_object_offsets.clear();
+                            current_run_has_floating_object = false;
                             let current_field = active_fields
                                 .iter()
                                 .rev()
@@ -1942,7 +1958,10 @@ impl DocumentParser {
                             });
                         }
                         b"w:drawing" => {
+                            current_run_object_offsets
+                                .extend(current_run.as_ref().map(|run| run.text.len()));
                             if let Some(drawing) = self.parse_drawing(reader)? {
+                                current_run_has_floating_object |= drawing.is_floating();
                                 match drawing {
                                     DrawingObject::Image(mut image) => {
                                         // Word ink's choice and its picture
@@ -1977,11 +1996,18 @@ impl DocumentParser {
                             // on reopen.
                             if current_run_text_box.is_some() || current_run_image.is_some() {
                                 Self::consume_element(reader, b"w:pict")?;
-                            } else if let Some(drawing) = self.parse_vml_picture(reader)? {
-                                match drawing {
-                                    DrawingObject::Image(image) => current_run_image = Some(image),
-                                    DrawingObject::TextBox(text_box) => {
-                                        current_run_text_box = Some(text_box)
+                            } else {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                                if let Some(drawing) = self.parse_vml_picture(reader)? {
+                                    current_run_has_floating_object |= drawing.is_floating();
+                                    match drawing {
+                                        DrawingObject::Image(image) => {
+                                            current_run_image = Some(image)
+                                        }
+                                        DrawingObject::TextBox(text_box) => {
+                                            current_run_text_box = Some(text_box)
+                                        }
                                     }
                                 }
                             }
@@ -2004,6 +2030,8 @@ impl DocumentParser {
                                     _ => {}
                                 }
                             }
+                            current_run_object_offsets
+                                .extend(current_run.as_ref().map(|run| run.text.len()));
                             if let Some(image) =
                                 self.parse_vml_ole_object(reader, width_hint_px, height_hint_px)?
                             {
@@ -3763,6 +3791,19 @@ impl DocumentParser {
                             run.properties = current_run_props.take();
                             run.image = current_run_image.take();
                             run.text_box = current_run_text_box.take();
+                            // Drawings among the run's text, one of them
+                            // floating, keep their places there through edits
+                            // (`object_offsets`).
+                            let offsets = std::mem::take(&mut current_run_object_offsets);
+                            if std::mem::take(&mut current_run_has_floating_object)
+                                && !run.text.is_empty()
+                                && current_run_field.is_none()
+                                && offsets
+                                    .iter()
+                                    .all(|&offset| run.text.is_char_boundary(offset))
+                            {
+                                run.set_object_offsets(offsets);
+                            }
                             if let Some(kind) = current_run_field.take() {
                                 let cached_text = if current_run_field_text.is_empty() {
                                     None

@@ -14,7 +14,7 @@ use crate::chart::{
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
     rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
+    split_runs_at_preserving_source_with, FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -36147,8 +36147,16 @@ impl WordDocument {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
                 let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
-                let middle =
-                    split_runs_at_preserving_source(&mut paragraph.runs, start, &zero_width);
+                // A drawing right before the typed text stays with the text
+                // in front of it: the typed text's run is new, and would
+                // write the drawing again, as a copy only the insertion
+                // holds.
+                let middle = split_runs_at_preserving_source_with(
+                    &mut paragraph.runs,
+                    start,
+                    &zero_width,
+                    crate::document::DrawingAtSplit::Before,
+                );
                 let left = std::mem::take(&mut paragraph.runs);
                 (left, middle, tail)
             }
@@ -36221,9 +36229,12 @@ impl WordDocument {
         text || objects
     }
 
-    /// The drawing child and its byte offset in an editable source run that
-    /// contains both text and a floating drawing.
-    fn mixed_floating_drawing(raw: Option<&DocxXmlDocument>, run: &Run) -> Option<(usize, usize)> {
+    /// The drawing children and their byte offsets, in order, in an editable
+    /// source run that contains both text and a floating drawing.
+    fn mixed_floating_drawings(
+        raw: Option<&DocxXmlDocument>,
+        run: &Run,
+    ) -> Option<Vec<(usize, usize)>> {
         if run.text.is_empty()
             || run.field.is_some()
             || !run
@@ -36234,7 +36245,7 @@ impl WordDocument {
             return None;
         }
         let source = raw?.element(run.node_id?)?;
-        let mut drawing = None;
+        let mut drawings = Vec::new();
         let mut text_offset = 0;
         for (index, child) in source.children.iter().enumerate() {
             let XmlNode::Element(child) = child else {
@@ -36258,15 +36269,16 @@ impl WordDocument {
                 "w:sym" => {
                     text_offset += Self::symbol_char_from_element(child).map_or(0, char::len_utf8);
                 }
-                "w:drawing" | "mc:AlternateContent" if drawing.is_none() => {
-                    drawing = Some((index, text_offset));
-                }
+                "w:drawing" | "mc:AlternateContent" => drawings.push((index, text_offset)),
                 _ => return None,
             }
         }
-        drawing.filter(|&(_, offset)| {
-            text_offset == run.text.len() && run.text.is_char_boundary(offset)
-        })
+        (!drawings.is_empty()
+            && text_offset == run.text.len()
+            && drawings
+                .iter()
+                .all(|&(_, offset)| run.text.is_char_boundary(offset)))
+        .then_some(drawings)
     }
 
     pub(crate) fn has_mixed_floating_drawing_in_range(
@@ -36285,7 +36297,7 @@ impl WordDocument {
         paragraph_index: usize,
         start: usize,
         end: usize,
-    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    ) -> impl Iterator<Item = (usize, Vec<(usize, usize)>)> + '_ {
         let mut seen = 0;
         self.paragraph(paragraph_index)
             .into_iter()
@@ -36299,25 +36311,26 @@ impl WordDocument {
             .take_while(move |&(_, offset, _, _)| offset < end)
             .filter(move |&(_, _, run_end, _)| start <= run_end)
             .filter_map(move |(index, _, _, run)| {
-                let (child, offset) =
-                    Self::mixed_floating_drawing(self.raw_document.as_ref(), run)?;
-                Some((index, child, offset))
+                let drawings = Self::mixed_floating_drawings(self.raw_document.as_ref(), run)?;
+                Some((index, drawings))
             })
     }
 
-    /// Gives the floating drawing a run of its own at its source position.
-    /// Text revision splits can then move or mark that run once and preserve
-    /// the original DrawingML, including any compatibility fallback.
+    /// Gives each drawing of a run holding a floating one a run of its own
+    /// at its source position. Text revision splits can then move or mark
+    /// that run once and preserve the original DrawingML, including any
+    /// compatibility fallback. The model holds one drawing per run, so each
+    /// of those runs holds that one until the document is read again.
     fn separate_mixed_floating_drawings(
         &mut self,
         paragraph_index: usize,
         start: usize,
         end: usize,
     ) {
-        let drawings: Vec<_> = self
+        let mixed: Vec<_> = self
             .mixed_floating_drawings_in_range(paragraph_index, start, end)
             .collect();
-        for (index, drawing, offset) in drawings.into_iter().rev() {
+        for (index, drawings) in mixed.into_iter().rev() {
             let run = self
                 .paragraph(paragraph_index)
                 .expect("bound paragraph")
@@ -36333,8 +36346,14 @@ impl WordDocument {
                 continue;
             };
             let mut source = source.clone();
-            let after_children = source.children.split_off(drawing + 1);
-            let drawing = source.children.pop().expect("source drawing");
+            // Each drawing with the children after it, up to the next one.
+            let mut tails = Vec::with_capacity(drawings.len());
+            for &(child, _) in drawings.iter().rev() {
+                let after = source.children.split_off(child + 1);
+                let drawing = source.children.pop().expect("source drawing");
+                tails.push((drawing, after));
+            }
+            tails.reverse();
             let properties = source.children.iter().find_map(|node| match node {
                 XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
                 _ => None,
@@ -36342,13 +36361,20 @@ impl WordDocument {
             source.children.retain(
                 |node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"),
             );
-            let mut elements = Vec::with_capacity(3);
-            let mut runs = Vec::with_capacity(3);
-            for (range, children, is_drawing) in [
-                (0..offset, source.children, false),
-                (offset..offset, vec![drawing], true),
-                (offset..run.text.len(), after_children, false),
-            ] {
+            // The text before the first drawing, then each drawing and the
+            // text after it.
+            let mut pieces = vec![(0..drawings[0].1, source.children, false)];
+            for (index, (drawing, after)) in tails.into_iter().enumerate() {
+                let offset = drawings[index].1;
+                let next = drawings
+                    .get(index + 1)
+                    .map_or(run.text.len(), |&(_, next)| next);
+                pieces.push((offset..offset, vec![drawing], true));
+                pieces.push((offset..next, after, false));
+            }
+            let mut elements = Vec::with_capacity(pieces.len());
+            let mut runs = Vec::with_capacity(pieces.len());
+            for (range, children, is_drawing) in pieces {
                 if range.is_empty() && !is_drawing {
                     continue;
                 }
@@ -36364,8 +36390,15 @@ impl WordDocument {
                         XmlNode::Element(Self::clone_element_fresh(raw, properties)),
                     );
                 }
-                if !is_drawing {
+                // The drawing has its own run now, so no piece places it
+                // among text.
+                piece.clear_object_offsets();
+                if is_drawing {
+                    piece.image = run.image.clone();
+                    piece.text_box = run.text_box.clone();
+                } else {
                     piece.image = None;
+                    piece.text_box = None;
                 }
                 piece.node_id = Some(element.id);
                 piece.text_node_id = element.children.iter().find_map(|node| match node {
@@ -36441,13 +36474,29 @@ impl WordDocument {
                     .map(|image| &image.layout)
                     .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout));
                 if let Some(layout) = layout {
-                    let anchor = offset
-                        + Self::mixed_floating_drawing(self.raw_document.as_ref(), run)
-                            .map_or(0, |(_, offset)| offset);
-                    if layout.kind == RunImageKind::Floating && from <= anchor && anchor < to {
-                        covered.entry(paragraph_index).or_default().insert(ordinal);
+                    let run_end = offset + run.text.len();
+                    // The deletion gives each drawing of a run it reaches
+                    // that holds text and a floating drawing a run of its
+                    // own (`separate_mixed_floating_drawings`): each is an
+                    // object of its own, anchored where it is in the text.
+                    let anchors =
+                        match Self::mixed_floating_drawings(self.raw_document.as_ref(), run) {
+                            Some(drawings) if offset < to && from <= run_end => drawings
+                                .iter()
+                                .map(|&(_, at)| (offset + at, true))
+                                .collect(),
+                            Some(drawings) => vec![(offset + drawings[0].1, false)],
+                            None => vec![(offset, false)],
+                        };
+                    for (anchor, separated) in anchors {
+                        if (separated || layout.kind == RunImageKind::Floating)
+                            && from <= anchor
+                            && anchor < to
+                        {
+                            covered.entry(paragraph_index).or_default().insert(ordinal);
+                        }
+                        ordinal += 1;
                     }
-                    ordinal += 1;
                 }
                 offset += run.text.len();
             }
@@ -40313,10 +40362,8 @@ impl WordDocument {
                 while split_point > 0 && !runs[index].text.is_char_boundary(split_point) {
                     split_point = split_point.saturating_sub(1);
                 }
-                let mut new_run = runs[index].with_text_range(split_point..len);
-                runs[index].replace_text_range(split_point..len, "");
-                new_run.node_id = None;
-                new_run.text_node_id = None;
+                let new_run =
+                    runs[index].split_off_text(split_point, crate::document::DrawingAtSplit::After);
 
                 runs.insert(index + 1, new_run);
                 index += 1;
@@ -42412,6 +42459,9 @@ impl WordDocument {
         let mut page_break_templates = Vec::new();
         let mut tab_templates = Vec::new();
         let mut logical_offset = 0usize;
+        // What became of each drawing child, in order, to place it where the
+        // model has it among the edited text (`Run::object_offsets`).
+        let mut drawing_slots = Vec::new();
         // A result nested in a field's instruction (an IF's operand) is text
         // the model never reads: it holds the run as empty. Rebuilt from the
         // model, the text would be lost. Only there: elsewhere an empty model
@@ -42429,6 +42479,10 @@ impl WordDocument {
                 if element.name == "w:drawing" || element.name == "mc:AlternateContent")
         });
         for child in old_children {
+            let is_drawing = matches!(&child, XmlNode::Element(element)
+                if matches!(element.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"));
+            let preserved_before = preserved_inline_children.len();
+            let rebuilt_before = existing_text_box_drawing.is_some() || vml_text_box_replaced;
             match child {
                 XmlNode::Element(element)
                     if keeps_unread_text
@@ -42680,6 +42734,41 @@ impl WordDocument {
                     consumed_text: None,
                 }),
             }
+            if is_drawing {
+                drawing_slots.push(if preserved_inline_children.len() > preserved_before {
+                    DrawingSlot::Preserved(preserved_before)
+                } else if !rebuilt_before
+                    && (existing_text_box_drawing.is_some() || vml_text_box_replaced)
+                {
+                    DrawingSlot::RebuiltTextBox
+                } else {
+                    DrawingSlot::Taken
+                });
+            }
+        }
+        // Drawings sharing the run with text go where the model now has them
+        // among it, which the old children's places no longer say after an
+        // edit. The model's offsets are bytes; the children's are
+        // characters. When the counts differ (the reader counted a child
+        // this does not, as a drawing in both branches of an
+        // `mc:AlternateContent`), they stay at their old places.
+        let object_offsets = run.object_offsets();
+        let places_drawings =
+            !object_offsets.is_empty() && object_offsets.len() == drawing_slots.len();
+        if places_drawings {
+            for (slot, &offset) in drawing_slots.iter().zip(object_offsets) {
+                let offset = run
+                    .text
+                    .get(..offset)
+                    .map_or(0, |text| text.chars().count());
+                match *slot {
+                    DrawingSlot::Preserved(index) => {
+                        preserved_inline_children[index].offset = offset
+                    }
+                    DrawingSlot::RebuiltTextBox => rebuilt_text_box_offset = offset,
+                    DrawingSlot::Taken => {}
+                }
+            }
         }
 
         let run_properties_element =
@@ -42740,6 +42829,11 @@ impl WordDocument {
                     consumed_text: None,
                 },
             );
+        }
+        if places_drawings {
+            // The text builder places the children in order, each at its
+            // offset (`build_run_text_nodes`).
+            preserved_inline_children.sort_by_key(|child| child.offset);
         }
         if !has_serialized_text {
             if let Some(rpr) = run_properties_element {
@@ -47259,6 +47353,7 @@ impl WordDocument {
                 Box::new(crate::document::RunTextControls {
                     literal_soft_hyphens: literal_offsets,
                     break_clears,
+                    object_offsets: Vec::new(),
                 })
             });
         Some((combined, pieces.len()))
@@ -48439,6 +48534,17 @@ enum BreakTemplate {
 enum TabTemplate {
     Regular,
     Positional(XmlElement),
+}
+
+/// What the run rebuild did with one of its old drawing children.
+#[derive(Clone, Copy)]
+enum DrawingSlot {
+    /// Kept as the preserved child at this index.
+    Preserved(usize),
+    /// Rebuilt as the run's text box.
+    RebuiltTextBox,
+    /// Taken to be rebuilt in the run's drawing, or dropped.
+    Taken,
 }
 
 #[derive(Clone)]
