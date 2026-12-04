@@ -206,6 +206,40 @@ fn a_bookmark_goes_around_the_selected_text() {
     assert_eq!(document.bookmark_position("Point"), None);
 }
 
+/// `createBookmarkAt` runs this command for a paragraph the caret is not
+/// in. The command has to leave the selection alone, or text typed after a
+/// LAWGUE save lands in another article (jlsi/jade#781).
+#[test]
+fn a_bookmark_on_another_paragraph_leaves_the_selection_alone() {
+    use jade_docx_editor::commands::bookmark::CreateBookmarkCommand;
+    use jade_docx_editor::commands::CommandContext;
+    use jade_docx_layout::selection::{SelectionRange, TextPosition};
+    let mut document = hello();
+    let mut body =
+        (0..document.paragraph_count()).filter(|&index| document.is_body_paragraph_surface(index));
+    let (caret_paragraph, target) = (body.next().unwrap(), body.next().unwrap());
+    let caret = SelectionRange::collapsed(TextPosition::new(caret_paragraph, 1));
+    let mut selection = Some(caret);
+    let mut executor = CommandExecutor::new();
+    executor
+        .execute(
+            Box::new(CreateBookmarkCommand::new(target, "Article".into())),
+            &mut CommandContext::new(&mut document, &mut selection),
+        )
+        .unwrap();
+    assert_eq!(selection, Some(caret));
+    assert_eq!(
+        document.bookmark_position("Article").map(|at| at.paragraph),
+        Some(target)
+    );
+
+    executor
+        .undo(&mut CommandContext::new(&mut document, &mut selection))
+        .unwrap();
+    assert_eq!(document.bookmark_position("Article"), None);
+    assert_eq!(selection, Some(caret));
+}
+
 #[test]
 fn an_inline_field_is_written_with_its_result() {
     use jade_docx_layout::selection::TextPosition;
