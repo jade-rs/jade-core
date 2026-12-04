@@ -26,6 +26,7 @@ from compare_windows_close_dash_print import (
 )
 from generate_windows_close_dash_flow_cases import (
     close_auto_column_fit_variants, close_narrow_column_variants,
+    close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
     close_side_column_variants, close_side_dashed_divider_variants, close_side_divider_padding_variants,
@@ -169,6 +170,8 @@ CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b
 CLOSE_TAIL_WIDTH_CAPTURE_SHA256 = 'ab579f6a9d9768e4fa8738b6bfc499e28dbf80244ae258c36220b79f260d29c3'
 CLOSE_CLOSING_TAIL_CAPTURE_SHA256 = '37d618d1443d1813404c9751d18b684b7f2c6921a7f233489a2172e215c85eae'
 CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda180210fd02868ae5b10875'
+CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256 = '81996f6c0319ff7172b92c0a9bc27c5b07e5a3d9f6d3a91c556ad85506c6b85d'
+CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256 = 'b4e0a38381c66c24bc679fa7b58525065600e2dce05c99c96fb05393c8c2477e'
 CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256 = 'db7647298cb83b78d50fb543a92e08f21c187e9b85be1de82dad7ef12bdc4ef6'
 CLOSE_NARROW_COLUMN_CAPTURE_SHA256 = '0cf4355848b71ce6947eabbf995ac4ef9b32e96cdaa5e20a08a385ecf5f6b29d'
 CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
@@ -849,6 +852,8 @@ if __name__ == '__main__':
     for mode, digest, variants, compare_sides in (
         ('close-auto-column-fit', CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256, close_auto_column_fit_variants, False),
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants, True),
+        ('close-auto-stroke-fit', CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256, close_auto_stroke_fit_variants, False),
+        ('close-auto-leading-fit', CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256, close_auto_leading_fit_variants, False),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         comparator = partial(compare_close_dash_sides, capture) if compare_sides else None
