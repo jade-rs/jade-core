@@ -11890,6 +11890,8 @@ fn compute_floating_body_table_x(
                 let trailing = trailing_cell_border_half_px(table);
                 x - if trailing > 0.0 {
                     trailing
+                } else if floating_trailing_rule_is_hidden(table) {
+                    0.0
                 } else {
                     points_to_px(0.75)
                 }

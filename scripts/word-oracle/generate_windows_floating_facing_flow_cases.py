@@ -16,6 +16,12 @@ def floating_facing_flow_variants():
         yield name, mode, start, alignment, flow
 
 
+def floating_facing_edge_variants():
+    for alignment, edge in product(('inside', 'outside'), ('left', 'right')):
+        seed = f'word-windows-edge-floating-facing-margin-{alignment}-start2-mirror1-compat15'
+        yield f'{seed}-no-{edge}-rule', seed, edge
+
+
 def generate_floating_facing_flow(output, fixtures=FIXTURES):
     for name, mode, start, alignment, flow in floating_facing_flow_variants():
         seed = f'word-windows-edge-floating-table-continuation-{flow}-compat{mode}'
@@ -30,6 +36,21 @@ def generate_floating_facing_flow(output, fixtures=FIXTURES):
             raise ValueError(f'Expected one floating table in {seed}')
         xml = re.sub(r'(<w:pgMar[^>]*/>)', rf'\g<1><w:pgNumType w:start="{start}"/>', xml)
         parts['word/document.xml'] = xml.replace('w:horzAnchor="text"', 'w:horzAnchor="margin"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+    yield from generate_floating_facing_edges(output, fixtures)
+
+
+def generate_floating_facing_edges(output, fixtures=FIXTURES):
+    for name, seed, edge in floating_facing_edge_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        pattern = rb'<w:' + edge.encode() + rb' w:val="single" w:sz="4" w:color="000000"/>'
+        replacement = b'<w:' + edge.encode() + b' w:val="nil"/>'
+        parts['word/document.xml'], count = re.subn(pattern, replacement, parts['word/document.xml'])
+        if count != 4:
+            raise ValueError(f'Expected one {edge} rule per page in {seed}')
         write(output / f'{name}.docx', parts)
         yield name
 

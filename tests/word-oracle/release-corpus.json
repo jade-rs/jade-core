@@ -50095,6 +50095,22 @@
     "fixture": "word-windows-edge-floating-facing-continuation-natural-only-outside-start2-compat15",
     "docx_sha256": "e90c50611209493314c3784eec2cfcfca706ba389dd3b109905727d95e979358"
   },
+  {
+    "fixture": "word-windows-edge-floating-facing-margin-inside-start2-mirror1-compat15-no-left-rule",
+    "docx_sha256": "11c58b246e0d8cf0076083baacb95d338dc834bc2fa0b3f644c23cefe4f743a5"
+  },
+  {
+    "fixture": "word-windows-edge-floating-facing-margin-inside-start2-mirror1-compat15-no-right-rule",
+    "docx_sha256": "3202f2611358fb11f7a30b36c354473cca520ea4be0ffe158f7298219d30d593"
+  },
+  {
+    "fixture": "word-windows-edge-floating-facing-margin-outside-start2-mirror1-compat15-no-left-rule",
+    "docx_sha256": "93af200f63d61e627a21efa359eb33fe1cefc882a2538086b513a2355d527b70"
+  },
+  {
+    "fixture": "word-windows-edge-floating-facing-margin-outside-start2-mirror1-compat15-no-right-rule",
+    "docx_sha256": "bceb39d6a85488744e22b12a5e306caeb79fe89d7f2c15ea7c847be1314f09db"
+  },
     {
       "fixture": "word-windows-edge-floating-lanes-left-160-compat12",
       "docx_sha256": "c40725094550b349b4d3deb97f95f50ead1f720754fa437b129b17a79998cc06"
