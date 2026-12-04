@@ -1,0 +1,617 @@
+//! #1346: Word stacks floating objects by `relativeHeight` (DrawingML) or
+//! `z-index` (VML), and puts each new one in front. The VML-only shapes of an
+//! older document count when finding the front; new ink goes in front; a
+//! pasted object's VML copy stacks where its anchor does; and Arrange sorts
+//! an object without a height where the writer saves it.
+
+mod common;
+
+use common::Session;
+use jade_docx_editor::commands::format_image::ImageLayoutPreset;
+use jade_docx_editor::commands::format_text_box::{FormatTextBoxCommand, TextBoxFormatSpec};
+use jade_docx_editor::commands::paste_object::PasteObjectCommand;
+use jade_docx_editor::commands::set_ink_annotations::SetInkAnnotationsCommand;
+use jade_docx_editor::commands::set_ink_drawings::SetInkDrawingsCommand;
+use jade_docx_editor::commands::Command;
+use jade_docx_editor::word::objects::{stacking_index, Arrange, WordObjects};
+use jade_docx_editor::word::{CellLayout, WordSession};
+use jade_docx_editor::word_document::ink_drawing::InkDrawingSpec;
+use jade_docx_editor::word_document::{
+    FloatingObjectKind, FloatingObjectTarget, InkAnnotationInfo, WordDocument,
+};
+use jade_docx_headless_api::{HeadlessCommand, HeadlessShapeKind};
+use jade_docx_reader::inkml::{InkBrush, InkTool, InkTrace};
+use jade_selection::{SelectionRange, TextPosition};
+
+const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const V: &str = "urn:schemas-microsoft-com:vml";
+/// What Word adds to a behind-text shape's `z-index` for its height.
+const BEHIND: i64 = 503_316_480;
+
+impl WordSession for Session {
+    fn word_document(&self) -> &WordDocument {
+        &self.document
+    }
+    fn selection_range(&self) -> Option<SelectionRange> {
+        self.selection
+    }
+    fn set_selection_range(&mut self, range: Option<SelectionRange>) {
+        self.selection = range;
+    }
+    fn apply_command(&mut self, command: HeadlessCommand, keep: bool) -> Result<(), String> {
+        self.apply_commands(vec![command], keep)
+    }
+    fn apply_commands(
+        &mut self,
+        commands: Vec<HeadlessCommand>,
+        _keep: bool,
+    ) -> Result<(), String> {
+        jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document(
+            &mut self.document,
+            &mut self.executor,
+            self.selection,
+            &jade_docx_headless_api::HeadlessEditRequest { commands },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+    }
+    fn execute_command(&mut self, command: Box<dyn Command>, keep: bool) -> Result<(), String> {
+        let before = self.selection;
+        self.try_run(command)?;
+        if keep {
+            self.selection = before;
+        }
+        Ok(())
+    }
+    fn cell_id_for_paragraph(&self, _paragraph: usize) -> Option<usize> {
+        None
+    }
+    fn cell_layout(&self, _cell_id: usize) -> Option<&CellLayout> {
+        None
+    }
+    fn cell_layouts(&self) -> &[CellLayout] {
+        &[]
+    }
+    fn table_order_for(&self, _table_id: usize) -> Option<usize> {
+        None
+    }
+    fn hyperlink_regions(&self) -> Vec<jade_docx_editor::canvas_renderer::HyperlinkRegion> {
+        Vec::new()
+    }
+    fn select_cells(&mut self, _anchor_cell: usize, _focus_cell: usize) -> Result<(), String> {
+        Err("no tables in this session".into())
+    }
+}
+
+fn vml_shape(name: &str, z_index: Option<i64>) -> String {
+    let z_index = z_index.map(|z| format!(";z-index:{z}")).unwrap_or_default();
+    format!(
+        r##"<w:r><w:pict><v:shape xmlns:v="{V}" id="{name}" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>"##
+    )
+}
+
+fn wps_box(name: &str, id: u32) -> String {
+    format!(
+        r#"<wp:docPr id="{id}" name="{name}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"#
+    )
+}
+
+fn anchor(name: &str, id: u32, height: u32, behind: bool) -> String {
+    format!(
+        r#"<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{height}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>{}</wp:anchor>"#,
+        u8::from(behind),
+        wps_box(name, id)
+    )
+}
+
+/// A text box as Word 2010+ saves one, its VML copy at the matching
+/// `z-index`.
+fn alternate_box(name: &str, id: u32, height: u32, behind: bool) -> String {
+    let z_index = i64::from(height) - if behind { BEHIND } else { 0 };
+    format!(
+        r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{}</w:drawing></mc:Choice><mc:Fallback><w:pict><v:rect xmlns:v="{V}" id="{name}" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
+        anchor(name, id, height, behind)
+    )
+}
+
+fn inline_box(name: &str, id: u32) -> String {
+    format!(
+        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{}</wp:inline></w:drawing></w:r>"#,
+        wps_box(name, id)
+    )
+}
+
+/// One object a paragraph, in this order:
+/// 0. a VML-only text box at `z-index:251665408`;
+/// 1. a VML-only shape behind the text at `z-index:-251646976`, which is
+///    `relativeHeight` 251669504, the front of the document;
+/// 2. a text box with its VML copy at 251660288;
+/// 3. one behind the text at 251661312;
+/// 4. an inline text box;
+/// 5. a VML-only shape without a `z-index`;
+/// 6. a text box with no VML copy, low at 1024;
+/// 7. an empty paragraph to paste into.
+fn seed() -> Vec<u8> {
+    let paragraph = |object: String| format!("<w:p><w:r><w:t>Host</w:t></w:r>{object}</w:p>");
+    let body = [
+        paragraph(vml_shape("VmlFront", Some(251_665_408))),
+        paragraph(vml_shape("VmlBehind", Some(-251_646_976))),
+        paragraph(alternate_box("AltBox", 2, 251_660_288, false)),
+        paragraph(alternate_box("AltBehind", 3, 251_661_312, true)),
+        paragraph(inline_box("InlineBox", 4)),
+        paragraph(vml_shape("VmlNoZ", None)),
+        paragraph(format!(
+            "<w:r><w:drawing>{}</w:drawing></w:r>",
+            anchor("LowBox", 6, 1024, false)
+        )),
+        "<w:p/>".to_string(),
+    ]
+    .concat();
+    common::package(&body, &[])
+}
+
+const FRONT: u32 = 251_669_504;
+const STEP: u32 = 1_024;
+
+/// The model's paragraph for body paragraph `index`.
+fn surface(document: &WordDocument, index: usize) -> usize {
+    (0..document.paragraph_count())
+        .filter(|&surface| document.is_body_paragraph_surface(surface))
+        .nth(index)
+        .unwrap()
+}
+
+/// The object in body paragraph `index`.
+fn target(document: &WordDocument, index: usize) -> FloatingObjectTarget {
+    let paragraph_index = surface(document, index);
+    let paragraph = document.paragraph(paragraph_index).unwrap();
+    let (run_index, run) = paragraph
+        .runs
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, run)| run.image.is_some() || run.text_box.is_some())
+        .expect("an object");
+    FloatingObjectTarget {
+        paragraph_index,
+        run_index,
+        kind: if run.image.is_some() {
+            FloatingObjectKind::Image
+        } else {
+            FloatingObjectKind::TextBox
+        },
+    }
+}
+
+fn relative_height(document: &WordDocument, index: usize) -> Option<u32> {
+    let target = target(document, index);
+    let run = &document.paragraph(target.paragraph_index).unwrap().runs[target.run_index];
+    run.text_box
+        .as_ref()
+        .map(|text_box| &text_box.layout)
+        .or_else(|| run.image.as_ref().map(|image| &image.layout))
+        .unwrap()
+        .relative_height
+}
+
+/// How a saved object stacks: its anchor's `relativeHeight` and whether it
+/// is behind the text, and its VML copy's `z-index`, if it has one.
+#[derive(Clone, Debug, PartialEq)]
+struct Stacked {
+    height: Option<u32>,
+    behind: bool,
+    z_index: Option<i64>,
+}
+
+fn z_index(style: &str) -> Option<i64> {
+    style
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("z-index:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Every saved floating object, in document order, as `(name, how it
+/// stacks)`: a DrawingML one by its `docPr` name, a VML-only one by its id.
+fn stacked(bytes: &[u8]) -> Vec<(String, Stacked)> {
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let body = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((W, "body")))
+        .unwrap();
+    let mut found = Vec::new();
+    let in_fallback = |node: roxmltree::Node| {
+        node.ancestors()
+            .any(|ancestor| ancestor.has_tag_name((MC, "Fallback")))
+    };
+    for node in body.descendants() {
+        // A fallback's own anchor (ink's picture) is the object again.
+        if node.has_tag_name((WP, "anchor")) && !in_fallback(node) {
+            let name = node
+                .children()
+                .find(|child| child.has_tag_name((WP, "docPr")))
+                .and_then(|doc_pr| doc_pr.attribute("name"))
+                .unwrap_or_default()
+                .to_string();
+            let fallback = node
+                .ancestors()
+                .find(|ancestor| ancestor.has_tag_name((MC, "AlternateContent")))
+                .and_then(|alternate| {
+                    alternate
+                        .children()
+                        .find(|child| child.has_tag_name((MC, "Fallback")))
+                })
+                .and_then(|fallback| {
+                    fallback
+                        .descendants()
+                        .find(|shape| {
+                            shape.tag_name().namespace() == Some(V)
+                                && shape.parent().is_some_and(|p| p.has_tag_name((W, "pict")))
+                        })
+                        .and_then(|shape| shape.attribute("style"))
+                        .and_then(z_index)
+                });
+            found.push((
+                name,
+                Stacked {
+                    height: node
+                        .attribute("relativeHeight")
+                        .and_then(|h| h.parse().ok()),
+                    behind: node.attribute("behindDoc") == Some("1"),
+                    z_index: fallback,
+                },
+            ));
+        } else if node.tag_name().namespace() == Some(V)
+            && node
+                .parent()
+                .is_some_and(|parent| parent.has_tag_name((W, "pict")))
+            && !in_fallback(node)
+            && !node
+                .ancestors()
+                .any(|ancestor| ancestor.has_tag_name((W, "txbxContent")))
+        {
+            found.push((
+                node.attribute("id").unwrap_or_default().to_string(),
+                Stacked {
+                    height: None,
+                    behind: false,
+                    z_index: node.attribute("style").and_then(z_index),
+                },
+            ));
+        }
+    }
+    found
+}
+
+fn export(document: &WordDocument) -> Vec<u8> {
+    document.export_docx().expect("export")
+}
+
+/// The objects saved in `after` that `before` does not have, as saved.
+fn added(before: &[u8], after: &[u8]) -> Vec<(String, Stacked)> {
+    let mut added = stacked(after);
+    for object in stacked(before) {
+        if let Some(at) = added.iter().position(|candidate| *candidate == object) {
+            added.remove(at);
+        }
+    }
+    added
+}
+
+/// Every VML copy stacks where its DrawingML anchor does.
+fn assert_copies_agree(bytes: &[u8], context: &str) {
+    for (name, stacked) in stacked(bytes) {
+        if let (Some(height), Some(z_index)) = (stacked.height, stacked.z_index) {
+            let expected = i64::from(height) - if stacked.behind { BEHIND } else { 0 };
+            assert_eq!(z_index, expected, "{context}: {name}'s VML copy");
+        }
+    }
+}
+
+/// Runs `edit`, then checks the saved package reopens the same and that
+/// undo and redo give it back byte for byte. Returns the objects added.
+fn edit(session: &mut Session, edit: impl FnOnce(&mut Session)) -> Vec<(String, Stacked)> {
+    edit_with(session, true, edit)
+}
+
+/// [`edit`]; with `exact_undo` false, undo need only give back how every
+/// object stacks.
+fn edit_with(
+    session: &mut Session,
+    exact_undo: bool,
+    edit: impl FnOnce(&mut Session),
+) -> Vec<(String, Stacked)> {
+    let before = export(&session.document);
+    edit(session);
+    let after = export(&session.document);
+    assert_copies_agree(&after, "edited");
+    let reopened = export(&common::load(&after));
+    assert_eq!(stacked(&reopened), stacked(&after), "reopened");
+    session.undo();
+    let undone = export(&session.document);
+    if exact_undo {
+        assert!(undone == before, "undo");
+    } else {
+        assert_eq!(stacked(&undone), stacked(&before), "undo");
+    }
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+    added(&before, &after)
+}
+
+#[test]
+fn vml_shapes_are_read_at_their_z_index() {
+    let document = common::load(&seed());
+    assert_eq!(relative_height(&document, 0), Some(251_665_408));
+    // Behind the text: z-index -251646976 is relativeHeight 251669504.
+    assert_eq!(relative_height(&document, 1), Some(FRONT));
+    assert_eq!(relative_height(&document, 5), None);
+    // Saved as they were.
+    let saved = stacked(&export(&document));
+    assert_eq!(saved, stacked(&seed()));
+    assert_copies_agree(&seed(), "seed");
+}
+
+#[test]
+fn a_shape_goes_in_front_of_vml_only_shapes() {
+    let mut session = Session::new(common::load(&seed()));
+    let added = edit(&mut session, |session| {
+        let paragraph = surface(&session.document, 7);
+        session
+            .apply_command(
+                HeadlessCommand::InsertShape {
+                    paragraph,
+                    offset: 0,
+                    shape: HeadlessShapeKind::Rectangle,
+                    width_px: 40.0,
+                    height_px: 40.0,
+                    fill_color: None,
+                    border_color: None,
+                    border_width_px: 1.0,
+                    text: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+    });
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].1.height, Some(FRONT + STEP), "{added:?}");
+}
+
+fn stroke(points: &[(f64, f64)]) -> InkTrace {
+    InkTrace {
+        points: points.to_vec(),
+        brush: InkBrush {
+            tool: InkTool::Pen,
+            color: "#E71224".into(),
+            width_px: 3.78,
+            height_px: 3.78,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn new_ink_goes_in_front() {
+    let mut session = Session::new(common::load(&seed()));
+    let added = edit(&mut session, |session| {
+        let paragraph_index = surface(&session.document, 7);
+        session.run(Box::new(SetInkDrawingsCommand::new(vec![
+            InkDrawingSpec::New {
+                paragraph_index,
+                traces: vec![stroke(&[(100.0, 120.0), (160.0, 150.0)])],
+            },
+            InkDrawingSpec::New {
+                paragraph_index,
+                traces: vec![stroke(&[(300.0, 220.0), (360.0, 250.0)])],
+            },
+        ])));
+    });
+    let heights: Vec<_> = added.iter().map(|(_, stacked)| stacked.height).collect();
+    assert_eq!(
+        heights,
+        [Some(FRONT + STEP), Some(FRONT + 2 * STEP)],
+        "{added:?}"
+    );
+}
+
+#[test]
+fn new_ink_annotations_go_in_front() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let mut session = Session::new(common::load(&seed()));
+    let added = edit(&mut session, |session| {
+        let paragraph_index = surface(&session.document, 7);
+        let annotation = |id: &str| InkAnnotationInfo {
+            id: id.into(),
+            paragraph_index,
+            data_uri: PNG.into(),
+            width_px: 20.0,
+            height_px: 20.0,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            payload: None,
+        };
+        session.run(Box::new(SetInkAnnotationsCommand::new(vec![
+            annotation("a"),
+            annotation("b"),
+        ])));
+    });
+    let heights: Vec<_> = added.iter().map(|(_, stacked)| stacked.height).collect();
+    assert_eq!(
+        heights,
+        [Some(FRONT + STEP), Some(FRONT + 2 * STEP)],
+        "{added:?}"
+    );
+}
+
+#[test]
+fn a_text_box_taken_out_of_line_goes_in_front() {
+    let mut session = Session::new(common::load(&seed()));
+    // Undo restores the inline frame with its namespace declared again on
+    // it, which is not about stacking.
+    let added = edit_with(&mut session, false, |session| {
+        let target = target(&session.document, 4);
+        session.run(Box::new(FormatTextBoxCommand::new(
+            target,
+            TextBoxFormatSpec {
+                layout: Some(ImageLayoutPreset::Square),
+                ..Default::default()
+            },
+        )));
+    });
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].0, "InlineBox");
+    assert_eq!(added[0].1.height, Some(FRONT + STEP), "{added:?}");
+}
+
+fn paste(session: &mut Session, source: usize) {
+    let clip = session
+        .document
+        .copy_object(target(&session.document, source))
+        .unwrap();
+    let paragraph = surface(&session.document, 7);
+    let range = SelectionRange::collapsed(TextPosition::new(paragraph, 0));
+    session.run(Box::new(PasteObjectCommand::new(range, clip)));
+}
+
+/// Two pastes in a row stack one on the other, each copy's VML at its
+/// anchor's height.
+#[test]
+fn pasted_text_boxes_and_their_vml_copies_go_in_front() {
+    let mut session = Session::new(common::load(&seed()));
+    let first = edit(&mut session, |session| paste(session, 2));
+    let second = edit(&mut session, |session| paste(session, 2));
+    for (added, height) in [(&first, FRONT + STEP), (&second, FRONT + 2 * STEP)] {
+        assert_eq!(added.len(), 1, "{added:?}");
+        let stacked = &added[0].1;
+        assert_eq!(stacked.height, Some(height), "{added:?}");
+        assert_eq!(stacked.z_index, Some(i64::from(height)), "{added:?}");
+    }
+}
+
+#[test]
+fn a_pasted_behind_text_box_keeps_its_vml_copy_behind() {
+    let mut session = Session::new(common::load(&seed()));
+    let added = edit(&mut session, |session| paste(session, 3));
+    assert_eq!(added.len(), 1, "{added:?}");
+    let stacked = &added[0].1;
+    assert!(stacked.behind);
+    assert_eq!(stacked.height, Some(FRONT + STEP));
+    assert_eq!(stacked.z_index, Some(i64::from(FRONT + STEP) - BEHIND));
+}
+
+/// Arrange after a paste sends the copy to the back, restacking every other
+/// object, the VML-only shapes too, and no VML copy is left stacked where its
+/// object no longer is.
+#[test]
+fn arrange_after_a_paste_restacks_the_copy() {
+    let mut session = Session::new(common::load(&seed()));
+    paste(&mut session, 2);
+    let pasted = target(&session.document, 7);
+    edit(&mut session, |session| {
+        session.arrange_object(pasted, Arrange::ToBack).unwrap();
+    });
+    assert_eq!(stacking_index(&session.document, pasted), Some(0));
+    let saved_bytes = export(&session.document);
+    let reopened = common::load(&saved_bytes);
+    for index in [0, 1, 5] {
+        let height = relative_height(&session.document, index).expect("restacked");
+        assert_eq!(
+            relative_height(&reopened, index),
+            Some(height),
+            "VML shape {index}"
+        );
+    }
+    // The behind-text VML shape stays behind the text.
+    let vml_behind = stacked(&saved_bytes)
+        .into_iter()
+        .find(|(name, _)| name == "VmlBehind")
+        .unwrap();
+    assert!(vml_behind.1.z_index.unwrap() < 0, "{vml_behind:?}");
+    let saved = stacked(&saved_bytes);
+    let lowest = saved
+        .iter()
+        .filter_map(|(_, stacked)| stacked.height)
+        .min()
+        .unwrap();
+    let pasted_height = saved
+        .iter()
+        .filter(|(name, _)| name == "AltBox")
+        .filter_map(|(_, stacked)| stacked.height)
+        .min()
+        .unwrap();
+    assert_eq!(pasted_height, lowest, "{saved:?}");
+}
+
+/// An object without a height stacks where the writer saves it, at
+/// 251659264, not below one at 1024.
+#[test]
+fn arrange_sorts_an_object_without_a_height_at_the_base() {
+    let session = Session::new(common::load(&seed()));
+    let no_height = target(&session.document, 5);
+    let low = target(&session.document, 6);
+    assert!(
+        stacking_index(&session.document, low) < stacking_index(&session.document, no_height),
+        "{:?} {:?}",
+        stacking_index(&session.document, low),
+        stacking_index(&session.document, no_height)
+    );
+}
+
+#[test]
+fn arranging_a_vml_shape_keeps_the_type_definition_unmodified() {
+    let drawing = vml_shape("Typed", Some(FRONT.into())).replacen(
+        "<w:pict>",
+        &format!(r#"<w:pict><v:shapetype xmlns:v="{V}" id="_x0000_t202"/>"#),
+        1,
+    );
+    let seed = common::package(
+        &format!(
+            "<w:p>{drawing}</w:p><w:p>{}</w:p>",
+            alternate_box("Other", 2, 251_660_288, false)
+        ),
+        &[],
+    );
+    let mut session = Session::new(common::load(&seed));
+    let original = export(&session.document);
+    let object = target(&session.document, 0);
+    session.arrange_object(object, Arrange::ToBack).unwrap();
+    let after = export(&session.document);
+    let xml = common::part(&after, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let definition = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((V, "shapetype")))
+        .unwrap();
+    assert_eq!(definition.attribute("style"), None);
+    let reopened = common::load(&after);
+    let height = relative_height(&session.document, 0).unwrap();
+    assert_ne!(height, FRONT);
+    assert_eq!(relative_height(&reopened, 0), Some(height));
+    session.undo();
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        common::part(&original, "word/document.xml")
+    );
+    session.redo();
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        xml
+    );
+}
+
+#[test]
+fn pasting_a_floating_box_sets_the_vml_z_index_when_it_was_missing() {
+    let drawing =
+        alternate_box("Fallback", 2, 251_660_288, false).replace(";z-index:251660288", "");
+    let body = format!("<w:p>{drawing}</w:p>{}", "<w:p/>".repeat(7));
+    let mut session = Session::new(common::load(&common::package(&body, &[])));
+    paste(&mut session, 0);
+    let saved = stacked(&export(&session.document));
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].1.z_index, None);
+    let pasted = &saved[1].1;
+    assert_eq!(pasted.z_index, pasted.height.map(i64::from));
+}
