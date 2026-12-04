@@ -826,18 +826,42 @@ impl DocxXmlDocument {
         }
 
         let start_index = indices[0];
-        let mut removed = Vec::with_capacity(indices.len());
-        for index in indices.iter().copied().rev() {
-            let node = parent.children.remove(index);
-            if let XmlNode::Element(element) = &node {
+        let end_index = indices[indices.len() - 1] + 1;
+        let removed: Vec<_> = if indices.len() == 1 {
+            vec![parent.children.remove(start_index)]
+        } else if end_index - start_index == indices.len() {
+            parent.children.drain(start_index..end_index).collect()
+        } else if indices.len() <= 4 {
+            // For a few scattered children, bulk moves are cheaper than
+            // visiting each remaining sibling to decide whether to keep it.
+            let mut removed: Vec<_> = indices
+                .iter()
+                .rev()
+                .map(|&index| parent.children.remove(index))
+                .collect();
+            removed.reverse();
+            removed
+        } else {
+            let mut pending = indices.iter().copied().peekable();
+            let mut position = start_index;
+            parent
+                .children
+                .extract_if(start_index..end_index, |_| {
+                    let remove = pending.next_if_eq(&position).is_some();
+                    position += 1;
+                    remove
+                })
+                .collect()
+        };
+        for node in &removed {
+            if let XmlNode::Element(element) = node {
                 self.index.remove(&element.id);
                 Self::remove_subtree_from_index_recursive(element, &mut self.index);
             }
-            removed.push(node);
         }
-        // Removed back to front; rolling back re-inserts front to back.
+        // Record original indices back to front so rollback restores them in order.
         if let Some(journal) = self.journal.0.as_mut() {
-            for (index, node) in indices.iter().rev().zip(&removed) {
+            for (index, node) in indices.iter().zip(&removed).rev() {
                 journal.entries.push(JournalEntry::Removed {
                     parent: parent_id,
                     index: *index,
@@ -845,7 +869,6 @@ impl DocxXmlDocument {
                 });
             }
         }
-        removed.reverse();
 
         self.mark_changed(parent_id);
         self.reindex_children_from(parent_path.as_slice(), start_index);
@@ -3286,6 +3309,40 @@ pub(crate) mod tests {
         );
         assert!(document.element(paragraph_ids[0]).is_some());
         assert!(document.element(paragraph_ids[3]).is_some());
+    }
+
+    #[test]
+    fn scattered_child_removal_preserves_order_and_rolls_back() {
+        let xml = "<root><a/><!-- first --><b/><c/><!-- second --><d/><e/><f/><g/><h/><i/></root>";
+        let mut document = DocxXmlDocument::parse(xml).unwrap();
+        let root = document.root().id;
+        let selected = [0, 2, 4, 7, 9];
+        let original = document.to_string().unwrap();
+        let original_index = document.index.clone();
+        let mut sequential = document.clone();
+        let mut expected_removed = Vec::new();
+        for index in selected.into_iter().rev() {
+            expected_removed.push(
+                sequential
+                    .remove_node(&XmlNodePath::root().with_child(index))
+                    .unwrap(),
+            );
+        }
+        expected_removed.reverse();
+
+        document.begin_edit_journal();
+        let removed = document.remove_child_nodes(root, &[9, 7, 0, 4, 2]).unwrap();
+        assert_eq!(format!("{removed:?}"), format!("{expected_removed:?}"));
+        assert_eq!(
+            document.to_string().unwrap(),
+            sequential.to_string().unwrap()
+        );
+        assert_eq!(document.index, sequential.index);
+
+        let journal = document.finish_edit_journal().unwrap();
+        document.roll_back(journal).unwrap();
+        assert_eq!(document.to_string().unwrap(), original);
+        assert_eq!(document.index, original_index);
     }
 
     #[test]
