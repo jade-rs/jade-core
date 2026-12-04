@@ -25,7 +25,7 @@ from generate_windows_close_dash_flow_cases import (
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_side_column_variants,
     close_leading_pdf_variants, close_side_compound_variants, close_side_exact_line_variants,
-    close_side_footer_threshold_variants, close_side_origin_variants,
+    close_side_footer_boundary_variants, close_side_footer_threshold_variants, close_side_origin_variants,
 )
 from generate_windows_close_dash_join_cases import (
     close_dash_divider_variants, close_dash_side_variants, close_side_spacing_variants,
@@ -158,6 +158,7 @@ CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
 CLOSE_BOX_MINIMUM_CAPTURE_SHA256 = '862b9a6ef6c58fedb90be40c900dac8b2cb7de1f8fcd0fa0e8eb3ff914efd666'
 CLOSE_SIDE_FOOTER_THRESHOLD_CAPTURE_SHA256 = '9a1e50f24657272c2af41720ad1c013f63a9a8968a76f77778db00aa1cc66eb7'
+CLOSE_SIDE_FOOTER_BOUNDARY_CAPTURE_SHA256 = '2262b230670a1ab43dd72fe14bde9628df0c013585efdaddbeb0238831b66ffa'
 CLOSE_SIDE_COMPOUND_CAPTURE_SHA256 = '0edc9b118d4270931dda82bb2e12936e2109e03db9be7adc7f9142f7dc9a078b'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
@@ -760,6 +761,7 @@ if __name__ == '__main__':
 
     for mode, digest, variants in (
         ('close-side-footer-threshold', CLOSE_SIDE_FOOTER_THRESHOLD_CAPTURE_SHA256, close_side_footer_threshold_variants),
+        ('close-side-footer-fit-boundary', CLOSE_SIDE_FOOTER_BOUNDARY_CAPTURE_SHA256, close_side_footer_boundary_variants),
         ('close-side-compound', CLOSE_SIDE_COMPOUND_CAPTURE_SHA256, close_side_compound_variants),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
