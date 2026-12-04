@@ -232,20 +232,22 @@ pub(super) fn delete_range_with_tables(
     if start.paragraph == end.paragraph && start.offset == end.offset {
         return Ok(None);
     }
+    // A top-level body paragraph cannot belong to a table. This also
+    // excludes text box paragraphs, which can belong to nested tables.
+    if (start.paragraph..=end.paragraph)
+        .all(|index| ctx.document.is_top_level_body_paragraph_surface(index))
+    {
+        return Ok(None);
+    }
     let mut tables = Vec::new();
     let mut partial_rows: Vec<(XmlNodeId, std::ops::Range<usize>)> = Vec::new();
     let mut covered = HashSet::new();
     let mut whole_tables = HashSet::new();
     // The ends that lie in a table's cells.
     let mut ends_in_tables = HashSet::new();
-    for order in 0.. {
-        let Some(table) = ctx.document.table_by_order(order) else {
-            break;
-        };
-        let Some(id) = table.node_id else { continue };
-        let paragraphs = ctx.document.table_paragraphs(order);
+    ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
-            continue;
+            return;
         }
         if paragraphs.iter().all(|p| {
             *p >= start.paragraph
@@ -258,9 +260,9 @@ pub(super) fn delete_range_with_tables(
                         && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
         }) {
             whole_tables.extend(paragraphs.iter().copied());
-            covered.extend(paragraphs);
+            covered.extend(paragraphs.iter().copied());
             tables.push(id);
-            continue;
+            return;
         }
         // A range from outside a table into it selects whole rows, as in
         // Word: those from the table's edge to the row the range ends (or
@@ -277,8 +279,11 @@ pub(super) fn delete_range_with_tables(
             ends_in_tables.insert(end.paragraph);
         }
         if start_inside == end_inside {
-            continue;
+            return;
         }
+        let Some(order) = order_of(ctx.document, id) else {
+            return;
+        };
         let rows = ctx.document.table_row_paragraphs(order);
         let inside = if end_inside {
             end.paragraph
@@ -286,14 +291,19 @@ pub(super) fn delete_range_with_tables(
             start.paragraph
         };
         let Some(row) = rows.iter().position(|row| row.contains(&inside)) else {
-            continue;
+            return;
         };
         let selected = if end_inside {
             let at_row_start = rows[row].first() == Some(&end.paragraph)
                 && only_deleted_text(ctx.document, end.paragraph, 0, end.offset);
             0..row + usize::from(!at_row_start)
         } else {
-            let at_row_end = rows[row].last() == Some(&start.paragraph)
+            // A text box in the row's last paragraph comes after it.
+            let last = rows[row]
+                .iter()
+                .rev()
+                .find(|p| ctx.document.is_body_paragraph_surface(**p));
+            let at_row_end = last == Some(&start.paragraph)
                 && only_deleted_text(
                     ctx.document,
                     start.paragraph,
@@ -303,19 +313,19 @@ pub(super) fn delete_range_with_tables(
             row + usize::from(at_row_end)..rows.len()
         };
         if selected.is_empty() {
-            continue;
+            return;
         }
         if selected.len() == rows.len() {
             whole_tables.extend(paragraphs.iter().copied());
-            covered.extend(paragraphs);
+            covered.extend(paragraphs.iter().copied());
             tables.push(id);
-            continue;
+            return;
         }
         for row in &rows[selected.clone()] {
             covered.extend(row.iter().copied());
         }
         partial_rows.push((id, selected));
-    }
+    });
     if tables.is_empty() && partial_rows.is_empty() {
         return Ok(None);
     }

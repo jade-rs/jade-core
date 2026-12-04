@@ -6744,7 +6744,8 @@ fn trimmed_replacement<'a>(
     )
 }
 
-fn paragraph_text(word_doc: &WordDocument, index: usize) -> Option<String> {
+/// Plain paragraph text in model offsets, without list labels or layout.
+pub fn paragraph_text(word_doc: &WordDocument, index: usize) -> Option<String> {
     let paragraph = word_doc.paragraph(index)?;
     let mut text = String::new();
     for run in &paragraph.runs {
@@ -7625,6 +7626,17 @@ fn paragraph_snapshot(
     word_doc: &WordDocument,
     paragraph_index: usize,
 ) -> Option<HeadlessParagraphSnapshot> {
+    let mut snapshot = paragraph_content_snapshot(word_doc, paragraph_index)?;
+    snapshot.numbering_text = paragraph_numbering_text(word_doc, paragraph_index);
+    Some(snapshot)
+}
+
+/// Snapshots a paragraph's text, runs and properties for copying its content.
+/// List numbering is resolved at the destination, so `numbering_text` is empty.
+pub fn paragraph_content_snapshot(
+    word_doc: &WordDocument,
+    paragraph_index: usize,
+) -> Option<HeadlessParagraphSnapshot> {
     let paragraph = word_doc.paragraph(paragraph_index)?;
     let mut text = String::new();
     for run in &paragraph.runs {
@@ -7634,7 +7646,7 @@ fn paragraph_snapshot(
     Some(HeadlessParagraphSnapshot {
         paragraph: paragraph_index,
         text,
-        numbering_text: paragraph_numbering_text(word_doc, paragraph_index),
+        numbering_text: None,
         alignment: paragraph
             .properties
             .as_ref()

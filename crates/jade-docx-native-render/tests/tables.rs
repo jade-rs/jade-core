@@ -53,6 +53,60 @@ fn the_caret_can_be_located_inside_a_table() {
 }
 
 #[test]
+fn cutting_across_a_merged_cell_copies_the_selected_rectangle() {
+    use jade_docx_headless_api::{HeadlessCommand, HeadlessTableCellSelection};
+
+    let mut document = open_fixture("public/fixtures/blank.docx");
+    document.place_caret(0, 0);
+    document.insert_table(3, 3).unwrap();
+    let first = paragraph_in_a_table(&mut document);
+    document
+        .apply_commands(
+            ["a1", "b1", "c1", "a2", "b2", "c2", "a3", "b3", "c3"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| HeadlessCommand::InsertText {
+                    paragraph: first + index,
+                    offset: 0,
+                    text: text.to_string(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    document
+        .apply_command(
+            HeadlessCommand::MergeTableCells {
+                table_order_index: 0,
+                selected_cells: [0, 1]
+                    .map(|column| HeadlessTableCellSelection {
+                        row: 1,
+                        column,
+                        column_span: 1,
+                    })
+                    .to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+    let last = (first..document.paragraph_count())
+        .find(|&paragraph| document.paragraph_text(paragraph).as_deref() == Some("b3"))
+        .unwrap();
+    let expected = "a1\nb1\na2\nb2\na3\nb3";
+    for (anchor, focus) in [((first + 1, 1), (last, 1)), ((last, 1), (first + 1, 1))] {
+        document.select(anchor, focus, 1).unwrap();
+        assert_eq!(document.selected_text().as_deref(), Some(expected));
+    }
+
+    document.replace_selection("", 1).unwrap();
+    let remaining: Vec<_> = (first..document.paragraph_count())
+        .filter_map(|paragraph| document.paragraph_text(paragraph))
+        .filter(|text| !text.is_empty())
+        .collect();
+    assert_eq!(remaining, ["c1", "c2", "c3"]);
+}
+
+#[test]
 fn a_row_can_be_inserted_and_undone() {
     let mut document = open_table_document();
     let before = caret_in_a_table(&mut document);

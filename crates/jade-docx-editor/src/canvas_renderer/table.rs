@@ -5909,6 +5909,7 @@ where
                     row: row_index,
                     column: cell.column_index,
                     column_span: cell.span,
+                    row_span,
                     order: *cell_order,
                 };
                 self.selection.record_table_cell_fragment(layout);
@@ -9928,6 +9929,7 @@ where
                         row: row.source_index,
                         column: column_index,
                         column_span: span,
+                        row_span,
                         order: cell_order,
                     });
                 }
@@ -20091,9 +20093,10 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
             autofit.layouts.clone()
         } else {
             NaturalParagraphLayoutCache {
-                // Word fits text by glyph advance after resolving a fixed
-                // nested grid, including tables with percentage widths.
-                fit_resolved_grid_on_glyph_advances: windows_fixed_grid_rounded,
+                // Word fits text by glyph advance in resolved automatic
+                // grids and in fixed grids that use Word's rounded widths.
+                fit_resolved_grid_on_glyph_advances: windows_fixed_grid_rounded
+                    || !table.style.contains_key("width"),
                 ..Default::default()
             }
         }

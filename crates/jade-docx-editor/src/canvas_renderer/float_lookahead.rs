@@ -48,13 +48,14 @@ impl FloatLookahead {
     }
 
     pub(super) fn needs_windows_drawing_measurement(&self) -> bool {
+        let multiple = self.objects.len() > 1;
         jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self.objects.len() > 1
             && self.objects.iter().any(|object| {
                 object.allow_overlap.is_some()
-                    && (object.allow_overlap == Some(false)
-                        || (object.layout.simple_position.is_none()
+                    && ((multiple && object.allow_overlap == Some(false))
+                        || ((multiple || object.kind == FloatingObjectKind::TextBox)
+                            && object.layout.simple_position.is_none()
                             && object.layout.position_v.as_ref().is_some_and(|position| {
                                 position.relative_from.as_deref() == Some("line")
                             })))
@@ -375,6 +376,7 @@ where
         lookahead: &FloatLookahead,
         natural_height: f64,
         bottom_border: f64,
+        trailing_auto_leading: f64,
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
@@ -446,7 +448,19 @@ where
                     },
                     column,
                 )?;
-                (bounds.top < natural_end && bounds.bottom > saved_y).then_some(bounds)
+                // Line-relative shapes wrap the preceding paragraph when they
+                // reach its line box, excluding extra automatic leading below it.
+                let wrap_end = if lookahead.modern
+                    && object.kind == FloatingObjectKind::TextBox
+                    && object.layout.position_v.as_ref().is_some_and(|position| {
+                        position.relative_from.as_deref() == Some("line")
+                    })
+                {
+                    natural_end - trailing_auto_leading
+                } else {
+                    natural_end
+                };
+                (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
             })
             .collect::<Vec<_>>();
         Ok((!exclusions.is_empty()).then_some(exclusions))

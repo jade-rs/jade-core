@@ -1,23 +1,103 @@
 //! The semantic model assigns one field to a run. WordprocessingML permits
-//! field boundaries anywhere among a run's children. Split those boundaries
-//! before both consumers parse the XML, keeping their run identities aligned.
+//! field boundaries and inline objects anywhere among a run's children. Split
+//! mixed runs before both consumers parse the XML, keeping their IDs aligned.
 use std::{borrow::Cow, ops::Range};
 
+use memchr::{memmem, memrchr};
 use quick_xml::{events::Event, Reader};
 
 struct Run {
     depth: usize,
     opening: Range<usize>,
     properties: Option<Range<usize>>,
-    child: Option<(usize, bool, bool)>,
-    children: Vec<(Range<usize>, bool)>,
+    child: Option<(usize, ChildKind)>,
+    children: Vec<(usize, ChildKind)>,
 }
 
-/// Split mixed field-marker runs in namespace-normalized WordprocessingML.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildKind {
+    Properties,
+    FieldMarker,
+    Text,
+    Drawing,
+    InlineObject,
+    Other,
+}
+
+impl ChildKind {
+    fn from_name(name: &[u8]) -> Self {
+        match name {
+            b"w:rPr" => Self::Properties,
+            b"w:fldChar" => Self::FieldMarker,
+            b"w:t" | b"w:delText" | b"w:tab" | b"w:ptab" | b"w:br" | b"w:cr" | b"w:sym"
+            | b"w:softHyphen" | b"w:noBreakHyphen" => Self::Text,
+            b"w:drawing" => Self::Drawing,
+            b"w:object" => Self::InlineObject,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Run {
+    fn finish_child(&mut self, start: usize, end: usize, kind: ChildKind) {
+        if kind == ChildKind::Properties {
+            self.properties = Some(start..end);
+        } else {
+            self.children.push((start, kind));
+        }
+    }
+}
+
+// Most inline drawings are already in their own runs. Recognize that
+// lexical shape before the event pass. Comments, nested markup around the
+// object and other ambiguous input fall through to the XML reader.
+fn is_standalone_object(xml: &[u8], start: usize, open: &[u8], close: &[u8]) -> bool {
+    fn is_tag_start(text: &[u8], prefix: &[u8]) -> bool {
+        text.strip_prefix(prefix)
+            .and_then(|rest| rest.first())
+            .is_some_and(|&byte| matches!(byte, b'>' | b' ' | b'\t' | b'\r' | b'\n'))
+    }
+
+    let before = xml[..start].trim_ascii_end();
+    let before = if before.ends_with(b"</w:rPr>") {
+        let Some(properties) = memmem::rfind(before, b"<w:rPr") else {
+            return false;
+        };
+        before[..properties].trim_ascii_end()
+    } else {
+        before
+    };
+    let Some(run) = memrchr(b'<', before) else {
+        return false;
+    };
+    let Some(next) = memmem::find(&xml[start..], close) else {
+        return false;
+    };
+    let body = &xml[start + open.len()..start + next];
+    is_tag_start(&before[run..], b"<w:r")
+        && memmem::find(body, open).is_none()
+        && memmem::find(body, b"<!").is_none()
+        && is_tag_start(
+            xml[start + next + close.len()..].trim_ascii_start(),
+            b"</w:r",
+        )
+}
+
+fn may_have_mixed_inline_objects(xml: &[u8]) -> bool {
+    let mixed = |opening: &[u8], closing: &[u8]| {
+        memmem::Finder::new(opening)
+            .find_iter(xml)
+            .any(|start| !is_standalone_object(xml, start, opening, closing))
+    };
+    (memmem::find(xml, b"inline").is_some() && mixed(b"<w:drawing", b"</w:drawing>"))
+        || mixed(b"<w:object", b"</w:object>")
+}
+
+/// Split mixed field-marker and inline-object runs in normalized WordprocessingML.
 /// All existing bytes remain in order; new runs copy the source attributes
 /// and run properties. Already separated runs remain borrowed and unchanged.
 pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
-    if !xml.contains("w:fldChar") {
+    if !xml.contains("w:fldChar") && !may_have_mixed_inline_objects(xml.as_bytes()) {
         return Ok(Cow::Borrowed(xml));
     }
     let mut reader = Reader::from_str(xml);
@@ -30,12 +110,14 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
         let end = reader.buffer_position() as usize;
         match event {
             Event::Start(element) => {
-                if let Some(run) = runs.last_mut().filter(|run| depth == run.depth) {
-                    run.child = Some((
-                        start,
-                        element.name().as_ref() == b"w:fldChar",
-                        element.name().as_ref() == b"w:rPr",
-                    ));
+                if let Some(run) = runs.last_mut() {
+                    if depth == run.depth {
+                        run.child = Some((start, ChildKind::from_name(element.name().as_ref())));
+                    } else if depth == run.depth + 1 && element.local_name().as_ref() == b"inline" {
+                        if let Some((_, kind @ ChildKind::Drawing)) = run.child.as_mut() {
+                            *kind = ChildKind::InlineObject;
+                        }
+                    }
                 }
                 depth += 1;
                 if element.name().as_ref() == b"w:r" {
@@ -50,37 +132,43 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             }
             Event::Empty(element) => {
                 if let Some(run) = runs.last_mut().filter(|run| depth == run.depth) {
-                    if element.name().as_ref() == b"w:rPr" {
-                        run.properties = Some(start..end);
-                    } else {
-                        run.children
-                            .push((start..end, element.name().as_ref() == b"w:fldChar"));
-                    }
+                    run.finish_child(start, end, ChildKind::from_name(element.name().as_ref()));
                 }
             }
             Event::End(element) => {
                 if element.name().as_ref() == b"w:r" {
                     if let Some(run) = runs.pop() {
-                        let mut opening = String::from("</w:r>");
-                        opening.push_str(&xml[run.opening]);
-                        if let Some(properties) = run.properties {
-                            opening.push_str(&xml[properties]);
-                        }
-                        for pair in run.children.windows(2) {
-                            if pair[0].1 || pair[1].1 {
-                                insertions.push((pair[1].0.start, opening.clone()));
-                            }
+                        // A run holds at most one inline object in the model,
+                        // even when there is no text between its objects.
+                        let split_inline_objects = run.children.len() > 1
+                            && run.children.iter().all(|&(_, kind)| {
+                                matches!(kind, ChildKind::InlineObject | ChildKind::Text)
+                            });
+                        let cuts = run.children.windows(2).filter(|pair| {
+                            matches!(pair[0].1, ChildKind::FieldMarker)
+                                || matches!(pair[1].1, ChildKind::FieldMarker)
+                                || (split_inline_objects
+                                    && (pair[0].1 == ChildKind::InlineObject
+                                        || pair[1].1 == ChildKind::InlineObject))
+                        });
+                        let mut opening = None;
+                        for pair in cuts {
+                            let opening = opening.get_or_insert_with(|| {
+                                let mut opening = String::from("</w:r>");
+                                opening.push_str(&xml[run.opening.clone()]);
+                                if let Some(properties) = run.properties.clone() {
+                                    opening.push_str(&xml[properties]);
+                                }
+                                opening
+                            });
+                            insertions.push((pair[1].0, opening.clone()));
                         }
                     }
                 }
                 depth -= 1;
                 if let Some(run) = runs.last_mut().filter(|run| depth == run.depth) {
-                    if let Some((start, marker, properties)) = run.child.take() {
-                        if properties {
-                            run.properties = Some(start..end);
-                        } else {
-                            run.children.push((start..end, marker));
-                        }
+                    if let Some((start, kind)) = run.child.take() {
+                        run.finish_child(start, end, kind);
                     }
                 }
             }

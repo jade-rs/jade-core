@@ -14,7 +14,7 @@ use crate::chart::{
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
     rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
+    split_runs_at_preserving_source_with, FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -923,6 +923,8 @@ mod section_revisions;
 mod signature_lines;
 #[path = "word_document/table_breaks.rs"]
 mod table_breaks;
+mod table_clipboard;
+pub use table_clipboard::NestedTableClipboard;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
@@ -2002,6 +2004,21 @@ impl TableCellRectangle {
         document.body_table_at_path(&self.table_path)
     }
 
+    /// The source table's depth-first order among the document tables.
+    pub fn table_order(&self, document: &WordDocument) -> Option<usize> {
+        let source = self.table(document)?;
+        let mut order = 0;
+        document
+            .visit_body_tables(|table| {
+                if std::ptr::eq(table, source) {
+                    return ControlFlow::Break(order);
+                }
+                order += 1;
+                ControlFlow::Continue(())
+            })
+            .break_value()
+    }
+
     /// The selected cells in row order, using physical cell indices.
     pub fn cells(&self) -> &[(usize, usize)] {
         &self.cells
@@ -2563,6 +2580,13 @@ type RunBinding = (Option<XmlNodeId>, Option<XmlNodeId>);
 #[derive(Default)]
 struct SplitTailCopies {
     copies: HashMap<XmlNodeId, XmlNodeId>,
+}
+
+#[derive(Clone, Copy)]
+struct MixedRunDrawing {
+    child: usize,
+    offset: usize,
+    unmodeled_vml: bool,
 }
 
 // Some header/footer editing helpers are consumed only by the visual editor.
@@ -22746,17 +22770,23 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
-        let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
-        let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
-        let left = first.start.min(last.start);
-        let right = first.end.max(last.end);
-        let cells = (first_row.min(last_row)..=first_row.max(last_row))
-            .flat_map(|row| {
-                Self::row_cell_boundaries(&table.rows[row])
-                    .into_iter()
-                    .filter(move |cell| cell.start < right && left < cell.end)
-                    .map(move |cell| (row, cell.cell_index))
-            })
+        let grid = Self::table_grid_cells(table);
+        let at = |row: usize, cell: usize| {
+            grid.iter()
+                .find(|(r, c, _)| (*r, *c) == (row, cell))
+                .map(|(_, _, place)| *place)
+        };
+        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
+        let rect = jade_docx_layout::selection::CellRectSelection::between(
+            0,
+            &places,
+            at(first_row, first_cell)?,
+            at(last_row, last_cell)?,
+        );
+        let cells = grid
+            .iter()
+            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
+            .map(|(row, cell, _)| (*row, *cell))
             .collect();
         let mut rectangle = TableCellRectangle {
             table_path: table_path.to_vec(),
@@ -22767,7 +22797,7 @@ impl WordDocument {
             && first_cell == 0
             && last_cell + 1 == table.rows[last_row].cells.len()
             && rectangle.len()
-                == table.rows[first_row..=last_row]
+                == table.rows[rect.rows.0..=rect.rows.1]
                     .iter()
                     .map(|row| row.cells.len())
                     .sum::<usize>()
@@ -23118,7 +23148,7 @@ impl WordDocument {
         }
 
         for paragraph_index in touched {
-            self.sync_paragraph_text(paragraph_index);
+            self.sync_paragraph_text_preserving_drawings(paragraph_index);
         }
 
         if let Some(raw) = self.raw_document.as_mut() {
@@ -36141,8 +36171,16 @@ impl WordDocument {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
                 let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
-                let middle =
-                    split_runs_at_preserving_source(&mut paragraph.runs, start, &zero_width);
+                // A drawing right before the typed text stays with the text
+                // in front of it: the typed text's run is new, and would
+                // write the drawing again, as a copy only the insertion
+                // holds.
+                let middle = split_runs_at_preserving_source_with(
+                    &mut paragraph.runs,
+                    start,
+                    &zero_width,
+                    crate::document::DrawingAtSplit::Before,
+                );
                 let left = std::mem::take(&mut paragraph.runs);
                 (left, middle, tail)
             }
@@ -36215,9 +36253,12 @@ impl WordDocument {
         text || objects
     }
 
-    /// The drawing child and its byte offset in an editable source run that
-    /// contains both text and a floating drawing.
-    fn mixed_floating_drawing(raw: Option<&DocxXmlDocument>, run: &Run) -> Option<(usize, usize)> {
+    /// The drawing children and their byte offsets, in order, in an editable
+    /// source run that contains both text and a floating drawing.
+    fn mixed_floating_drawings(
+        raw: Option<&DocxXmlDocument>,
+        run: &Run,
+    ) -> Option<Vec<MixedRunDrawing>> {
         if run.text.is_empty()
             || run.field.is_some()
             || !run
@@ -36228,7 +36269,7 @@ impl WordDocument {
             return None;
         }
         let source = raw?.element(run.node_id?)?;
-        let mut drawing = None;
+        let mut drawings = Vec::new();
         let mut text_offset = 0;
         for (index, child) in source.children.iter().enumerate() {
             let XmlNode::Element(child) = child else {
@@ -36252,15 +36293,27 @@ impl WordDocument {
                 "w:sym" => {
                     text_offset += Self::symbol_char_from_element(child).map_or(0, char::len_utf8);
                 }
-                "w:drawing" | "mc:AlternateContent" if drawing.is_none() => {
-                    drawing = Some((index, text_offset));
-                }
+                "w:drawing" | "mc:AlternateContent" => drawings.push(MixedRunDrawing {
+                    child: index,
+                    offset: text_offset,
+                    unmodeled_vml: false,
+                }),
+                // After DrawingML the reader keeps a sibling VML picture
+                // in the source XML only.
+                "w:pict" if !drawings.is_empty() => drawings.push(MixedRunDrawing {
+                    child: index,
+                    offset: text_offset,
+                    unmodeled_vml: true,
+                }),
                 _ => return None,
             }
         }
-        drawing.filter(|&(_, offset)| {
-            text_offset == run.text.len() && run.text.is_char_boundary(offset)
-        })
+        (!drawings.is_empty()
+            && text_offset == run.text.len()
+            && drawings
+                .iter()
+                .all(|drawing| run.text.is_char_boundary(drawing.offset)))
+        .then_some(drawings)
     }
 
     pub(crate) fn has_mixed_floating_drawing_in_range(
@@ -36279,7 +36332,7 @@ impl WordDocument {
         paragraph_index: usize,
         start: usize,
         end: usize,
-    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    ) -> impl Iterator<Item = (usize, Vec<MixedRunDrawing>)> + '_ {
         let mut seen = 0;
         self.paragraph(paragraph_index)
             .into_iter()
@@ -36293,94 +36346,215 @@ impl WordDocument {
             .take_while(move |&(_, offset, _, _)| offset < end)
             .filter(move |&(_, _, run_end, _)| start <= run_end)
             .filter_map(move |(index, _, _, run)| {
-                let (child, offset) =
-                    Self::mixed_floating_drawing(self.raw_document.as_ref(), run)?;
-                Some((index, child, offset))
+                let drawings = Self::mixed_floating_drawings(self.raw_document.as_ref(), run)?;
+                Some((index, drawings))
             })
     }
 
-    /// Gives the floating drawing a run of its own at its source position.
-    /// Text revision splits can then move or mark that run once and preserve
-    /// the original DrawingML, including any compatibility fallback.
     fn separate_mixed_floating_drawings(
         &mut self,
         paragraph_index: usize,
         start: usize,
         end: usize,
     ) {
-        let drawings: Vec<_> = self
+        let mixed: Vec<_> = self
             .mixed_floating_drawings_in_range(paragraph_index, start, end)
             .collect();
-        for (index, drawing, offset) in drawings.into_iter().rev() {
-            let run = self
-                .paragraph(paragraph_index)
-                .expect("bound paragraph")
-                .runs[index]
-                .clone();
-            let id = run.node_id.expect("bound run");
-            let raw = self.raw_document.as_mut().expect("bound source document");
-            let Some((parent, position)) = raw.parent_with_child_position(id) else {
-                continue;
-            };
-            let parent_id = parent.id;
-            let XmlNode::Element(source) = &parent.children[position] else {
-                continue;
-            };
-            let mut source = source.clone();
-            let after_children = source.children.split_off(drawing + 1);
+        for (index, drawings) in mixed.into_iter().rev() {
+            self.separate_drawing_run(paragraph_index, index, &drawings, Vec::new());
+        }
+    }
+
+    /// Isolates each drawing at its source position, retaining its entire
+    /// DrawingML subtree and any compatibility fallback.
+    fn separate_drawing_run(
+        &mut self,
+        paragraph_index: usize,
+        index: usize,
+        drawings: &[MixedRunDrawing],
+        models: Vec<Run>,
+    ) {
+        let mut models = models.into_iter();
+        let run = self
+            .paragraph(paragraph_index)
+            .expect("bound paragraph")
+            .runs[index]
+            .clone();
+        let id = run.node_id.expect("bound run");
+        let raw = self.raw_document.as_mut().expect("bound source document");
+        let Some((parent, position)) = raw.parent_with_child_position(id) else {
+            return;
+        };
+        let parent_id = parent.id;
+        let XmlNode::Element(source) = &parent.children[position] else {
+            return;
+        };
+        let mut source = source.clone();
+        // Each drawing with the children after it, up to the next one.
+        let mut tails = Vec::with_capacity(drawings.len());
+        for drawing in drawings.iter().rev() {
+            let after = source.children.split_off(drawing.child + 1);
             let drawing = source.children.pop().expect("source drawing");
-            let properties = source.children.iter().find_map(|node| match node {
-                XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
+            tails.push((drawing, after));
+        }
+        tails.reverse();
+        let properties = source.children.iter().find_map(|node| match node {
+            XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
+            _ => None,
+        });
+        source
+            .children
+            .retain(|node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"));
+        // The text before the first drawing, then each drawing and the
+        // text after it.
+        let mut pieces = vec![(0..drawings[0].offset, source.children, None)];
+        for (index, (drawing, after)) in tails.into_iter().enumerate() {
+            let offset = drawings[index].offset;
+            let next = drawings
+                .get(index + 1)
+                .map_or(run.text.len(), |drawing| drawing.offset);
+            pieces.push((offset..offset, vec![drawing], Some(drawings[index])));
+            pieces.push((offset..next, after, None));
+        }
+        let mut elements = Vec::with_capacity(pieces.len());
+        let mut runs = Vec::with_capacity(pieces.len());
+        for (range, children, drawing) in pieces {
+            if range.is_empty() && drawing.is_none() {
+                continue;
+            }
+            let mut piece = run.with_text_range(range);
+            let mut element =
+                raw.create_element_preserving_child_ids("w:r", source.attributes.clone(), children);
+            if let Some(properties) = &properties {
+                element.children.insert(
+                    0,
+                    XmlNode::Element(Self::clone_element_fresh(raw, properties)),
+                );
+            }
+            // The drawing has its own run now, so no piece places it
+            // among text.
+            piece.clear_object_offsets();
+            if drawing.is_some_and(|drawing| !drawing.unmodeled_vml) {
+                if let Some(drawing) = models.next() {
+                    piece.image = drawing.image;
+                    piece.text_box = drawing.text_box;
+                } else {
+                    piece.image = run.image.clone();
+                    piece.text_box = run.text_box.clone();
+                }
+            } else {
+                piece.image = None;
+                piece.text_box = None;
+            }
+            piece.node_id = Some(element.id);
+            piece.text_node_id = element.children.iter().find_map(|node| match node {
+                XmlNode::Element(element)
+                    if matches!(element.name.as_str(), "w:t" | "w:delText") =>
+                {
+                    Some(element.id)
+                }
                 _ => None,
             });
-            source.children.retain(
-                |node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"),
-            );
-            let mut elements = Vec::with_capacity(3);
-            let mut runs = Vec::with_capacity(3);
-            for (range, children, is_drawing) in [
-                (0..offset, source.children, false),
-                (offset..offset, vec![drawing], true),
-                (offset..run.text.len(), after_children, false),
-            ] {
-                if range.is_empty() && !is_drawing {
-                    continue;
-                }
-                let mut piece = run.with_text_range(range);
-                let mut element = raw.create_element_preserving_child_ids(
-                    "w:r",
-                    source.attributes.clone(),
-                    children,
-                );
-                if let Some(properties) = &properties {
-                    element.children.insert(
-                        0,
-                        XmlNode::Element(Self::clone_element_fresh(raw, properties)),
-                    );
-                }
-                if !is_drawing {
-                    piece.image = None;
-                }
-                piece.node_id = Some(element.id);
-                piece.text_node_id = element.children.iter().find_map(|node| match node {
-                    XmlNode::Element(element)
-                        if matches!(element.name.as_str(), "w:t" | "w:delText") =>
-                    {
-                        Some(element.id)
-                    }
-                    _ => None,
-                });
-                elements.push(XmlNode::Element(element));
-                runs.push(piece);
-            }
-            let parent = raw.element_mut(parent_id).expect("source run parent");
-            parent.children.splice(position..=position, elements);
-            raw.rebuild_index_for_subtree(parent_id);
-            self.paragraph_mut(paragraph_index)
-                .expect("bound paragraph")
-                .runs
-                .splice(index..=index, runs);
+            elements.push(XmlNode::Element(element));
+            runs.push(piece);
         }
+        let parent = raw.element_mut(parent_id).expect("source run parent");
+        parent.children.splice(position..=position, elements);
+        raw.rebuild_index_for_subtree(parent_id);
+        self.paragraph_mut(paragraph_index)
+            .expect("bound paragraph")
+            .runs
+            .splice(index..=index, runs);
+    }
+
+    /// Before splitting between drawings, give them distinct source runs so
+    /// each anchor follows its own text into the new paragraph. A loaded run
+    /// models only one image, so recover each image from its own source XML.
+    fn separate_drawings_at_paragraph_split(&mut self, paragraph_index: usize, offset: usize) {
+        let Some(paragraph) = self.paragraph(paragraph_index) else {
+            return;
+        };
+        if offset == 0 {
+            return;
+        }
+        let mut end = 0;
+        let candidate = paragraph.runs.iter().enumerate().find(|(_, run)| {
+            end += run.text.len();
+            offset <= end
+        });
+        let Some((index, run)) = candidate else {
+            return;
+        };
+        // A run ending at the split keeps its trailing anchors with it.
+        if offset == end || run.object_offsets().len() < 2 {
+            return;
+        }
+        let Some(drawings) = Self::mixed_floating_drawings(self.raw_document.as_ref(), run) else {
+            return;
+        };
+        let split = offset - (end - run.text.len());
+        if drawings[0].offset >= split
+            || drawings.last().is_none_or(|drawing| drawing.offset < split)
+            || drawings.iter().any(|drawing| drawing.unmodeled_vml)
+        {
+            return;
+        }
+        if let Some(models) = self.read_split_drawing_runs(run, &drawings) {
+            self.separate_drawing_run(paragraph_index, index, &drawings, models);
+        }
+    }
+
+    fn read_split_drawing_runs(&self, run: &Run, drawings: &[MixedRunDrawing]) -> Option<Vec<Run>> {
+        let source = self.raw_document.as_ref()?;
+        let run = source.element(run.node_id?)?;
+        let mut fragment =
+            DocxXmlDocument::parse("<w:document><w:body><w:p/></w:body></w:document>").ok()?;
+        let root_id = fragment.root().id;
+        fragment.element_mut(root_id)?.attributes = source.root().attributes.clone();
+        let [XmlNode::Element(body)] = fragment.root().children.as_slice() else {
+            return None;
+        };
+        let [XmlNode::Element(paragraph)] = body.children.as_slice() else {
+            return None;
+        };
+        let paragraph_id = paragraph.id;
+        for (index, drawing) in drawings.iter().enumerate() {
+            let element = fragment.create_element(
+                "w:r",
+                run.attributes.clone(),
+                vec![run.children[drawing.child].clone()],
+            );
+            fragment
+                .insert_node_preserving_ids(paragraph_id, index, XmlNode::Element(element))
+                .ok()?;
+        }
+
+        let settings = self.loaded_document_settings();
+        let theme = self.loaded_theme_part();
+        let _theme_colors = jade_docx_reader::theme::ThemeColorScope::enter_with_mapping(
+            theme.as_ref(),
+            &settings.color_scheme_mapping,
+        );
+        let mut parsed = DocumentParser::new()
+            .parse_document_xml(&fragment.to_string().ok()?)
+            .ok()?;
+        if let (Some(part), Some(package)) = (&self.document_part, &self.package) {
+            Self::resolve_images(&mut parsed, part, package);
+            Self::resolve_charts(&mut parsed, part, package);
+            Self::resolve_diagrams(&mut parsed, part, package);
+        }
+        if let Some(theme) = theme.as_ref() {
+            Self::apply_theme_to_document(&mut parsed, theme, &settings.color_scheme_mapping);
+        }
+        let BodyElement::Paragraph(paragraph) = parsed.body?.elements.into_iter().next()? else {
+            return None;
+        };
+        (paragraph.runs.len() == drawings.len()
+            && paragraph
+                .runs
+                .iter()
+                .all(|run| run.image.is_some() && run.text_box.is_none()))
+        .then_some(paragraph.runs)
     }
 
     /// Notes the pictures, shapes and text boxes inside `range` (rendered
@@ -36435,13 +36609,30 @@ impl WordDocument {
                     .map(|image| &image.layout)
                     .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout));
                 if let Some(layout) = layout {
-                    let anchor = offset
-                        + Self::mixed_floating_drawing(self.raw_document.as_ref(), run)
-                            .map_or(0, |(_, offset)| offset);
-                    if layout.kind == RunImageKind::Floating && from <= anchor && anchor < to {
-                        covered.entry(paragraph_index).or_default().insert(ordinal);
+                    let run_end = offset + run.text.len();
+                    // The deletion gives each drawing of a run it reaches
+                    // that holds text and a floating drawing a run of its
+                    // own (`separate_mixed_floating_drawings`): each is an
+                    // object of its own, anchored where it is in the text.
+                    let anchors =
+                        match Self::mixed_floating_drawings(self.raw_document.as_ref(), run) {
+                            Some(drawings) if offset < to && from <= run_end => drawings
+                                .iter()
+                                .filter(|drawing| !drawing.unmodeled_vml)
+                                .map(|drawing| (offset + drawing.offset, true))
+                                .collect(),
+                            Some(drawings) => vec![(offset + drawings[0].offset, false)],
+                            None => vec![(offset, false)],
+                        };
+                    for (anchor, separated) in anchors {
+                        if (separated || layout.kind == RunImageKind::Floating)
+                            && from <= anchor
+                            && anchor < to
+                        {
+                            covered.entry(paragraph_index).or_default().insert(ordinal);
+                        }
+                        ordinal += 1;
                     }
-                    ordinal += 1;
                 }
                 offset += run.text.len();
             }
@@ -36568,6 +36759,120 @@ impl WordDocument {
         changed
     }
 
+    /// Instructions and field delimiters that fall inside the deletion.
+    /// Only complete fields are eligible, since an edit of the result can
+    /// leave the field in place to be updated later.
+    fn covered_complex_field_code(
+        &self,
+        paragraph_index: usize,
+        start: usize,
+        end: usize,
+        zero_width: &ZeroWidthRuns,
+    ) -> HashSet<XmlNodeId> {
+        let Some(paragraph) = self.paragraph(paragraph_index) else {
+            return HashSet::new();
+        };
+        if !paragraph
+            .runs
+            .iter()
+            .any(|run| zero_width.protects_field_code(run))
+        {
+            return HashSet::new();
+        }
+        let Some(element) = paragraph
+            .node_id
+            .and_then(|id| self.raw_document.as_ref()?.element(id))
+        else {
+            return HashSet::new();
+        };
+        let mut positions = HashMap::new();
+        let xml_positions: HashMap<_, _> = element
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| match node {
+                XmlNode::Element(run) if run.name == "w:r" => Some((run.id, index)),
+                _ => None,
+            })
+            .collect();
+        let mut offset = 0;
+        for (index, run) in paragraph.runs.iter().enumerate() {
+            if let Some(id) = run.node_id.filter(|_| zero_width.protects_field_code(run)) {
+                positions.insert(id, (index, offset));
+            }
+            offset += run.text.len();
+        }
+        let mut events = Vec::new();
+        Self::collect_field_events(&element.children, &mut events);
+        let mut event_counts = HashMap::new();
+        for (id, _) in &events {
+            *event_counts.entry(*id).or_insert(0) += 1;
+        }
+        let mut open = Vec::new();
+        let mut spans: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+        for (id, event) in events {
+            match event {
+                FieldEvent::Begin => open.push(positions.get(&id).copied()),
+                FieldEvent::End => {
+                    let (Some(Some((mut first, from))), Some(&(last, to))) =
+                        (open.pop(), positions.get(&id))
+                    else {
+                        continue;
+                    };
+                    let includes_field = if from == to {
+                        start < from && to < end
+                    } else {
+                        start <= from && to <= end
+                    };
+                    if includes_field && first <= last {
+                        // Nested fields and adjacent fields with a shared
+                        // boundary run can be covered together.
+                        while let Some(span) = spans.last().filter(|span| *span.end() >= first) {
+                            first = first.min(*span.start());
+                            spans.pop();
+                        }
+                        spans.push(first..=last);
+                    }
+                }
+                FieldEvent::Code(_) | FieldEvent::Separate => {}
+            }
+        }
+        spans
+            .into_iter()
+            .filter(|span| {
+                // A boundary run can also contain the adjacent field's
+                // code. Keep that run together unless both are selected.
+                let (Some(first), Some(last)) = (
+                    paragraph.runs[*span.start()].node_id,
+                    paragraph.runs[*span.end()].node_id,
+                ) else {
+                    return false;
+                };
+                let (Some(&xml_first), Some(&xml_last)) =
+                    (xml_positions.get(&first), xml_positions.get(&last))
+                else {
+                    return false;
+                };
+                event_counts.get(&first) == Some(&1)
+                    && event_counts.get(&last) == Some(&1)
+                    && paragraph.runs[span.clone()]
+                        .iter()
+                        .all(|run| run.revision.is_none())
+                    && element
+                        .children
+                        .get(xml_first..=xml_last)
+                        .is_some_and(|nodes| {
+                            // Adjacent runs can share one deletion wrapper.
+                            nodes.iter().all(
+                                |node| matches!(node, XmlNode::Element(run) if run.name == "w:r"),
+                            )
+                        })
+            })
+            .flat_map(|span| paragraph.runs[span].iter())
+            .filter_map(|run| run.node_id.filter(|_| zero_width.protects_field_code(run)))
+            .collect()
+    }
+
     fn apply_text_deletion_revision(
         &mut self,
         paragraph_index: usize,
@@ -36583,6 +36888,18 @@ impl WordDocument {
 
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
         let zero_width = self.zero_width_runs(paragraph_index);
+        let covered_code = self.covered_complex_field_code(
+            paragraph_index,
+            start,
+            start.saturating_add(length),
+            &zero_width,
+        );
+        let covers_field_code =
+            |run: &Run| run.node_id.is_some_and(|id| covered_code.contains(&id));
+        // Keep unmodeled drawings bound to the source when marking their
+        // runs deleted, so rejecting the change can restore them.
+        let preserves_source =
+            |run: &Run| covers_field_code(run) || zero_width.holds_opaque_drawing(run);
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
@@ -36615,7 +36932,7 @@ impl WordDocument {
         let mut removed = Vec::new();
         middle.retain(|run| {
             let end = offset + run.text.len();
-            let cancel = !zero_width.keeps(run)
+            let cancel = (!zero_width.keeps(run) || preserves_source(run))
                 && !is_note_own_number(run)
                 && run.revision.as_ref().is_some_and(|mark| {
                     mark.kind == RevisionKind::Inserted && mark.author == session.author
@@ -36633,7 +36950,7 @@ impl WordDocument {
         }
         if middle
             .iter()
-            .all(|run| zero_width.keeps(run) || is_note_own_number(run))
+            .all(|run| (zero_width.keeps(run) && !preserves_source(run)) || is_note_own_number(run))
         {
             left.extend(middle);
             left.extend(tail);
@@ -36683,7 +37000,7 @@ impl WordDocument {
             run.revision_node_id = None;
         }
 
-        // As for an insertion: a field's code stays out of the revision.
+        // Only a complete field takes its instructions into the deletion.
         // Text that is still a tracked insertion stays one, inside the
         // deletion, as Word keeps it: rejecting the deletion gives the
         // insertion back, and rejecting every change removes the text.
@@ -36696,15 +37013,18 @@ impl WordDocument {
         // that starts right after it: it goes only with its note.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
-            if zero_width.keeps(run)
+            let keep_source = preserves_source(run);
+            if (zero_width.keeps(run) && !keep_source)
                 || is_note_own_number(run)
                 || (index < before_text && is_empty_field_result(run))
             {
                 continue;
             }
             run.revision = Some(deleted_over(run.revision.take(), &revision_mark));
-            run.node_id = None;
-            run.text_node_id = None;
+            if !keep_source {
+                run.node_id = None;
+                run.text_node_id = None;
+            }
             run.revision_node_id = None;
         }
 
@@ -36985,7 +37305,7 @@ impl WordDocument {
                 };
                 match child.name.as_str() {
                     "w:rPr" | "w:t" | "w:delText" => {}
-                    "w:instrText" => {
+                    "w:instrText" | "w:delInstrText" => {
                         holds_more = true;
                         zero_width.mark_field_code(element.id);
                     }
@@ -37003,6 +37323,10 @@ impl WordDocument {
                             Some("end") => field_chars.closes += 1,
                             _ => {}
                         }
+                    }
+                    "w:pict" if run.image.is_none() && run.text_box.is_none() => {
+                        holds_more = true;
+                        zero_width.mark_opaque_drawing(element.id);
                     }
                     _ => holds_more = true,
                 }
@@ -37884,10 +38208,23 @@ impl WordDocument {
         };
         let mut marks = self.reference_marker_spans(index).into_iter().peekable();
         let mut out = self.rendered_note_marker_text(index);
+        // Capture this paragraph's fields together before resolving its note marks.
         let shown_fields = self
             .rendered_field_lengths
             .lock()
-            .map(|shown| shown.clone())
+            .map(|shown| {
+                if shown.is_empty() {
+                    return HashMap::new();
+                }
+                paragraph
+                    .runs
+                    .iter()
+                    .filter_map(|run| {
+                        let id = run.field.as_ref().and(run.node_id)?;
+                        Some((id, shown.get(&id)?.clone()))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
             .unwrap_or_default();
         let mut model_offset = 0usize;
         for run in &paragraph.runs {
@@ -39346,6 +39683,7 @@ impl WordDocument {
                     return false;
                 };
                 self.expand_simple_field_cut_at(index, offset);
+                self.separate_drawings_at_paragraph_split(index, offset);
                 let (surface_index, original_path) = match self
                     .surface_index_for_body(body_index)
                     .and_then(|idx| self.paragraph_surfaces.get(idx).cloned().map(|s| (idx, s)))
@@ -40307,10 +40645,8 @@ impl WordDocument {
                 while split_point > 0 && !runs[index].text.is_char_boundary(split_point) {
                     split_point = split_point.saturating_sub(1);
                 }
-                let mut new_run = runs[index].with_text_range(split_point..len);
-                runs[index].replace_text_range(split_point..len, "");
-                new_run.node_id = None;
-                new_run.text_node_id = None;
+                let new_run =
+                    runs[index].split_off_text(split_point, crate::document::DrawingAtSplit::After);
 
                 runs.insert(index + 1, new_run);
                 index += 1;
@@ -42406,6 +42742,9 @@ impl WordDocument {
         let mut page_break_templates = Vec::new();
         let mut tab_templates = Vec::new();
         let mut logical_offset = 0usize;
+        // What became of each drawing child, in order, to place it where the
+        // model has it among the edited text (`Run::object_offsets`).
+        let mut drawing_slots = Vec::new();
         // A result nested in a field's instruction (an IF's operand) is text
         // the model never reads: it holds the run as empty. Rebuilt from the
         // model, the text would be lost. Only there: elsewhere an empty model
@@ -42423,7 +42762,25 @@ impl WordDocument {
                 if element.name == "w:drawing" || element.name == "mc:AlternateContent")
         });
         for child in old_children {
+            let is_drawing = matches!(&child, XmlNode::Element(element)
+                if matches!(element.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"));
+            let preserved_before = preserved_inline_children.len();
+            let rebuilt_before = existing_text_box_drawing.is_some() || vml_text_box_replaced;
             match child {
+                XmlNode::Element(mut element)
+                    if matches!(element.name.as_str(), "w:instrText" | "w:delInstrText") =>
+                {
+                    match run.revision.as_ref().map(|mark| &mark.kind) {
+                        Some(RevisionKind::Deleted) => element.name = "w:delInstrText".to_string(),
+                        None => element.name = "w:instrText".to_string(),
+                        _ => {}
+                    }
+                    preserved_inline_children.push(PreservedRunChild {
+                        offset: logical_offset,
+                        node: XmlNode::Element(element),
+                        consumed_text: None,
+                    });
+                }
                 XmlNode::Element(element)
                     if keeps_unread_text
                         && (element.name == "w:t" || element.name == "w:delText")
@@ -42674,6 +43031,41 @@ impl WordDocument {
                     consumed_text: None,
                 }),
             }
+            if is_drawing {
+                drawing_slots.push(if preserved_inline_children.len() > preserved_before {
+                    DrawingSlot::Preserved(preserved_before)
+                } else if !rebuilt_before
+                    && (existing_text_box_drawing.is_some() || vml_text_box_replaced)
+                {
+                    DrawingSlot::RebuiltTextBox
+                } else {
+                    DrawingSlot::Taken
+                });
+            }
+        }
+        // Drawings sharing the run with text go where the model now has them
+        // among it, which the old children's places no longer say after an
+        // edit. The model's offsets are bytes; the children's are
+        // characters. When the counts differ (the reader counted a child
+        // this does not, as a drawing in both branches of an
+        // `mc:AlternateContent`), they stay at their old places.
+        let object_offsets = run.object_offsets();
+        let places_drawings =
+            !object_offsets.is_empty() && object_offsets.len() == drawing_slots.len();
+        if places_drawings {
+            for (slot, &offset) in drawing_slots.iter().zip(object_offsets) {
+                let offset = run
+                    .text
+                    .get(..offset)
+                    .map_or(0, |text| text.chars().count());
+                match *slot {
+                    DrawingSlot::Preserved(index) => {
+                        preserved_inline_children[index].offset = offset
+                    }
+                    DrawingSlot::RebuiltTextBox => rebuilt_text_box_offset = offset,
+                    DrawingSlot::Taken => {}
+                }
+            }
         }
 
         let run_properties_element =
@@ -42734,6 +43126,11 @@ impl WordDocument {
                     consumed_text: None,
                 },
             );
+        }
+        if places_drawings {
+            // The text builder places the children in order, each at its
+            // offset (`build_run_text_nodes`).
+            preserved_inline_children.sort_by_key(|child| child.offset);
         }
         if !has_serialized_text {
             if let Some(rpr) = run_properties_element {
@@ -46220,12 +46617,46 @@ impl WordDocument {
             RunElement(XmlElement),
         }
 
-        fn flatten_node(node: XmlNode, out: &mut VecDeque<ChildToken>) {
+        fn retains_nested_insertion(container: &XmlElement, runs: &[Run]) -> bool {
+            if container.name != "w:ins"
+                || !container.children.iter().any(|child| {
+                    matches!(child, XmlNode::Element(element)
+                        if is_transparent_run_container(&element.name))
+                })
+            {
+                return false;
+            }
+            let mut members = runs.iter().enumerate().filter(|(_, run)| {
+                run.node_id
+                    .is_some_and(|id| WordDocument::element_contains_run_id(container, id))
+            });
+            let Some((first_index, first)) = members.next() else {
+                return false;
+            };
+            let Some(mark) = first.revision.as_ref() else {
+                return false;
+            };
+            // An unrelated edit leaves the wrapper's runs together and still
+            // marked as its insertion. A decision or a split keeps using the
+            // individual run marks to rebuild the affected part.
+            first.revision_node_id == Some(container.id)
+                && mark.kind == RevisionKind::Inserted
+                && members.enumerate().all(|(offset, (index, run))| {
+                    index == first_index + offset + 1
+                        && run.revision_node_id == Some(container.id)
+                        && run.revision.as_ref() == Some(mark)
+                })
+        }
+
+        fn flatten_node(node: XmlNode, runs: &[Run], out: &mut VecDeque<ChildToken>) {
             match node {
                 // A run holding a `w:ruby` is not a model run: it contains the
                 // base runs the model edits (see `rebuild_ruby_run`).
                 XmlNode::Element(element) if element.name == "w:r" && !is_ruby_run(&element) => {
                     out.push_back(ChildToken::RunElement(element));
+                }
+                XmlNode::Element(element) if retains_nested_insertion(&element, runs) => {
+                    out.push_back(ChildToken::NonRun(XmlNode::Element(element)));
                 }
                 // Revision wrappers come back from each run's own mark
                 // (`wrap_run_element`); keeping a move's wrapper as written
@@ -46237,7 +46668,7 @@ impl WordDocument {
                     ) =>
                 {
                     for child in element.children {
-                        flatten_node(child, out);
+                        flatten_node(child, runs, out);
                     }
                 }
                 // Preservation bridge only: non-revision run containers stay
@@ -46294,7 +46725,7 @@ impl WordDocument {
         let result_codes = Self::result_field_codes(&old_children, runs, open_at_start);
         let mut tokens = VecDeque::new();
         for node in old_children {
-            flatten_node(node, &mut tokens);
+            flatten_node(node, runs, &mut tokens);
         }
 
         let mut new_children = Vec::new();
@@ -46565,6 +46996,7 @@ impl WordDocument {
                 {
                     match tokens.pop_front().expect("front token should exist") {
                         ChildToken::NonRun(XmlNode::Element(mut container)) => {
+                            let insertion = (container.name == "w:ins").then_some(container.id);
                             let mut updated = 0usize;
                             // One pass in run order: a run already in the
                             // container is updated in place, and a new one (a
@@ -46576,6 +47008,11 @@ impl WordDocument {
                             // doubled its text in the file.
                             let mut previous_run_id = None;
                             while run_index < runs.len() {
+                                if insertion.is_some()
+                                    && runs[run_index].revision_node_id != insertion
+                                {
+                                    break;
+                                }
                                 if let Some(run_id) = runs[run_index].node_id {
                                     if !Self::element_contains_run_id(&container, run_id) {
                                         let elsewhere = tokens.iter().any(|token| match token {
@@ -46610,7 +47047,7 @@ impl WordDocument {
                                     container = updated_container;
                                     runs[run_index].node_id = Some(updated_run_id);
                                     runs[run_index].text_node_id = text_id;
-                                    runs[run_index].revision_node_id = None;
+                                    runs[run_index].revision_node_id = insertion;
                                     previous_run_id = Some(updated_run_id);
                                     updated += 1;
                                     run_index += 1;
@@ -47105,7 +47542,79 @@ impl WordDocument {
             }
         }
 
-        new_children
+        Self::join_deleted_field_runs(new_children, runs)
+    }
+
+    /// Persist the runs of a complete field deletion under one review ID.
+    /// Saving consecutive wrappers separately gives them independent IDs,
+    /// so reviewing one of those wrappers could split the field.
+    fn join_deleted_field_runs(children: Vec<XmlNode>, runs: &mut [Run]) -> Vec<XmlNode> {
+        fn deletion(node: &XmlNode) -> Option<&XmlElement> {
+            match node {
+                XmlNode::Element(element) if element.name == "w:del" => Some(element),
+                _ => None,
+            }
+        }
+        let contains_code = |node| {
+            deletion(node).is_some_and(|wrapper| {
+                wrapper.children.iter().any(|child| {
+                    matches!(child, XmlNode::Element(run) if run.name == "w:r" && run.children.iter().any(
+                        |part| matches!(part, XmlNode::Element(part) if matches!(part.name.as_str(), "w:delInstrText" | "w:fldChar"))
+                    ))
+                })
+            })
+        };
+        if !children.iter().any(contains_code) {
+            return children;
+        }
+        let groups: Vec<_> = children
+            .chunk_by(|left, right| {
+                deletion(left)
+                    .zip(deletion(right))
+                    .is_some_and(|(left, right)| {
+                        left.attributes
+                            .iter()
+                            .map(|attribute| (&attribute.name, &attribute.value))
+                            .eq(right
+                                .attributes
+                                .iter()
+                                .map(|attribute| (&attribute.name, &attribute.value)))
+                    })
+            })
+            .map(|group| {
+                (
+                    group.len(),
+                    group.len() > 1 && group.iter().any(contains_code),
+                )
+            })
+            .collect();
+        let mut output = Vec::with_capacity(children.len());
+        let mut children = children.into_iter();
+        let mut wrapper_ids = HashMap::new();
+        for (len, join) in groups {
+            let mut group = children.by_ref().take(len);
+            if !join {
+                output.extend(group);
+                continue;
+            }
+            let Some(XmlNode::Element(mut first)) = group.next() else {
+                unreachable!("group of deletion wrappers");
+            };
+            for node in group {
+                let XmlNode::Element(mut wrapper) = node else {
+                    unreachable!("group of deletion wrappers");
+                };
+                wrapper_ids.insert(wrapper.id, first.id);
+                first.children.append(&mut wrapper.children);
+            }
+            output.push(XmlNode::Element(first));
+        }
+        for run in runs {
+            if let Some(id) = run.revision_node_id.and_then(|id| wrapper_ids.get(&id)) {
+                run.revision_node_id = Some(*id);
+            }
+        }
+        output
     }
 
     /// Reuse one authored run without changing the editable model's pieces.
@@ -47213,6 +47722,7 @@ impl WordDocument {
                 Box::new(crate::document::RunTextControls {
                     literal_soft_hyphens: literal_offsets,
                     break_clears,
+                    object_offsets: Vec::new(),
                 })
             });
         Some((combined, pieces.len()))
@@ -47279,7 +47789,7 @@ impl WordDocument {
                         Some("end") => FieldEvent::End,
                         _ => continue,
                     },
-                    "w:instrText" => FieldEvent::Code(
+                    "w:instrText" | "w:delInstrText" => FieldEvent::Code(
                         child
                             .children
                             .iter()
@@ -48393,6 +48903,17 @@ enum BreakTemplate {
 enum TabTemplate {
     Regular,
     Positional(XmlElement),
+}
+
+/// What the run rebuild did with one of its old drawing children.
+#[derive(Clone, Copy)]
+enum DrawingSlot {
+    /// Kept as the preserved child at this index.
+    Preserved(usize),
+    /// Rebuilt as the run's text box.
+    RebuiltTextBox,
+    /// Taken to be rebuilt in the run's drawing, or dropped.
+    Taken,
 }
 
 #[derive(Clone)]
@@ -50828,6 +51349,70 @@ mod tests {
     }
 
     #[test]
+    fn editing_beside_a_smart_tag_keeps_its_insertion_revision() {
+        use crate::commands::insert_text::InsertTextCommand;
+
+        let inserted = concat!(
+            r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:smartTag w:uri="u" w:element="e"><w:r><w:t>a</w:t></w:r>"#,
+            "<w:r><w:t>b</w:t></w:r></w:smartTag></w:ins>"
+        );
+        let source =
+            format!("<w:p><w:r><w:t>AB</w:t></w:r>{inserted}<w:r><w:t>CD</w:t></w:r></w:p>");
+        for tracked in [false, true] {
+            let mut document = load_single_paragraph_document(&source);
+            if tracked {
+                document.set_revision_session(Some(RevisionSession {
+                    author: Some("Reviewer".into()),
+                    ..RevisionSession::default()
+                }));
+            }
+            let mut selection = None;
+            let mut executor = CommandExecutor::new();
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            for text in ["Z", "Y"] {
+                executor
+                    .execute(
+                        Box::new(InsertTextCommand::new(
+                            SelectionRange::collapsed(TextPosition::new(0, 1)),
+                            text.into(),
+                            None,
+                        )),
+                        &mut ctx,
+                    )
+                    .unwrap();
+                let xml = exported_body_xml(ctx.document);
+                assert!(xml.contains(inserted), "tracked={tracked}: {xml}");
+            }
+            let xml = exported_body_xml(ctx.document);
+            let reopened = load_single_paragraph_document(&xml);
+            let runs = &reopened.paragraph(0).unwrap().runs;
+            for text in ["a", "b"] {
+                let run = runs.iter().find(|run| run.text == text).unwrap();
+                let revision = run.revision.as_ref().unwrap();
+                assert_eq!(revision.id.as_deref(), Some("7"));
+                assert_eq!(revision.author.as_deref(), Some("Other"));
+            }
+
+            let mut accepted = load_single_paragraph_document(&xml);
+            accepted
+                .accept_revisions(None, None, None, Some("7"))
+                .unwrap();
+            let accepted_xml = exported_body_xml(&accepted);
+            assert!(accepted_xml.contains("<w:smartTag"), "{accepted_xml}");
+            assert!(!accepted_xml.contains(r#"w:id="7""#), "{accepted_xml}");
+
+            let mut rejected = load_single_paragraph_document(&xml);
+            rejected
+                .reject_revisions(None, None, None, Some("7"))
+                .unwrap();
+            let rejected_xml = exported_body_xml(&rejected);
+            assert!(!rejected_xml.contains("<w:smartTag"), "{rejected_xml}");
+            assert!(!rejected_xml.contains(r#"w:id="7""#), "{rejected_xml}");
+        }
+    }
+
+    #[test]
     fn delete_text_command_removes_wrapper_left_without_runs() {
         // Deleting the wrapper's last run, then its only remaining one: the
         // emptied hyperlink goes, as Word drops a link with no text left.
@@ -51600,6 +52185,48 @@ mod tests {
             .map(|i| text(&reopened, i))
             .collect();
         assert_eq!(reread, before, "after reopening");
+    }
+
+    #[test]
+    fn deleting_a_comment_preserves_the_vml_drawing_in_its_paragraph() {
+        let text_box = concat!(
+            r#"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="comment-shape" "#,
+            r#"style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt">"#,
+            "<v:textbox><w:txbxContent><w:p><w:r><w:t>in the box</w:t></w:r></w:p>",
+            "</w:txbxContent></v:textbox></v:shape></w:pict>"
+        );
+        let source = format!("<w:p><w:r><w:t>host</w:t></w:r><w:r>{text_box}</w:r></w:p>");
+        let mut word_doc = load_single_paragraph_document(&source);
+        let comment = word_doc
+            .add_comment(AddCommentRequest {
+                start_paragraph: 0,
+                start_offset: 1,
+                end_paragraph: 0,
+                end_offset: 3,
+                text: "Keep this drawing".into(),
+                author: Some("Reviewer".into()),
+                initials: None,
+                date: None,
+            })
+            .unwrap();
+        let before = exported_body_xml(&word_doc);
+        assert!(before.contains(text_box), "{before}");
+        word_doc.delete_comment(&comment).unwrap();
+        let after = exported_body_xml(&word_doc);
+        assert!(after.contains(text_box), "{after}");
+        assert!(!after.contains("commentRange"), "{after}");
+        assert!(!after.contains("commentReference"), "{after}");
+        let reopened = load_single_paragraph_document(&after);
+        for (index, expected) in [(0, "host"), (1, "in the box")] {
+            let text: String = reopened
+                .paragraph(index)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

@@ -246,6 +246,35 @@ fn a_cell_of_several_paragraphs_keeps_one_empty_paragraph() {
 }
 
 #[test]
+fn a_merged_cell_the_rectangle_cuts_through_grows_it() {
+    // The canvas highlights the same grown rectangle
+    // (`CellRectSelection::between`; see cell_highlight_tests).
+    // Row 1: a1 | b1c1 (spanning two columns). Row 2: a2 | b2 | c2.
+    let body = format!(
+        r#"<w:p><w:r><w:t>before</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>b1c1</w:t></w:r></w:p></w:tc></w:tr><w:tr>{}{}{}</w:tr></w:tbl><w:p><w:r><w:t>after</w:t></w:r></w:p>"#,
+        cell(&["a1"]),
+        cell(&["a2"]),
+        cell(&["b2"]),
+        cell(&["c2"])
+    );
+    // The merged cell to a2: the merged cell covers column c, so c2 goes too.
+    assert_eq!(
+        edit(&body, false, replace((2, 1), (3, 1), "")),
+        grid(&[&["", ""], &["", "", ""]])
+    );
+    // a1 to b2: the merged cell reaches column c, so the rectangle does.
+    assert_eq!(
+        edit(&body, false, replace((1, 1), (4, 1), "")),
+        grid(&[&["", ""], &["", "", ""]])
+    );
+    // a2 to b2 leaves the row above alone.
+    assert_eq!(
+        edit(&body, false, replace((3, 1), (4, 1), "")),
+        grid(&[&["a1", "b1c1"], &["", "", "c2"]])
+    );
+}
+
+#[test]
 fn a_selection_inside_one_cell_is_still_text() {
     let body = format!(
         "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",

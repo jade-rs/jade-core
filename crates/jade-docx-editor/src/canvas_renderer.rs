@@ -24988,74 +24988,91 @@ where
                 continue;
             }
 
+            let floating_anchor = || {
+                let Some(before) = run
+                    .object_offsets()
+                    .last()
+                    .and_then(|&offset| run.text.get(..offset))
+                else {
+                    return current_pos;
+                };
+                // The layout measures offsets in the displayed text. Caps
+                // transforms can change the byte length before the anchor.
+                let caps = resolved_run_properties.as_ref().is_some_and(|props| {
+                    props.caps == Some(true) || props.small_caps == Some(true)
+                });
+                current_pos + Self::apply_caps_display_transform(before, caps).len()
+            };
             if let Some(text_box) = run.text_box.as_ref().filter(|_| field_code.is_none()) {
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
-                    floating_text_boxes.push((run_index, text_box, current_pos));
+                    floating_text_boxes.push((run_index, text_box, floating_anchor()));
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                } else {
+                    let start_pos = current_pos;
+                    // The selection's text keeps an inline text box's object
+                    // character, as its offsets do: the caret goes either side.
+                    debug_text
+                        .get_or_insert_with(|| layout_text.clone())
+                        .push('\u{fffc}');
+                    layout_text.push('\u{fffc}');
+                    current_pos = layout_text.len();
+                    let width = text_box.width_px.unwrap_or(200.0).max(1.0);
+                    let saved_height = text_box
+                        .height_px
+                        .unwrap_or(line_height * 2.0)
+                        .max(line_height);
+                    let height = self
+                        .fitted_text_box_height(text_box, run.node_id)
+                        .unwrap_or(saved_height)
+                        + self.inline_text_box_outline_space_px(text_box);
+                    inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
+                    run_styles.push(RunStyle {
+                        start: start_pos,
+                        end: current_pos,
+                        properties: resolved_run_properties,
+                        revision: run.revision.clone(),
+                        hyperlink: run.hyperlink.clone(),
+                        inline_object: Some(InlineObject {
+                            width,
+                            height,
+                            descent: 0.0,
+                        }),
+                    });
                     continue;
                 }
-
-                let start_pos = current_pos;
-                // The selection's text keeps an inline text box's object
-                // character, as its offsets do: the caret goes either side.
-                debug_text
-                    .get_or_insert_with(|| layout_text.clone())
-                    .push('\u{fffc}');
-                layout_text.push('\u{fffc}');
-                current_pos = layout_text.len();
-                let width = text_box.width_px.unwrap_or(200.0).max(1.0);
-                let saved_height = text_box
-                    .height_px
-                    .unwrap_or(line_height * 2.0)
-                    .max(line_height);
-                let height = self
-                    .fitted_text_box_height(text_box, run.node_id)
-                    .unwrap_or(saved_height)
-                    + self.inline_text_box_outline_space_px(text_box);
-                inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
-                run_styles.push(RunStyle {
-                    start: start_pos,
-                    end: current_pos,
-                    properties: resolved_run_properties,
-                    revision: run.revision.clone(),
-                    hyperlink: run.hyperlink.clone(),
-                    inline_object: Some(InlineObject {
-                        width,
-                        height,
-                        descent: 0.0,
-                    }),
-                });
-                continue;
-            }
-
-            if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
+            } else if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
                 if matches!(image.layout.kind, RunImageKind::Floating) {
-                    floating_images.push((run_index, image, current_pos));
+                    floating_images.push((run_index, image, floating_anchor()));
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                } else {
+                    let start_pos = current_pos;
+                    // As an inline text box's (above).
+                    debug_text
+                        .get_or_insert_with(|| layout_text.clone())
+                        .push('\u{fffc}');
+                    layout_text.push('\u{fffc}');
+                    current_pos = layout_text.len();
+                    let (width, height) = inline_picture_size(image, line_height);
+                    inline_images.insert(start_pos, (run_index, image));
+                    run_styles.push(RunStyle {
+                        start: start_pos,
+                        end: current_pos,
+                        properties: resolved_run_properties,
+                        revision: run.revision.clone(),
+                        hyperlink: run.hyperlink.clone(),
+                        inline_object: Some(InlineObject {
+                            width,
+                            height,
+                            descent: 0.0,
+                        }),
+                    });
                     continue;
                 }
-
-                let start_pos = current_pos;
-                // As an inline text box's (above).
-                debug_text
-                    .get_or_insert_with(|| layout_text.clone())
-                    .push('\u{fffc}');
-                layout_text.push('\u{fffc}');
-                current_pos = layout_text.len();
-                let (width, height) = inline_picture_size(image, line_height);
-                inline_images.insert(start_pos, (run_index, image));
-                run_styles.push(RunStyle {
-                    start: start_pos,
-                    end: current_pos,
-                    properties: resolved_run_properties,
-                    revision: run.revision.clone(),
-                    hyperlink: run.hyperlink.clone(),
-                    inline_object: Some(InlineObject {
-                        width,
-                        height,
-                        descent: 0.0,
-                    }),
-                });
-                continue;
             }
 
             // Most paragraphs contain several text runs. Reuse the temporary
@@ -25384,7 +25401,7 @@ where
             }
         }
         let run_layout_end = layout_text.len();
-        if layout_text.ends_with('\n')
+        if layout_text.contains('\n')
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -25392,15 +25409,18 @@ where
             if let Some(multiple) =
                 jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
             {
-                let mark = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|properties| properties.mark_run_properties.as_ref());
-                let effective = self.effective_run_properties(paragraph, mark);
-                let style = self.resolve_applied_run_style_cached(effective.as_ref());
-                paragraph_style.windows_empty_end_line_height_px =
-                    word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
-                        .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                paragraph_style.windows_empty_break_line_multiple = Some(multiple);
+                if layout_text.ends_with('\n') {
+                    let mark = paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| properties.mark_run_properties.as_ref());
+                    let effective = self.effective_run_properties(paragraph, mark);
+                    let style = self.resolve_applied_run_style_cached(effective.as_ref());
+                    paragraph_style.windows_empty_end_line_height_px =
+                        word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                            .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                }
             }
         }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
@@ -25527,7 +25547,7 @@ where
                 }
             }
         }
-        let pin_line_anchors = floating_paint_objects.len() > 1
+        let pin_line_anchors = (floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())
             && floating_paint_objects
                 .iter()
                 .all(|drawing| matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None));
@@ -26209,10 +26229,24 @@ where
             let mut exclusions = current_float_exclusions.clone();
             if let Some(lookahead) = lookahead {
                 let lookahead_exclusions = if lookahead.needs_windows_drawing_measurement() {
+                    let trailing_auto_leading =
+                        jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+                            .filter(|&multiple| {
+                                multiple > 1.0 && paragraph_style.word_grid_line_sizing.is_none()
+                            })
+                            .zip(natural_lines.last())
+                            .filter(|(_, line)| {
+                                line.clusters.iter().all(|cluster| cluster.inline_object.is_none())
+                            })
+                            .map_or(0.0, |(multiple, line)| {
+                                line.line_height_px(&paragraph_style, line_height)
+                                    * (1.0 - 1.0 / multiple)
+                            });
                     self.measure_windows_drawing_lookahead(
                         &lookahead,
                         natural_height,
                         bottom_border,
+                        trailing_auto_leading,
                         options,
                         numbering_part,
                         numbering_counter,
@@ -62227,6 +62261,10 @@ mod tests {
     /// Fixed-size and vertical boxes keep their saved heights.
     #[test]
     fn a_text_box_keeps_its_saved_height_unless_it_refits() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
         let unedited = |saved_height: f64| {
             let mut text_box = fitted_text_box(saved_height, true, TWO_LINES);
             text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Content(
@@ -62240,34 +62278,43 @@ mod tests {
             text_box
         };
         let control = |saved_height: f64| fitted_text_box(saved_height, false, TWO_LINES);
-        for (label, make) in [
-            ("control", &control as &dyn Fn(f64) -> RunTextBox),
-            ("unedited", &unedited),
-            ("vertical", &vertical),
+        let previous = word_layout_platform();
+        for (platform, minimum_height) in [
+            (WordLayoutPlatform::Windows, 0.0_f64),
+            (WordLayoutPlatform::Mac, 14.0_f64),
         ] {
-            for saved_height in [10.0, 300.0] {
-                let (mut renderer, painter) = recording_renderer();
-                let text_box = make(saved_height);
-                renderer
-                    .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
-                    .expect("render the box");
-                let (_, _, _, height) = stroked_frame(&painter);
-                if label == "unedited" && windows_word_text_box_fits_when_opened(&text_box) {
-                    assert!(height > 14.0 && height < 300.0, "{label}: {height}");
-                    assert_eq!(
-                        renderer.fitted_text_box_height(&text_box, None),
-                        Some(height)
-                    );
-                } else {
-                    assert_eq!(height, saved_height.max(14.0), "{label}");
-                    assert_eq!(
-                        renderer.fitted_text_box_height(&text_box, None),
-                        None,
-                        "{label}"
-                    );
+            set_word_layout_platform(platform);
+            for (label, make) in [
+                ("control", &control as &dyn Fn(f64) -> RunTextBox),
+                ("unedited", &unedited),
+                ("vertical", &vertical),
+            ] {
+                for saved_height in [10.0, 300.0] {
+                    let (mut renderer, painter) = recording_renderer();
+                    let text_box = make(saved_height);
+                    renderer
+                        .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                        .expect("render the box");
+                    let (_, _, _, height) = stroked_frame(&painter);
+                    let fitted = renderer.fitted_text_box_height(&text_box, None);
+                    if label == "unedited" && platform == WordLayoutPlatform::Windows {
+                        assert!(
+                            height > 14.0 && height < 300.0,
+                            "{platform:?} {label}: {height}"
+                        );
+                        assert_eq!(fitted, Some(height));
+                    } else {
+                        assert_eq!(
+                            height,
+                            saved_height.max(minimum_height),
+                            "{platform:?} {label}"
+                        );
+                        assert_eq!(fitted, None, "{platform:?} {label}");
+                    }
                 }
             }
         }
+        set_word_layout_platform(previous);
     }
 
     /// The fitted height is solved from the shape's own text rectangle, not
@@ -64738,6 +64785,7 @@ mod tests {
                 row: 0,
                 column,
                 column_span: 1,
+                row_span: 1,
                 order: column,
             });
         }
@@ -81078,6 +81126,7 @@ mod tests {
                         row: 0,
                         column: 0,
                         column_span: 1,
+                        row_span: 1,
                         order: 0,
                     });
                     renderer.selection.set_cell_selection(0, 0);
@@ -81378,6 +81427,54 @@ mod tests {
             })
             .expect("text font");
         assert!(font.contains("bold") && font.contains("24.00pt"), "{font}");
+    }
+
+    #[test]
+    fn floating_object_does_not_hide_text_from_its_source_run() {
+        for kind in [FloatingObjectKind::Image, FloatingObjectKind::TextBox] {
+            let mut document = doc_with_paragraph_texts(&["ABCD", "EF"]);
+            let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[0]
+            else {
+                panic!("paragraph");
+            };
+            let run = &mut paragraph.runs[0];
+            let layout = RunImageLayout {
+                kind: RunImageKind::Floating,
+                wrap: WrapMode::None,
+                ..Default::default()
+            };
+            match kind {
+                FloatingObjectKind::Image => {
+                    run.image = Some(RunImage {
+                        width_px: Some(48.0),
+                        height_px: Some(32.0),
+                        layout,
+                        ..RunImage::default()
+                    });
+                }
+                FloatingObjectKind::TextBox => {
+                    run.text_box = Some(RunTextBox {
+                        width_px: Some(48.0),
+                        height_px: Some(32.0),
+                        layout,
+                        ..RunTextBox::default()
+                    });
+                }
+            }
+            run.text_controls = Some(Box::new(crate::document::RunTextControls {
+                object_offsets: vec![2],
+                ..Default::default()
+            }));
+
+            let renderer = render_mode_15_document(&document);
+            let lines = renderer.layout_debug_lines();
+            let text: Vec<_> = lines
+                .iter()
+                .filter(|line| line.paragraph == 0)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(text, ["ABCD"], "{kind:?}");
+        }
     }
 
     #[test]
