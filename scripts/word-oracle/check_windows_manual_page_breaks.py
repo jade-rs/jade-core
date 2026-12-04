@@ -1020,6 +1020,23 @@ def check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts
 
 
 
+
+def check_contour_picture_distances(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_distance_cases import contour_distance_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-picture-distances' / f'word-{WORD_VERSION}.zip',
+        '315946b5d292a94bfd8efc0fe31ea587fdb9fddbd5d14fbb89ab7f6689cc6eb5',
+        {name for name, *_ in contour_distance_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1185,6 +1202,7 @@ def check(output_dir, native_executable, system_fonts):
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
     check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
+    check_contour_picture_distances(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

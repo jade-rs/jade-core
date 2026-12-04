@@ -5715,6 +5715,54 @@
     "fixture": "word-windows-edge-contour-wrap-side-tight-right-x96-compat15",
     "docx_sha256": "8864293f92add9703cd88fd2445fed6d8ea39b2a0dfa1b58ff44acfcc1ee58f0"
   },
+  {
+    "fixture": "word-windows-edge-contour-distance-top0-bottom0-compat14",
+    "docx_sha256": "a41842bb77a88ebbde9f743baef7e9e6781da50a4e48351ef575da891c23edf7"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top0-bottom0-compat15",
+    "docx_sha256": "a70643f8789141ccc3068de648b3f01b6c1b13f6283e7cc972350a5bc9e66c28"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top0-bottom12-compat14",
+    "docx_sha256": "7d18c665f363ea763872b1532a951ec91e1ddb3d68c613ca088f67da0078fcb6"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top0-bottom12-compat15",
+    "docx_sha256": "f987e2c46352c2206e1e86d626a56d081758bbfd6428acc7890b795f0ec35235"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top12-bottom0-compat14",
+    "docx_sha256": "a8efce14b6bb1f9b09b809f8a0655b9b8c7ef6712fa106e65fc7e94c9cf353b0"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top12-bottom0-compat15",
+    "docx_sha256": "f12e2cff795ebfcf1d24db0f635e35262df316d3cf69768e2f3e1586323119e1"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top12-bottom12-compat14",
+    "docx_sha256": "e4ab43e54b38573e0f0f93a5bb3f7543feea414be56bab92599ac301963a0ddb"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top12-bottom12-compat15",
+    "docx_sha256": "850a8236c90afeea5d52133050bde454f9e6bdc3bcc4ef76d4610d4f97aed9e4"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top18-bottom6-compat14",
+    "docx_sha256": "e3f225283339893236d9510eb57daabf13a3215517a5960cfab41e52a18a3edf"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top18-bottom6-compat15",
+    "docx_sha256": "b67b09f6aacb1e55367d7b5b60c9bf451867818b33f55300bd30e896ed34675d"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top6-bottom18-compat14",
+    "docx_sha256": "1f2e4a3ddecd8b76fecd85a213167478eeafc59400968c3b3a71a0b2c91102de"
+  },
+  {
+    "fixture": "word-windows-edge-contour-distance-top6-bottom18-compat15",
+    "docx_sha256": "bdb487ceca230c02588c81112a690f65303de883549e5bc91f83a2683b251e89"
+  },
     {
       "fixture": "word-windows-edge-cross-slot-arial-arial-size12-both-balance0-compat15",
       "docx_sha256": "b872740320b4641f7b5ea7ea8e44e76166829770471ae4b147efbdeaa00cd51b"
