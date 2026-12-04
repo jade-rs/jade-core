@@ -1793,14 +1793,27 @@ impl FloatingPaintObject<'_> {
         }
     }
 
-    fn paint_order_key(&self) -> (u32, usize) {
-        (
-            self.layout()
-                .relative_height
-                .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT),
-            self.run_index(),
-        )
+    fn paint_order_key(&self) -> ((u32, u32), usize) {
+        (floating_stacking_key(self.layout()), self.run_index())
     }
+}
+
+fn floating_stacking_key(layout: &RunImageLayout) -> (u32, u32) {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+    let relative_height = layout
+        .relative_height
+        .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT);
+    // Windows Word orders drawings with equal saved heights by wp:docPr ID.
+    // Drawings without a saved ID retain their order within the same height.
+    let object_id = if word_layout_platform() == WordLayoutPlatform::Windows
+        && layout.relative_height.is_some()
+    {
+        layout.options().object_id.unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    (relative_height, object_id)
 }
 
 #[derive(Clone, Copy)]
@@ -25982,9 +25995,8 @@ where
                     }),
             );
 
-        // Word stacks every floating drawing in one relativeHeight order,
-        // regardless of whether the DrawingML payload is a picture or a
-        // WordprocessingShape. Stable run-index ordering preserves document
+        // Pictures and WordprocessingShapes share the same floating layer.
+        // Stable run-index ordering preserves document
         // order when producers reuse the same layer value.
         let mut floating_paint_objects = floating_images
             .into_iter()

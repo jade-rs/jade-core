@@ -697,7 +697,9 @@ def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
                   independent_print_layout=True)
 
 
-def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False):
+def compare_facing_picture_bounds(
+    word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False, pictures_per_page=1,
+):
     import math
     import pymupdf
 
@@ -714,15 +716,16 @@ def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=Fa
         require(len(word) == len(native), f'{label} page {page}: picture count differs from Word')
         if single_picture and not word:
             continue
-        require(len(word) == 1, f'{label} page {page}: expected one picture on both surfaces')
-        expected = word[0]
-        if raster_grid:
-            # A fractional cell origin expands to whole pixels in the native
-            # PDF's 96 dpi image layer.
-            expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
-                             zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
-        require(all(abs(a - b) <= (.03 if raster_grid else .375) for a, b in zip(expected, native[0])),
-                f'{label} page {page}: picture bounds {expected} differ from {native[0]}')
+        require(len(word) == pictures_per_page,
+                f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
+        for index, (expected, actual) in enumerate(zip(word, native), 1):
+            if raster_grid:
+                # Fractional origins expand to whole pixels in the native
+                # PDF's 96 dpi image layer.
+                expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
+                                 zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
+            require(all(abs(a - b) <= (.03 if raster_grid else .375) for a, b in zip(expected, actual)),
+                    f'{label} page {page} picture {index}: bounds {expected} differ from {actual}')
 
 
 def check_facing_drawings(output_dir, native_executable, system_fonts):
@@ -741,7 +744,7 @@ def check_facing_drawings(output_dir, native_executable, system_fonts):
                       independent_print_layout=True, compare_vector_shapes=shapes)
 
 
-def compare_picture_text_layer(word_pdf, native_pdf, label):
+def compare_picture_text_layer(word_pdf, native_pdf, label, *, pictures=1):
     import pymupdf
 
     def behind_text(pdf):
@@ -750,16 +753,21 @@ def compare_picture_text_layer(word_pdf, native_pdf, label):
             marks = document[0].get_bboxlog()
         images = [(index, pymupdf.Rect(bounds)) for index, (kind, bounds) in enumerate(marks)
                   if kind == 'fill-image']
-        require(len(images) == 1, f'{label}: expected one layer-control picture')
-        image_index, image_bounds = images[0]
-        overlapping = [index for index, (kind, bounds) in enumerate(marks)
-                       if kind == 'fill-text' and image_bounds.intersects(pymupdf.Rect(bounds))]
-        require(overlapping, f'{label}: expected text overlapping the picture')
-        after = [index > image_index for index in overlapping]
-        require(all(after) or not any(after), f'{label}: overlapping text is split across picture layers')
-        return all(after)
+        require(len(images) == pictures, f'{label}: expected {pictures} layer-control pictures')
+        layers = []
+        for image_index, image_bounds in images:
+            overlapping = [index for index, (kind, bounds) in enumerate(marks)
+                           if kind == 'fill-text' and image_bounds.intersects(pymupdf.Rect(bounds))]
+            require(overlapping, f'{label}: expected text overlapping the picture')
+            after = [index > image_index for index in overlapping]
+            require(all(after) or not any(after), f'{label}: overlapping text is split across picture layers')
+            layers.append(all(after))
+        return layers
 
-    compare_facing_picture_bounds(word_pdf, native_pdf, label, raster_grid=True)
+    # Image bounds in PDF paint order identify each image in the stack.
+    compare_facing_picture_bounds(
+        word_pdf, native_pdf, label, raster_grid=True, pictures_per_page=pictures,
+    )
     require(behind_text(word_pdf) == behind_text(native_pdf),
             f'{label}: picture paint order differs from Word')
 
@@ -773,6 +781,21 @@ def check_picture_layers(output_dir, native_executable, system_fonts):
         {name for name, *_ in picture_layer_variants()},
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         independent_print_layout=True, compare_vector_shapes=compare_picture_text_layer,
+    )
+
+
+def check_picture_stacks(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_stack_cases import picture_stack_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'drawing-picture-stacks' / f'word-{WORD_VERSION}.zip',
+        '5f829bd3284ad17a8ed050343cd3dfeb681a8a479a763ae59f64b24b90c02536',
+        {name for name, *_ in picture_stack_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        independent_print_layout=True,
+        compare_vector_shapes=partial(compare_picture_text_layer, pictures=2),
     )
 
 
@@ -926,6 +949,7 @@ def check(output_dir, native_executable, system_fonts):
     check_facing_drawings(output_dir, native_executable, system_fonts)
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
+    check_picture_stacks(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
