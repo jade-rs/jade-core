@@ -234,6 +234,20 @@ fn word_windows_math_print_scale(scale: f64, size_px: f64, family: &str) -> f64 
     scale * printed_size / size_px
 }
 
+fn mac_word_math_pdf_size(size_px: f64, family: &str) -> f64 {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    if word_layout_platform() == WordLayoutPlatform::Mac
+        && (family.eq_ignore_ascii_case("Cambria Math")
+            || family.eq_ignore_ascii_case(WORD_MATH_FALLBACK_FAMILY))
+    {
+        // Word for Mac paints Cambria Math on a 300 dpi grid. Realize the
+        // same size with the native fallback face while keeping layout origins.
+        const PRINT_PIXEL_PX: f64 = 96.0 / 300.0;
+        return (size_px / PRINT_PIXEL_PX).round().max(1.0) * PRINT_PIXEL_PX;
+    }
+    size_px
+}
+
 pub(super) fn display_math_line_metrics(
     plan: &StyledMathLayout<'_>,
     style: MathTextStyle<'_>,
@@ -461,10 +475,18 @@ impl OwnedMathPlan {
         automatic_color: &str,
     ) -> Result<(), P::Error> {
         painter.save();
+        #[cfg(feature = "opentype-math")]
+        let vector_glyphs = painter.supports_font_glyphs();
+        let vector_output = painter.is_vector_output();
         let result = (|| {
             let mut last_font: Option<(&str, f64)> = None;
             let mut last_color: Option<&str> = None;
             for glyph in self.glyphs.iter().filter(|g| g.visible) {
+                let print_size = if vector_output {
+                    mac_word_math_pdf_size(glyph.size_px, &glyph.family)
+                } else {
+                    glyph.size_px
+                };
                 #[cfg(feature = "opentype-math")]
                 if let Some(prepared) = &glyph.font_glyph {
                     if last_color != Some(glyph.color.as_str()) {
@@ -479,7 +501,7 @@ impl OwnedMathPlan {
                     if let Some(program) = prepared
                         .font_program
                         .as_ref()
-                        .filter(|_| painter.supports_font_glyphs())
+                        .filter(|_| vector_glyphs)
                     {
                         let font = (glyph.family.as_str(), glyph.size_px);
                         if last_font != Some(font) {
@@ -499,20 +521,20 @@ impl OwnedMathPlan {
                                 prepared.scale,
                                 glyph.size_px,
                                 &glyph.family,
-                            ),
+                            ) * (print_size / glyph.size_px),
                             origin,
                         )? {
                             continue;
                         }
                     }
-                    paint_math_outline(painter, prepared, origin, text, glyph.size_px);
+                    paint_math_outline(painter, prepared, origin, text, glyph.size_px, print_size);
                     continue;
                 }
-                let font = (glyph.family.as_str(), glyph.size_px);
+                let font = (glyph.family.as_str(), print_size);
                 if last_font != Some(font) {
                     painter.set_font(&styled_font(MathTextStyle {
                         family: &glyph.family,
-                        size_px: glyph.size_px,
+                        size_px: print_size,
                         color: &glyph.color,
                         variant: jade_docx_layout::math_layout::styled::MathVariant::Plain,
                     }));
@@ -627,10 +649,17 @@ pub fn paint_boxed_math<P: Painter>(
     baseline: f64,
 ) -> Result<(), P::Error> {
     painter.save();
+    let vector_glyphs = painter.supports_font_glyphs();
+    let vector_output = painter.is_vector_output();
     let result = (|| {
         let mut last_font = None;
         let mut last_color = None;
         for glyph in plan.glyphs.iter().filter(|g| g.visible) {
+            let print_size = if vector_output {
+                mac_word_math_pdf_size(glyph.style.size_px, glyph.style.family)
+            } else {
+                glyph.style.size_px
+            };
             #[cfg(feature = "opentype-math")]
             if let Some(prepared) = &glyph.font_glyph {
                 if last_color != Some(glyph.style.color) {
@@ -642,7 +671,7 @@ pub fn paint_boxed_math<P: Painter>(
                 if let Some(program) = prepared
                     .font_program
                     .as_ref()
-                    .filter(|_| painter.supports_font_glyphs())
+                    .filter(|_| vector_glyphs)
                 {
                     let font = (glyph.style.family, glyph.style.size_px);
                     if last_font != Some(font) {
@@ -657,18 +686,28 @@ pub fn paint_boxed_math<P: Painter>(
                             prepared.scale,
                             glyph.style.size_px,
                             glyph.style.family,
-                        ),
+                        ) * (print_size / glyph.style.size_px),
                         origin,
                     )? {
                         continue;
                     }
                 }
-                paint_math_outline(painter, prepared, origin, text, glyph.style.size_px);
+                paint_math_outline(
+                    painter,
+                    prepared,
+                    origin,
+                    text,
+                    glyph.style.size_px,
+                    print_size,
+                );
                 continue;
             }
-            let font = (glyph.style.family, glyph.style.size_px);
+            let font = (glyph.style.family, print_size);
             if last_font != Some(font) {
-                painter.set_font(&styled_font(glyph.style));
+                painter.set_font(&styled_font(MathTextStyle {
+                    size_px: print_size,
+                    ..glyph.style
+                }));
                 last_font = Some(font);
             }
             if last_color != Some(glyph.style.color) {
@@ -746,10 +785,13 @@ fn paint_math_outline<P: Painter>(
     (x, baseline): (f64, f64),
     text: &str,
     font_size: f64,
+    print_size: f64,
 ) {
     use jade_docx_layout::math_layout::font::MathOutlineCommand::*;
-    let px = |v: f32| x + f64::from(v) * glyph.scale;
-    let py = |v: f32| baseline - f64::from(v) * glyph.scale;
+    let size_ratio = print_size / font_size;
+    let scale = glyph.scale * size_ratio;
+    let px = |v: f32| x + f64::from(v) * scale;
+    let py = |v: f32| baseline - f64::from(v) * scale;
     painter.begin_path();
     for command in &glyph.outline.commands {
         match *command {
@@ -769,9 +811,10 @@ fn paint_math_outline<P: Painter>(
             text,
             jade_painter::OutlineText {
                 origin: (x, baseline),
-                font_size,
+                font_size: print_size,
                 advance: glyph.geometry.advance_px,
-                ink_bounds: [ink.x_min, -ink.y_max, ink.x_max, -ink.y_min],
+                ink_bounds: [ink.x_min, -ink.y_max, ink.x_max, -ink.y_min]
+                    .map(|value| value * size_ratio),
             },
         );
     }

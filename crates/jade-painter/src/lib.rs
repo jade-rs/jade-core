@@ -392,6 +392,11 @@ pub trait Painter {
 
     // ---- optional fast paths ----------------------------------------------
 
+    /// Whether the destination preserves vector drawing, including deferred drawing.
+    fn is_vector_output(&self) -> bool {
+        false
+    }
+
     /// Whether this surface can attempt prepared font glyphs as vector text.
     /// Callers must keep their original outline and font state otherwise.
     fn supports_font_glyphs(&self) -> bool {
