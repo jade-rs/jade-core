@@ -326,6 +326,7 @@ where
                             anchors.line_height,
                             anchors.column,
                             fitted_shape_heights.get(&run_index).copied(),
+                            None,
                         ),
                 });
             frames.push(DrawingOverlapFrame::new(

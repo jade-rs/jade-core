@@ -27,6 +27,17 @@ def mixed_line_control_variants():
         yield name, pair, index, wrap, line, flags, mode
 
 
+def mixed_line_collision_variants():
+    for pair, index, (wrap, line), flags, mode in product(
+        ('picture-shape', 'shape-picture', 'shape-shape'), (0, 1),
+        (('none', 1), ('square', 1), ('square', 2)), ('00', '11'), (14, 15),
+    ):
+        if (pair, index, wrap, line, flags) in LINE_CONTROLS:
+            continue
+        name = mixed_line_name(pair, index, wrap, line, flags, mode)
+        yield name, pair, index, wrap, line, flags, mode
+
+
 def generate_mixed_line_cases(output, variants, fixtures=FIXTURES):
     for name, pair, index, wrap, line, flags, mode in variants():
         variant = (name, pair, wrap, 'same', flags, (117, 72, 134, 85), mode, (42, 42))
