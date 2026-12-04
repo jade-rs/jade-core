@@ -110,6 +110,7 @@ impl PageLayers {
 
 /// An object capture begun by [`CanvasRenderer::begin_float_layer`].
 pub(super) struct FloatLayerToken {
+    sequence: Option<usize>,
     sink: CaptureSink,
     behind_text: bool,
     relative_height: u32,
@@ -439,12 +440,37 @@ where
         self.host.layers.stack.borrow_mut().push(sink.clone());
         self.invalidate_context_state_tracking();
         Some(FloatLayerToken {
+            sequence: None,
             sink,
             behind_text,
             relative_height: layout
                 .relative_height
                 .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT),
         })
+    }
+
+    /// Retain document order for a picture whose coordinates come from its
+    /// laid-out anchor line, even when another object is captured first.
+    pub(super) fn reserve_behind_picture_sequence(&self) -> Option<usize> {
+        (self.page_layers_available() && self.host.layers.body_open.get())
+            .then(|| self.next_float_sequence())
+    }
+
+    pub(super) fn begin_deferred_behind_picture_layer(
+        &mut self,
+        layout: &RunImageLayout,
+        sequence: usize,
+    ) -> Option<FloatLayerToken> {
+        self.begin_float_layer(layout).map(|mut token| {
+            token.sequence = Some(sequence);
+            token
+        })
+    }
+
+    fn next_float_sequence(&self) -> usize {
+        let sequence = self.host.layers.next_sequence.get();
+        self.host.layers.next_sequence.set(sequence + 1);
+        sequence
     }
 
     /// Stops holding the object begun with `token`.
@@ -460,8 +486,7 @@ where
         }
         let ops = std::mem::take(&mut *token.sink.borrow_mut());
         if !ops.is_empty() {
-            let sequence = self.host.layers.next_sequence.get();
-            self.host.layers.next_sequence.set(sequence + 1);
+            let sequence = token.sequence.unwrap_or_else(|| self.next_float_sequence());
             self.host.layers.objects.borrow_mut().push(HeldObject {
                 behind_text: token.behind_text,
                 relative_height: token.relative_height,
