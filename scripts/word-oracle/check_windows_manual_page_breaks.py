@@ -1069,6 +1069,64 @@ def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
     )
 
 
+def check_picture_distance_precedence(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_distance_precedence_cases import wrap_distance_variants
+
+    archives = {
+        'contour-override': 'ba528a64264040cd4debfcb08e0764b761a40a152d83b2fe4095b9792e2299e1',
+        'square-override': '8fd739f541a1017e83d185b0ccd4d749fb7bd7b05934b5b439fd8044202182c0',
+        'contour-no-anchor': 'a531cf4023b218c5715d1c733951109ee9d3a92cf2fde0eea4d32f319f99e3a9',
+        'vertical-override': 'db7da15dfe3454e1c11fe14d8bca49069ea20a4c4db899b5d75ff044a6b8692e',
+    }
+    for group, digest in archives.items():
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for cohort, name, *_ in wrap_distance_variants() if cohort == group},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                          allow_transparent_padding=True),
+        )
+
+
+def compare_wrapping_shape_bounds(word_pdf, native_pdf, name):
+    color = (98 / 255, 191 / 255, 162 / 255)
+
+    def shape_bounds(path):
+        with pymupdf.open(path) as document:
+            return [
+                (page.number, tuple(drawing['rect']))
+                for page in document for drawing in page.get_drawings()
+                if drawing.get('fill')
+                and len(drawing['fill']) == len(color)
+                and all(abs(actual - expected) <= .002
+                        for actual, expected in zip(drawing['fill'], color))
+            ]
+
+    word = shape_bounds(word_pdf)
+    native = shape_bounds(native_pdf)
+    require(len(word) == len(native) == 1, f'{name}: expected one filled shape in each PDF')
+    (word_page, word_bounds), (native_page, native_bounds) = word[0], native[0]
+    require(word_page == native_page and all(
+        abs(actual - expected) <= .05 for actual, expected in zip(native_bounds, word_bounds)
+    ), f'{name}: Word shape {word[0]} differs from native shape {native[0]}')
+
+
+def check_shape_wrap_distances(output_dir, native_executable, system_fonts):
+    from generate_windows_shape_wrap_distance_cases import shape_wrap_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'shape-wrap-anchor-distances' / f'word-{WORD_VERSION}.zip',
+        '0c17d0ef3fd778775782d649a0c6f61ca8e6bb0e7e4dab3a426ff6689610e458',
+        {name for name, *_ in shape_wrap_control_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1220,6 +1278,8 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
     check_contour_picture_distances(output_dir, native_executable, system_fonts)
     check_horizontal_contour_distances(output_dir, native_executable, system_fonts)
+    check_picture_distance_precedence(output_dir, native_executable, system_fonts)
+    check_shape_wrap_distances(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
