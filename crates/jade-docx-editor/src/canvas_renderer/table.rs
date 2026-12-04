@@ -22530,6 +22530,7 @@ where
                     frame.line_height,
                     None,
                     None,
+                    None,
                 )?;
             }
             CellFloatingKind::Picture(image) => {
