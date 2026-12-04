@@ -47215,8 +47215,7 @@ where
                                 let line_extent = if self
                                     .document_east_asian_rules
                                     .compatibility_mode
-                                    .unwrap_or(15)
-                                    >= 15
+                                    .is_some_and(|mode| mode >= 15)
                                     && jade_docx_layout::line_metrics::word_layout_platform()
                                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                                 {
