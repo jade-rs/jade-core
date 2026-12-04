@@ -10,6 +10,7 @@ use jade_docx_editor::commands::format_image::{
     FormatImageCommand, ImageFormatSpec, ImageLayoutPreset,
 };
 use jade_docx_editor::commands::insert_image::InsertImageCommand;
+use jade_docx_editor::commands::paste_object::PasteObjectCommand;
 use jade_docx_editor::commands::replace_image::ReplaceImageCommand;
 use jade_docx_editor::commands::snapshot_edit::SnapshotEditCommand;
 use jade_docx_editor::commands::{Command, CommandContext, CommandExecutor};
@@ -1472,6 +1473,62 @@ fn seed_package_is_valid() {
     assert_eq!(pictures(&story(&document, "footer")).len(), 1);
 }
 
+#[test]
+fn picture_edits_keep_anchor_and_wrap_distances_distinct() {
+    let mut document = load(include_bytes!(
+        "../../../public/fixtures/word-windows-edge-contour-no-anchor-left-l24-r0-compat15.docx"
+    ));
+    let target = pictures(&document)
+        .into_iter()
+        .find(|target| picture(&document, *target).layout.kind == RunImageKind::Floating)
+        .expect("floating picture");
+    let mut executor = CommandExecutor::new();
+    let mut selection = None;
+
+    for (spec, anchor_right, wrap_right) in [
+        (
+            ImageFormatSpec {
+                width_px: Some(160.0),
+                ..Default::default()
+            },
+            None,
+            "0",
+        ),
+        (
+            ImageFormatSpec {
+                dist_right: Some(16.0),
+                ..Default::default()
+            },
+            Some("152400"),
+            "152400",
+        ),
+    ] {
+        execute(
+            &mut document,
+            &mut executor,
+            &mut selection,
+            Box::new(FormatImageCommand::new(target, spec)),
+        )
+        .unwrap();
+        let bytes = document.export_docx().unwrap();
+        let files = package_files(&bytes);
+        let xml = std::str::from_utf8(&files["word/document.xml"]).unwrap();
+        let parsed = roxmltree::Document::parse(xml).unwrap();
+        let anchor = parsed
+            .descendants()
+            .find(|node| node.has_tag_name((WP, "anchor")))
+            .expect("saved anchor");
+        let wrap = anchor
+            .children()
+            .find(|node| node.has_tag_name((WP, "wrapThrough")))
+            .expect("saved contour");
+        assert_eq!(anchor.attribute("distL"), None);
+        assert_eq!(anchor.attribute("distR"), anchor_right);
+        assert_eq!(wrap.attribute("distL"), Some("304800"));
+        assert_eq!(wrap.attribute("distR"), Some(wrap_right));
+    }
+}
+
 /// Record only: what the editor writes into `wp:effectExtent` once a picture
 /// is rotated (Word grows it to the rotated bounding box).
 #[test]
@@ -1737,4 +1794,173 @@ fn inserted_picture_takes_no_ruby_or_tracked_change() {
             "picture beside formatting",
         );
     }
+}
+
+/// Regression: two shapes inserted in one session were both saved at
+/// `relativeHeight="251659264"`, below the floating picture already there,
+/// and the edited layout stacked the tie differently from the reopened one.
+#[test]
+fn shapes_inserted_one_after_another_stack_as_reopened() {
+    let shape = |paragraph| Edit::InsertShape {
+        paragraph,
+        at_end: false,
+        shape: 0,
+        width: 12,
+        height: 12,
+    };
+    run_edits_on(&seed_with(false), &[shape(3), shape(0)]);
+}
+
+/// Each anchor's `wp:docPr` id and `relativeHeight` in the saved body.
+fn anchor_heights(bytes: &[u8]) -> Vec<(u32, u32)> {
+    let xml = String::from_utf8(package_files(bytes)["word/document.xml"].clone()).unwrap();
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name((WP, "anchor")))
+        .map(|anchor| {
+            let doc_pr = anchor
+                .children()
+                .find(|node| node.has_tag_name((WP, "docPr")))
+                .expect("docPr");
+            (
+                doc_pr.attribute("id").unwrap().parse().unwrap(),
+                anchor.attribute("relativeHeight").unwrap().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Word puts a new floating object — a shape inserted, or a picture taken
+/// out of line with the text — in front of every other one: its
+/// `relativeHeight` is above all of theirs. The saved heights are the same
+/// live and reopened, and undo and redo give back the very same packages.
+#[test]
+fn new_floating_objects_go_in_front_like_word() {
+    let mut document = load(&seed());
+    let mut executor = CommandExecutor::new();
+    let mut selection = None;
+    let before = document.export_docx().unwrap();
+    let seeded = anchor_heights(&before);
+    let mut saved = vec![before];
+    let mut fronts = vec![seeded.iter().map(|(_, height)| *height).max().unwrap()];
+    let shape = |paragraph| Edit::InsertShape {
+        paragraph,
+        at_end: false,
+        shape: 0,
+        width: 12,
+        height: 12,
+    };
+    for edit in [shape(3), shape(0)] {
+        step(&mut document, &mut executor, &mut selection, &edit).unwrap();
+        saved.push(document.export_docx().unwrap());
+    }
+    let inline = pictures(&document)
+        .into_iter()
+        .find(|target| picture(&document, *target).layout.kind == RunImageKind::Inline)
+        .expect("an inline picture");
+    execute(
+        &mut document,
+        &mut executor,
+        &mut selection,
+        Box::new(FormatImageCommand::new(
+            inline,
+            ImageFormatSpec {
+                layout: Some(ImageLayoutPreset::Square),
+                ..Default::default()
+            },
+        )),
+    )
+    .unwrap();
+    saved.push(document.export_docx().unwrap());
+
+    for (step, bytes) in saved.iter().enumerate().skip(1) {
+        let heights = anchor_heights(bytes);
+        let previous = anchor_heights(&saved[step - 1]);
+        let new: Vec<_> = heights
+            .iter()
+            .filter(|anchor| !previous.iter().any(|(id, _)| *id == anchor.0))
+            .collect();
+        assert_eq!(new.len(), 1, "step {step}: one new anchor in {heights:?}");
+        let front = *fronts.last().unwrap();
+        assert!(
+            new[0].1 > front,
+            "step {step}: the new object {:?} is not in front of {front}: {heights:?}",
+            new[0]
+        );
+        fronts.push(new[0].1);
+        let reopened = load(bytes).export_docx().unwrap();
+        assert_eq!(
+            anchor_heights(&reopened),
+            heights,
+            "step {step}: heights change on reopen"
+        );
+    }
+    save_and_reopen(&document, &doc_pr_counts(&saved[0]), "after the edits");
+
+    for bytes in saved.iter().rev().skip(1) {
+        let mut context = CommandContext::new(&mut document, &mut selection);
+        executor.undo(&mut context).unwrap();
+        assert!(document.export_docx().unwrap() == *bytes, "undo");
+    }
+    for bytes in saved.iter().skip(1) {
+        let mut context = CommandContext::new(&mut document, &mut selection);
+        executor.redo(&mut context).unwrap();
+        assert!(document.export_docx().unwrap() == *bytes, "redo");
+    }
+}
+
+/// Word pastes a copy of a floating picture in front of every object,
+/// the original included, rather than at the original's height.
+#[test]
+fn pasted_floating_picture_goes_in_front_like_word() {
+    let mut document = load(&seed());
+    let mut executor = CommandExecutor::new();
+    let mut selection = None;
+    let before = document.export_docx().unwrap();
+    let front = anchor_heights(&before)
+        .iter()
+        .map(|(_, height)| *height)
+        .max()
+        .unwrap();
+    let floating = pictures(&document)
+        .into_iter()
+        .find(|target| picture(&document, *target).layout.kind == RunImageKind::Floating)
+        .expect("a floating picture");
+    let clip = document.copy_object(floating).unwrap();
+    let paragraph = body_paragraphs(&document)[3];
+    let range = SelectionRange::collapsed(TextPosition::new(paragraph, 0));
+    execute(
+        &mut document,
+        &mut executor,
+        &mut selection,
+        Box::new(PasteObjectCommand::new(range, clip)),
+    )
+    .unwrap();
+    let after = document.export_docx().unwrap();
+    let heights = anchor_heights(&after);
+    let seeded = anchor_heights(&before);
+    let new: Vec<_> = heights
+        .iter()
+        .filter(|anchor| !seeded.iter().any(|(id, _)| *id == anchor.0))
+        .collect();
+    assert_eq!(new.len(), 1, "one new anchor in {heights:?}");
+    assert!(
+        new[0].1 > front,
+        "the pasted copy {:?} is not in front of {front}: {heights:?}",
+        new[0]
+    );
+    assert_eq!(
+        anchor_heights(&load(&after).export_docx().unwrap()),
+        heights,
+        "heights change on reopen"
+    );
+    save_and_reopen(&document, &doc_pr_counts(&before), "after the paste");
+
+    let mut context = CommandContext::new(&mut document, &mut selection);
+    executor.undo(&mut context).unwrap();
+    assert!(document.export_docx().unwrap() == before, "undo");
+    let mut context = CommandContext::new(&mut document, &mut selection);
+    executor.redo(&mut context).unwrap();
+    assert!(document.export_docx().unwrap() == after, "redo");
 }

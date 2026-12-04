@@ -838,6 +838,27 @@ def check_picture_stacks(output_dir, native_executable, system_fonts):
     )
 
 
+
+def check_floating_picture_overlap(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_overlap_cases import line_overlap_variants, picture_overlap_variants
+
+    for group, digest, variants in (
+        ('floating-picture-overlap', '5acabeca2878d20f3a7a485eab2c5526d13a000bc89331275967dac06f762e46', picture_overlap_variants),
+        ('line-anchored-picture-overlap', '61e414b8034e17041f3062a1d53dc91d663739040b2e79e7ecfdc20978e36ef8', line_overlap_variants),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants()},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                          allow_transparent_padding=True, pictures_per_page=2,
+                                          grid_edge_tolerance=.01),
+        )
+
+
 def check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -971,6 +992,67 @@ def check_modern_contour_pictures(output_dir, native_executable, system_fonts):
 
 
 
+
+def check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_side_cases import contour_side_variants, legacy_contour_edge_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-picture-wrap-sides' / f'word-{WORD_VERSION}.zip',
+        '6f43d6eb6cb0a3129ff36459b1f99c0d8cd2d4775cbe9577a966f4b03548e92c',
+        {name for name, *_ in contour_side_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+    check_capture(
+        CAPTURE_ROOT / 'legacy-contour-left-edge' / f'word-{WORD_VERSION}.zip',
+        '74fcd98a90c7d539204d809070760f32ad67ac16bfbb9f021c2071145043b62c',
+        {name for name, *_ in legacy_contour_edge_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
+
+
+def check_contour_picture_distances(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_distance_cases import contour_distance_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-picture-distances' / f'word-{WORD_VERSION}.zip',
+        '315946b5d292a94bfd8efc0fe31ea587fdb9fddbd5d14fbb89ab7f6689cc6eb5',
+        {name for name, *_ in contour_distance_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
+def check_horizontal_contour_distances(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_horizontal_contour_cases import horizontal_contour_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-horizontal' / f'word-{WORD_VERSION}.zip',
+        'b17893ae14c6d4fdc71944e6dd493afbf6fc416488f73d308962df6572aaf0c8',
+        {name for name, *_ in horizontal_contour_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -984,6 +1066,64 @@ def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
         page_size_tolerance=.05, independent_print_layout=True,
         compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
                                       allow_transparent_padding=True),
+    )
+
+
+def check_picture_distance_precedence(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_distance_precedence_cases import wrap_distance_variants
+
+    archives = {
+        'contour-override': 'ba528a64264040cd4debfcb08e0764b761a40a152d83b2fe4095b9792e2299e1',
+        'square-override': '8fd739f541a1017e83d185b0ccd4d749fb7bd7b05934b5b439fd8044202182c0',
+        'contour-no-anchor': 'a531cf4023b218c5715d1c733951109ee9d3a92cf2fde0eea4d32f319f99e3a9',
+        'vertical-override': 'db7da15dfe3454e1c11fe14d8bca49069ea20a4c4db899b5d75ff044a6b8692e',
+    }
+    for group, digest in archives.items():
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for cohort, name, *_ in wrap_distance_variants() if cohort == group},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                          allow_transparent_padding=True),
+        )
+
+
+def compare_wrapping_shape_bounds(word_pdf, native_pdf, name):
+    color = (98 / 255, 191 / 255, 162 / 255)
+
+    def shape_bounds(path):
+        with pymupdf.open(path) as document:
+            return [
+                (page.number, tuple(drawing['rect']))
+                for page in document for drawing in page.get_drawings()
+                if drawing.get('fill')
+                and len(drawing['fill']) == len(color)
+                and all(abs(actual - expected) <= .002
+                        for actual, expected in zip(drawing['fill'], color))
+            ]
+
+    word = shape_bounds(word_pdf)
+    native = shape_bounds(native_pdf)
+    require(len(word) == len(native) == 1, f'{name}: expected one filled shape in each PDF')
+    (word_page, word_bounds), (native_page, native_bounds) = word[0], native[0]
+    require(word_page == native_page and all(
+        abs(actual - expected) <= .05 for actual, expected in zip(native_bounds, word_bounds)
+    ), f'{name}: Word shape {word[0]} differs from native shape {native[0]}')
+
+
+def check_shape_wrap_distances(output_dir, native_executable, system_fonts):
+    from generate_windows_shape_wrap_distance_cases import shape_wrap_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'shape-wrap-anchor-distances' / f'word-{WORD_VERSION}.zip',
+        '0c17d0ef3fd778775782d649a0c6f61ca8e6bb0e7e4dab3a426ff6689610e458',
+        {name for name, *_ in shape_wrap_control_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_wrapping_shape_bounds,
     )
 
 
@@ -1125,6 +1265,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_picture_stacks(output_dir, native_executable, system_fonts)
+    check_floating_picture_overlap(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
@@ -1134,6 +1275,11 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
+    check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
+    check_contour_picture_distances(output_dir, native_executable, system_fonts)
+    check_horizontal_contour_distances(output_dir, native_executable, system_fonts)
+    check_picture_distance_precedence(output_dir, native_executable, system_fonts)
+    check_shape_wrap_distances(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

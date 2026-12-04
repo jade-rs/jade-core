@@ -26,6 +26,7 @@ pub(super) struct DrawingExtras {
     pub locked: bool,
     pub allow_overlap: Option<bool>,
     pub layout_in_cell: Option<bool>,
+    anchor_wrap_distances: Option<AnchorWrapDistances>,
     pub blip_effects: Vec<BlipEffect>,
     pub corrections: PictureCorrections,
     pub svg_relationship_id: Option<String>,
@@ -95,6 +96,12 @@ impl DrawingExtras {
                 self.locked = flag(element, b"locked").unwrap_or(false);
                 self.allow_overlap = flag(element, b"allowOverlap");
                 self.layout_in_cell = flag(element, b"layoutInCell");
+                self.anchor_wrap_distances = Some(AnchorWrapDistances {
+                    top: number(element, b"distT").map(emu_to_px),
+                    bottom: number(element, b"distB").map(emu_to_px),
+                    left: number(element, b"distL").map(emu_to_px),
+                    right: number(element, b"distR").map(emu_to_px),
+                });
                 if flag(element, b"hidden") == Some(true) {
                     self.hidden = true;
                 }
@@ -400,6 +407,13 @@ impl DrawingExtras {
     /// Puts what was read onto a picture.
     pub fn apply_to_image(self, image: &mut RunImage, mut format: PictureFormat) {
         self.apply_to_layout(&mut image.layout);
+        if let Some(distances) = self.anchor_wrap_distances.filter(|distances| {
+            distances.left.is_none()
+                || distances.right.is_none()
+                || *distances != image.layout.wrap_distances()
+        }) {
+            image.layout.options_mut().wrap_distances = Some(distances);
+        }
         format.blip_effects = self.blip_effects;
         format.corrections = (!self.corrections.is_empty()
             || self.corrections.original_relationship_id.is_some())
@@ -437,6 +451,7 @@ impl DrawingExtras {
             allow_overlap: self.allow_overlap,
             layout_in_cell: self.layout_in_cell,
             effect_extent: layout.options().effect_extent,
+            wrap_distances: None,
         };
         layout.options = (options != AnchorOptions::default()).then(|| Box::new(options));
     }

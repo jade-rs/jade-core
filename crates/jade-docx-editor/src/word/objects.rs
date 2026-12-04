@@ -17,7 +17,7 @@ use crate::commands::Command;
 use crate::document::{ImagePosition, Run, RunImageKind, RunImageLayout, TextBoxShape, WrapMode};
 use crate::docx_xml::XmlElement;
 use crate::drawing_xml::{self, child, child_mut, container_mut, get_attr, set_attr};
-use crate::word_document::objects::parse_element;
+use crate::word_document::objects::{parse_element, BASE_RELATIVE_HEIGHT, RELATIVE_HEIGHT_STEP};
 use crate::word_document::{
     FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform, WordDocument,
 };
@@ -762,13 +762,11 @@ pub trait WordObjects: WordSession + WordPage {
         stack.insert(at, own);
         // Every object gets a height in the new order, spaced as Word
         // spaces them, where it does not have one in order already.
-        const BASE: u32 = 251_659_264;
-        const STEP: u32 = 1_024;
         let commands: Vec<Box<dyn Command>> = stack
             .iter()
             .enumerate()
             .filter_map(|(index, (target, height))| {
-                let wanted = BASE + STEP * index as u32;
+                let wanted = BASE_RELATIVE_HEIGHT + RELATIVE_HEIGHT_STEP * index as u32;
                 (*height != wanted).then(|| {
                     Box::new(edit_drawing_command(
                         "object_arrange",

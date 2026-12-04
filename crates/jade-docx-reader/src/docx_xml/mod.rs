@@ -477,13 +477,19 @@ impl DocxXmlDocument {
 
     /// 親要素の ID を返す。ルートの場合は `None`。
     pub fn parent_id(&self, id: XmlNodeId) -> Option<XmlNodeId> {
+        self.parent_with_child_position(id)
+            .map(|(parent, _)| parent.id)
+    }
+
+    /// Returns the parent and the position of the requested element among its children.
+    pub fn parent_with_child_position(&self, id: XmlNodeId) -> Option<(&XmlElement, usize)> {
         // Validate the final child while looking up its parent. Going through
         // `path` walked that same prefix once already, then cloned it.
         let parent_at_path = |path: &[usize]| {
             let (&position, parent_path) = path.split_last()?;
             let parent = Self::element_by_path(&self.root, parent_path)?;
             match parent.children.get(position)? {
-                XmlNode::Element(child) if child.id == id => Some(parent.id),
+                XmlNode::Element(child) if child.id == id => Some((parent, position)),
                 _ => None,
             }
         };

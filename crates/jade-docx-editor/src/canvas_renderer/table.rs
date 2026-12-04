@@ -22531,6 +22531,7 @@ where
                         line_height: frame.line_height,
                         column: None,
                         text: None,
+                        resolved: None,
                     },
                     None,
                 )?;
@@ -22581,6 +22582,7 @@ where
                         .borrow_mut()
                         .push(RegisteredObjectRegion {
                             inline_picture: false,
+                            picture_collision: None,
                             region: ObjectDebugInfo {
                                 kind: FloatingObjectKind::Image,
                                 paragraph_index,
