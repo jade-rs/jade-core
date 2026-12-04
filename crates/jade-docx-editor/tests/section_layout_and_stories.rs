@@ -1454,3 +1454,131 @@ fn rejecting_a_change_that_records_nothing_only_drops_it() {
         assert_eq!(document.section_layout(Some(1)).start, "nextPage");
     }
 }
+
+/// The fixture without the body's own `w:sectPr` (schema-valid): its last
+/// section has no properties of its own.
+fn without_body_section_properties() -> Vec<u8> {
+    with_document_xml(&fixture_bytes("header-footer-sections.docx"), |xml| {
+        let start = xml.rfind("<w:sectPr>").expect("body sectPr");
+        let end = xml.rfind("</w:body>").unwrap();
+        format!("{}{}", &xml[..start], &xml[end..])
+    })
+}
+
+fn layout_summary(document: &WordDocument, section: usize) -> String {
+    let layout = document.section_layout(Some(section));
+    format!(
+        "{} {} {} {} {} {} {} {}",
+        layout.width,
+        layout.height,
+        layout.margin_top,
+        layout.margin_bottom,
+        layout.margin_left,
+        layout.margin_right,
+        layout.header_distance,
+        layout.footer_distance
+    )
+}
+
+#[test]
+fn page_setup_of_a_last_section_without_properties_gives_it_its_own() {
+    // With no body w:sectPr, the edit went to the last paragraph's, which
+    // ends the first section: the file changed section one while the
+    // session changed the last.
+    let bytes = without_body_section_properties();
+    let mut document = load_bytes(&bytes);
+    assert_eq!(document.section_count(), 2);
+    let first_sect_pr = section_properties(&document_xml(&document))[0].clone();
+    let first = layout_summary(&document, 0);
+    let last = document.section_layout(Some(1));
+    let caret = SelectionRange::collapsed(TextPosition::new(document.paragraph_count() - 1, 0));
+    apply(
+        &mut document,
+        Some(caret),
+        vec![HeadlessCommand::SetSectionLayout {
+            scope: HeadlessSectionScope::Caret,
+            patch: Box::new(HeadlessSectionLayoutPatch {
+                margin_top: Some(100.0),
+                ..Default::default()
+            }),
+        }],
+    );
+    let xml = document_xml(&document);
+    let sections = section_properties(&xml);
+    assert_eq!(sections.len(), 2, "{xml}");
+    assert_eq!(
+        sections[0], first_sect_pr,
+        "section one is untouched: {xml}"
+    );
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let body_sect_pr = parsed
+        .descendants()
+        .find(|node| node.tag_name().name() == "body")
+        .unwrap()
+        .children()
+        .find(|node| node.tag_name().name() == "sectPr");
+    assert!(
+        body_sect_pr.is_some(),
+        "the last section has its own: {xml}"
+    );
+    for (label, document) in [
+        ("in the session", &document),
+        ("reopened", &load_bytes(&document.export_docx().unwrap())),
+    ] {
+        assert_eq!(layout_summary(document, 0), first, "{label}");
+        let edited = document.section_layout(Some(1));
+        assert_eq!(edited.margin_top, 100.0, "{label}");
+        // The rest of the page is what it laid out with before.
+        assert_eq!(edited.width, last.width, "{label}");
+        assert_eq!(edited.height, last.height, "{label}");
+        assert_eq!(edited.margin_left, last.margin_left, "{label}");
+        assert_eq!(edited.margin_bottom, last.margin_bottom, "{label}");
+    }
+}
+
+#[test]
+fn a_break_in_a_last_section_without_properties_leaves_section_one_alone() {
+    let bytes = without_body_section_properties();
+    let original = load_bytes(&bytes);
+    let first_sect_pr = section_properties(&document_xml(&original))[0].clone();
+    let layouts: Vec<_> = (0..2).map(|s| layout_summary(&original, s)).collect();
+    let mut document = load_bytes(&bytes);
+    apply(
+        &mut document,
+        None,
+        vec![HeadlessCommand::InsertSectionBreak {
+            paragraph: 5,
+            offset: 3,
+            break_type: HeadlessSectionBreakType::Continuous,
+        }],
+    );
+    assert_eq!(document.section_count(), 3);
+    let xml = document_xml(&document);
+    let sections = section_properties(&xml);
+    assert_eq!(sections.len(), 3, "{xml}");
+    assert_eq!(
+        sections[0], first_sect_pr,
+        "section one is untouched: {xml}"
+    );
+    assert!(
+        !sections[1].contains(&"<typeval=continuous>".to_string()),
+        "the earlier half keeps its start: {xml}"
+    );
+    assert!(
+        sections[2].contains(&"<typeval=continuous>".to_string()),
+        "{xml}"
+    );
+    for (label, document) in [
+        ("in the session", &document),
+        ("reopened", &load_bytes(&document.export_docx().unwrap())),
+    ] {
+        assert_eq!(layout_summary(document, 0), layouts[0], "{label}");
+        assert_eq!(layout_summary(document, 1), layouts[1], "{label}");
+        assert_eq!(layout_summary(document, 2), layouts[1], "{label}");
+        assert_eq!(
+            document.section_layout(Some(2)).start,
+            "continuous",
+            "{label}"
+        );
+    }
+}
