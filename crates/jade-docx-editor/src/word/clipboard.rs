@@ -332,8 +332,25 @@ pub trait WordClipboard: WordSession {
             .selection_range()
             .filter(|range| !range.is_collapsed())?;
         let (start, end) = range.normalized();
+        // Across cells Word copies its rectangle of cells, whole; the cells
+        // between the ends in text order but outside it stay out.
+        let (selected, start, end) = match self
+            .word_document()
+            .selected_cells(start.paragraph, end.paragraph)
+        {
+            Some(cells) => {
+                let selected: Vec<usize> = cells.into_iter().flatten().collect();
+                let (first, last) = (*selected.first()?, *selected.last()?);
+                (
+                    selected,
+                    jade_docx_layout::selection::TextPosition::new(first, 0),
+                    jade_docx_layout::selection::TextPosition::new(last, usize::MAX),
+                )
+            }
+            None => ((start.paragraph..=end.paragraph).collect(), start, end),
+        };
         let mut paragraphs = Vec::new();
-        for index in start.paragraph..=end.paragraph {
+        for index in selected {
             let Some(HeadlessQueryResult::Paragraph {
                 value: Some(snapshot),
                 ..
@@ -350,7 +367,7 @@ pub trait WordClipboard: WordSession {
                 0
             };
             let to = if index == end.paragraph {
-                end.offset
+                end.offset.min(snapshot.text.len())
             } else {
                 snapshot.text.len()
             };

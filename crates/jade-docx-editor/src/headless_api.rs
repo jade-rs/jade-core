@@ -2124,7 +2124,16 @@ fn try_apply_headless_text_command(
                 range_from_bounds(*start_paragraph, start_offset, *end_paragraph, end_offset);
             // The inline pictures and equations the range holds go with its text, as in
             // Word; the text edit then covers the range without them.
-            let objects = if word_doc.revision_session().is_none() {
+            // A range across cells works on Word's rectangle of cells, which
+            // the replacement itself resolves; the objects and notes between
+            // its ends in text order may lie in cells outside it.
+            let across_cells = word_doc
+                .selected_cells(
+                    range.normalized().0.paragraph,
+                    range.normalized().1.paragraph,
+                )
+                .is_some();
+            let objects = if word_doc.revision_session().is_none() && !across_cells {
                 crate::commands::inline_objects::inline_objects_in_range(word_doc, range)
             } else {
                 Vec::new()
@@ -2190,7 +2199,11 @@ fn try_apply_headless_text_command(
             };
             // The notes whose reference marks the range holds go with
             // them, as in Word.
-            let marks = crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range);
+            let marks = if across_cells {
+                Vec::new()
+            } else {
+                crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range)
+            };
             let command: Box<dyn Command> = if marks.is_empty() {
                 command
             } else {

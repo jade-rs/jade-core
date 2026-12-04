@@ -326,6 +326,7 @@ impl PackageSnapshotCommand {
             )
         };
         let before = ctx.document.referenced_comment_ids();
+        let marks_before = ctx.document.comment_reference_mark_ids();
 
         if redo {
             self.inner.redo(ctx)?;
@@ -334,8 +335,17 @@ impl PackageSnapshotCommand {
         }
 
         let after = ctx.document.referenced_comment_ids();
-        let mut orphaned: Vec<&String> = before.difference(&after).collect();
+        let marks_after = ctx.document.comment_reference_mark_ids();
+        // Unanchored altogether, or with its reference mark gone though a
+        // range marker outside what the edit removed is left (a comment from
+        // the text before a table into a deleted row): Word deletes the
+        // comment with its mark.
+        let mut orphaned: Vec<&String> = before
+            .difference(&after)
+            .chain(marks_before.difference(&marks_after))
+            .collect();
         orphaned.sort();
+        orphaned.dedup();
         let undo = match snapshot {
             Some(snapshot) => {
                 delete_orphaned_comments(ctx.document, &orphaned).map_err(CommandError::Custom)?;

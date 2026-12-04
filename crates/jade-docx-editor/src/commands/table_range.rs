@@ -41,6 +41,12 @@ fn only_deleted_text(document: &WordDocument, paragraph: usize, from: usize, to:
     to <= offset
 }
 
+fn order_of(document: &WordDocument, id: XmlNodeId) -> Option<usize> {
+    (0..)
+        .take_while(|order| document.table_by_order(*order).is_some())
+        .find(|order| document.table_by_order(*order).and_then(|t| t.node_id) == Some(id))
+}
+
 pub(super) fn delete_range_with_tables(
     ctx: &mut CommandContext<'_>,
     start: TextPosition,
@@ -50,7 +56,9 @@ pub(super) fn delete_range_with_tables(
         return Ok(None);
     }
     let mut tables = Vec::new();
+    let mut partial_rows: Vec<(XmlNodeId, std::ops::Range<usize>)> = Vec::new();
     let mut covered = HashSet::new();
+    let mut whole_tables = HashSet::new();
     for order in 0.. {
         let Some(table) = ctx.document.table_by_order(order) else {
             break;
@@ -70,11 +78,49 @@ pub(super) fn delete_range_with_tables(
                     || (end.offset > 0
                         && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
         }) {
+            whole_tables.extend(paragraphs.iter().copied());
             covered.extend(paragraphs);
             tables.push(id);
+            continue;
         }
+        // A range from outside a table into it selects whole rows, as in
+        // Word: those from the table's edge to the row the range ends (or
+        // starts) in. Rows a deletion selects go, or with changes tracked
+        // are marked deleted, rather than having just part of their text
+        // cleared.
+        let start_inside = paragraphs.contains(&start.paragraph);
+        let end_inside = paragraphs.contains(&end.paragraph);
+        if start_inside == end_inside
+            || (end_inside && end.offset == 0 && end.paragraph == paragraphs[0])
+        {
+            continue;
+        }
+        let rows = ctx.document.table_row_paragraphs(order);
+        let inside = if end_inside {
+            end.paragraph
+        } else {
+            start.paragraph
+        };
+        let Some(row) = rows.iter().position(|row| row.contains(&inside)) else {
+            continue;
+        };
+        let selected = if end_inside {
+            0..row + 1
+        } else {
+            row..rows.len()
+        };
+        if selected.len() == rows.len() {
+            whole_tables.extend(paragraphs.iter().copied());
+            covered.extend(paragraphs);
+            tables.push(id);
+            continue;
+        }
+        for row in &rows[selected.clone()] {
+            covered.extend(row.iter().copied());
+        }
+        partial_rows.push((id, selected));
     }
-    if tables.is_empty() {
+    if tables.is_empty() && partial_rows.is_empty() {
         return Ok(None);
     }
     // Stable raw IDs survive removal of preceding tables and paragraphs.
@@ -96,7 +142,7 @@ pub(super) fn delete_range_with_tables(
             ))
         })
         .collect();
-    let following = covered
+    let following = whole_tables
         .contains(&end.paragraph)
         .then(|| {
             ctx.document
@@ -125,6 +171,31 @@ pub(super) fn delete_range_with_tables(
         .ok_or(CommandError::DocumentUnavailable)?;
     let previous_selection = *ctx.selection;
     let result = (|| -> CommandResult<()> {
+        // Deleting a row rewrites its table under a new id, but no table
+        // goes, so each keeps its order.
+        let partial_rows: Vec<(usize, std::ops::Range<usize>)> = partial_rows
+            .into_iter()
+            .map(|(id, rows)| {
+                Ok((
+                    order_of(ctx.document, id).ok_or(CommandError::DocumentUnavailable)?,
+                    rows,
+                ))
+            })
+            .collect::<CommandResult<_>>()?;
+        for (order, rows) in partial_rows.into_iter().rev() {
+            for row in rows.rev() {
+                let remove = !tracking
+                    || ctx
+                        .document
+                        .track_table_row_deletion(order, row)
+                        .map_err(CommandError::Custom)?;
+                if remove {
+                    ctx.document
+                        .delete_table_row(order, row)
+                        .map_err(CommandError::Custom)?;
+                }
+            }
+        }
         for id in tables.into_iter().rev() {
             let order = (0..)
                 .take_while(|order| ctx.document.table_by_order(*order).is_some())

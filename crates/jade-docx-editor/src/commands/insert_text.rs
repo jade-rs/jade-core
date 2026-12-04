@@ -90,6 +90,106 @@ impl InsertTextCommand {
         self
     }
 
+    /// A range across cells of one table selects Word's rectangle of cells
+    /// (`cells`, each as its paragraphs): each is emptied down to one
+    /// paragraph, or with changes tracked has its content marked deleted, and
+    /// the cells outside the rectangle keep theirs whatever falls between the
+    /// two ends in text order. Replacement text goes into the first cell.
+    fn apply_to_cells(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        cells: Vec<Vec<usize>>,
+        previous_selection: Option<SelectionRange>,
+    ) -> CommandResult<()> {
+        let snapshot = ctx
+            .document
+            .snapshot_including_package()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        let first = cells[0][0];
+        let result = (|| -> CommandResult<()> {
+            for paragraphs in cells.iter().rev() {
+                let (from, to) = (paragraphs[0], paragraphs[paragraphs.len() - 1]);
+                let len = ctx
+                    .document
+                    .paragraph(to)
+                    .map(paragraph_len)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                if from == to && len == 0 {
+                    continue;
+                }
+                let range = SelectionRange::new(
+                    ctx.document
+                        .model_to_rendered_text_position(TextPosition::new(from, 0)),
+                    ctx.document
+                        .model_to_rendered_text_position(TextPosition::new(to, len)),
+                );
+                // The pictures and equations a cell holds go with its text.
+                let objects = if ctx.document.revision_session().is_none() {
+                    super::inline_objects::inline_objects_in_range(ctx.document, range)
+                } else {
+                    Vec::new()
+                };
+                if objects.is_empty() {
+                    InsertTextCommand::new(range, String::new(), None)
+                        .deleting_selected_tables()
+                        .apply(ctx)?;
+                } else {
+                    use super::inline_objects::DeleteInlineObjectsCommand;
+                    let text_range = DeleteInlineObjectsCommand::range_without(&objects, range);
+                    let (text_start, text_end) = text_range.normalized();
+                    let inner = (text_start != text_end).then(|| {
+                        let command: Box<dyn Command> = Box::new(
+                            InsertTextCommand::new(text_range, String::new(), None)
+                                .deleting_selected_tables(),
+                        );
+                        (command, text_range)
+                    });
+                    DeleteInlineObjectsCommand::new(objects, inner, text_start).apply(ctx)?;
+                }
+            }
+            let start = ctx
+                .document
+                .model_to_rendered_text_position(TextPosition::new(first, 0));
+            // With changes tracked the cell keeps its struck-through text, and
+            // the replacement follows it.
+            let start = if ctx.document.revision_session().is_some() {
+                let len = ctx
+                    .document
+                    .paragraph(first)
+                    .map(paragraph_len)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                ctx.document
+                    .model_to_rendered_text_position(TextPosition::new(first, len))
+            } else {
+                start
+            };
+            let mut caret = start;
+            if !self.text.is_empty() {
+                InsertTextCommand::new(
+                    SelectionRange::collapsed(start),
+                    self.text.clone(),
+                    self.inline_properties.clone(),
+                )
+                .apply(ctx)?;
+                caret = (*ctx.selection).map_or(start, |selection| selection.focus);
+            }
+            *ctx.selection = Some(SelectionRange::collapsed(caret));
+            Ok(())
+        })();
+        if let Err(error) = result {
+            ctx.document.restore_snapshot(snapshot);
+            *ctx.selection = previous_selection;
+            return Err(error);
+        }
+        self.previous_snapshot = Some(snapshot);
+        self.previous_selection = previous_selection;
+        self.in_place = None;
+        self.note_range_deletion = None;
+        self.previous_paragraphs = None;
+        self.raw_xml_undo = RawXmlUndo::default();
+        Ok(())
+    }
+
     fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
@@ -133,6 +233,12 @@ impl InsertTextCommand {
 
         let start_offset = start.offset.min(start_len);
         let end_offset = end.offset.min(end_len);
+
+        if start.paragraph != end.paragraph {
+            if let Some(cells) = ctx.document.selected_cells(start.paragraph, end.paragraph) {
+                return self.apply_to_cells(ctx, cells, previous_selection);
+            }
+        }
 
         if self.delete_selected_tables && self.text.is_empty() {
             if let Some(snapshot) = super::table_range::delete_range_with_tables(ctx, start, end)? {
