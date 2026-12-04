@@ -365,3 +365,50 @@ fn a_paragraph_between_two_tables_stays() {
         }
     }
 }
+
+/// Review of #1318: a bookmark's end between the first table and
+/// the paragraph is not a block. The paragraph still keeps the two tables
+/// apart, and stays.
+#[test]
+fn a_paragraph_after_a_table_and_a_bookmarks_end_stays() {
+    for change in ["del", "ins"] {
+        let body = [
+            plain("Keep"),
+            r#"<w:bookmarkStart w:id="5" w:name="Around"/>"#.to_owned(),
+            table(&plain("One")),
+            r#"<w:bookmarkEnd w:id="5"/>"#.to_owned(),
+            whole(change, "Gone", "", ""),
+            table(&plain("Two")),
+            plain("End"),
+        ]
+        .concat();
+        for command in emptying(change) {
+            decide(&body, command, &["Keep", "One", "", "Two", "End"], |xml| {
+                assert_eq!(xml.matches("<w:tbl>").count(), 2, "{xml}");
+                assert!(!xml.contains("</w:tbl><w:tbl>"), "{xml}");
+            });
+        }
+    }
+}
+
+/// A bookmark's end between the paragraph and the table after it: the
+/// paragraph is still directly above the table, and goes.
+#[test]
+fn a_paragraph_above_a_bookmarks_end_and_a_table_goes() {
+    for change in ["del", "ins"] {
+        let body = [
+            plain("Keep"),
+            r#"<w:bookmarkStart w:id="5" w:name="Around"/>"#.to_owned(),
+            whole(change, "Gone", "", ""),
+            r#"<w:bookmarkEnd w:id="5"/>"#.to_owned(),
+            table(&plain("Cell")),
+            plain("End"),
+        ]
+        .concat();
+        for command in emptying(change) {
+            decide(&body, command, &["Keep", "Cell", "End"], |xml| {
+                assert!(xml.contains(r#"w:name="Around""#), "{xml}");
+            });
+        }
+    }
+}

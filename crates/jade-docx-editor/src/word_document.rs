@@ -14620,7 +14620,18 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(deletions) if deletions.joins.is_empty() && deletions.unjoined.is_empty() => {
+            // A mark with nothing to join only loses its change, unless the
+            // decision may then take its emptied paragraph out above a table.
+            Ok(deletions)
+                if deletions.joins.is_empty()
+                    && !deletions.unjoined.iter().any(|(index, _)| {
+                        self.raw_document.as_ref().is_some_and(|raw| {
+                            self.paragraph(*index)
+                                .and_then(|paragraph| paragraph.node_id)
+                                .is_some_and(|id| paragraph_above_a_table(raw, id))
+                        })
+                    }) =>
+            {
                 EditScope::Paragraphs(Some((start, end)))
             }
             _ => EditScope::Document,
@@ -15241,29 +15252,7 @@ impl WordDocument {
             })
         };
         let removable = |id: XmlNodeId| {
-            let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
-                return false;
-            };
-            if !matches!(local(&parent.name), "body" | "tc") {
-                return false;
-            }
-            let Some(at) = parent
-                .children
-                .iter()
-                .position(|node| matches!(node, XmlNode::Element(element) if element.id == id))
-            else {
-                return false;
-            };
-            let previous = parent.children[..at]
-                .iter()
-                .rev()
-                .find(|node| matches!(node, XmlNode::Element(_)));
-            let next = parent.children[at + 1..]
-                .iter()
-                .find(|node| matches!(node, XmlNode::Element(_)));
-            raw.element(id).is_some_and(emptied)
-                && matches!(next, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
-                && !matches!(previous, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
+            paragraph_above_a_table(raw, id) && raw.element(id).is_some_and(emptied)
         };
         let indices: Vec<_> = (0..self.paragraph_count())
             .filter(|&index| {
@@ -48000,6 +47989,45 @@ fn remove_decided_move_ranges(
         raw.remove_node(path).map_err(|error| error.to_string())?;
     }
     Ok(!paths.is_empty())
+}
+
+/// Whether paragraph `id`, in the body or a cell, has a table for its next
+/// block and none for its previous one: the paragraph a decision may take
+/// out when it leaves it empty. Markers between blocks (a bookmark's end,
+/// a range's) are not blocks: a paragraph with only a bookmark's end
+/// between it and a table before it still keeps the two tables apart.
+fn paragraph_above_a_table(raw: &DocxXmlDocument, id: XmlNodeId) -> bool {
+    fn local(element: &XmlElement) -> &str {
+        element.name.rsplit(':').next().unwrap_or_default()
+    }
+    let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
+        return false;
+    };
+    if !matches!(local(parent), "body" | "tc") {
+        return false;
+    }
+    let blocks: Vec<&XmlElement> = parent
+        .children
+        .iter()
+        .filter_map(|node| match node {
+            XmlNode::Element(element)
+                if matches!(
+                    local(element),
+                    "p" | "tbl" | "sdt" | "customXml" | "altChunk" | "sectPr"
+                ) =>
+            {
+                Some(element)
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(at) = blocks.iter().position(|element| element.id == id) else {
+        return false;
+    };
+    blocks.get(at + 1).is_some_and(|next| local(next) == "tbl")
+        && at
+            .checked_sub(1)
+            .is_none_or(|before| local(blocks[before]) != "tbl")
 }
 
 fn collect_max_revision_id(element: &XmlElement) -> u32 {
