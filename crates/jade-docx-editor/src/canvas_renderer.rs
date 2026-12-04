@@ -28098,7 +28098,10 @@ where
                         );
                         separator_inner + if solid_hairline_separator { width } else { 0.0 }
                     });
-                    top_gap = (top - restart).max(0.0);
+                    // A zero-padding hairline still occupies painted space
+                    // below the next paragraph's text top.
+                    let gap = top - restart;
+                    top_gap = if solid_hairline_separator { gap } else { gap.max(0.0) };
                 } else {
                     top_gap = top_gap.max(top - join.previous_line_bottom);
                 }
