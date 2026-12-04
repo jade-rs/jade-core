@@ -30451,6 +30451,28 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
+                let single_spaced_fit = || {
+                    auto_line_multiple
+                        .filter(|&multiple| multiple > 1.0 && !has_inline_object
+                            && paragraph_style.word_grid_line_sizing.is_none())
+                        .map_or(fit_height, |multiple| {
+                            (line_height / multiple)
+                                .max(top_leading + content_height)
+                                .min(fit_height)
+                        })
+                };
+                // Windows fits the final text line on a single-spaced band.
+                // Keep the authored leading when advancing after painting.
+                let fit_height = if paragraph_borders.is_none()
+                    && paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && line_has_visible_text
+                    && line_index + 1 == lines_len
+                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
+                {
+                    single_spaced_fit()
+                } else {
+                    fit_height
+                };
                 let outgoing_extent = paragraph_borders.as_ref()
                     .filter(|_| line_index + 1 == lines_len
                         && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
@@ -30463,16 +30485,7 @@ where
                                     // A closing border fits beside the single-spaced
                                     // band. Added automatic leading can extend past
                                     // the body limit once the line has been placed.
-                                    let single_line_fit = auto_line_multiple
-                                        .filter(|&multiple| multiple > 1.0
-                                            && !has_inline_object
-                                            && paragraph_style.word_grid_line_sizing.is_none())
-                                        .map_or(fit_height, |multiple| {
-                                            (line_height / multiple)
-                                                .max(top_leading + content_height)
-                                                .min(fit_height)
-                                        });
-                                    edge.space_px + edge.width_px + single_line_fit - fit_height
+                                    edge.space_px + edge.width_px + single_spaced_fit() - fit_height
                                 })
                             })
                     })
