@@ -926,6 +926,8 @@ mod table_breaks;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
+#[path = "word_document/cell_rect.rs"]
+mod cell_rect;
 #[path = "word_document/page_fill.rs"]
 mod page_fill;
 #[path = "word_document/table_options.rs"]
@@ -22744,17 +22746,23 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
-        let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
-        let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
-        let left = first.start.min(last.start);
-        let right = first.end.max(last.end);
-        let cells = (first_row.min(last_row)..=first_row.max(last_row))
-            .flat_map(|row| {
-                Self::row_cell_boundaries(&table.rows[row])
-                    .into_iter()
-                    .filter(move |cell| cell.start < right && left < cell.end)
-                    .map(move |cell| (row, cell.cell_index))
-            })
+        let grid = Self::table_grid_cells(table);
+        let at = |row: usize, cell: usize| {
+            grid.iter()
+                .find(|(r, c, _)| (*r, *c) == (row, cell))
+                .map(|(_, _, place)| *place)
+        };
+        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
+        let rect = jade_docx_layout::selection::CellRectSelection::between(
+            0,
+            &places,
+            at(first_row, first_cell)?,
+            at(last_row, last_cell)?,
+        );
+        let cells = grid
+            .iter()
+            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
+            .map(|(row, cell, _)| (*row, *cell))
             .collect();
         let mut rectangle = TableCellRectangle {
             table_path: table_path.to_vec(),
@@ -22765,7 +22773,7 @@ impl WordDocument {
             && first_cell == 0
             && last_cell + 1 == table.rows[last_row].cells.len()
             && rectangle.len()
-                == table.rows[first_row..=last_row]
+                == table.rows[rect.rows.0..=rect.rows.1]
                     .iter()
                     .map(|row| row.cells.len())
                     .sum::<usize>()

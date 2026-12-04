@@ -5909,6 +5909,7 @@ where
                     row: row_index,
                     column: cell.column_index,
                     column_span: cell.span,
+                    row_span,
                     order: *cell_order,
                 };
                 self.selection.record_table_cell_fragment(layout);
@@ -9928,6 +9929,7 @@ where
                         row: row.source_index,
                         column: column_index,
                         column_span: span,
+                        row_span,
                         order: cell_order,
                     });
                 }

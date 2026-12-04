@@ -64754,6 +64754,7 @@ mod tests {
                 row: 0,
                 column,
                 column_span: 1,
+                row_span: 1,
                 order: column,
             });
         }
@@ -81094,6 +81095,7 @@ mod tests {
                         row: 0,
                         column: 0,
                         column_span: 1,
+                        row_span: 1,
                         order: 0,
                     });
                     renderer.selection.set_cell_selection(0, 0);
