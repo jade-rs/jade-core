@@ -83,6 +83,18 @@ pub(crate) const BASE_RELATIVE_HEIGHT: u32 = 251_659_264;
 /// How far apart Word spaces the heights of objects stacked one on another.
 pub(crate) const RELATIVE_HEIGHT_STEP: u32 = 1_024;
 
+/// What deleting a drawing object with changes tracked comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackedObjectDeletion {
+    /// Its run is to be marked deleted ([`WordDocument::mark_object_deleted`]),
+    /// and it stays until that is accepted.
+    Mark,
+    /// It is already marked deleted; nothing changes.
+    AlreadyDeleted,
+    /// It is the author's own tracked insertion, which goes outright.
+    OwnInsertion,
+}
+
 impl WordDocument {
     /// The `relativeHeight` that puts a new floating object in front of
     /// every other one, as Word stacks an object it inserts, or takes out of
@@ -118,6 +130,90 @@ impl WordDocument {
             FloatingObjectKind::TextBox => &run.text_box.as_ref()?.layout,
         };
         (layout.kind == RunImageKind::Inline).then(|| self.front_relative_height())
+    }
+
+    /// What deleting `target` comes to while change tracking records, as
+    /// Word deletes a picture, shape or text box; `None` when nothing
+    /// records. Changes nothing.
+    pub(crate) fn tracked_object_deletion(
+        &self,
+        target: FloatingObjectTarget,
+    ) -> Result<Option<TrackedObjectDeletion>, String> {
+        let Some(session) = self.recording_revision_session() else {
+            return Ok(None);
+        };
+        let run = self
+            .paragraph(target.paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get(target.run_index))
+            .ok_or("the object's run is missing")?;
+        if run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+            return Ok(Some(TrackedObjectDeletion::AlreadyDeleted));
+        }
+        if run.revision.as_ref().is_some_and(|mark| {
+            mark.kind == RevisionKind::Inserted && mark.author == session.author
+        }) {
+            return Ok(Some(TrackedObjectDeletion::OwnInsertion));
+        }
+        // Marking the run would mark its text deleted too.
+        if !run.text.is_empty() {
+            return Err("the object shares its run with text".into());
+        }
+        Ok(Some(TrackedObjectDeletion::Mark))
+    }
+
+    /// Marks the run holding `target`'s drawing deleted, for a
+    /// [`TrackedObjectDeletion::Mark`]: the run, with its drawing and any
+    /// VML copy, goes into a `w:del` with an id, author and date of its own,
+    /// and the object and the parts it refers to stay until the deletion is
+    /// accepted. It joins a deletion of this session right beside it.
+    pub(crate) fn mark_object_deleted(
+        &mut self,
+        target: FloatingObjectTarget,
+    ) -> Result<(), String> {
+        let session = self
+            .recording_revision_session()
+            .ok_or("changes are not tracked")?;
+        let runs = &self
+            .paragraph(target.paragraph_index)
+            .ok_or("the object's paragraph is missing")?
+            .runs;
+        let matches_session = |mark: &RevisionMark| {
+            mark.kind == RevisionKind::Deleted
+                && mark.id.is_some()
+                && mark.author == session.author
+                && mark.date == session.date
+                && mark.date_utc == session.date_utc
+        };
+        let neighbor = target
+            .run_index
+            .checked_sub(1)
+            .and_then(|before| runs.get(before))
+            .into_iter()
+            .chain(runs.get(target.run_index + 1))
+            .filter_map(|run| run.revision.as_ref())
+            .find(|mark| matches_session(mark))
+            .cloned();
+        let mut mark = match neighbor {
+            Some(mark) => mark,
+            None => RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author.clone(),
+                date: session.date.clone(),
+                date_utc: session.date_utc.clone(),
+                insertion: None,
+            },
+        };
+        mark.insertion = None;
+        if let Some(run) = self
+            .paragraph_mut(target.paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get_mut(target.run_index))
+        {
+            run.revision = Some(deleted_over(run.revision.take(), &mark));
+            run.revision_node_id = None;
+        }
+        self.sync_paragraph_text_preserving_drawings(target.paragraph_index);
+        Ok(())
     }
 
     /// Copies only the selected drawing, including legacy VML and alternate
