@@ -16761,10 +16761,9 @@ impl OffscreenDocumentView {
     }
 
     fn table_replacement_start(&self, selection: SelectionRange) -> Option<TextPosition> {
-        let (start, end) = selection.normalized();
         let state = self.state.borrow();
         let document = state.word_doc.as_ref()?;
-        let rectangle = document.table_cell_rectangle(start.paragraph, end.paragraph)?;
+        let rectangle = document.table_cell_rectangle(selection)?;
         rectangle.cell_range(document, 0).map(|range| range.anchor)
     }
 

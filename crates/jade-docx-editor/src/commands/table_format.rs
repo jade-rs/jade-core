@@ -9,8 +9,9 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Table, TableCell, TableRow};
 use crate::docx_xml::{XmlElement, XmlNode, XmlNodeId};
-use crate::word_document::WordDocument;
+use crate::word_document::{TableCellRectangle, WordDocument};
 use jade_docx_layout::selection::SelectionRange;
+use std::ops::Range;
 
 /// `w:tblPr` children a copied format leaves to the target: the table style
 /// (pasted on its own) and the record of a tracked change.
@@ -186,17 +187,66 @@ impl WordDocument {
     /// [`SetTableFormatCommand`].
     pub fn table_format(&self, order: usize) -> Option<TableFormat> {
         let table = self.table_by_order(order)?;
+        let rows = table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (index, 0..row.cells.len()));
+        Some(self.capture_table_format(table, rows))
+    }
+
+    /// Formatting for the rows and physical cells selected in a table.
+    pub fn table_cell_rectangle_format(
+        &self,
+        rectangle: &TableCellRectangle,
+    ) -> Option<TableFormat> {
+        let table = rectangle.table(self)?;
+        if !rectangle.cells().iter().all(|&(row, cell)| {
+            table
+                .rows
+                .get(row)
+                .is_some_and(|row| cell < row.cells.len())
+        }) {
+            return None;
+        }
+        let rows = rectangle.cells().chunk_by(|a, b| a.0 == b.0).map(|row| {
+            let (index, first) = row[0];
+            let last = row[row.len() - 1].1;
+            (index, first..last + 1)
+        });
+        let cropped = rows.clone().any(|(index, cells)| {
+            let row = &table.rows[index];
+            cells.len() != row.cells.len()
+                || row.grid_before.unwrap_or_default() > 0
+                || row.grid_after.unwrap_or_default() > 0
+        });
+        let mut format = self.capture_table_format(table, rows);
+        if cropped {
+            // The copied grid sets the width of the narrower table.
+            format.table.style.remove("width");
+            if let Some(properties) = format.xml.as_mut() {
+                properties.children.retain(
+                    |node| !matches!(node, XmlNode::Element(element) if element.name == "w:tblW"),
+                );
+            }
+        }
+        Some(format)
+    }
+
+    fn capture_table_format(
+        &self,
+        table: &Table,
+        rows: impl Iterator<Item = (usize, Range<usize>)>,
+    ) -> TableFormat {
         let element = table
             .node_id
             .and_then(|id| self.raw_document.as_ref()?.element(id));
         let xml_rows: Vec<&XmlElement> = element
             .map(|element| children(element, "w:tr").collect())
             .unwrap_or_default();
-        let rows = table
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
+        let rows = rows
+            .map(|(index, columns)| {
+                let row = &table.rows[index];
                 let xml_row = xml_rows.get(index).copied();
                 let xml_cells: Vec<&XmlElement> = xml_row
                     .map(|row| children(row, "w:tc").collect())
@@ -207,11 +257,9 @@ impl WordDocument {
                         ..row.clone()
                     },
                     xml: xml_row.and_then(|row| child(row, "w:trPr")).cloned(),
-                    cells: row
-                        .cells
-                        .iter()
-                        .enumerate()
-                        .map(|(cell_index, cell)| {
+                    cells: columns
+                        .map(|cell_index| {
+                            let cell = &row.cells[cell_index];
                             (
                                 TableCell {
                                     blocks: Vec::new(),
@@ -227,7 +275,7 @@ impl WordDocument {
                 }
             })
             .collect();
-        Some(TableFormat {
+        TableFormat {
             table: Table {
                 rows: Vec::new(),
                 ..table.clone()
@@ -236,7 +284,7 @@ impl WordDocument {
                 .and_then(|element| child(element, "w:tblPr"))
                 .cloned(),
             rows,
-        })
+        }
     }
 }
 

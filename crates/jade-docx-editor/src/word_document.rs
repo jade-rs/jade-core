@@ -1988,12 +1988,39 @@ impl CommentAnchorIds {
 
 /// A selection of whole cells within one body table. Paths stay valid when
 /// cell contents change, even when a note or text box shifts surface indices.
-pub(crate) struct TableCellRectangle {
+pub struct TableCellRectangle {
     table_path: Vec<PathEntry>,
     cells: Vec<(usize, usize)>,
+    trailing_break: bool,
 }
 
 impl TableCellRectangle {
+    /// The source table that contains the selection.
+    pub fn table<'a>(&self, document: &'a WordDocument) -> Option<&'a Table> {
+        document.body_table_at_path(&self.table_path)
+    }
+
+    /// The selected cells in row order, using physical cell indices.
+    pub fn cells(&self) -> &[(usize, usize)] {
+        &self.cells
+    }
+
+    /// A range ending at the next row start includes the preceding break.
+    pub fn includes_trailing_break(&self) -> bool {
+        self.trailing_break
+    }
+
+    /// The body paragraphs in the selected cells, in document order.
+    pub fn paragraphs<'a>(
+        &'a self,
+        document: &'a WordDocument,
+    ) -> impl Iterator<Item = usize> + 'a {
+        (0..self.cells.len())
+            .filter_map(|index| self.cell_paragraphs(document, index))
+            .flatten()
+            .copied()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.cells.len()
     }
@@ -2003,6 +2030,16 @@ impl TableCellRectangle {
         document: &WordDocument,
         index: usize,
     ) -> Option<SelectionRange> {
+        let surfaces = self.cell_paragraphs(document, index)?;
+        let first = *surfaces.first()?;
+        let last = *surfaces.last()?;
+        Some(SelectionRange::new(
+            TextPosition::new(first, 0),
+            TextPosition::new(last, document.rendered_paragraph_len(last)),
+        ))
+    }
+
+    fn cell_paragraphs<'a>(&self, document: &'a WordDocument, index: usize) -> Option<&'a [usize]> {
         let (row, cell) = *self.cells.get(index)?;
         let mut path = self.table_path.clone();
         path.push(PathEntry::TableCell { row, cell });
@@ -2016,15 +2053,7 @@ impl TableCellRectangle {
         };
         let first = surfaces.partition_point(|&index| prefix_order(index).is_lt());
         let after_last = surfaces.partition_point(|&index| prefix_order(index).is_le());
-        if first == after_last {
-            return None;
-        }
-        let first = surfaces[first];
-        let last = surfaces[after_last - 1];
-        Some(SelectionRange::new(
-            TextPosition::new(first, 0),
-            TextPosition::new(last, document.rendered_paragraph_len(last)),
-        ))
+        Some(&surfaces[first..after_last])
     }
 
     pub(crate) fn has_nested_tables(&self, document: &WordDocument, index: usize) -> bool {
@@ -22685,19 +22714,16 @@ impl WordDocument {
     }
 
     /// If the endpoints diverge at two cells of one table, select the grid
-    /// rectangle spanned by those cells. The common path also works when an
-    /// endpoint lies in a nested table inside one of the selected cells.
-    pub(crate) fn table_cell_rectangle(
-        &self,
-        first: usize,
-        last: usize,
-    ) -> Option<TableCellRectangle> {
-        if first == last {
+    /// rectangle spanned by those cells. A range from one row start to
+    /// another selects the preceding whole rows.
+    pub fn table_cell_rectangle(&self, selection: SelectionRange) -> Option<TableCellRectangle> {
+        let (start, end) = selection.normalized();
+        if start.paragraph == end.paragraph {
             return None;
         }
         let (ParagraphSurface::Body { path: first }, ParagraphSurface::Body { path: last }) = (
-            self.paragraph_surfaces.get(first)?,
-            self.paragraph_surfaces.get(last)?,
+            self.paragraph_surfaces.get(start.paragraph)?,
+            self.paragraph_surfaces.get(end.paragraph)?,
         ) else {
             return None;
         };
@@ -22717,6 +22743,23 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
+        if first_row < last_row
+            && first_cell == 0
+            && last_cell == 0
+            && start.offset == 0
+            && end.offset == 0
+            && first[common + 1..] == [PathEntry::Element(0)]
+            && last[common + 1..] == [PathEntry::Element(0)]
+        {
+            let cells = (first_row..last_row)
+                .flat_map(|row| (0..table.rows[row].cells.len()).map(move |cell| (row, cell)))
+                .collect();
+            return Some(TableCellRectangle {
+                table_path: table_path.to_vec(),
+                cells,
+                trailing_break: true,
+            });
+        }
         let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
         let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
         let left = first.start.min(last.start);
@@ -22732,6 +22775,7 @@ impl WordDocument {
         Some(TableCellRectangle {
             table_path: table_path.to_vec(),
             cells,
+            trailing_break: false,
         })
     }
 
