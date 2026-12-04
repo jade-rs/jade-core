@@ -805,3 +805,58 @@ mod marks_with_nothing_to_join {
         }
     }
 }
+
+#[test]
+fn selective_named_moves_match_fresh_word_captures() {
+    const INPUT: &[u8] = include_bytes!("fixtures/word-named-moves/input.docx");
+    for (decision, id, capture) in [
+        (
+            "accept_revisions",
+            "11",
+            include_str!("fixtures/word-named-moves/accept-from.xml"),
+        ),
+        (
+            "accept_revisions",
+            "21",
+            include_str!("fixtures/word-named-moves/accept-to.xml"),
+        ),
+        (
+            "reject_revisions",
+            "11",
+            include_str!("fixtures/word-named-moves/reject-from.xml"),
+        ),
+        (
+            "reject_revisions",
+            "21",
+            include_str!("fixtures/word-named-moves/reject-to.xml"),
+        ),
+    ] {
+        let expected_body = capture
+            .split_once("<w:body>")
+            .unwrap()
+            .1
+            .split_once("<w:sectPr")
+            .unwrap()
+            .0;
+        let expected = common::load(&common::package(expected_body, &[]));
+        let mut document = common::load(INPUT);
+        let mut executor = CommandExecutor::new();
+        try_apply(
+            &mut document,
+            &mut executor,
+            json!([{ "type": decision, "revision_id": id }]),
+        )
+        .unwrap();
+        for actual in [&document, &reload(&document)] {
+            assert_eq!(
+                [text(actual, 0), text(actual, 1)],
+                [text(&expected, 0), text(&expected, 1)],
+                "{decision} {id}"
+            );
+            let xml = common::document_xml(actual);
+            assert_eq!(move_markup(&xml), move_markup(capture), "{decision} {id}");
+            assert!(!xml.contains(r#"w:name="alpha""#));
+            assert_eq!(xml.matches(r#"w:name="beta""#).count(), 2);
+        }
+    }
+}
