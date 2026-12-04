@@ -334,6 +334,7 @@ impl WordDocument {
         }
         self.drop_unused_ink_relationships(removed)?;
 
+        let mut next_relative_height = None;
         for spec in specs {
             let InkDrawingSpec::New {
                 paragraph_index,
@@ -349,8 +350,11 @@ impl WordDocument {
             let png = rasterize_ink(&local, width, height);
             let picture = self.add_image_media_part(&png, super::InlineImageMime::Png, "ink")?;
             let data_uri = format!("data:image/png;base64,{}", BASE64.encode(&png));
-            // Word puts new ink in front of every other object.
-            let relative_height = Some(self.front_relative_height());
+            // Reuse the next height after the first drawing finds the front.
+            let relative_height =
+                next_relative_height.unwrap_or_else(|| self.front_relative_height());
+            next_relative_height =
+                Some(relative_height.saturating_add(super::objects::RELATIVE_HEIGHT_STEP));
             let run = Run {
                 text: String::new(),
                 properties: None,
@@ -373,7 +377,7 @@ impl WordDocument {
                         }),
                         wrap: WrapMode::None,
                         behind_doc: false,
-                        relative_height,
+                        relative_height: Some(relative_height),
                         ..RunImageLayout::default()
                     },
                     ink: Some(Box::new(InkContent {

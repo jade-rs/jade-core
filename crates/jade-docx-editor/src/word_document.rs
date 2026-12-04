@@ -21964,11 +21964,15 @@ impl WordDocument {
             }
         }
 
+        // Only the first new drawing needs to look up the current front.
+        let mut next_relative_height = None;
         for (annotation, bytes, data_uri) in validated {
             let relationship =
                 self.add_image_media_part(&bytes, InlineImageMime::Png, "aidocsink")?;
-            // Word puts new ink in front of every other object.
-            let relative_height = Some(self.front_relative_height());
+            let relative_height =
+                next_relative_height.unwrap_or_else(|| self.front_relative_height());
+            next_relative_height =
+                Some(relative_height.saturating_add(objects::RELATIVE_HEIGHT_STEP));
             let run = Run {
                 text: String::new(),
                 properties: None,
@@ -22002,7 +22006,7 @@ impl WordDocument {
                         }),
                         wrap: WrapMode::None,
                         behind_doc: false,
-                        relative_height,
+                        relative_height: Some(relative_height),
                         ..RunImageLayout::default()
                     },
                     ..Default::default()
