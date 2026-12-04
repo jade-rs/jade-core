@@ -132,7 +132,9 @@ def _pdf_side_tiles(document, page, *, clipped=False):
         height = y1 - y0
         period = 5 * (x1 - x0)
         complete = abs(height - period) <= .07
-        if complete == clipped or (clipped and not 2 * TOLERANCE_PT <= height < period):
+        if clipped is False and not complete:
+            continue
+        if clipped is True and (complete or not 2 * TOLERANCE_PT <= height < period):
             continue
         xref = record['xref']
         if xref not in sources:
@@ -140,7 +142,7 @@ def _pdf_side_tiles(document, page, *, clipped=False):
             image = pymupdf.Pixmap(document, xref)
             mask = pymupdf.Pixmap(document, masks[xref])
             colour = bytes(image.pixel(0, 0))
-            if clipped and colour not in result:
+            if clipped is not False and colour not in result:
                 continue
             require(colour in result and image.n == 3 and mask.n == 1
                     and image.width == mask.width and image.height == mask.height,
@@ -154,7 +156,7 @@ def _pdf_side_tiles(document, page, *, clipped=False):
                     require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
                             'Unexpected colour in Word side tile')
                 rows.append(bool(row[0]))
-            require(clipped or any(rows), 'Word side tile contains no ink')
+            require(clipped is not False or any(rows), 'Word side tile contains no ink')
             sources[xref] = colour, rows
         colour, rows = sources[xref]
         require(record['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
@@ -199,7 +201,8 @@ def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
 
 
 
-def _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, first_page, page_limit=None, *, clipped=False):
+def _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, first_page, page_limit=None, *,
+                             clipped=False, last_tile=False):
     native_sides = {
         colour: rectangles(native_pdf, ink=tuple(channel / 255 for channel in colour))
         for colour in SIDE_INKS
@@ -208,7 +211,14 @@ def _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, first_page, page_lim
     with pymupdf.open(word_pdf) as document:
         last_page = len(document) if page_limit is None else min(len(document), page_limit)
         for page_index in range(first_page, last_page):
-            for colour, tiles in _pdf_side_tiles(document, document[page_index], clipped=clipped).items():
+            mode = None if last_tile else clipped
+            for colour, tiles in _pdf_side_tiles(document, document[page_index], clipped=mode).items():
+                if last_tile and tiles:
+                    tail = max(tiles, key=lambda entry: entry[0][1])
+                    left, top, right, bottom = tail[0]
+                    height = bottom - top
+                    period = 5 * (right - left)
+                    tiles = [tail] if 2 * TOLERANCE_PT <= height < period - .07 else []
                 for (left, tile_top, right, tile_bottom), marks in tiles:
                     actual = [
                         (top, bottom)
@@ -238,6 +248,16 @@ def compare_close_resumed_pdf(word_pdf, native_pdf, fixture, *, first_page=1):
 
 
 def compare_close_leading_tail_pdf(word_pdf, native_pdf, fixture):
-    with pymupdf.open(word_pdf) as document:
-        require(any(_pdf_side_tiles(document, document[0]).values()), f'{fixture}: missing leading side tiles')
+    compared = _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, 0, 1)
+    require(compared, f'{fixture}: no complete leading PDF side tiles')
     _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, 0, 1, clipped=True)
+
+
+def compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture):
+    with pymupdf.open(word_pdf) as document:
+        for page in reversed(range(1, len(document))):
+            if any(_pdf_side_tiles(document, document[page], clipped=None).values()):
+                break
+        else:
+            require(False, f'{fixture}: no resumed PDF side tiles')
+    _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, page, page + 1, last_tile=True)

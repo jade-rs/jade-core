@@ -28174,6 +28174,7 @@ where
                 if let Some((group, shared_with_leading_column)) = word_pdf_group {
                     if self.paint_word_pdf_close_dash_tiles(
                         group, shared_with_leading_column, edge, side, start, length, outer,
+                        is_last_line && borders.outgoing.is_none(),
                         trim_subdot_end, commands_out,
                     ) {
                         continue;
@@ -28315,11 +28316,6 @@ where
         }
     }
 
-    /// Paints one paragraph border rule in its line style. The rule runs
-    /// `length` from `start` along its edge (x for top and bottom, y for
-    /// left and right); its band is `thickness` across, from `outer` — the
-    /// band edge away from the text — inwards.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn paint_word_pdf_close_dash_tiles(
         &mut self,
@@ -28330,6 +28326,7 @@ where
         start: f64,
         length: f64,
         outer: f64,
+        closes_box: bool,
         trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> bool {
@@ -28378,13 +28375,54 @@ where
             let bottom = (mark + run * width).min(full_end);
             self.fill_vector_rect(left, top, width, bottom - top, &edge.color, commands_out);
         }
-        self.paint_paragraph_border_edge(
-            edge, side, full_end, (end - full_end).max(0.0), outer, edge.width_px,
-            None, true, 0.0, trim_subdot_end, commands_out,
-        );
+        let tail_height = (end - full_end).max(0.0);
+        // The last clipped tile of a resumed box supplies its own mask.
+        let rows = ((tail_height / dot).round() as usize) / 3;
+        if closes_box && !shared_with_leading_column && rows >= 2 {
+            self.paint_word_pdf_close_dash_mask(
+                left, full_end, width, tail_height, rows, 2.0 * dot, &edge.color, commands_out,
+            );
+        } else {
+            self.paint_paragraph_border_edge(
+                edge, side, full_end, tail_height, outer, edge.width_px,
+                None, true, 0.0, trim_subdot_end, commands_out,
+            );
+        }
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn paint_word_pdf_close_dash_mask(
+        &self,
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+        rows: usize,
+        shift: f64,
+        color: &Rc<str>,
+        commands_out: &mut Option<&mut Vec<DrawCommand>>,
+    ) {
+        let pixel_height = height / rows as f64;
+        let period = 5.0 * width;
+        let pdf_inset = 0.6 * windows_word_dash_width_px(0.0);
+        let mut ink_start = None;
+        for row in 0..=rows {
+            let y = top + pixel_height * row as f64;
+            let sample = y + pixel_height * 0.5 - shift;
+            if row < rows && sample.rem_euclid(period) < 4.0 * width {
+                ink_start.get_or_insert(y);
+            } else if let Some(start) = ink_start.take() {
+                self.fill_vector_rect(left, start + pdf_inset, width, y - start, color, commands_out);
+            }
+        }
+    }
+
+    /// Paints one paragraph border rule in its line style. The rule runs
+    /// `length` from `start` along its edge (x for top and bottom, y for
+    /// left and right); its band is `thickness` across, from `outer` — the
+    /// band edge away from the text — inwards.
+    #[allow(clippy::too_many_arguments)]
     fn paint_paragraph_border_edge(
         &self,
         edge: &ResolvedBorderEdge,
@@ -28459,24 +28497,38 @@ where
                 if clip_to_dot { pixel(position) * device_dot } else { position }
             };
             let side_pdf_shift = if clip_to_dot { dash_origin } else { 0.0 };
-            // The leading box side has its own clipped tail bitmap. Word
-            // samples it at one PDF pixel per three printer dots.
-            let leading_tail = if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_some() {
+            if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_some() {
                 let period = 5.0 * width;
                 let tile_start = clip(start);
                 let tile_end = clip(end);
-                let complete_tiles = ((tile_end - tile_start) / period + 1e-7).floor();
-                let tail_start = tile_start + complete_tiles * period;
-                let tail_height = (tile_end - tail_start).max(0.0);
-                let rows = ((tail_height / device_dot).round() as usize) / 3;
-                (complete_tiles >= 1.0 && rows >= 2).then_some((tail_start, tail_height, rows, period))
-            } else {
-                None
-            };
-            // Word places the sampled tail slightly below its printer-grid
-            // origin in the PDF. Apply that inset to the shared seam as well.
-            let pdf_inset = 0.6 * device_dot;
-            let vector_end = leading_tail.map_or(clip(end), |(top, ..)| top + pdf_inset);
+                let complete_tiles = ((tile_end - tile_start) / period + 1e-7).floor() as usize;
+                let full_rows = ((period / device_dot).round() as usize) / 3;
+                if complete_tiles > 0 && full_rows >= 2 {
+                    let left = center - width * 0.5;
+                    for tile in 0..complete_tiles {
+                        let top = tile_start + tile as f64 * period;
+                        self.paint_word_pdf_close_dash_mask(
+                            left, top, width, period, full_rows, side_pdf_shift,
+                            &edge.color, commands_out,
+                        );
+                    }
+                    let top = tile_start + complete_tiles as f64 * period;
+                    let height = (tile_end - top).max(0.0);
+                    let rows = ((height / device_dot).round() as usize) / 3;
+                    if rows >= 2 {
+                        self.paint_word_pdf_close_dash_mask(
+                            left, top, width, height, rows, side_pdf_shift,
+                            &edge.color, commands_out,
+                        );
+                    } else {
+                        self.paint_paragraph_border_edge(
+                            edge, side, top, height, outer, thickness, double_join,
+                            windows_pattern, 0.0, trim_subdot_end, commands_out,
+                        );
+                    }
+                    return;
+                }
+            }
             for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
                 let mark = pattern_start + offset * width;
                 let mark_end = mark + run * width;
@@ -28488,7 +28540,7 @@ where
                     0.0
                 };
                 let visible_start = clip(start.max(mark + shift));
-                let visible_end = clip((mark_end + shift).min(end)).min(vector_end);
+                let visible_end = clip((mark_end + shift).min(end));
                 let span = visible_end - visible_start;
                 if span <= 0.0 {
                     continue;
@@ -28505,20 +28557,6 @@ where
                     (band, visible_start, width, span)
                 };
                 fill(self, x, y, w, h, &edge.color, commands_out);
-            }
-            if let Some((top, height, rows, period)) = leading_tail {
-                let pixel_height = height / rows as f64;
-                let mut ink_start = None;
-                for row in 0..=rows {
-                    let y = top + pixel_height * row as f64;
-                    let sample = y + pixel_height * 0.5 - side_pdf_shift;
-                    if row < rows && sample.rem_euclid(period) < 4.0 * width {
-                        ink_start.get_or_insert(y);
-                    } else if let Some(start) = ink_start.take() {
-                        fill(self, center - width * 0.5, start + pdf_inset, width, y - start,
-                             &edge.color, commands_out);
-                    }
-                }
             }
             return;
         }
