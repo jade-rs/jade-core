@@ -1779,6 +1779,9 @@ struct FloatingImageAnchors {
     text: Option<(f64, f64)>,
 }
 
+/// The anchor position and paragraph bottom before wrapping around a picture.
+type FixedLinePictureAnchor = ((f64, f64), f64);
+
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
         match self {
@@ -5076,6 +5079,7 @@ where
     /// Where every equation was drawn at the last render, for an equation
     /// editor's caret.
     math_zones: Vec<math::MathZone>,
+    math_zone_indices: FxHashMap<(usize, usize, bool), usize>,
     /// `m:mathPr` from the settings part.
     math_settings: jade_docx_layout::math_layout::styled::MathSettings,
     math_family: Rc<str>,
@@ -11569,6 +11573,7 @@ where
             #[cfg(feature = "opentype-math")]
             math_fonts: Rc::default(),
             math_zones: Vec::new(),
+            math_zone_indices: FxHashMap::default(),
             math_settings: Default::default(),
             math_family: Rc::from("Cambria Math"),
             pageless_mode,
@@ -20896,12 +20901,15 @@ where
     /// Records where an equation was drawn, replacing what an earlier pass
     /// recorded for the same place.
     fn record_math_zone(&mut self, zone: math::MathZone) {
-        if let Some(existing) = self.math_zones.iter_mut().find(|z| {
-            z.paragraph == zone.paragraph && z.offset == zone.offset && z.display == zone.display
-        }) {
-            *existing = zone;
-        } else {
-            self.math_zones.push(zone);
+        use std::collections::hash_map::Entry;
+
+        let key = (zone.paragraph, zone.offset, zone.display);
+        match self.math_zone_indices.entry(key) {
+            Entry::Occupied(entry) => self.math_zones[*entry.get()] = zone,
+            Entry::Vacant(entry) => {
+                entry.insert(self.math_zones.len());
+                self.math_zones.push(zone);
+            }
         }
     }
 
@@ -24579,6 +24587,7 @@ where
         let mut floating_images: Vec<(usize, &RunImage, usize)> = Vec::new();
         let mut inline_images: HashMap<usize, (usize, &RunImage)> = HashMap::new();
         let mut inline_maths: InlineMaths = HashMap::new();
+        let mut math_is_alone = None;
         let mut inline_text_boxes: HashMap<usize, (usize, RunTextBox)> = HashMap::new();
         let mut segment = String::new();
         let mut note_marker_text = String::new();
@@ -24797,18 +24806,20 @@ where
                 }
                 // An equation alone in its paragraph is in display mode, as
                 // Word shows one on its own line.
-                let alone = paragraph
-                    .runs
-                    .iter()
-                    .filter(|r| {
-                        !r.text.is_empty()
-                            || r.image.is_some()
-                            || r.text_box.is_some()
-                            || r.math.is_some()
-                            || r.field.is_some()
-                    })
-                    .count()
-                    == 1;
+                let alone = *math_is_alone.get_or_insert_with(|| {
+                    paragraph
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            !r.text.is_empty()
+                                || r.image.is_some()
+                                || r.text_box.is_some()
+                                || r.math.is_some()
+                                || r.field.is_some()
+                        })
+                        .nth(1)
+                        .is_none()
+                });
                 let plan = self.inline_math_plan(
                     &math.elements,
                     resolved_run_properties.as_deref(),
@@ -46543,7 +46554,7 @@ where
         x: f64,
         column_right: f64,
         line_height: f64,
-    ) -> Result<Option<((f64, f64), f64)>, JsValue> {
+    ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
         if !style.exact_line_spacing
             || style.bidi
             || style.word_grid_line_sizing.is_some()
