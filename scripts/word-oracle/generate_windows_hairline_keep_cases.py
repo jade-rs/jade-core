@@ -85,6 +85,47 @@ def generate_wrapping_hairlines(output, fixtures=FIXTURES):
         yield name
 
 
+def same_flow_keep_variants():
+    for width, kind in product((8, 16), ('next', 'lines')):
+        seed = f'{PREFIX}hairline-double-size{width}-keep-{kind}-page'
+        yield seed, f'{PREFIX}hairline-double-size{width}-same-flow-keep-{kind}', None
+
+
+def generate_same_flow_keeps(output, fixtures=FIXTURES):
+    for seed, name, _ in same_flow_keep_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgSz\b[^>]* w:h=)"3900"', r'\g<1>"15840"', xml)
+        if count != 1:
+            raise ValueError(f'Expected the short page in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def hairline_dot_grid_variants():
+    for kind, offset in product(('next', 'lines'), range(-6, 7)):
+        if offset:
+            seed = f'{PREFIX}hairline-double-size16-same-flow-keep-{kind}'
+            shift = f'{"p" if offset > 0 else "m"}{abs(offset)}'
+            yield seed, f'{seed}-shift-{shift}', offset
+
+
+def generate_hairline_dot_grid(output, fixtures=FIXTURES):
+    for seed, name, offset in hairline_dot_grid_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {part: archive.read(part) for part in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:top=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) + offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one top margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_unmarked_dotted_keeps(FIXTURES):
         print(fixture)
@@ -96,4 +137,8 @@ if __name__ == '__main__':
     for fixture in generate_keep_lines_hairlines(FIXTURES):
         print(fixture)
     for fixture in generate_wrapping_hairlines(FIXTURES):
+        print(fixture)
+    for fixture in generate_same_flow_keeps(FIXTURES):
+        print(fixture)
+    for fixture in generate_hairline_dot_grid(FIXTURES):
         print(fixture)

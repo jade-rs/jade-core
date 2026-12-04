@@ -16,6 +16,8 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_hairline_keep_cases import (
+    hairline_dot_grid_variants,
+    same_flow_keep_variants,
     wrapping_hairline_variants,
     explicit_keep_hairline_variants, keep_lines_hairline_variants,
     keep_next_hairline_variants, unmarked_dotted_keep_variants,
@@ -116,6 +118,8 @@ KEEP_EXPLICIT_WIDTH_CAPTURE_SHA256 = '031d7f0613a0ff8bd773eb9a2badf56b231592ec7d
 KEEP_NEXT_WIDTH_CAPTURE_SHA256 = '644fd054db1b2a7573ed3d3cc5e8076fc0da81a8c1174f458d4dbb8689ca80a5'
 KEEP_LINES_WIDTH_CAPTURE_SHA256 = '6528d648fd7968cf8c6dd244f857e25446a645a9bf91c6bf21007770cf74b9cd'
 WRAPPING_WIDTH_CAPTURE_SHA256 = '0d4918a887e1070a148ab6daa0e6bfd5c57b5dda47f53738598edf2509448b5c'
+SAME_FLOW_KEEP_CAPTURE_SHA256 = '39ec66410b0ecc4f7b856765769e43472f778162ed998ec9d671cb14cca2b60f'
+HAIRLINE_DOT_GRID_CAPTURE_SHA256 = '1b34a0ed097d78e435786c8506d00df75c4d84bb1a6cd1554a368b08d6fdc4dd'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -554,6 +558,8 @@ if __name__ == '__main__':
     for mode, digest, variants in (
         ('keep-next-width', KEEP_NEXT_WIDTH_CAPTURE_SHA256, keep_next_hairline_variants),
         ('keep-lines-width', KEEP_LINES_WIDTH_CAPTURE_SHA256, keep_lines_hairline_variants),
+        ('hairline-dot-grid', HAIRLINE_DOT_GRID_CAPTURE_SHA256, hairline_dot_grid_variants),
+        ('same-flow-keep', SAME_FLOW_KEEP_CAPTURE_SHA256, same_flow_keep_variants),
         ('wrapping-width', WRAPPING_WIDTH_CAPTURE_SHA256, wrapping_hairline_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',

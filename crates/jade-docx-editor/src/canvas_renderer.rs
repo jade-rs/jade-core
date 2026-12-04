@@ -28314,10 +28314,18 @@ where
                 let mark = pattern_start + offset * width;
                 let visible_start = start.max(mark);
                 let span = (mark + run * width).min(end) - visible_start;
-                // Word drops the tiny fragment where the last dash is clipped
-                // to less than half a printer dot after a solid hairline join.
-                if trim_subdot_end && end - visible_start < windows_word_dash_width_px(0.0) * 0.5 {
-                    continue;
+                let device_dot = windows_word_dash_width_px(0.0);
+                if trim_subdot_end && span < device_dot * 0.5 {
+                    // A fragment within one printer pixel vanishes, while
+                    // one crossing a pixel boundary remains visible. Round
+                    // to a hundredth of a dot before resolving half-dot ties.
+                    let pixel = |position: f64| {
+                        let dots = position / device_dot;
+                        ((dots * 100.0).round() / 100.0).round()
+                    };
+                    if pixel(visible_start) == pixel(end) {
+                        continue;
+                    }
                 }
                 let band = center - width * 0.5;
                 let (x, y, w, h) = if horizontal {
