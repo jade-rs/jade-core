@@ -1473,6 +1473,62 @@ fn seed_package_is_valid() {
     assert_eq!(pictures(&story(&document, "footer")).len(), 1);
 }
 
+#[test]
+fn picture_edits_keep_anchor_and_wrap_distances_distinct() {
+    let mut document = load(include_bytes!(
+        "../../../public/fixtures/word-windows-edge-contour-no-anchor-left-l24-r0-compat15.docx"
+    ));
+    let target = pictures(&document)
+        .into_iter()
+        .find(|target| picture(&document, *target).layout.kind == RunImageKind::Floating)
+        .expect("floating picture");
+    let mut executor = CommandExecutor::new();
+    let mut selection = None;
+
+    for (spec, anchor_right, wrap_right) in [
+        (
+            ImageFormatSpec {
+                width_px: Some(160.0),
+                ..Default::default()
+            },
+            None,
+            "0",
+        ),
+        (
+            ImageFormatSpec {
+                dist_right: Some(16.0),
+                ..Default::default()
+            },
+            Some("152400"),
+            "152400",
+        ),
+    ] {
+        execute(
+            &mut document,
+            &mut executor,
+            &mut selection,
+            Box::new(FormatImageCommand::new(target, spec)),
+        )
+        .unwrap();
+        let bytes = document.export_docx().unwrap();
+        let files = package_files(&bytes);
+        let xml = std::str::from_utf8(&files["word/document.xml"]).unwrap();
+        let parsed = roxmltree::Document::parse(xml).unwrap();
+        let anchor = parsed
+            .descendants()
+            .find(|node| node.has_tag_name((WP, "anchor")))
+            .expect("saved anchor");
+        let wrap = anchor
+            .children()
+            .find(|node| node.has_tag_name((WP, "wrapThrough")))
+            .expect("saved contour");
+        assert_eq!(anchor.attribute("distL"), None);
+        assert_eq!(anchor.attribute("distR"), anchor_right);
+        assert_eq!(wrap.attribute("distL"), Some("304800"));
+        assert_eq!(wrap.attribute("distR"), Some(wrap_right));
+    }
+}
+
 /// Record only: what the editor writes into `wp:effectExtent` once a picture
 /// is rotated (Word grows it to the rotated bounding box).
 #[test]
