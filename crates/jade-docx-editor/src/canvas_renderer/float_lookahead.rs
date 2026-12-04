@@ -22,6 +22,7 @@ pub(super) struct LookaheadObject {
     width: Option<f64>,
     height: Option<f64>,
     layout: RunImageLayout,
+    allow_overlap: Option<bool>,
 }
 
 /// The floating objects of the next body paragraph, offered to the paragraph
@@ -95,6 +96,17 @@ fn page_positioned(layout: &RunImageLayout) -> bool {
             .is_some_and(|relative| {
                 matches!(relative, "page" | "margin" | "topMargin" | "bottomMargin")
             })
+}
+
+fn page_fixed_overlap(layout: &RunImageLayout) -> bool {
+    let relative_to_page = |position: &Option<ImagePosition>| {
+        position
+            .as_ref()
+            .and_then(|position| position.relative_from.as_deref())
+            == Some("page")
+    };
+    layout.simple_position.is_some()
+        || (relative_to_page(&layout.position_h) && relative_to_page(&layout.position_v))
 }
 
 /// Placed from the anchor paragraph's top by an explicit offset.
@@ -184,6 +196,7 @@ where
                         width: text_box.width_px,
                         height: text_box.height_px,
                         layout: text_box.layout.clone(),
+                        allow_overlap: self.windows_shape_overlap_option(text_box),
                     });
                 }
                 let image = run.image.as_ref()?;
@@ -193,6 +206,7 @@ where
                     width: image.width_px,
                     height: image.height_px,
                     layout: image.layout.clone(),
+                    allow_overlap: self.windows_picture_overlap_option(image),
                 })
             })
             .collect::<Vec<_>>();
@@ -232,6 +246,122 @@ where
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
             objects,
         })
+    }
+
+    /// Solve page-fixed collisions before the actual anchor paragraph is laid
+    /// out, so the preceding text wraps at the same position as the drawing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn windows_lookahead_collision_transforms(
+        &self,
+        lookahead: &FloatLookahead,
+        paragraph_index: usize,
+        drawings: &[FloatingPaintObject<'_>],
+        current_transforms: &HashMap<usize, FloatingObjectTransform>,
+        fitted_shape_heights: &HashMap<usize, f64>,
+        anchors: FloatingImageAnchors,
+    ) -> HashMap<usize, FloatingObjectTransform> {
+        let mut resolved = HashMap::new();
+        let eligible_next = || {
+            lookahead.objects.iter().filter_map(|object| {
+                let allow = object.allow_overlap?;
+                page_fixed_overlap(&object.layout).then_some((object, allow))
+            })
+        };
+        if self.object_transform_preview.is_some() || eligible_next().next().is_none() {
+            return resolved;
+        }
+        let eligible_current = || {
+            drawings.iter().filter_map(|drawing| {
+                let allow = self.windows_floating_overlap_option(drawing)?;
+                (page_fixed_overlap(drawing.layout())
+                    || current_transforms.contains_key(&drawing.run_index()))
+                .then_some((drawing, allow))
+            })
+        };
+        let regions = self.object_debug_regions.borrow();
+        let previous = || {
+            regions.iter().filter(|region| {
+                region.page == self.current_page_number && region.paragraph_index < paragraph_index
+            })
+        };
+        if !eligible_next().any(|(_, allow)| !allow)
+            && !eligible_current().any(|(_, allow)| !allow)
+            && !previous().any(|region| region.drawing_collision.is_some_and(|(allow, _)| !allow))
+        {
+            return resolved;
+        }
+        let mut frames: Vec<_> = previous()
+            .filter_map(DrawingOverlapFrame::from_region)
+            .collect();
+        for (drawing, allow) in eligible_current() {
+            let run_index = drawing.run_index();
+            let transform = current_transforms
+                .get(&run_index)
+                .copied()
+                .unwrap_or_else(|| match drawing {
+                    FloatingPaintObject::Image { image, .. } => self
+                        .resolve_floating_object_transform(
+                            FloatingObjectTarget {
+                                paragraph_index,
+                                run_index,
+                                kind: FloatingObjectKind::Image,
+                            },
+                            image.width_px.unwrap_or(anchors.line_height).max(1.0),
+                            image.height_px.unwrap_or(anchors.line_height).max(1.0),
+                            &image.layout,
+                            anchors.paragraph_top,
+                            anchors.line_height,
+                            anchors.column,
+                            None,
+                        ),
+                    FloatingPaintObject::TextBox { text_box, .. } => self
+                        .floating_text_box_transform(
+                            text_box,
+                            FloatingObjectTarget {
+                                paragraph_index,
+                                run_index,
+                                kind: FloatingObjectKind::TextBox,
+                            },
+                            anchors.paragraph_top,
+                            anchors.line_height,
+                            anchors.column,
+                            fitted_shape_heights.get(&run_index).copied(),
+                        ),
+                });
+            frames.push(DrawingOverlapFrame::new(
+                transform,
+                allow,
+                effect_extent(drawing.layout()).unwrap_or_default(),
+            ));
+        }
+        for (object, allow) in eligible_next() {
+            let line_height = lookahead.anchor_line_height;
+            let transform = self.resolve_floating_object_transform(
+                FloatingObjectTarget {
+                    paragraph_index: paragraph_index + 1,
+                    run_index: object.run_index,
+                    kind: object.kind,
+                },
+                object.width.unwrap_or(line_height).max(1.0),
+                object.height.unwrap_or(line_height).max(1.0),
+                &object.layout,
+                anchors.paragraph_top,
+                line_height,
+                anchors.column,
+                None,
+            );
+            let mut frame = DrawingOverlapFrame::new(
+                transform,
+                allow,
+                effect_extent(&object.layout).unwrap_or_default(),
+            );
+            frame.place_after(&frames, self.page_width, !lookahead.modern);
+            if frame.transform.x != transform.x || frame.transform.y != transform.y {
+                resolved.insert(object.run_index, frame.transform);
+            }
+            frames.push(frame);
+        }
+        resolved
     }
 
     /// Resolve the next paragraph's square pictures against their anchor
@@ -439,6 +569,7 @@ where
         natural_height: f64,
         bottom_border: f64,
         line_height: f64,
+        collision_transforms: &HashMap<usize, FloatingObjectTransform>,
     ) -> Option<Vec<FloatExclusion>> {
         let last = natural_lines.last()?;
         let text_width = last
@@ -484,6 +615,16 @@ where
                         .is_some_and(|offset| offset + lookahead.anchor_gap <= TOUCH_EPSILON_PX)
             })
             .filter_map(|object| {
+                if let Some(&transform) = collision_transforms.get(&object.run_index) {
+                    return self
+                        .floating_wrap_exclusion_for_transform(
+                            object.kind,
+                            &object.layout,
+                            transform,
+                            Some((self.current_column_x(), self.current_column_width())),
+                        )
+                        .map(|bounds| (bounds, true));
+                }
                 // Modern Word uses the anchor's first-pass position; legacy
                 // Word lays it out as if this earlier paragraph anchored it.
                 let anchor_top = if lookahead.modern {
@@ -508,16 +649,21 @@ where
                     anchor_top,
                     object_line_height,
                 )
+                .map(|bounds| (bounds, false))
             })
-            .filter(|bounds| {
-                if lookahead.modern {
+            .filter_map(|(bounds, collision_adjusted)| {
+                // A moved page drawing can overlap a fragment already routed
+                // around a closer drawing. In that case the final line's
+                // unwrapped text width does not describe its occupied lanes.
+                let overlaps = if lookahead.modern || collision_adjusted {
                     bounds.top < text_top_y + natural_height - TOUCH_EPSILON_PX
                         && bounds.bottom > text_top_y + TOUCH_EPSILON_PX
                         && line_right > bounds.left
                         && line_left < bounds.right
                 } else {
                     text_right > bounds.left && text_left < bounds.right
-                }
+                };
+                overlaps.then_some(bounds)
             })
             .collect::<Vec<_>>();
         (!exclusions.is_empty()).then_some(exclusions)
@@ -604,6 +750,7 @@ mod tests {
                 width: text_box.width_px,
                 height: text_box.height_px,
                 layout: text_box.layout.clone(),
+                allow_overlap: None,
             }],
         };
         renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);
