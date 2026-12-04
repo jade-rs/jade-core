@@ -923,6 +923,8 @@ mod section_revisions;
 mod signature_lines;
 #[path = "word_document/table_breaks.rs"]
 mod table_breaks;
+mod table_clipboard;
+pub use table_clipboard::NestedTableClipboard;
 #[path = "word_document/table_revisions.rs"]
 mod table_revisions;
 pub use table_revisions::RowRevision;
@@ -2000,6 +2002,21 @@ impl TableCellRectangle {
     /// The source table that contains the selection.
     pub fn table<'a>(&self, document: &'a WordDocument) -> Option<&'a Table> {
         document.body_table_at_path(&self.table_path)
+    }
+
+    /// The source table's depth-first order among the document tables.
+    pub fn table_order(&self, document: &WordDocument) -> Option<usize> {
+        let source = self.table(document)?;
+        let mut order = 0;
+        document
+            .visit_body_tables(|table| {
+                if std::ptr::eq(table, source) {
+                    return ControlFlow::Break(order);
+                }
+                order += 1;
+                ControlFlow::Continue(())
+            })
+            .break_value()
     }
 
     /// The selected cells in row order, using physical cell indices.

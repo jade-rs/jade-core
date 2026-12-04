@@ -96,7 +96,7 @@ fn map_body_elements(elements: &mut [BodyElement], xml_parent: &XmlElement, doc:
             BodyElement::Table(table) => {
                 editable_math_wrapper = None;
                 if let Some(xml_table) = find_next_with_name(&mut iter, "w:tbl") {
-                    map_table(table.as_mut(), xml_table, doc);
+                    attach_table_xml_ids(table.as_mut(), xml_table, doc);
                 } else {
                     table.as_mut().node_id = None;
                 }
@@ -519,7 +519,8 @@ fn is_transparent_block_container(name: &str) -> bool {
     )
 }
 
-fn map_table(table: &mut Table, xml_table: &XmlElement, doc: &DocxXmlDocument) {
+/// Links one table and its descendant cells and paragraphs to their XML.
+pub fn attach_table_xml_ids(table: &mut Table, xml_table: &XmlElement, doc: &DocxXmlDocument) {
     table.node_id = Some(xml_table.id);
 
     let mut rows = Vec::new();
