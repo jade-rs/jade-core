@@ -2853,6 +2853,23 @@ impl SelectionManager {
         self.move_vertical(position, preferred_x, VerticalDirection::Down)
     }
 
+    /// Returns the preceding character's X and the line at the drawing run.
+    /// A drawing at the start of a line uses that line's start instead.
+    pub fn floating_anchor_at_position(
+        &self,
+        position: TextPosition,
+    ) -> Option<(f64, &LineLayout)> {
+        let paragraph = self.paragraphs.get(position.paragraph)?;
+        let index = self.find_line_index_for_position(position.paragraph, position.offset)?;
+        let line = paragraph.lines.get(index)?;
+        let preceding = previous_grapheme_boundary(&paragraph.text, position.offset);
+        let x_offset = match line.logical_source_range() {
+            Some((start, _)) if preceding >= start => preceding,
+            _ => position.offset,
+        };
+        Some((caret_x_for_line(line, x_offset), line))
+    }
+
     pub fn caret_x_for_position(&self, position: TextPosition) -> Option<f64> {
         if self.paragraphs.is_empty() {
             return None;

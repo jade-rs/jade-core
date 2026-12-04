@@ -746,6 +746,8 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     )
     from generate_windows_local_picture_anchor_cases import (
         cell_padding_alignment_variants,
+        character_relative_picture_variants,
+        line_relative_picture_variants,
         paragraph_relative_picture_variants,
     )
     from generate_windows_vertical_picture_cases import (
@@ -754,6 +756,10 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     )
 
     for group, digest, variants in (
+        ('line-relative-pictures', '178b37f29da56db71a7b75a5d34b8093d25d58db4e471206f2c81329fe3fb13d',
+         line_relative_picture_variants),
+        ('character-relative-pictures', '6c7848d73ee8a072ff54c2aaa5d08dd0cb806db9924df62f2cb89c9482820e66',
+         character_relative_picture_variants),
         ('paragraph-relative-pictures', '096fcf9478bcb942c172b8f301533c53b3269814448a75e8794aff9b7f6f8fde',
          paragraph_relative_picture_variants),
         ('cell-padding-aligned-pictures', '51ce8d3c437eeaa76c3ee1c490a24c0526fa9a0ad0c476cb260d45df047859ba',

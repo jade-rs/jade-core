@@ -34,14 +34,14 @@ PRECEDING = ('<w:p><w:pPr><w:spacing w:after="0"/></w:pPr>'
              + LABEL.format('Before the anchor') + '</w:p>')
 
 
-def generate_paragraph_relative_pictures(output, fixtures=FIXTURES):
+def generate_text_relative_pictures(output, fixtures, reference, variants):
     seed, opening, section, anchor = text_relative_picture_seed(fixtures)
-    for name, alignment, placement, height in paragraph_relative_picture_variants():
+    for name, alignment, placement, height in variants():
         parts = seed.copy()
         vertical = ('<wp:posOffset>152400</wp:posOffset>' if alignment == 'offset'
                     else f'<wp:align>{alignment}</wp:align>')
         shaped = re.sub(r'<wp:positionV\b.*?</wp:positionV>',
-                        f'<wp:positionV relativeFrom="paragraph">{vertical}</wp:positionV>', anchor)
+                        f'<wp:positionV relativeFrom="{reference}">{vertical}</wp:positionV>', anchor)
         shaped = shaped.replace('cy="533400"', 'cy="152400"')
         paragraph = f'<w:p><w:pPr><w:spacing w:after="0" w:line="{height * 20}" w:lineRule="exact"/></w:pPr>'
         for line in (1, 2):
@@ -53,6 +53,40 @@ def generate_paragraph_relative_pictures(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (
             opening + PRECEDING + paragraph + '</w:p>' + section + '</w:body></w:document>'
         ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_paragraph_relative_pictures(output, fixtures=FIXTURES):
+    yield from generate_text_relative_pictures(output, fixtures, 'paragraph', paragraph_relative_picture_variants)
+
+
+def line_relative_picture_variants():
+    for alignment, line, height in product(('top', 'center', 'bottom', 'offset'), (1, 2), (18, 30)):
+        if alignment != 'offset' or height == 18:
+            yield f'word-windows-edge-text-relative-picture-line-{alignment}-line{line}-height{height}', alignment, line, height
+
+
+def generate_line_relative_pictures(output, fixtures=FIXTURES):
+    yield from generate_text_relative_pictures(output, fixtures, 'line', line_relative_picture_variants)
+
+
+def character_relative_picture_variants():
+    for indent, prefix in product((0, 480), ('zero', 'short', 'long')):
+        yield f'word-windows-edge-character-relative-picture-indent{indent}-{prefix}', indent, prefix
+
+
+def generate_character_relative_pictures(output, fixtures=FIXTURES):
+    seed, opening, section, anchor = text_relative_picture_seed(fixtures)
+    graphic = re.sub(r'<wp:positionH\b.*?</wp:positionH>',
+                     '<wp:positionH relativeFrom="character"><wp:posOffset>152400</wp:posOffset></wp:positionH>',
+                     anchor)
+    for name, indent, prefix in character_relative_picture_variants():
+        parts = seed.copy()
+        text = {'zero': '', 'short': 'Alpha', 'long': 'Anchor after several words'}[prefix]
+        paragraph = f'<w:p><w:pPr><w:spacing w:after="0"/><w:ind w:left="{indent}"/></w:pPr>'
+        paragraph += (LABEL.format(text) if text else '') + DRAWING.format(graphic) + LABEL.format('Tail')
+        parts['word/document.xml'] = (opening + PRECEDING + paragraph + '</w:p>' + section + '</w:body></w:document>').encode()
         write(output / f'{name}.docx', parts)
         yield name
 
