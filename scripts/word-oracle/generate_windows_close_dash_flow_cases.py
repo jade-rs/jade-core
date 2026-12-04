@@ -132,6 +132,52 @@ def generate_close_box_minimum(output, fixtures=FIXTURES):
         yield name
 
 
+def close_side_footer_threshold_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (-104, -72, 52)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line350'
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-bottom-margin-{direction}{abs(offset)}', offset
+
+
+def generate_close_side_footer_thresholds(output, fixtures=FIXTURES):
+    for seed, name, offset in close_side_footer_threshold_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:bottom=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) + offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_compound_variants():
+    for width, (first, second) in product((8, 16), ((280, 350), (350, 315))):
+        base = f'{PREFIX}hairline-join-close-side-double-size{width}'
+        yield f'{base}-space4-line{first}', f'{base}-compound-{first}-{second}', f'{base}-space4-line{second}'
+
+
+def generate_close_side_compounds(output, fixtures=FIXTURES):
+    def document_parts(seed):
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        body = re.fullmatch(r'(.*?<w:body>)(.*?)(<w:sectPr\b.*)', xml, re.S)
+        if body is None or not body[2].startswith('<w:p><w:pPr></w:pPr>'):
+            raise ValueError(f'Expected one body with an initial reference paragraph in {seed}')
+        return parts, body.groups()
+
+    for seed, name, second in close_side_compound_variants():
+        parts, (opening, first_body, ending) = document_parts(seed)
+        _, (_, second_body, _) = document_parts(second)
+        next_page = second_body.replace('<w:pPr></w:pPr>', '<w:pPr><w:pageBreakBefore/></w:pPr>', 1)
+        parts['word/document.xml'] = (opening + first_body + next_page + ending).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -146,4 +192,8 @@ if __name__ == '__main__':
     for fixture in generate_close_leading_pdf(FIXTURES):
         print(fixture)
     for fixture in generate_close_box_minimum(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_footer_thresholds(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_compounds(FIXTURES):
         print(fixture)
