@@ -1959,6 +1959,33 @@ enum PathEntry {
     TableCell { row: usize, cell: usize },
 }
 
+#[derive(Default)]
+pub(crate) struct CommentAnchorIds {
+    ids: HashSet<String>,
+    references: HashSet<String>,
+}
+
+impl CommentAnchorIds {
+    pub(crate) fn removed_after<'a>(&'a self, after: &Self) -> Vec<&'a String> {
+        // A body range can start outside the structure being removed. If
+        // its last reference went with the edit, its surviving range start
+        // is orphaned too.
+        let mut removed: Vec<_> = self
+            .ids
+            .iter()
+            .filter(|id| !after.ids.contains(*id))
+            .chain(
+                self.references
+                    .iter()
+                    .filter(|id| !after.references.contains(*id)),
+            )
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        removed
+    }
+}
+
 /// A selection of whole cells within one body table. Paths stay valid when
 /// cell contents change, even when a note or text box shifts surface indices.
 pub(crate) struct TableCellRectangle {
@@ -22813,24 +22840,29 @@ impl WordDocument {
     /// outside the body (a header story, say) is in neither the before nor the
     /// after set, so it is never taken for an orphan.
     pub fn referenced_comment_ids(&self) -> HashSet<String> {
-        let mut ids = HashSet::new();
+        self.comment_anchor_ids().ids
+    }
+
+    pub(crate) fn comment_anchor_ids(&self) -> CommentAnchorIds {
+        let mut anchors = CommentAnchorIds::default();
         for index in 0..self.paragraph_count() {
             let Some(paragraph) = self.paragraph(index) else {
                 continue;
             };
             for range in &paragraph.comment_ranges {
-                ids.insert(range.id.clone());
+                anchors.ids.insert(range.id.clone());
             }
             for marker in &paragraph.comment_markers {
-                ids.insert(marker.id.clone());
+                anchors.ids.insert(marker.id.clone());
             }
             for run in &paragraph.runs {
                 for id in &run.comment_reference_ids {
-                    ids.insert(id.clone());
+                    anchors.ids.insert(id.clone());
+                    anchors.references.insert(id.clone());
                 }
             }
         }
-        ids
+        anchors
     }
 
     /// The comment a reply to `comment_id` answers: replying to a reply still
