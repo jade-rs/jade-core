@@ -661,3 +661,20 @@ fn tracked_typing_next_to_a_drawing_at_an_end_of_its_run_leaves_it_to_the_run() 
         );
     }
 }
+
+#[test]
+fn rejecting_tracked_deletion_restores_mixed_drawing_and_vml() {
+    let seed = body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]);
+    for (from, to, edited, accepted) in [
+        (1, 5, "A[B][|1][CD][{V}][G]HEF", "AHEF"),
+        (1, 3, "A[B][|1][C]D{V}GHEF", "AD{V}GHEF"),
+        (4, 5, "AB|1CD[{V}][G]HEF", "AB|1CDHEF"),
+    ] {
+        check(
+            &format!("tracked deletion of DrawingML and standalone VML [{from}, {to})"),
+            &seed,
+            replace(from, to, ""),
+            tracked(&[edited], &[accepted], &["AB|1CD{V}GHEF"]),
+        );
+    }
+}
