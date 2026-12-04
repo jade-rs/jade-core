@@ -433,11 +433,26 @@ impl WordDocument {
                 end_paragraph,
                 end_offset,
                 text,
-            } => (
-                TextPosition::new(*start_paragraph, *start_offset),
-                TextPosition::new(*end_paragraph, *end_offset),
-                text.contains('\n'),
-            ),
+            } => {
+                if let Some(rectangle) = self.table_cell_rectangle(*start_paragraph, *end_paragraph)
+                {
+                    let forms = self.settings_mention_forms_protection();
+                    return (0..rectangle.len()).find_map(|cell| {
+                        let range = rectangle.cell_range(self, cell)?;
+                        let (start, end) = range.normalized();
+                        if !forms && !self.paragraphs_hold_controls(start.paragraph, end.paragraph)
+                        {
+                            return None;
+                        }
+                        self.edit_refusal(start, end, cell == 0 && text.contains(['\r', '\n']))
+                    });
+                }
+                (
+                    TextPosition::new(*start_paragraph, *start_offset),
+                    TextPosition::new(*end_paragraph, *end_offset),
+                    text.contains('\n'),
+                )
+            }
             HeadlessCommand::InsertParagraphBreak {
                 paragraph, offset, ..
             } => {
