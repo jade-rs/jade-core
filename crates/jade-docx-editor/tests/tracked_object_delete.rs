@@ -433,6 +433,587 @@ fn deleting_an_object_already_deleted_changes_nothing() {
     let once = export(&session.document);
     let (target, deleted) = objects(&session.document)[2];
     assert!(deleted);
-    let _ = session.try_run(Box::new(DeleteObjectCommand::new(target)));
+    let error = session
+        .try_run(Box::new(DeleteObjectCommand::new(target)))
+        .expect_err("already deleted");
+    assert!(error.contains("already marked deleted"), "{error}");
     assert!(export(&session.document) == once);
+}
+
+fn text(text: &str) -> String {
+    if text.trim() == text {
+        format!("<w:r><w:t>{text}</w:t></w:r>")
+    } else {
+        format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    }
+}
+
+/// A session over `body`, whose pictures refer to `rId10` on, tracking.
+fn open_tracking(body: &str, pictures: usize) -> common::Session {
+    let media: Vec<(String, Vec<u8>)> = (0..pictures)
+        .map(|index| (format!("m{index}.png"), common::png()))
+        .collect();
+    let media: Vec<(&str, Vec<u8>)> = media
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    common::Session::new(tracking(&common::package(body, &media)))
+}
+
+/// Deletes the only picture of `body` (`rId10`), tracked, and checks it is
+/// saved as a deletion, reopens as one, goes on accepting and comes back on
+/// rejecting, live and reopened, and that undo and redo give back each state.
+fn check_single_picture_deletion(body: &str, context: &str) {
+    let seed = common::package(body, &[("m0.png", common::png())]);
+    let mut session = common::Session::new(tracking(&seed));
+    let before = export(&session.document);
+    let [(target, false)] = objects(&session.document)[..] else {
+        panic!("{context}: one picture, not deleted");
+    };
+    session.run(Box::new(DeleteObjectCommand::new(target)));
+    let after = export(&session.document);
+    assert_eq!(
+        objects(&session.document),
+        vec![(target, true)],
+        "{context}: live"
+    );
+
+    let xml = document_xml(&after);
+    let deleted = deletions(&xml);
+    assert_eq!(deleted.len(), 1, "{context}: {xml}");
+    let (_, author, _, element) = &deleted[0];
+    assert_eq!(author, AUTHOR, "{context}");
+    assert!(
+        element.contains(r#"r:embed="rId10""#),
+        "{context}: the drawing is in the deletion: {xml}"
+    );
+    assert_references_resolve(&after, context);
+    assert_eq!(
+        objects(&common::load(&after)),
+        vec![(target, true)],
+        "{context}: reopened"
+    );
+
+    // Accepting removes it, live and reopened; rejecting gives the document
+    // back as it was, the container's runs out of the deletion.
+    let mut live = common::load(&after);
+    live.accept_revisions(None, None, None, None).unwrap();
+    for (how, document) in [("live", live), ("reopened", accepted(&after))] {
+        let saved = export(&document);
+        assert!(objects(&document).is_empty(), "{context}: accepted {how}");
+        assert!(
+            objects(&common::load(&saved)).is_empty(),
+            "{context}: accepted {how}, saved"
+        );
+        assert!(
+            !embeds(&document_xml(&saved)).contains("rId10"),
+            "{context}: accepted {how}"
+        );
+        assert_references_resolve(&saved, &format!("{context}: accepted {how}"));
+    }
+    let mut live_rejected = session.reopened();
+    live_rejected
+        .reject_revisions(None, None, None, None)
+        .unwrap();
+    session
+        .document
+        .reject_revisions(None, None, None, None)
+        .unwrap();
+    let expected = document_xml(&before);
+    for (how, document) in [
+        ("live", &session.document),
+        ("reloaded, live", &live_rejected),
+        ("reopened", &rejected(&after)),
+    ] {
+        assert_eq!(objects(document), vec![(target, false)], "{context}: {how}");
+        assert_eq!(
+            document_xml(&export(document)),
+            expected,
+            "{context}: rejected {how}"
+        );
+    }
+
+    let mut session = common::Session::new(tracking(&seed));
+    session.run(Box::new(DeleteObjectCommand::new(target)));
+    session.undo();
+    assert!(export(&session.document) == before, "{context}: undo");
+    session.redo();
+    assert!(export(&session.document) == after, "{context}: redo");
+}
+
+/// A picture in a hyperlink, a content control, a smart tag, custom XML or
+/// a simple field keeps its run in that container, which a text edit
+/// updates in place: its deletion still has to be written, as a tracked
+/// deletion of text there is.
+#[test]
+fn deleting_a_picture_in_a_run_container_is_saved() {
+    let containers = [
+        (r#"<w:hyperlink w:anchor="x">"#, "</w:hyperlink>"),
+        (
+            r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent>"#,
+            "</w:sdtContent></w:sdt>",
+        ),
+        (r#"<w:smartTag w:uri="u" w:element="e">"#, "</w:smartTag>"),
+        (r#"<w:customXml w:element="e">"#, "</w:customXml>"),
+        (r#"<w:fldSimple w:instr=" QUOTE x ">"#, "</w:fldSimple>"),
+        (
+            r#"<w:hyperlink w:anchor="x"><w:sdt><w:sdtContent>"#,
+            "</w:sdtContent></w:sdt></w:hyperlink>",
+        ),
+    ];
+    for (open, close) in containers {
+        let body = format!(
+            "<w:p>{}{open}{}{}{close}{}</w:p>",
+            text("A "),
+            text("link"),
+            inline_picture(1, "rId10"),
+            text(" B"),
+        );
+        check_single_picture_deletion(&body, open);
+    }
+}
+
+/// A picture still another author's tracked insertion is marked deleted
+/// inside that insertion, as Word nests it: rejecting the deletion gives the
+/// insertion back, and rejecting every change removes the picture.
+#[test]
+fn deleting_a_picture_another_author_inserted_is_tracked_inside_the_insertion() {
+    let insertion = r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">"#;
+    for (open, close) in [
+        ("", ""),
+        (r#"<w:hyperlink w:anchor="x">"#, "</w:hyperlink>"),
+    ] {
+        let body = format!(
+            "<w:p>{}{open}{insertion}{}{}{}</w:ins>{close}{}</w:p>",
+            text("A"),
+            text("x"),
+            inline_picture(1, "rId10"),
+            text("y"),
+            text("B"),
+        );
+        let mut session = open_tracking(&body, 1);
+        let before = export(&session.document);
+        let [(target, false)] = objects(&session.document)[..] else {
+            panic!("one picture");
+        };
+        session.run(Box::new(DeleteObjectCommand::new(target)));
+        let after = export(&session.document);
+        let xml = document_xml(&after);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let drawing = parsed
+            .descendants()
+            .find(|node| node.has_tag_name((W, "drawing")))
+            .unwrap();
+        let wrappers: Vec<_> = drawing
+            .ancestors()
+            .filter(|node| node.has_tag_name((W, "del")) || node.has_tag_name((W, "ins")))
+            .map(|node| {
+                (
+                    node.tag_name().name().to_string(),
+                    node.attribute((W, "author")).unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            wrappers,
+            [
+                ("del".into(), AUTHOR.into()),
+                ("ins".into(), "Other".into())
+            ],
+            "{open}: {xml}"
+        );
+        let reopened = common::load(&after);
+        assert_eq!(objects(&reopened), vec![(target, true)], "{open}");
+        // Rejecting the deletion alone leaves the other author's insertion.
+        let mut rejected_deletion = common::load(&after);
+        rejected_deletion
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        let mark = rejected_deletion.paragraph(0).unwrap().runs[target.run_index]
+            .revision
+            .clone()
+            .expect("still inserted");
+        assert_eq!(
+            (mark.kind, mark.author.as_deref()),
+            (RevisionKind::Inserted, Some("Other")),
+            "{open}"
+        );
+        // Rejecting every change removes it.
+        assert!(objects(&rejected(&after)).is_empty(), "{open}");
+        assert!(objects(&accepted(&after)).is_empty(), "{open}");
+        session.undo();
+        assert!(export(&session.document) == before, "{open}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{open}: redo");
+    }
+}
+/// A decided revision inside a hyperlink lets go of its runs: rejected, a
+/// deletion there was saved still around its run, now with ordinary text.
+#[test]
+fn a_decided_revision_in_a_hyperlink_lets_go_of_its_runs() {
+    let body = format!(
+        r#"<w:p><w:hyperlink w:anchor="x">{}<w:del w:id="3" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><w:ins w:id="4" w:author="O" w:date="2026-01-01T00:00:00Z">{}</w:ins>{}</w:hyperlink></w:p>"#,
+        text("link"),
+        text("new"),
+        inline_picture(1, "rId10"),
+    );
+    let bytes = common::package(&body, &[("m0.png", common::png())]);
+    let mut document = common::load(&bytes);
+    document
+        .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+        .unwrap();
+    document
+        .accept_revisions(Some(RevisionKind::Inserted), None, None, None)
+        .unwrap();
+    let xml = document_xml(&export(&document));
+    assert!(
+        !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+        "{xml}"
+    );
+    let text: String = common::load(&export(&document))
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(text.starts_with("linkgonenew"), "{text:?}");
+}
+
+mod grouping {
+    use super::*;
+    use jade_docx_editor::commands::Command;
+    use jade_docx_editor::word::group::WordGroups;
+    use jade_docx_editor::word::picture::PlacedObject;
+    use jade_docx_editor::word::{CellLayout, WordSession};
+    use jade_docx_headless_api::HeadlessCommand;
+    use jade_selection::SelectionRange;
+
+    impl WordSession for common::Session {
+        fn word_document(&self) -> &WordDocument {
+            &self.document
+        }
+        fn selection_range(&self) -> Option<SelectionRange> {
+            self.selection
+        }
+        fn set_selection_range(&mut self, range: Option<SelectionRange>) {
+            self.selection = range;
+        }
+        fn apply_command(&mut self, command: HeadlessCommand, keep: bool) -> Result<(), String> {
+            self.apply_commands(vec![command], keep)
+        }
+        fn apply_commands(
+            &mut self,
+            commands: Vec<HeadlessCommand>,
+            _keep: bool,
+        ) -> Result<(), String> {
+            jade_docx_editor::headless_api::apply_headless_commands_to_document(
+                &mut self.document,
+                &HeadlessEditRequest { commands },
+            )
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+        }
+        fn execute_command(&mut self, command: Box<dyn Command>, keep: bool) -> Result<(), String> {
+            let before = self.selection;
+            self.try_run(command)?;
+            if keep {
+                self.selection = before;
+            }
+            Ok(())
+        }
+        fn cell_id_for_paragraph(&self, _paragraph: usize) -> Option<usize> {
+            None
+        }
+        fn cell_layout(&self, _cell_id: usize) -> Option<&CellLayout> {
+            None
+        }
+        fn cell_layouts(&self) -> &[CellLayout] {
+            &[]
+        }
+        fn table_order_for(&self, _table_id: usize) -> Option<usize> {
+            None
+        }
+        fn hyperlink_regions(&self) -> Vec<jade_docx_editor::canvas_renderer::HyperlinkRegion> {
+            Vec::new()
+        }
+        fn select_cells(&mut self, _anchor: usize, _focus: usize) -> Result<(), String> {
+            Err("no tables in this session".into())
+        }
+    }
+
+    /// A floating picture's drawing, its own `w:r` left to the caller.
+    fn floating_drawing(id: u32, embed: &str, x: i64) -> String {
+        let run = floating_picture(id, embed).replace(
+            "<wp:posOffset>0</wp:posOffset></wp:positionH>",
+            &format!("<wp:posOffset>{x}</wp:posOffset></wp:positionH>"),
+        );
+        run["<w:r>".len()..run.len() - "</w:r>".len()].to_string()
+    }
+
+    /// The names of the drawings in `xml`, and how many `w:del` and `w:ins`
+    /// it has.
+    fn drawings(xml: &str) -> (Vec<String>, usize, usize) {
+        let parsed = roxmltree::Document::parse(xml).unwrap();
+        let names = parsed
+            .descendants()
+            .filter(|node| node.tag_name().name() == "docPr")
+            .map(|node| node.attribute("name").unwrap().to_string())
+            .collect();
+        let count = |name| {
+            parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, name)))
+                .count()
+        };
+        (names, count("del"), count("ins"))
+    }
+
+    fn placed(session: &common::Session) -> Vec<PlacedObject> {
+        objects(&session.document)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (target, _))| PlacedObject {
+                target,
+                page: 0,
+                x: 96.0 + 160.0 * index as f64,
+                y: 96.0,
+                width: 100.0,
+                height: 50.0,
+            })
+            .collect()
+    }
+
+    /// Grouping and ungrouping only move objects, which Word does not record
+    /// as revisions: with changes tracked, the members that went into the
+    /// group, and the group that came apart, go outright. Marked deleted,
+    /// each stayed beside its new copy, and rejecting every change gave the
+    /// objects back twice. A member that shares its run with text groups as
+    /// one with a run of its own does.
+    #[test]
+    fn grouping_and_ungrouping_while_tracking_leave_no_copies() {
+        for shares_run in [false, true] {
+            let second = if shares_run {
+                format!(
+                    "<w:r><w:t>x</w:t>{}</w:r>",
+                    floating_drawing(2, "rId11", 1500000)
+                )
+            } else {
+                format!("<w:r>{}</w:r>", floating_drawing(2, "rId11", 1500000))
+            };
+            let body = format!(
+                "<w:p><w:r>{}</w:r>{second}{}</w:p>",
+                floating_drawing(1, "rId10", 0),
+                text("text"),
+            );
+            let context = format!("shares run: {shares_run}");
+            let mut session = open_tracking(&body, 2);
+            let before = export(&session.document);
+            let members = placed(&session);
+            assert_eq!(members.len(), 2, "{context}");
+
+            session.group_objects(&members).expect("group");
+            let grouped = export(&session.document);
+            let (names, deleted, inserted) = drawings(&document_xml(&grouped));
+            assert_eq!(names.len(), 1, "{context}: one group: {names:?}");
+            assert_eq!((deleted, inserted), (0, 0), "{context}");
+            let (rejected_names, ..) = drawings(&document_xml(&export(&rejected(&grouped))));
+            assert_eq!(rejected_names, names, "{context}: grouped, rejected");
+            if shares_run {
+                let text: String = session
+                    .document
+                    .paragraph(0)
+                    .unwrap()
+                    .runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect();
+                assert_eq!(text, "xtext", "{context}: the member's text stays");
+            }
+
+            let group = placed(&session);
+            assert_eq!(group.len(), 1, "{context}");
+            session.ungroup_object(group[0]).expect("ungroup");
+            let ungrouped = export(&session.document);
+            let (names, deleted, inserted) = drawings(&document_xml(&ungrouped));
+            assert_eq!(names.len(), 2, "{context}: two members: {names:?}");
+            assert_eq!((deleted, inserted), (0, 0), "{context}");
+            let (rejected_names, ..) = drawings(&document_xml(&export(&rejected(&ungrouped))));
+            assert_eq!(rejected_names, names, "{context}: ungrouped, rejected");
+
+            session.undo();
+            assert!(
+                export(&session.document) == grouped,
+                "{context}: undo ungroup"
+            );
+            session.undo();
+            assert!(export(&session.document) == before, "{context}: undo group");
+        }
+    }
+}
+fn delete_key(
+    session: &mut common::Session,
+    paragraph: usize,
+    offset: usize,
+    direction: &str,
+) -> Result<(), String> {
+    let request: HeadlessEditRequest = serde_json::from_value(serde_json::json!({ "commands": [{
+        "type": "delete_text", "paragraph": paragraph, "offset": offset,
+        "direction": direction, "count": 1,
+    }] }))
+    .unwrap();
+    apply_headless_commands_with_executor_to_document(
+        &mut session.document,
+        &mut session.executor,
+        session.selection,
+        &request,
+    )
+    .map(|selection| session.selection = selection)
+    .map_err(|error| format!("{error:?}"))
+}
+
+fn caret(session: &common::Session) -> (usize, usize) {
+    let selection = session.selection.expect("a caret");
+    assert!(selection.is_collapsed());
+    (selection.focus.paragraph, selection.focus.offset)
+}
+
+/// The text of paragraph 0 that is not marked deleted.
+fn kept_text(document: &WordDocument) -> String {
+    document
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .filter(|run| !run.revision.as_ref().is_some_and(|mark| mark.is_deletion()))
+        .map(|run| run.text.as_str())
+        .collect()
+}
+
+/// A tracked Delete marks the picture and leaves the caret after it, as
+/// Word does; the caret then steps over the deleted picture as over deleted
+/// text, both ways. Deleting beside it was an error, and Delete stuck there.
+#[test]
+fn the_caret_steps_over_a_picture_marked_deleted() {
+    const PICTURE: usize = '\u{fffc}'.len_utf8();
+    let body = format!(
+        "<w:p>{}{}{}</w:p>",
+        text("AB"),
+        inline_picture(1, "rId10"),
+        text("CD")
+    );
+    let mut session = open_tracking(&body, 1);
+    let start = inline_start(&session.document, objects(&session.document)[0].0);
+    assert_eq!(start, 2);
+
+    delete_key(&mut session, 0, start, "forward").expect("Delete");
+    assert!(objects(&session.document)[0].1, "marked deleted");
+    assert_eq!(caret(&session), (0, start + PICTURE), "after the picture");
+
+    // Delete again takes the text after it.
+    delete_key(&mut session, 0, start + PICTURE, "forward").expect("Delete again");
+    assert_eq!(kept_text(&session.document), "ABD");
+    assert_eq!(caret(&session), (0, start + PICTURE + 1));
+
+    // Delete in front of it, and Backspace after it, take the text beyond.
+    let mut session = open_tracking(&body, 1);
+    let target = objects(&session.document)[0].0;
+    session.run(Box::new(DeleteObjectCommand::new(target)));
+    delete_key(&mut session, 0, start, "forward").expect("Delete in front");
+    assert_eq!(kept_text(&session.document), "ABD");
+    delete_key(&mut session, 0, start + PICTURE, "backward").expect("Backspace after");
+    assert_eq!(kept_text(&session.document), "AD");
+    assert_eq!(caret(&session), (0, 1));
+    let deleted = |document: &WordDocument| {
+        objects(document)
+            .into_iter()
+            .map(|(_, deleted)| deleted)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(deleted(&session.document), [true]);
+    let reopened = session.reopened();
+    assert_eq!(deleted(&reopened), [true]);
+    assert_eq!(kept_text(&reopened), "AD");
+}
+
+/// A drawing that shares its run with text cannot be marked deleted alone:
+/// the deletion is refused, and nothing changes.
+#[test]
+fn deleting_a_drawing_that_shares_its_run_with_text_is_refused() {
+    let drawing = inline_picture(1, "rId10");
+    let drawing = &drawing["<w:r>".len()..drawing.len() - "</w:r>".len()];
+    let body = format!("<w:p><w:r><w:t>AB</w:t>{drawing}<w:t>CD</w:t></w:r></w:p>");
+    let mut session = open_tracking(&body, 1);
+    let before = export(&session.document);
+    let found = objects(&session.document);
+    let [(target, false)] = found[..] else {
+        panic!("one picture: {found:?}");
+    };
+    let selection = session.selection;
+    let error = session
+        .try_run(Box::new(DeleteObjectCommand::new(target)))
+        .expect_err("refused");
+    assert!(error.contains("shares its run with text"), "{error}");
+    assert!(export(&session.document) == before);
+    assert_eq!(session.selection, selection);
+}
+
+/// A picture in a table cell, and one inside a text box, are marked deleted
+/// as one in the body is, and saved so.
+#[test]
+fn deleting_a_picture_in_a_table_cell_or_a_text_box_is_tracked() {
+    let cell = format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p>{}{}</w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        text("cell"),
+        inline_picture(1, "rId10"),
+    );
+    check_single_picture_deletion(&cell, "table cell");
+
+    let content = format!("<w:p>{}{}</w:p>", text("Boxed"), inline_picture(9, "rId10"));
+    let body = format!(
+        r#"<w:p>{}<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251662336" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>3200400</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="5" name="Text Box 5"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" id="Text Box 5" style="position:absolute;margin-left:252pt;width:72pt;height:36pt;z-index:251662336"><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        text("A"),
+    );
+    let mut session = open_tracking(&body, 1);
+    let before = export(&session.document);
+    let inner = (0..session.document.paragraph_count())
+        .filter(|&index| !session.document.is_body_paragraph_surface(index))
+        .find_map(|paragraph_index| {
+            let runs = &session.document.paragraph(paragraph_index)?.runs;
+            let run_index = runs.iter().position(|run| run.image.is_some())?;
+            Some(FloatingObjectTarget {
+                paragraph_index,
+                run_index,
+                kind: FloatingObjectKind::Image,
+            })
+        })
+        .expect("the picture in the text box");
+    session.run(Box::new(DeleteObjectCommand::new(inner)));
+    let after = export(&session.document);
+    let xml = document_xml(&after);
+    let deleted = deletions(&xml);
+    assert!(!deleted.is_empty(), "{xml}");
+    assert!(
+        deleted
+            .iter()
+            .all(|(_, author, _, element)| author == AUTHOR && element.contains("rId10")),
+        "{xml}"
+    );
+    let choice = &xml[..xml.find("<mc:Fallback>").unwrap()];
+    assert!(
+        choice.contains("<w:del "),
+        "the DrawingML box has it: {xml}"
+    );
+    let reopened = common::load(&after);
+    let run = &reopened.paragraph(inner.paragraph_index).unwrap().runs[inner.run_index];
+    assert!(run.image.is_some());
+    assert!(
+        run.revision.as_ref().is_some_and(|mark| mark.is_deletion()),
+        "reopened"
+    );
+    assert!(objects(&accepted(&after)).len() == 1, "the box stays");
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
 }

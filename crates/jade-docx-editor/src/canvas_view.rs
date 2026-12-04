@@ -1741,7 +1741,10 @@ impl OffscreenDocumentView {
             }
 
             if let Some(image) = run.image.as_ref() {
-                if matches!(image.layout.kind, RunImageKind::Inline) {
+                // One already marked deleted is stepped over, as deleted
+                // text is.
+                let deleted = run.revision.as_ref().is_some_and(|mark| mark.is_deletion());
+                if matches!(image.layout.kind, RunImageKind::Inline) && !deleted {
                     let start = offset;
                     let visual_start = preceding_whitespace_start.unwrap_or(start);
                     let should_delete = match direction {
@@ -16968,14 +16971,19 @@ impl OffscreenDocumentView {
                     .map(|_| state.selection)
                     .map_err(|err| err.to_string())
             } else if let Some((target, caret_offset)) = inline_delete_target {
+                // A tracked Delete marks the picture and steps over it.
+                let caret = match direction {
+                    DeleteDirection::Forward => {
+                        crate::commands::inline_objects::caret_after_marking(&word_doc, target)
+                    }
+                    DeleteDirection::Backward => None,
+                }
+                .unwrap_or(TextPosition::new(target.paragraph_index, caret_offset));
                 let mut ctx = CommandContext::new(&mut word_doc, &mut state.selection);
                 command_executor
                     .execute(Box::new(DeleteObjectCommand::new(target)), &mut ctx)
                     .map(|_| {
-                        let collapsed = SelectionRange::collapsed(TextPosition::new(
-                            target.paragraph_index,
-                            caret_offset,
-                        ));
+                        let collapsed = SelectionRange::collapsed(caret);
                         state.selection = Some(collapsed);
                         state.selection
                     })
