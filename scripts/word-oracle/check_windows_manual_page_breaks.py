@@ -668,6 +668,25 @@ def check_floating_facing_anchors(output_dir, native_executable, system_fonts):
                   independent_print_layout=True, compare_vector_shapes=assert_original_vector_borders)
 
 
+def check_floating_facing_flow(output_dir, native_executable, system_fonts):
+    from generate_windows_floating_facing_flow_cases import (
+        floating_facing_edge_variants, floating_facing_flow_variants,
+    )
+
+    edge_cases = {name for name, *_ in floating_facing_edge_variants()}
+
+    def check_edge_shapes(word_pdf, native_pdf, name):
+        if name in edge_cases:
+            assert_original_vector_borders(word_pdf, native_pdf, name)
+
+    capture = CAPTURE_ROOT / 'floating-facing-flow' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, 'f5b5068e3a84a239f391fd5ac645fd100d60180e2320373f921765e7bb222191',
+                  edge_cases | {name for name, *_ in floating_facing_flow_variants()},
+                  output_dir, native_executable, system_fonts, ('--painted-table-headers',),
+                  page_size_tolerance=.05, independent_print_layout=True,
+                  compare_vector_shapes=check_edge_shapes)
+
+
 def check(output_dir, native_executable, system_fonts):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
@@ -681,6 +700,7 @@ def check(output_dir, native_executable, system_fonts):
         )
     check_mirrored_table_page_flow(output_dir, native_executable, system_fonts)
     check_floating_facing_anchors(output_dir, native_executable, system_fonts)
+    check_floating_facing_flow(output_dir, native_executable, system_fonts)
 
 
 if __name__ == '__main__':

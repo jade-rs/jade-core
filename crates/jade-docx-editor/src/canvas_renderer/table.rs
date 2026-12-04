@@ -5319,6 +5319,14 @@ where
         modern: bool,
     ) -> Result<FloatingTableFrame, JsValue> {
         let mut final_frame = frame;
+        let mut copy_frame = frame;
+        let mut copy_grid = grid;
+        let compatibility_mode = self.document_east_asian_rules.compatibility_mode;
+        let reanchor_copy = modern
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && floating_table_facing_alignment(table).is_some();
+        let table_width = frame.right - frame.left;
         for _ in 1..fragments.len() {
             for (fragment_index, range) in fragments.iter().enumerate() {
                 // Word lays out another instance for each internal break.
@@ -5338,16 +5346,33 @@ where
                             table,
                         )
                         .unwrap_or(self.current_y);
+                        if reanchor_copy {
+                            if let Some(x) = compute_floating_body_table_x(
+                                self.margin_left,
+                                (self.page_width - self.margin_left - self.margin_right).max(1.0),
+                                self.page_width,
+                                table_width,
+                                table,
+                                self.page_number_value(self.current_page_number),
+                                compatibility_mode,
+                            ) {
+                                // This is a new floating table. Its later
+                                // fragments keep the placement chosen here.
+                                copy_grid.table_x = x;
+                                copy_frame.left = x;
+                                copy_frame.right = x + table_width;
+                            }
+                        }
                     }
                 }
                 final_frame = self.draw_floating_table_fragment(
                     table,
-                    frame,
+                    copy_frame,
                     rows,
                     row_heights,
                     range.clone(),
                     header_row_count,
-                    grid,
+                    copy_grid,
                     line_height,
                     fragment_index != 0,
                     !modern && fragment_index == 0,
@@ -11846,7 +11871,7 @@ fn compute_floating_body_table_x(
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     if let Some(inside) = floating_table_facing_alignment(table).filter(|_| {
         windows
-            && matches!(compatibility_mode, Some(12 | 14))
+            && matches!(compatibility_mode, Some(12 | 14..))
             && !table.bidi_visual
             && !table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
             && table
@@ -11857,8 +11882,22 @@ fn compute_floating_body_table_x(
                         || anchor.trim().eq_ignore_ascii_case("margin")
                 })
     }) {
-        // Legacy Word places the near cell's text margin on the facing edge.
-        return Some(if inside != page_number.is_multiple_of(2) {
+        let leading = inside != page_number.is_multiple_of(2);
+        return Some(if compatibility_mode.is_some_and(|mode| mode >= 15) {
+            if leading {
+                x + leading_cell_border_half_px(table, false)
+            } else {
+                let trailing = trailing_cell_border_half_px(table);
+                x - if trailing > 0.0 {
+                    trailing
+                } else if floating_trailing_rule_is_hidden(table) {
+                    0.0
+                } else {
+                    points_to_px(0.75)
+                }
+            }
+        } else if leading {
+            // Legacy Word places the near cell's text margin on the facing edge.
             x - floating_table_leading_padding(table)
         } else {
             x + pre_2013_table_trailing_text_inset_px(table)
@@ -12306,17 +12345,23 @@ fn windows_floating_table_text_exclusion(
     };
     bounds.left = frame.left - clearance(frame.left - bounds.left, left.0, left.1);
     let distance = bounds.right - frame.right;
-    let trailing_rule = if !displaced_by_overlap
-        && matches!(compatibility_mode, Some(12 | 14))
+    let facing_rules = !displaced_by_overlap
+        && matches!(compatibility_mode, Some(12 | 14..))
         && floating_table_facing_alignment(table).is_some()
-    {
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let trailing_rule = if facing_rules {
         trailing_cell_border_half_px(table)
     } else {
         0.0
     };
+    let measures_from_rule = trailing_rule > 0.0
+        || (facing_rules
+            && compatibility_mode.is_some_and(|mode| mode >= 15)
+            && floating_trailing_rule_is_hidden(table));
     bounds.right = frame.right
-        + if trailing_rule > 0.0 {
-            // The legacy facing frame measures the clearance from its rule.
+        + if measures_from_rule {
+            // Facing placement measures the gap from the table's painted rule.
             distance.max(points_to_px(0.5)) + trailing_rule
         } else {
             clearance(distance, right.0, right.1)
