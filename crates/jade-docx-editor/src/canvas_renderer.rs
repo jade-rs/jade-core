@@ -29299,6 +29299,21 @@ where
             band_count as f64 * line_height
         };
 
+        // On Windows a body line may cross the page foot with only its
+        // trailing automatic leading. The full leading still advances Y.
+        let windows_plain_auto_fit = auto_line_multiple.filter(|&multiple| {
+            multiple > 1.0
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && paragraph_borders.is_none()
+                && self.column_layout.count() == 1
+                && !keep_lines_enabled
+                && !keep_next_enabled
+                && paragraph_style.float_line_segments.is_empty()
+                && !self.rendering_header_footer_story
+                && !self.rendering_note_story
+        });
         let kept_auto_separator = auto_line_multiple
             .filter(|&multiple| {
                 multiple > 1.0
@@ -29432,11 +29447,24 @@ where
                         .is_some_and(|sizing| sizing.multiple() > 1.0);
                 let single_line =
                     band_starts.get(band + 1).copied().unwrap_or(lines.len()) == start + 1;
-                if !padding_may_cross || !single_line {
+                let line = &lines[start];
+                let plain_auto_multiple = windows_plain_auto_fit.filter(|_| {
+                    matches!(
+                        line.break_kind,
+                        LineBreakKind::Soft | LineBreakKind::Hard(_) | LineBreakKind::ParagraphEnd
+                    ) && line
+                        .segments
+                        .iter()
+                        .any(|segment| !segment_text_is_whitespace(&segment.text))
+                        && line
+                            .clusters
+                            .iter()
+                            .all(|cluster| cluster.inline_object_bounds_px().is_none())
+                });
+                if (!padding_may_cross && plain_auto_multiple.is_none()) || !single_line {
                     return height;
                 }
-                let Some(body) =
-                    lines[start].content_box_px_with_paragraph_mark(paragraph_mark_font_box)
+                let Some(body) = line.content_box_px_with_paragraph_mark(paragraph_mark_font_box)
                 else {
                     return height;
                 };
@@ -29450,9 +29478,11 @@ where
                 let extra_above = paragraph_style
                     .word_grid_line_sizing
                     .map_or(0.0, |grid| grid.extra_above_px(Some(content_height)));
-                (extra_above
+                let visible = extra_above
                     + (height - extra_above - content_height).max(0.0) * top_leading_share
-                    + content_height)
+                    + content_height;
+                plain_auto_multiple
+                    .map_or(visible, |multiple| (height / multiple).max(visible))
                     .min(height)
             };
             let (mut lines_fit, occupied) = if line_heights.is_some() {
@@ -29474,7 +29504,14 @@ where
             }
             match resolve_widow_orphan_decision(band_count, lines_fit) {
                 WidowOrphanDecision::MoveWholeParagraph => {
-                    self.ensure_space(paragraph_height)?;
+                    // If the next page cannot hold two lines, a move cannot
+                    // prevent the orphan. Word starts on the current page.
+                    let can_keep_two = windows_plain_auto_fit.is_none()
+                        || band_height(0) + band_fit_height(1)
+                            <= bottom_limit - self.effective_body_top() + 1e-6;
+                    if can_keep_two {
+                        self.ensure_space(paragraph_height)?;
+                    }
                 }
                 WidowOrphanDecision::BreakBeforeLine(band_index) => {
                     // Break before the band's first line, never inside it.
@@ -30666,15 +30703,21 @@ where
                                 .min(fit_height)
                         })
                 };
-                // Windows fits the final text line on a single-spaced band.
-                // Keep the authored leading when advancing after painting.
-                let fit_height = if (paragraph_borders.is_none() || kept_auto_separator.is_some())
+                // Windows fits a final text line and an unbordered body
+                // line on a single-spaced band. Keep the authored leading
+                // when advancing after painting.
+                let fits_final_line = (paragraph_borders.is_none()
+                    || kept_auto_separator.is_some())
                     && paragraph_style.word_platform
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                    && line_has_visible_text
                     && line_index + 1 == lines_len
-                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
-                {
+                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd);
+                let fits_plain_line = windows_plain_auto_fit.is_some()
+                    && matches!(
+                        wrapped_line.break_kind,
+                        LineBreakKind::Soft | LineBreakKind::Hard(_)
+                    );
+                let fit_height = if line_has_visible_text && (fits_final_line || fits_plain_line) {
                     single_spaced_fit()
                 } else {
                     fit_height
