@@ -41705,26 +41705,28 @@ where
     ) {
         let (segment_text, has_soft_hyphen) = segment;
         let mut fonts: Vec<Rc<str>> = Vec::with_capacity(glyph_steps.len().min(4));
-        let mut glyphs = Vec::with_capacity(glyph_steps.len());
         let mut font_index_by_slot = [u16::MAX; 4];
-        for step in glyph_steps {
-            let slot_index = Self::font_slot_index(step.font_slot);
-            let font_index = if font_index_by_slot[slot_index] != u16::MAX {
-                font_index_by_slot[slot_index]
-            } else {
-                let font_descriptor =
-                    Self::command_font_descriptor_for_slot(text_style, step.font_slot);
-                let font_index = Self::text_run_font_index(&mut fonts, font_descriptor);
-                font_index_by_slot[slot_index] = font_index;
-                font_index
-            };
-            glyphs.push(GlyphRunStep {
-                text_start: step.text_start,
-                text_end: step.text_end,
-                font_index,
-                x_offset: step.x_offset,
-            });
-        }
+        let glyphs = glyph_steps
+            .iter()
+            .map(|step| {
+                let slot_index = Self::font_slot_index(step.font_slot);
+                let font_index = if font_index_by_slot[slot_index] != u16::MAX {
+                    font_index_by_slot[slot_index]
+                } else {
+                    let font_descriptor =
+                        Self::command_font_descriptor_for_slot(text_style, step.font_slot);
+                    let font_index = Self::text_run_font_index(&mut fonts, font_descriptor);
+                    font_index_by_slot[slot_index] = font_index;
+                    font_index
+                };
+                GlyphRunStep {
+                    text_start: step.text_start,
+                    text_end: step.text_end,
+                    font_index,
+                    x_offset: step.x_offset,
+                }
+            })
+            .collect::<Vec<_>>();
         buf.push(DrawCommand::TextRun {
             text: crate::draw_command::CommandText::from_plan(segment_text, has_soft_hyphen),
             x,
@@ -41870,33 +41872,62 @@ where
             .first()
             .map_or(0, |step| step.text_start as usize);
         let mut text_end = text_start;
-        let mut copied_text = false;
+        let mut suffix_start = glyph_steps.len();
+        for (index, step) in glyph_steps.iter().enumerate() {
+            if step.text_start as usize != text_end {
+                suffix_start = index;
+                break;
+            }
+            let end = step.text_end as usize;
+            if !crate::draw_command::executor::is_single_bmp_glyph_range(
+                segment_text,
+                text_end,
+                end,
+            ) {
+                // Preserve the range assertion for malformed plans.
+                let _ = step.text(segment_text);
+                return Ok(false);
+            }
+            text_end = end;
+            scratch.observe_font_slot(resolved_style, step.font_slot);
+            #[cfg(target_arch = "wasm32")]
+            scratch.x_positions.push(x + step.x_offset);
+        }
 
-        for step in glyph_steps {
-            let glyph_text = step.text(segment_text);
-            if copied_text {
+        let suffix = &glyph_steps[suffix_start..];
+        let copied_text = !suffix.is_empty();
+        if let Some((first, rest)) = suffix.split_first() {
+            let first_text = first.text(segment_text);
+            if !crate::draw_command::executor::is_single_bmp_glyph(first_text) {
+                return Ok(false);
+            }
+            let capacity = segment_text
+                .len()
+                .clamp(glyph_steps.len(), glyph_steps.len().saturating_mul(3));
+            scratch.text.reserve(capacity);
+            scratch.text.push_str(&segment_text[text_start..text_end]);
+            scratch.text.push_str(first_text);
+            scratch.observe_font_slot(resolved_style, first.font_slot);
+            #[cfg(target_arch = "wasm32")]
+            scratch.x_positions.push(x + first.x_offset);
+            for step in rest {
                 if !crate::draw_command::executor::try_append_bmp_glyph(
                     &mut scratch.text,
-                    glyph_text,
+                    step.text(segment_text),
                 ) {
                     return Ok(false);
                 }
-            } else if !crate::draw_command::executor::is_single_bmp_glyph(glyph_text) {
-                return Ok(false);
-            } else if step.text_start as usize == text_end {
-                text_end = step.text_end as usize;
-            } else {
-                let capacity = segment_text
-                    .len()
-                    .clamp(glyph_steps.len(), glyph_steps.len().saturating_mul(3));
-                scratch.text.reserve(capacity);
-                scratch.text.push_str(&segment_text[text_start..text_end]);
-                scratch.text.push_str(glyph_text);
-                copied_text = true;
+                scratch.observe_font_slot(resolved_style, step.font_slot);
+                #[cfg(target_arch = "wasm32")]
+                scratch.x_positions.push(x + step.x_offset);
             }
-            scratch.observe_font_slot(resolved_style, step.font_slot);
-            scratch.x_positions.push(x + step.x_offset);
         }
+
+        // Native builds fill the reserved vector in one exact-size extension.
+        #[cfg(not(target_arch = "wasm32"))]
+        scratch
+            .x_positions
+            .extend(glyph_steps.iter().map(|step| x + step.x_offset));
 
         if scratch.single_font_run {
             let Some(font_slot) = scratch.first_font_slot else {
