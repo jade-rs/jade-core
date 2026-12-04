@@ -736,6 +736,37 @@ def check_facing_drawings(output_dir, native_executable, system_fonts):
                       independent_print_layout=True, compare_vector_shapes=shapes)
 
 
+def check_picture_reference_areas(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_cell_picture_control_cases import (
+        cell_fixed_margin_variants,
+        cell_vertical_picture_variants,
+    )
+    from generate_windows_vertical_picture_cases import (
+        vertical_picture_rule_variants,
+        vertical_picture_variants,
+    )
+
+    for group, digest, variants in (
+        ('cell-fixed-margin-pictures', '35bc9ecaf61de411bff426a9c7e6e4f5d68e3886735633b92c6c56b45b6e6a2d',
+         cell_fixed_margin_variants),
+        ('cell-vertical-pictures', 'b7f9e189283d4c111cfb72037bda988186fd648753be4f4ab64a21fc949f85d2',
+         cell_vertical_picture_variants),
+        ('vertical-facing-pictures', '822dd9581b370ad7e98f81359f580b08c4744dd0fc58d84b0e97d5f61c481b14',
+         vertical_picture_variants),
+        ('vertical-picture-page-rules', '40c866e09f54b8774ae420fdaee039928e45c5bbb5ad33c7cbfb9a889d0edcf1',
+         vertical_picture_rule_variants),
+    ):
+        capture = CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip'
+        check_capture(
+            capture, digest, {name for name, *_ in variants()}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+        )
+
+
 def check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -773,6 +804,7 @@ def check(output_dir, native_executable, system_fonts):
     check_floating_facing_flow(output_dir, native_executable, system_fonts)
     check_facing_paragraph_frames(output_dir, native_executable, system_fonts)
     check_facing_drawings(output_dir, native_executable, system_fonts)
+    check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
