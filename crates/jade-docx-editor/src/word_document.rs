@@ -42033,6 +42033,32 @@ impl WordDocument {
         Some((run_element, text_id))
     }
 
+    fn refresh_floating_drawing_stacking(run: &mut Run, element: &XmlElement) {
+        use content_controls::{attribute, child};
+
+        let layout = run
+            .text_box
+            .as_mut()
+            .map(|shape| &mut shape.layout)
+            .or_else(|| run.image.as_mut().map(|image| &mut image.layout));
+        let Some(layout) = layout.filter(|layout| layout.kind == RunImageKind::Floating) else {
+            return;
+        };
+        let Some(anchor) = child(child(Some(element), "w:drawing"), "wp:anchor") else {
+            return;
+        };
+        // Windows uses the saved drawing id to order equal-height anchors.
+        // Keep newly written heights and ids in the model before repainting.
+        layout.relative_height =
+            attribute(anchor, "relativeHeight").and_then(|height| height.parse().ok());
+        if let Some(id) = child(Some(anchor), "wp:docPr")
+            .and_then(|properties| attribute(properties, "id"))
+            .and_then(|id| id.parse().ok())
+        {
+            layout.options_mut().object_id = Some(id);
+        }
+    }
+
     fn create_paragraph_run_element(
         doc: &mut DocxXmlDocument,
         run: &Run,
@@ -46241,6 +46267,7 @@ impl WordDocument {
                 None if is_piece => piece_budget - run.text.chars().count(),
                 _ => 0,
             };
+            let refresh_stacking = !preserve_drawings || existing_run_element.is_none();
             let element_result = existing_run_element
                 .and_then(|element| {
                     Self::update_run_element(doc, element, run, preserve_drawings, in_instruction)
@@ -46257,6 +46284,9 @@ impl WordDocument {
 
             run.node_id = Some(run_element.id);
             run.text_node_id = text_id;
+            if refresh_stacking {
+                Self::refresh_floating_drawing_stacking(run, &run_element);
+            }
 
             let node = if run.revision.is_some() {
                 let wrapper = Self::wrap_run_element(doc, run, run_element);
