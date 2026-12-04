@@ -28,8 +28,39 @@ use web_sys::CanvasRenderingContext2d;
 /// pixel-identical at any threshold: the JS helper draws each glyph with its
 /// own `fillText(charAt(i), xPositions[i], y)` — the batch only concatenates
 /// for the boundary transfer, never for shaping.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const MIN_GLYPH_RUN_BATCH_LEN: usize = 4;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn glyph_batch_matches(text: &str, positions: usize) -> bool {
+    if positions < MIN_GLYPH_RUN_BATCH_LEN || positions > text.len() {
+        return false;
+    }
+    if positions == text.len() {
+        return text.is_ascii();
+    }
+
+    // Each UTF-8 leading byte contributes one UTF-16 unit; a four-byte
+    // lead contributes a second. Mark both classes in the high bit of each
+    // byte lane before counting the marks eight bytes at a time.
+    const BYTE_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let (chunks, tail) = text.as_bytes().as_chunks::<8>();
+    let units: usize = chunks
+        .iter()
+        .map(|&chunk| {
+            let bytes = u64::from_ne_bytes(chunk);
+            let starts = !(bytes & !(bytes << 1)) & BYTE_HIGH_BITS;
+            let supplementary = bytes & (bytes << 1) & (bytes << 2) & (bytes << 3) & BYTE_HIGH_BITS;
+            (starts.count_ones() + supplementary.count_ones()) as usize
+        })
+        .sum();
+    let tail_units: usize = tail
+        .iter()
+        .map(|&byte| usize::from(byte & 0xc0 != 0x80) + usize::from(byte >= 0xf0))
+        .sum();
+    units + tail_units == positions
+}
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = r#"
@@ -259,11 +290,9 @@ pub(crate) fn fill_bmp_glyph_run_batch(
     fonts: &[Rc<str>],
     y: f64,
 ) -> Result<bool, JsValue> {
-    let text_len = text.encode_utf16().count();
-    if text_len < MIN_GLYPH_RUN_BATCH_LEN
-        || x_positions.len() != font_indexes.len()
-        || x_positions.len() != text_len
+    if x_positions.len() != font_indexes.len()
         || fonts.is_empty()
+        || !glyph_batch_matches(text, x_positions.len())
     {
         return Ok(false);
     }
@@ -306,8 +335,7 @@ pub(crate) fn fill_bmp_glyph_run_batch_single_font(
     x_positions: &[f64],
     y: f64,
 ) -> Result<bool, JsValue> {
-    let text_len = text.encode_utf16().count();
-    if text_len < MIN_GLYPH_RUN_BATCH_LEN || x_positions.len() != text_len {
+    if !glyph_batch_matches(text, x_positions.len()) {
         return Ok(false);
     }
 
@@ -349,4 +377,34 @@ pub(crate) fn fill_bmp_glyph_run_batch_single_font(
     _y: f64,
 ) -> Result<bool, JsValue> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyph_batch_matches;
+
+    #[test]
+    fn glyph_batch_requires_positions_for_each_utf16_unit() {
+        for (text, units) in [
+            ("", 0),
+            ("abc", 3),
+            ("abcd", 4),
+            ("日本語", 3),
+            ("日本語文", 4),
+            ("abé日", 4),
+            ("a🙂b", 4),
+            ("😀😀", 4),
+            ("1234567𠮷日", 10),
+            ("1234567é日🙂Z", 12),
+            ("🧪𐀀𠮷\u{10ffff}", 8),
+        ] {
+            for reported in 0..=text.len() + 1 {
+                assert_eq!(
+                    glyph_batch_matches(text, reported),
+                    units >= 4 && reported == units,
+                    "{text:?}, {reported} positions",
+                );
+            }
+        }
+    }
 }

@@ -876,7 +876,16 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
     if text.requires_windows_control_paint() {
         return execute_windows_control_text(context, text, x, y, style, fonts, glyphs, font_state);
     }
-    execute_text_run_with_font_state(context, text, x, y, style, fonts, glyphs, font_state)
+    execute_text_run_with_font_state(
+        context,
+        (text, text.has_arabic()),
+        x,
+        y,
+        style,
+        fonts,
+        glyphs,
+        font_state,
+    )
 }
 
 pub(crate) fn is_windows_unpositioned_nonprinting_run(text: &str, style: &TextStyle) -> bool {
@@ -902,6 +911,7 @@ fn execute_windows_control_text<P: Painter>(
     // dash, including on lines where no discretionary break was taken.
     let has_soft_hyphen = text.has_soft_hyphen();
     let has_zero_width_controls = text.has_zero_width_controls();
+    let has_arabic = text.has_arabic();
     let text: &str = text;
     let visible_glyphs;
     let literal_text;
@@ -950,14 +960,23 @@ fn execute_windows_control_text<P: Painter>(
             return Ok(());
         }
     }
-    execute_text_run_with_font_state(context, text, x, y, style, fonts, glyphs, font_state)
+    execute_text_run_with_font_state(
+        context,
+        (text, has_arabic),
+        x,
+        y,
+        style,
+        fonts,
+        glyphs,
+        font_state,
+    )
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn execute_text_run_with_font_state<P: Painter>(
     context: &P,
-    text: &str,
+    run_text: (&str, bool),
     x: f64,
     y: f64,
     style: &TextStyle,
@@ -965,6 +984,7 @@ fn execute_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
+    let (text, _) = run_text;
     if glyphs.is_empty() {
         return Ok(());
     }
@@ -998,9 +1018,9 @@ fn execute_text_run_with_font_state<P: Painter>(
         context.set_shadow_offset_y(0.0);
         context.set_shadow_blur(*radius);
         // Twice: one blurred pass is fainter near the glyph than Word's glow.
-        let halo = draw_text_run_glyphs(context, text, x, y, style, fonts, glyphs, font_state)
+        let halo = paint_text_run_glyphs(context, run_text, x, y, style, fonts, glyphs, font_state)
             .and_then(|()| {
-                draw_text_run_glyphs(context, text, x, y, style, fonts, glyphs, font_state)
+                paint_text_run_glyphs(context, run_text, x, y, style, fonts, glyphs, font_state)
             });
         clear_text_shadow(context);
         halo?;
@@ -1017,7 +1037,7 @@ fn execute_text_run_with_font_state<P: Painter>(
         }
     }
 
-    let result = draw_text_run_glyphs(context, text, x, y, style, fonts, glyphs, font_state);
+    let result = paint_text_run_glyphs(context, run_text, x, y, style, fonts, glyphs, font_state);
 
     if shadow_applied {
         clear_text_shadow(context);
@@ -1469,9 +1489,9 @@ fn draw_unscaled_outline_glyphs<P: Painter>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_run_glyphs<P: Painter>(
+fn paint_text_run_glyphs<P: Painter>(
     context: &P,
-    text: &str,
+    run_text: (&str, bool),
     x: f64,
     y: f64,
     style: &TextStyle,
@@ -1479,6 +1499,7 @@ fn draw_text_run_glyphs<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
+    let (text, has_arabic) = run_text;
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
     font_state.ensure_text_baseline_alphabetic(context);
 
@@ -1556,7 +1577,7 @@ fn draw_text_run_glyphs<P: Painter>(
     // individually measured glyphs used during layout. This mismatch causes
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
-    if (text_has_arabic(text) || fonts.iter().any(|font| font_state.font_has_features(font)))
+    if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
         && try_fill_featured_glyph_run(context, text, x, y, fonts, glyphs, font_state)?
     {
         record_replay_batch_run(glyphs.len() as u64);
@@ -1578,6 +1599,30 @@ fn draw_text_run_glyphs<P: Painter>(
         context.fill_text(glyph_text, x + glyph.x_offset, y)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn draw_text_run_glyphs<P: Painter>(
+    context: &P,
+    text: &str,
+    x: f64,
+    y: f64,
+    style: &TextStyle,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<(), P::Error> {
+    paint_text_run_glyphs(
+        context,
+        (text, text_has_arabic(text)),
+        x,
+        y,
+        style,
+        fonts,
+        glyphs,
+        font_state,
+    )
 }
 
 // Keep the temporary shaping buffer out of the ordinary glyph replay path.
@@ -1621,8 +1666,48 @@ pub(crate) struct PlacedCharacter<'a> {
 }
 
 #[inline]
+fn has_zero_byte(word: u64) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+    (word.wrapping_sub(ONES) & !word & HIGH_BITS) != 0
+}
+
+#[inline]
+pub(super) fn word_may_contain_text_flag(bytes: u64, e0_mask: u64) -> bool {
+    // D8..DF also admits DC, DE, and DF, which the exact scan skips.
+    has_zero_byte((bytes & u64::from_ne_bytes([0xf8; 8])) ^ u64::from_ne_bytes([0xd8; 8]))
+        || has_zero_byte((bytes ^ u64::from_ne_bytes([0xe0; 8])) & e0_mask)
+        || {
+            let ef = bytes ^ u64::from_ne_bytes([0xef; 8]);
+            has_zero_byte(ef) && {
+                // After EF, bits 0x1c identify 9C..9F and BC..BF, outside the
+                // Arabic ranges. The last lane has no lookahead.
+                let next = bytes >> 8;
+                let non_arabic_lanes =
+                    (next & (next << 1) & (next << 2)) << 3 & u64::from_ne_bytes([0x80; 8]);
+                has_zero_byte(ef | non_arabic_lanes)
+            }
+        }
+}
+
+#[inline]
 pub(crate) fn text_has_arabic(text: &str) -> bool {
-    !text.is_ascii() && text.chars().any(jade_painter::is_arabic)
+    if text.is_ascii() {
+        return false;
+    }
+    let (words, tail) = text.as_bytes().as_chunks::<8>();
+    let scan_start = words
+        .iter()
+        .position(|word| word_may_contain_text_flag(u64::from_le_bytes(*word), u64::MAX))
+        .map_or(text.len() - tail.len(), |index| index * 8);
+    text.as_bytes()[scan_start..]
+        .iter()
+        .position(|&byte| matches!(byte, 0xd8..=0xdb | 0xdd | 0xe0 | 0xef))
+        .is_some_and(|start| {
+            text[scan_start + start..]
+                .chars()
+                .any(jade_painter::is_arabic)
+        })
 }
 
 /// Shapes Arabic joining and requested OpenType features a font span at a
@@ -1752,11 +1837,15 @@ pub(crate) fn is_single_bmp_glyph(text: &str) -> bool {
 /// consecutive batch can then borrow its source span without slicing and
 /// validating the same boundaries for every glyph.
 #[inline]
-fn is_single_bmp_glyph_range(text: &str, start: usize, end: usize) -> bool {
-    matches!(
-        (text.as_bytes().get(start), end.checked_sub(start)),
-        (Some(0..=0x7f), Some(1)) | (Some(0xc2..=0xdf), Some(2)) | (Some(0xe0..=0xef), Some(3))
-    )
+pub(crate) fn is_single_bmp_glyph_range(text: &str, start: usize, end: usize) -> bool {
+    // For valid UTF-8, the first byte's high nibble determines the width.
+    // Zero rejects continuation bytes and four-byte scalars.
+    const BMP_WIDTHS: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 0];
+    let Some(&first) = text.as_bytes().get(start) else {
+        return false;
+    };
+    let width = BMP_WIDTHS[usize::from(first >> 4)];
+    width != 0 && end == start + usize::from(width)
 }
 
 fn try_execute_bmp_glyph_run_batch<P: Painter>(
@@ -1800,9 +1889,26 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
         heap_positions = vec![MaybeUninit::<f64>::uninit(); glyphs.len()];
         &mut heap_positions[..]
     };
-    let mut single_font_run = true;
+    let mut suffix_start = glyphs.len();
+    for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {
+        let start = glyph.text_start as usize;
+        if glyph.font_index != first_font_index || start != text_end {
+            suffix_start = index;
+            break;
+        }
+        let end = glyph.text_end as usize;
+        if !is_single_bmp_glyph_range(run_text, start, end) {
+            return Ok(false);
+        }
+        text_end = end;
+        x_position.write(x + glyph.x_offset);
+    }
 
-    for (glyph, x_position) in glyphs.iter().zip(x_positions.iter_mut()) {
+    let mut single_font_run = true;
+    for (glyph, x_position) in glyphs[suffix_start..]
+        .iter()
+        .zip(x_positions[suffix_start..].iter_mut())
+    {
         // The common font slot was validated before allocating buffers.
         // Distinct slots remain distinct even when descriptors alias.
         if glyph.font_index != first_font_index {
@@ -1830,7 +1936,7 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     }
 
     // SAFETY: the slice and glyph list have the same length, and the completed
-    // loop wrote every slot. Early validation failures return before this
+    // loops wrote every slot. Early validation failures return before this
     // conversion. MaybeUninit<f64> has f64's size/alignment, and both backing
     // buffers stay alive and immutable through the painter call.
     let x_positions = unsafe {
@@ -2542,6 +2648,78 @@ mod discretionary_hyphen_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arabic_prefilter_agrees_with_the_classifier_around_a_word_boundary() {
+        let mut text = String::with_capacity(20);
+        for prefix in ["abcdef", "abcdefg"] {
+            for scalar in (0..=0x10ffff).filter_map(char::from_u32) {
+                text.clear();
+                text.push_str(prefix);
+                text.push(scalar);
+                text.push_str("日本語");
+                assert_eq!(
+                    text_has_arabic(&text),
+                    jade_painter::is_arabic(scalar),
+                    "{scalar:?} after {prefix:?}"
+                );
+            }
+        }
+        assert!(!text_has_arabic("abcdefg\u{0800}日本￥"));
+        assert!(text_has_arabic("abcdefg\u{0800}日本￥ع"));
+        assert!(text_has_arabic("￥abc\u{fb50}"));
+    }
+
+    #[test]
+    fn command_text_keeps_drawing_flags_across_word_boundaries() {
+        for prefix in ["1234567", "123456日本"] {
+            let source = format!("{prefix}\u{200b}abc\u{ad}ع");
+            let borrowed = CommandText::from(source.as_str());
+            assert_eq!(borrowed.as_ref(), source);
+            assert!(borrowed.has_soft_hyphen());
+            assert!(borrowed.has_zero_width_controls());
+            assert!(borrowed.has_arabic());
+
+            let planned = CommandText::from_plan(&source, false);
+            assert_eq!(planned.as_ref(), source);
+            assert!(!planned.has_soft_hyphen());
+            assert!(planned.has_zero_width_controls());
+            assert!(planned.has_arabic());
+        }
+        assert!(CommandText::from_plan("plain ASCII", true).has_soft_hyphen());
+    }
+
+    #[test]
+    fn replay_of_serialized_arabic_text_paints_the_joined_span() {
+        use crate::draw_command::GlyphRunStep;
+        use jade_painter::recording::{Op, RecordingPainter};
+
+        let painter = RecordingPainter::new();
+        let command = DrawCommand::TextRun {
+            text: serde_json::from_str(r#""اب""#).unwrap(),
+            x: 10.0,
+            y: 20.0,
+            style: TextStyle::default(),
+            fonts: vec![Rc::from("12pt Arabic")],
+            glyphs: [(2, 4, 0.0), (0, 2, 7.0)]
+                .into_iter()
+                .map(|(text_start, text_end, x_offset)| GlyphRunStep {
+                    text_start,
+                    text_end,
+                    font_index: 0,
+                    x_offset,
+                })
+                .collect(),
+        };
+
+        execute_command(&painter, &command).unwrap();
+        let painted: Vec<_> = painter
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, Op::FillText(..) | Op::FillShapedText(..)))
+            .collect();
+        assert_eq!(painted, [Op::FillText("اب".into(), 10.0, 20.0)]);
+    }
 
     #[test]
     fn positioned_arabic_keeps_source_byte_order_and_visual_x_coordinates() {
