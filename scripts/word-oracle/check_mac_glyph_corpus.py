@@ -9,6 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from check_mac_character_effects import compare_character_effects
 from check_platform_coordinates import ROOT, checked_file, compare, pdf_origins, read_json, require
 
 
@@ -27,6 +28,8 @@ ARCHIVED_REFERENCE = {
 # those literal characters and origins without expanding or moving the page.
 PDF_PAINT_TRACE = {'yokohama_table'}
 ARABIC_TABLE_FIXTURE = 'table-object-edge-cases'
+CHARACTER_EFFECTS_FIXTURE = 'char-effects'
+PDF_EXPORT_FIXTURES = {ARABIC_TABLE_FIXTURE, CHARACTER_EFFECTS_FIXTURE}
 # The source word مرحبا is stored as base letters in the DOCX. Word's PDF
 # maps four of its shaped glyphs to these single-letter presentation forms.
 WORD_ARABIC_TABLE_FORMS = str.maketrans({
@@ -37,7 +40,6 @@ WORD_ARABIC_TABLE_FORMS = str.maketrans({
 })
 # Keep both comparisons visible while these cases are investigated in #222.
 PENDING = {
-    'char-effects': 'Word paints outline, shadow, emboss and imprint differently',
     'math': 'PDF character mapping and equation layout need separate checks',
     'toc-tc-field-edge-cases': 'Empty simple TC fields reorder visible text in Word',
     'unicode-segmentation': 'Word paints a joined family emoji and reports different Unicode text units',
@@ -49,7 +51,8 @@ def manifest():
         rows = list(csv.DictReader(stream, delimiter='\t'))
     names = {row['fixture'] for row in rows}
     require(len(rows) == len(names) == MANIFEST_SIZE, 'Unexpected corpus size or duplicate fixture')
-    require(EMPTY_REFERENCES | ARCHIVED_REFERENCE.keys() | PDF_PAINT_TRACE | PENDING.keys() <= names,
+    require(EMPTY_REFERENCES | ARCHIVED_REFERENCE.keys() | PDF_PAINT_TRACE
+            | PDF_EXPORT_FIXTURES | PENDING.keys() <= names,
             'Unknown fixture in corpus exceptions')
     require(all(Path(name).name == name and name not in ('', '.', '..') for name in names),
             'Invalid fixture name')
@@ -132,6 +135,7 @@ def replay_captures(row, executable, output, result):
     if name == ARABIC_TABLE_FIXTURE:
         raw = arabic_table_reference(raw)
         reference = arabic_table_reference(reference)
+    if name in PDF_EXPORT_FIXTURES:
         exported = output / f'{name}-jade.pdf'
         command.append(exported)
     subprocess.run(command + ['--final-view', '--without-formatting-marks',
@@ -145,6 +149,8 @@ def replay_captures(row, executable, output, result):
     result['archive'] = compare_capture(name, reference, actual)
     if name == ARABIC_TABLE_FIXTURE:
         result['pdf_export'] = compare_capture(name, raw, pdf_origins(exported, unclipped=True))
+    elif name == CHARACTER_EFFECTS_FIXTURE:
+        result['paint'] = {'error': None, **compare_character_effects(pdf, exported, actual)}
     require(raw['page_count'] == reference['page_count'] == actual['page_count'],
             f'Page count changed: PDF {raw["page_count"]}, archive {reference["page_count"]}, '
             f'Jade {actual["page_count"]}')
@@ -155,7 +161,10 @@ def replay_captures(row, executable, output, result):
 
 def replay(row, executable, output):
     name = row['fixture']
-    selected = 'archive' if name in ARCHIVED_REFERENCE else 'pdf'
+    if name == CHARACTER_EFFECTS_FIXTURE:
+        selected = 'paint'
+    else:
+        selected = 'archive' if name in ARCHIVED_REFERENCE else 'pdf'
     result = {
         'fixture': name,
         'pages': None,

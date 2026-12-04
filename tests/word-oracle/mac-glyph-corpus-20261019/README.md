@@ -118,4 +118,14 @@ non-whitespace glyphs. It reads the exported PDF text positions independently
 of the layout report, including the searchable Arabic glyph positions fixed in
 [#1329](https://github.com/jade-rs/jade-core/pull/1329).
 
+## Legacy character effects
+
+`char-effects` checks the freshly exported PDF against the original Word PDF.
+The visual comparison covers the absolute bounds and colors of 131 filled
+glyphs and the geometry, width and style of 12 outline strokes. It uses the
+same 0.375 pt displacement tolerance. The layout and exported PDF also retain
+the fixture's 81 searchable non-whitespace characters, including one copy of
+the outlined text. The report retains the original raw text comparisons for
+diagnosis alongside the required `paint` result.
+
 [issue #222]: https://github.com/jade-rs/jade-core/issues/222
