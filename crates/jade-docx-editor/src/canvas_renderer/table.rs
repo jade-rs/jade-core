@@ -12345,17 +12345,23 @@ fn windows_floating_table_text_exclusion(
     };
     bounds.left = frame.left - clearance(frame.left - bounds.left, left.0, left.1);
     let distance = bounds.right - frame.right;
-    let trailing_rule = if !displaced_by_overlap
-        && matches!(compatibility_mode, Some(12 | 14))
+    let facing_rules = !displaced_by_overlap
+        && matches!(compatibility_mode, Some(12 | 14..))
         && floating_table_facing_alignment(table).is_some()
-    {
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let trailing_rule = if facing_rules {
         trailing_cell_border_half_px(table)
     } else {
         0.0
     };
+    let measures_from_rule = trailing_rule > 0.0
+        || (facing_rules
+            && compatibility_mode.is_some_and(|mode| mode >= 15)
+            && floating_trailing_rule_is_hidden(table));
     bounds.right = frame.right
-        + if trailing_rule > 0.0 {
-            // The legacy facing frame measures the clearance from its rule.
+        + if measures_from_rule {
+            // Facing placement measures the gap from the table's painted rule.
             distance.max(points_to_px(0.5)) + trailing_rule
         } else {
             clearance(distance, right.0, right.1)
