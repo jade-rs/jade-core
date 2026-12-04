@@ -22526,10 +22526,12 @@ where
                     image,
                     paragraph_index,
                     object.run_index,
-                    frame.paragraph_top,
-                    frame.line_height,
-                    None,
-                    None,
+                    FloatingImageAnchors {
+                        paragraph_top: frame.paragraph_top,
+                        line_height: frame.line_height,
+                        column: None,
+                        text: None,
+                    },
                     None,
                 )?;
             }

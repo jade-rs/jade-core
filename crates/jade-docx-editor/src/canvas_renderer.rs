@@ -1770,6 +1770,13 @@ struct TextRelativePictures<'a> {
     column: Option<(f64, f64)>,
 }
 
+struct FloatingImageAnchors {
+    paragraph_top: f64,
+    line_height: f64,
+    column: Option<(f64, f64)>,
+    text: Option<(f64, f64)>,
+}
+
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
         match self {
@@ -25968,11 +25975,13 @@ where
                         image,
                         paragraph_index,
                         *run_index,
-                        float_anchor_top,
-                        line_height,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: None,
+                        },
                         Some(&mut cache_hyperlink_regions),
-                        float_anchor_column,
-                        None,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -26575,11 +26584,13 @@ where
                         image,
                         paragraph_index,
                         run_index,
-                        float_anchor_top,
-                        line_height,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: text_anchor,
+                        },
                         Some(&mut cache_hyperlink_regions),
-                        float_anchor_column,
-                        text_anchor,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -33116,11 +33127,13 @@ where
                 picture.image,
                 paragraph_index,
                 picture.run_index,
-                anchors.paragraph_top,
-                anchors.line_height,
+                FloatingImageAnchors {
+                    paragraph_top: anchors.paragraph_top,
+                    line_height: anchors.line_height,
+                    column: anchors.column,
+                    text: text_anchor,
+                },
                 hyperlinks.as_deref_mut(),
-                anchors.column,
-                text_anchor,
             );
             self.end_float_layer(layer);
             rendered?;
@@ -33134,11 +33147,8 @@ where
         image: &RunImage,
         paragraph_index: usize,
         run_index: usize,
-        paragraph_start_y: f64,
-        line_height: f64,
+        anchors: FloatingImageAnchors,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-        anchor_column: Option<(f64, f64)>,
-        text_anchor: Option<(f64, f64)>,
     ) -> Result<Option<f64>, JsValue> {
         if !matches!(image.layout.kind, RunImageKind::Floating) {
             return Ok(None);
@@ -33151,13 +33161,13 @@ where
         };
         let transform = self.resolve_floating_object_transform(
             target,
-            image.width_px.unwrap_or(line_height).max(1.0),
-            image.height_px.unwrap_or(line_height).max(1.0),
+            image.width_px.unwrap_or(anchors.line_height).max(1.0),
+            image.height_px.unwrap_or(anchors.line_height).max(1.0),
             &image.layout,
-            paragraph_start_y,
-            line_height,
-            anchor_column,
-            text_anchor,
+            anchors.paragraph_top,
+            anchors.line_height,
+            anchors.column,
+            anchors.text,
         );
 
         // Always record the object region for hit-testing and selection
