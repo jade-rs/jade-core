@@ -741,6 +741,7 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
 
     from generate_windows_cell_picture_control_cases import (
         cell_fixed_margin_variants,
+        cell_vertical_padding_variants,
         cell_vertical_picture_variants,
     )
     from generate_windows_vertical_picture_cases import (
@@ -751,6 +752,8 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     for group, digest, variants in (
         ('cell-fixed-margin-pictures', '35bc9ecaf61de411bff426a9c7e6e4f5d68e3886735633b92c6c56b45b6e6a2d',
          cell_fixed_margin_variants),
+        ('cell-vertical-padding-pictures', '9da6317b44d9b08caed27c8c7cb5cb4bd678fa638163ac39ab7b5f43bf1e4a2b',
+         cell_vertical_padding_variants),
         ('cell-vertical-pictures', 'b7f9e189283d4c111cfb72037bda988186fd648753be4f4ab64a21fc949f85d2',
          cell_vertical_picture_variants),
         ('vertical-facing-pictures', '822dd9581b370ad7e98f81359f580b08c4744dd0fc58d84b0e97d5f61c481b14',
