@@ -34,7 +34,8 @@ from compare_windows_close_dash_print import (
     compare_close_leading_tail_pdf, compare_close_resumed_pdf,
 )
 from generate_windows_close_dash_flow_cases import (
-    close_auto_column_fit_variants, close_narrow_column_origin_variants, close_narrow_column_variants,
+    close_auto_column_fit_variants, close_mask_sampling_variants, close_narrow_column_origin_variants,
+    close_narrow_column_variants,
     close_narrow_terminal_phase_variants,
     close_narrow_terminal_paper_tie_variants, pdf_paper_tie_variants,
     close_auto_compat15_fit_variants, close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
@@ -207,6 +208,7 @@ PDF_PAPER_TIE_CAPTURE_SHA256 = 'f71bd6e8507a8a2683d1caa701266b2ed705274f9ef67889
 NARROW_PAPER_TIE_CAPTURE_SHA256 = '170aca4d369f4227a8fb9c0a363205fadc6d9229bb15d62221502ebfb9f28e3f'
 CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256 = 'e45a299616073ba5f378e4620270fb550b5706b26004fd2725db05f2ae240bee'
 CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256 = '4605365fe2f4f917c2a7d3cc6d0d31f9239c4dac18657839774a4a9a2944e5f4'
+CLOSE_MASK_SAMPLING_CAPTURE_SHA256 = '0b20dc3ebb3b3af2af9047059a6e2d480bde52ee3f22932d5dbfe006bf754bf2'
 CLOSE_NARROW_COLUMN_CAPTURE_SHA256 = '0cf4355848b71ce6947eabbf995ac4ef9b32e96cdaa5e20a08a385ecf5f6b29d'
 CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
@@ -391,8 +393,8 @@ def compare_close_box_foot(word_pdf, native_pdf, fixture):
     )
 
 
-def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture):
-    compare_close_resumed_pdf(word_pdf, native_pdf, fixture)
+def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture, *, first_page=1):
+    compare_close_resumed_pdf(word_pdf, native_pdf, fixture, first_page=first_page)
     compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture)
 
 
@@ -966,7 +968,7 @@ if __name__ == '__main__':
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=mode not in ('pdf-paper-tie', 'auto-unbordered-fit', 'kept-auto-border-fit'), compare_vector_shapes=comparator)
 
-    # Check the repeated and terminal PDF masks on resumed pages.
+    # Check repeated PDF masks and terminal tiles. The page-height cases also cover the leading column.
     for mode, digest, variants in (
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
@@ -978,7 +980,20 @@ if __name__ == '__main__':
                       args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
                       page_size_tolerance=.05, independent_print_layout=True,
-                      compare_vector_shapes=compare_narrow_resumed_pdf)
+                      compare_vector_shapes=partial(
+                          compare_narrow_resumed_pdf, first_page=0 if mode == 'close-narrow-column-page' else 1))
+
+    capture = CAPTURE_ROOT / 'paragraph-close-mask-sampling-controls' / f'word-{WORD_VERSION}.zip'
+    for options, comparator, output in (
+        (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+        (('--without-page-image', '--word-pdf-patterns'),
+         partial(compare_close_resumed_pdf, first_page=0), args.output_directory / 'word-pdf'),
+    ):
+        check_capture(capture, CLOSE_MASK_SAMPLING_CAPTURE_SHA256,
+                      {case[1] for case in close_mask_sampling_variants()},
+                      output.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, options, page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=comparator)
 
     for mode, digest, variants in (
         ('legacy-bar-flow', LEGACY_BAR_FLOW_CAPTURE_SHA256, legacy_bar_flow_variants),

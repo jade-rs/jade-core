@@ -437,6 +437,18 @@ def generate_close_narrow_columns(output, fixtures=FIXTURES, *, variants=close_n
         yield name
 
 
+def close_mask_sampling_variants():
+    base = f'{PREFIX}hairline-join-close-side-double-size'
+    for width, padding, origin in product((9, 13), (0, 4), (1007, 1013)):
+        seed = f'{base}8-space{padding}-column'
+        name = f'{base}{width}-space{padding}-column-mask-origin{origin}'
+        yield seed, name, width, 3500 + origin - 1008, origin
+
+
+def generate_close_mask_sampling_cases(output, fixtures=FIXTURES):
+    yield from generate_close_narrow_columns(output, fixtures, variants=close_mask_sampling_variants)
+
+
 def close_auto_stroke_fit_variants():
     seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
     for height, stroke, columns in product((3480, 3500, 3520), (4, 16), (1, 2)):
@@ -701,6 +713,8 @@ if __name__ == '__main__':
     for fixture in generate_close_auto_column_fit(FIXTURES):
         print(fixture)
     for fixture in generate_close_narrow_columns(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_mask_sampling_cases(FIXTURES):
         print(fixture)
     for variants in (close_auto_stroke_fit_variants, close_auto_leading_fit_variants):
         for fixture in generate_close_auto_fit_controls(FIXTURES, variants()):

@@ -9747,6 +9747,38 @@
     "fixture": "word-windows-edge-paragraph-mirrored-indent-tabs-start2-margin1-mirror1",
     "docx_sha256": "220f0775b789f3f43121c3cebaba501e15283341a0df91cfe221abac8ba4f3b6"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size13-space0-column-mask-origin1007",
+    "docx_sha256": "b14990f069459ee60488159beb6420407fb69b0cf35479027d2f3c211a991a8e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size13-space0-column-mask-origin1013",
+    "docx_sha256": "c13f42c60788ea55eb64d05dc27a8f1a4146b1e81d91789aba14054e3e225514"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size13-space4-column-mask-origin1007",
+    "docx_sha256": "41e12b3216e6b0b43cf143b0e36a81a4a13deb6aa1dc3120d2d4371322b1e62b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size13-space4-column-mask-origin1013",
+    "docx_sha256": "771d52f65c62456cb98a71a3e95e8ed3434d69cde8d6b43f5025e83a64a2e306"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size9-space0-column-mask-origin1007",
+    "docx_sha256": "e18d9c80fd9a26234a9417a6b04da7bfc92610b2fd69888c2470a18d0ae14577"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size9-space0-column-mask-origin1013",
+    "docx_sha256": "b2519c36dbddda5729e7a6feb0b796186672c9d8cd74927f9508acd9da44563c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size9-space4-column-mask-origin1007",
+    "docx_sha256": "88391611e099f94702aff339d0c44a37945f284d1f6681047d2b7992ba58fb72"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size9-space4-column-mask-origin1013",
+    "docx_sha256": "45006439a386d3ffc06143b48587af97d24735a949d01f64aa37dbae610373b8"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

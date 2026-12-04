@@ -3348,9 +3348,9 @@ struct DoubleParagraphBorderJoin {
     inner_gap: Option<[f64; 2]>,
 }
 
-/// Printer-grid anchors of the last full side tile on each page of a continued box.
+/// Sides of a box with a full tile after a flow break.
 #[derive(Default)]
-pub struct WordPdfCloseDashAnchors(FxHashMap<(usize, usize, bool), f64>);
+pub struct WordPdfCloseDashAnchors(rustc_hash::FxHashSet<(usize, usize, bool)>);
 
 struct WordPdfCloseDashPass {
     anchors: WordPdfCloseDashAnchors,
@@ -28306,9 +28306,8 @@ where
                     .and_then(|outgoing| outgoing.separator)
                     .map(|_| (paragraph_index, flow));
             }
-            // A column break shares the page's mask with the part of the
-            // same box in the preceding column. Record after the flow break,
-            // then apply the page's anchor to both columns on the replay.
+            // Record which sides continue after a flow break before painting
+            // the printed masks on the preceding and following columns.
             pass.group
                 .filter(|&(_, first_flow)| pass.replay || flow != first_flow)
                 .map(|(group, first_flow)| (group, flow.0 == first_flow.0))
@@ -28643,40 +28642,50 @@ where
             return false;
         };
         let period = width * pattern.iter().sum::<f64>();
-        let tiles = ((end - tile_start) / period + 1e-7).floor();
-        if tiles < 1.0 {
+        let tiles = ((end - tile_start) / period + 1e-7).floor() as usize;
+        let rows = ((period / dot).round() as usize) / 3;
+        if tiles == 0 || rows < 2 {
             return false;
         }
 
-        // Word reuses the last full mask on this page of the resumed box.
-        // Keep the terminal clipped tile on the print grid.
         let key = (group, self.current_page_number, side == BorderSide::Right);
         let pass = self.word_pdf_close_dashes.as_mut().expect("PDF tile pass");
         if !pass.replay {
-            pass.anchors.0.insert(key, tile_start);
+            pass.anchors.0.insert(key);
             return false;
         }
-        let Some(&anchor) = pass.anchors.0.get(&key) else {
+        if !pass.anchors.0.contains(&key) {
             return false;
-        };
-        let full_end = tile_start + tiles * period;
-        // The shared mask in the box's first page is one printer dot
-        // later when a second column supplies the repeat phase.
-        let phase_dots = if shared_with_leading_column { 3.0 } else { 2.0 };
-        let phase = (phase_dots * dot - anchor).rem_euclid(period);
+        }
+        let full_end = tile_start + tiles as f64 * period;
         let left = match side {
             BorderSide::Right => outer - (edge.width_px + width) * 0.5,
             _ => outer + (edge.width_px - width) * 0.5,
         };
-        for (offset, run) in border_styles::pattern_runs(
-            border_styles::Pattern::Dash(pattern),
-            (full_end - tile_start - phase + period) / width,
-            1.0,
-        ) {
-            let mark = tile_start + phase - period + offset * width;
-            let top = mark.max(tile_start);
-            let bottom = (mark + run * width).min(full_end);
-            self.fill_vector_rect(left, top, width, bottom - top, &edge.color, commands_out);
+        // Word restarts the raster tile at each side segment, including
+        // segments after a divider in the same column. At the start of a
+        // period, a three-dot sample begins exactly at the clipped edge.
+        let period_dots = (period / dot).round() as usize;
+        let starts_at_period =
+            ((tile_start / dot).round() as i64).rem_euclid(period_dots as i64) == 0;
+        let shift = if starts_at_period && period_dots.is_multiple_of(3) {
+            // Resolve an exact sample tie to the next printer dot.
+            (1.5 - 1e-6) * dot
+        } else {
+            2.0 * dot
+        };
+        for tile in 0..tiles {
+            self.paint_word_pdf_close_dash_mask(
+                left,
+                tile_start + tile as f64 * period,
+                width,
+                period,
+                rows,
+                shift,
+                true,
+                &edge.color,
+                commands_out,
+            );
         }
         let tail_height = (end - full_end).max(0.0);
         // The last clipped tile of a resumed box supplies its own mask.
