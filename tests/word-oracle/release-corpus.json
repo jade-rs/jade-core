@@ -61310,6 +61310,102 @@
     {
       "fixture": "word-windows-edge-auto-terminal-mark-calibri-halfpt28-objects1",
       "docx_sha256": "9cfb39bed72010e4e61fe4118f02d0062622b8bf0cbeffb3a6585b371870d2a5"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial14-pair-compat14",
+      "docx_sha256": "93fc8b5ede10071eee9cec5502db6ac0cb7d8fb30c99011ed57c258749dd3bc9"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial14-pair-compat15",
+      "docx_sha256": "73211874ee40f6e29d532501c24b8a9cada93da11bc4db1ed81da9b8ca8ae08e"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial14-plain-compat14",
+      "docx_sha256": "dabc6d2352ba7e3967aa7e291a51eed409a8ea64624b5c4cf66148798dd22fa8"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial14-plain-compat15",
+      "docx_sha256": "9167994c189af62c914d5ee8946cb7b60c93ac9518e88e7ee7632b3924ed3350"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial8-pair-compat14",
+      "docx_sha256": "85b846e1d0d880625993b9023ac78cacbed031be5933ec8159a2ab52d527778f"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial8-pair-compat15",
+      "docx_sha256": "a0e8f72e429472e871496ae3ea2b3475973effd69c28c44edb7482ddcde60ba0"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial8-plain-compat14",
+      "docx_sha256": "9925261bf231085747cbe110a458e49f0c0965fd64c4fff07e4a6043bd66822d"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-arial8-plain-compat15",
+      "docx_sha256": "49c3cfced25c2af84157d49292da89e4ea992ff6238ca43fd8f0627dda9ae511"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-inherit-pair-compat14",
+      "docx_sha256": "b2df696fe8e8b552dc6f3f391b516b0dde4f474f386dca02f458dd001ea178c7"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-inherit-pair-compat15",
+      "docx_sha256": "7780df4a39c6b7f9d6ec04bfaf8fe0fd9cc3342bdadb7d3e43affe516b1ddd36"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-inherit-plain-compat14",
+      "docx_sha256": "8748051f92fc25078add572d0eb96e3790354c6e0311358b81efd2404b0e4b10"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-inside-inherit-plain-compat15",
+      "docx_sha256": "3f47b4df20864595e1f4409a451e34be2e50ca07b06500ab8c5b1760f1277734"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial14-pair-compat14",
+      "docx_sha256": "111509e1582583561116f3cd47f432e7350513886f1ae4fdba94fdbc2edb76cc"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial14-pair-compat15",
+      "docx_sha256": "71aa751440763e7be6015f30d35d741969e8da50bab7430f97bd2f1f370a6199"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial14-plain-compat14",
+      "docx_sha256": "7d6a62ce0bdae27a56369348d0197b71bcde6e5cb779164e3f0182417b7f2c61"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial14-plain-compat15",
+      "docx_sha256": "4eadd7732a07b2e5d336b5b0aae2c88fe225a9a48b387c84861a970e2c19f934"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial8-pair-compat14",
+      "docx_sha256": "b9132f773a6a897fb75b0a3ed4696314b7c68ac09ef472538ae0bee2b08c84db"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial8-pair-compat15",
+      "docx_sha256": "68424c1cc8b2b0163ac92ff70fbde30abdfe0256866a57bc6f068fe555ae26be"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial8-plain-compat14",
+      "docx_sha256": "4e865f6e957583d40bbeeadd1fce238c6d72c8de527b9287025c30b7b5927e97"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-arial8-plain-compat15",
+      "docx_sha256": "4e232bdf3022c3f1d51ab4c00e42b064124e023bfe79a335335e838b1aa5ec82"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-inherit-pair-compat14",
+      "docx_sha256": "556dbe56f5c53ba9ff11dc7ec5c058f2b232fa3d07da5e0a596bb545c79fe83f"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-inherit-pair-compat15",
+      "docx_sha256": "4b73f9090ae32ddb64f6be7ae22167e7db8aa95e28dae180e5f0afe12a64ff29"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-inherit-plain-compat14",
+      "docx_sha256": "4e4fc7c674157a8b01cc45447aa2d06f8a5830901ae9e5b09476f9ddaf48a793"
+    },
+    {
+      "fixture": "word-windows-edge-manual-empty-band-terminal-inherit-plain-compat15",
+      "docx_sha256": "1f765cd0a28e800ad33c0481e69c1aa256223f621a290d46b04c3f21532e76dd"
     }
   ]
 }

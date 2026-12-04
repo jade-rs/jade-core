@@ -282,6 +282,8 @@ pub struct ParagraphStyle {
     pub word_proportional_line_sizing: Option<crate::line_metrics::WordProportionalLineSizing>,
     /// Windows Word sizes the empty line after a trailing hard break from the paragraph mark.
     pub windows_empty_end_line_height_px: Option<f64>,
+    /// Automatic spacing applied to a Windows Word line occupied only by a manual break.
+    pub windows_empty_break_line_multiple: Option<f64>,
     /// Prepared first-letter drop-cap geometry. Its occupied width is consumed
     /// by this shared wrapper for every affected line; renderers must not
     /// independently recalculate wrap boundaries.
@@ -450,6 +452,7 @@ impl Default for ParagraphStyle {
             numbering_border_box: None,
             word_proportional_line_sizing: None,
             windows_empty_end_line_height_px: None,
+            windows_empty_break_line_multiple: None,
             drop_cap: None,
             float_line_segments: Vec::new(),
             hyphenation: None,
@@ -5198,34 +5201,8 @@ impl WrappedLine {
             && crate::line_metrics::word_layout_platform()
                 == crate::line_metrics::WordLayoutPlatform::Mac
         {
-            // A line containing only a manual break takes that run's Latin
-            // font box, not the tallest visible face elsewhere in the paragraph.
-            // Require resolved size/font inputs; partial or unknown properties
-            // retain the caller's conservative paragraph estimate.
-            let properties = self.break_properties.as_deref()?;
-            let size = properties.font_size?;
-            if !size.is_finite()
-                || size <= 0.0
-                || !(properties.font_family.is_some()
-                    || properties
-                        .fonts
-                        .as_ref()
-                        .is_some_and(|fonts| fonts.ascii.is_some() || fonts.h_ansi.is_some()))
-            {
-                return None;
-            }
-            let style = crate::font_resolver::resolve_run_style_for_wrap(Some(properties), None);
-            let (ascent, descent) = crate::line_metrics::word_font_vertical_metrics_px(
-                &style.font_descriptor_latin_ascii,
-            )?;
-            let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(
-                properties,
-            )));
-            return Some((
-                ascent + border,
-                descent + border,
-                ascent + descent + 2.0 * border,
-            ));
+            let (ascent, descent) = self.empty_break_font_box_px()?;
+            return Some((ascent, descent, ascent + descent));
         }
         let visible = self.clusters.iter().any(|cluster| !cluster.is_whitespace);
         let mut extent: Option<(f64, f64)> = None;
@@ -5261,6 +5238,27 @@ impl WrappedLine {
                 Some(extent.map_or((a, d), |(ascent, descent)| (ascent.max(a), descent.max(d))));
         }
         extent.map(|(ascent, descent)| (ascent, descent, tallest_face))
+    }
+
+    /// The Latin font box of a line containing only a manual break.
+    fn empty_break_font_box_px(&self) -> Option<(f64, f64)> {
+        let properties = self.break_properties.as_deref()?;
+        let size = properties.font_size?;
+        if !size.is_finite()
+            || size <= 0.0
+            || !(properties.font_family.is_some()
+                || properties
+                    .fonts
+                    .as_ref()
+                    .is_some_and(|fonts| fonts.ascii.is_some() || fonts.h_ansi.is_some()))
+        {
+            return None;
+        }
+        let style = crate::font_resolver::resolve_run_style_for_wrap(Some(properties), None);
+        let (ascent, descent) =
+            crate::line_metrics::word_font_vertical_metrics_px(&style.font_descriptor_latin_ascii)?;
+        let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(properties)));
+        Some((ascent + border, descent + border))
     }
 
     /// Windows-only candidate for a soft line containing only ZWJ in Arial.
@@ -5359,9 +5357,22 @@ impl WrappedLine {
         if let Some(grid) = style.word_grid_line_sizing {
             return grid.line_height_px(self.line_box_px(true).map(|(a, d)| a + d), fallback_px);
         }
-        if self.break_kind == LineBreakKind::ParagraphEnd && self.clusters.is_empty() {
-            if let Some(height) = style.windows_empty_end_line_height_px {
-                return height;
+        if self.clusters.is_empty() {
+            match self.break_kind {
+                LineBreakKind::ParagraphEnd => {
+                    if let Some(height) = style.windows_empty_end_line_height_px {
+                        return height;
+                    }
+                }
+                LineBreakKind::Hard(_) => {
+                    if let Some(height) = style.windows_empty_break_line_multiple.and_then(|multiple| {
+                        self.empty_break_font_box_px()
+                            .map(|(ascent, descent)| (ascent + descent) * multiple)
+                    }) {
+                        return height.max(points_to_px(1.0));
+                    }
+                }
+                _ => {}
             }
         }
         style
@@ -5406,6 +5417,7 @@ impl WrappedLine {
         }
         if style.word_proportional_line_sizing.is_none()
             && style.windows_empty_end_line_height_px.is_none()
+            && style.windows_empty_break_line_multiple.is_none()
         {
             return None;
         }
