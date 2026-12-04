@@ -5920,6 +5920,8 @@ pub struct FloatLineSegment {
     /// Windows keeps whole words when flowing between the drawing's
     /// segments. The same rule applies to square and contour wrapping.
     pub windows_square_drawing: bool,
+    /// A one-sided Windows contour keeps words intact across physical bands.
+    pub windows_one_sided_contour: bool,
 }
 
 /// Fallback minimum width of the free segments in a both-sides wrapping band.
@@ -6208,6 +6210,20 @@ fn line_available_segment_with_contour_bottom(
                 continue;
             }
         }
+        if wrap_text == WrapTextSide::Largest
+            && excl.polygon.is_some()
+            && word_compatibility.is_some_and(|mode| mode >= 15)
+        {
+            // Modern Word chooses an outside side from the whole contour
+            // and follows that edge as it varies across the line bands.
+            let left = excl.left - content_left;
+            let right = content_right - excl.right;
+            wrap_text = if left >= right - 1.0e-7 {
+                WrapTextSide::Left
+            } else {
+                WrapTextSide::Right
+            };
+        }
         let interval = match wrap_text {
             WrapTextSide::Left => Some((
                 intervals
@@ -6326,7 +6342,7 @@ fn line_available_segments_with_contour_bottom(
     content_right: f64,
     exclusions: &[FloatExclusion],
     compatibility_mode: Option<u32>,
-) -> (smallvec::SmallVec<[(f64, f64); 2]>, bool) {
+) -> (smallvec::SmallVec<[(f64, f64); 2]>, bool, bool) {
     let windows = crate::line_metrics::word_layout_platform()
         == crate::line_metrics::WordLayoutPlatform::Windows;
     let word_compatibility = compatibility_mode.filter(|_| windows);
@@ -6342,7 +6358,7 @@ fn line_available_segments_with_contour_bottom(
         )]
     };
     if content_right <= content_left {
-        return (single(), false);
+        return (single(), false, false);
     }
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
     let mut windows_square_drawing = windows;
@@ -6361,7 +6377,8 @@ fn line_available_segments_with_contour_bottom(
             let keep_whole_words = word_compatibility.is_some_and(|mode| mode >= 15)
                 && exclusion.square_drawing
                 && exclusion.polygon.is_none();
-            return (single(), keep_whole_words);
+            let one_sided_contour = word_compatibility.is_some() && exclusion.polygon.is_some();
+            return (single(), keep_whole_words, one_sided_contour);
         }
         if exclusion.polygon.is_some() {
             windows_square_drawing = false;
@@ -6385,7 +6402,7 @@ fn line_available_segments_with_contour_bottom(
         }
     }
     if occupied.is_empty() {
-        return (single(), false);
+        return (single(), false, false);
     }
     let minimum_width = if windows_square_drawing {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
@@ -6410,9 +6427,9 @@ fn line_available_segments_with_contour_bottom(
     }
     let windows_drawing_words = windows_square_drawing || windows_contour_drawing;
     if gaps.len() >= 2 {
-        (gaps, windows_drawing_words)
+        (gaps, windows_drawing_words, false)
     } else {
-        (single(), windows_drawing_words)
+        (single(), windows_drawing_words, false)
     }
 }
 
@@ -6600,15 +6617,16 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
         .unwrap_or(safe_height);
     for index in 0..physical_line_count {
         let line_top = first_line_top + safe_height * index as f64 + origin_shift;
-        let (segments, windows_square_drawing) = line_available_segments_with_contour_bottom(
-            line_top,
-            line_top + safe_height,
-            line_top + contour_height,
-            content_left,
-            content_right,
-            exclusions,
-            compatibility_mode,
-        );
+        let (segments, windows_square_drawing, windows_one_sided_contour) =
+            line_available_segments_with_contour_bottom(
+                line_top,
+                line_top + safe_height,
+                line_top + contour_height,
+                content_left,
+                content_right,
+                exclusions,
+                compatibility_mode,
+            );
         let mut band_used = false;
         for (start_x, width) in segments {
             if width <= f64::EPSILON {
@@ -6629,6 +6647,7 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
                 },
                 shares_band_with_previous: band_used,
                 windows_square_drawing,
+                windows_one_sided_contour,
             });
             band_used = true;
         }
@@ -6636,18 +6655,21 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
             // A blocked nongrid line can start at the earliest overlapping
             // object's bottom. Recheck all exclusions there: stacked objects
             // or a remaining side obstruction may require another clearance.
-            let clearance_bottom = (EXACT_CLEARANCE && safe_height > 0.0)
-                .then(|| {
-                    exclusions
-                        .iter()
-                        .filter(|exclusion| {
-                            exclusion.overlaps_line(line_top, line_top + safe_height)
-                        })
-                        .map(|exclusion| exclusion.bottom)
-                        .filter(|bottom| bottom.is_finite() && *bottom > line_top)
-                        .min_by(f64::total_cmp)
-                })
-                .flatten();
+            // A one-sided Windows contour resumes on the paragraph's line
+            // pitch when its requested side is occupied.
+            let clearance_bottom =
+                (EXACT_CLEARANCE && safe_height > 0.0 && !windows_one_sided_contour)
+                    .then(|| {
+                        exclusions
+                            .iter()
+                            .filter(|exclusion| {
+                                exclusion.overlaps_line(line_top, line_top + safe_height)
+                            })
+                            .map(|exclusion| exclusion.bottom)
+                            .filter(|bottom| bottom.is_finite() && *bottom > line_top)
+                            .min_by(f64::total_cmp)
+                    })
+                    .flatten();
             if let Some(bottom) = clearance_bottom {
                 let advance = bottom - line_top;
                 let bands = (advance / safe_height).ceil() as usize;
@@ -10638,7 +10660,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .is_some_and(|segment| segment.windows_square_drawing)
                     && (paragraph_style.line_shares_float_band(current_index)
                         || paragraph_style.line_shares_float_band(current_index + 1));
-                let float_word_end = if shares_float_band
+                let one_sided_contour = windows_float_words
+                    && paragraph_style
+                        .float_line_segments
+                        .get(current_index)
+                        .is_some_and(|segment| segment.windows_one_sided_contour);
+                let float_word_end = if (shares_float_band || one_sided_contour)
                     && current_line_tab_stops.is_empty()
                     && (current_width <= f64::EPSILON
                         || current_line_clusters
@@ -10679,6 +10706,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || (paragraph_style.line_shares_float_band(next_index)
                             && (next_index + 1..paragraph_style.float_line_segments.len())
                                 .take_while(|&index| paragraph_style.line_shares_float_band(index))
+                                .any(segment_fits_word))
+                        || (one_sided_contour
+                            && (next_index + 1..paragraph_style.float_line_segments.len())
                                 .any(segment_fits_word))
                         || (paragraph_style.skipped_float_lines_before(next_index) > 0
                             && paragraph_style.line_base_width(frame_available, next_index)
@@ -15211,6 +15241,7 @@ mod float_exclusion_tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: false,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
                 FloatLineSegment {
                     start_x: 100.0,
@@ -15219,6 +15250,7 @@ mod float_exclusion_tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: false,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
             ]
         );
@@ -15293,6 +15325,7 @@ mod float_exclusion_tests {
                         exact_clearance_height: 0.0,
                         shares_band_with_previous: false,
                         windows_square_drawing: false,
+                        windows_one_sided_contour: false,
                     })
                 }
             })
@@ -18681,6 +18714,7 @@ mod tests {
                         exact_clearance_height: 0.0,
                         shares_band_with_previous: index == 1,
                         windows_square_drawing: false,
+                        windows_one_sided_contour: false,
                     })
                     .collect();
                 let heights = WrappedLine::line_heights_px_with_numbering_ascent(
@@ -18749,6 +18783,7 @@ mod tests {
                 exact_clearance_height: 0.0,
                 shares_band_with_previous: index == 1,
                 windows_square_drawing: false,
+                windows_one_sided_contour: false,
             })
             .collect();
         let heights = WrappedLine::line_heights_px_with_numbering_ascent(
@@ -18842,6 +18877,7 @@ mod tests {
                     exact_clearance_height: f64::from(*clearance),
                     shares_band_with_previous: continuation,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 });
                 if continuation {
                     band_height = band_height.max(height);
@@ -19402,6 +19438,7 @@ mod tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: false,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
                 FloatLineSegment {
                     start_x: 0.0,
@@ -19410,6 +19447,7 @@ mod tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: false,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
             ],
             ..ParagraphStyle::default()
@@ -19432,6 +19470,7 @@ mod tests {
             exact_clearance_height: 0.0,
             shares_band_with_previous,
             windows_square_drawing: true,
+            windows_one_sided_contour: false,
         };
         for (text, plan, expected) in [
             (
@@ -19476,6 +19515,7 @@ mod tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: false,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
                 FloatLineSegment {
                     start_x: 120.0,
@@ -19484,6 +19524,7 @@ mod tests {
                     exact_clearance_height: 0.0,
                     shares_band_with_previous: true,
                     windows_square_drawing: false,
+                    windows_one_sided_contour: false,
                 },
             ],
             break_clears: vec![(3, BreakClear::Right)],

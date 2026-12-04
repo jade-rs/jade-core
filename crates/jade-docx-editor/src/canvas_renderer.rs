@@ -13238,6 +13238,7 @@ where
             segment.exact_clearance_height.to_bits().hash(&mut hasher);
             segment.shares_band_with_previous.hash(&mut hasher);
             segment.windows_square_drawing.hash(&mut hasher);
+            segment.windows_one_sided_contour.hash(&mut hasher);
         }
         ((paragraph_style.default_tab_width * 100.0) as i64).hash(&mut hasher);
         ((paragraph_style.tab_origin_offset * 100.0) as i64).hash(&mut hasher);

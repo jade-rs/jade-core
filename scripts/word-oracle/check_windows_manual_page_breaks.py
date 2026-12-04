@@ -971,6 +971,23 @@ def check_modern_contour_pictures(output_dir, native_executable, system_fonts):
 
 
 
+
+def check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_side_cases import contour_side_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-picture-wrap-sides' / f'word-{WORD_VERSION}.zip',
+        '6f43d6eb6cb0a3129ff36459b1f99c0d8cd2d4775cbe9577a966f4b03548e92c',
+        {name for name, *_ in contour_side_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1134,6 +1151,7 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
+    check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
