@@ -12625,17 +12625,20 @@ impl WordDocument {
     /// A created one states the page the last section is laid out with, so
     /// the reopened document lays out the same: written empty, the page
     /// setup edit that created it saved its own change but dropped the page
-    /// size and line grid. In a document without section properties that is
+    /// size and line grid. In a file without section properties that is
     /// Word's default section ([`SectionProperties::word_default`]); when
     /// only paragraphs end sections, the last one has no properties of its
-    /// own and takes the document's page settings.
+    /// own and takes the document's page settings (the first section's),
+    /// with no line grid or columns.
     ///
     /// [`SectionProperties::word_default`]: jade_docx_reader::SectionProperties::word_default
     fn ensure_default_sect_pr_id(&mut self) -> Result<Option<XmlNodeId>, String> {
-        let inherited_page = self
+        // Taken now: an edit may already have given the model's last
+        // section properties of its own, but the page it laid out with
+        // follows the first section.
+        let document_page = self
             .document
             .as_deref()
-            .filter(|document| document.default_section.is_none())
             .and_then(|document| document.page_settings.clone());
         let Some(raw) = self.raw_document.as_mut() else {
             return Ok(None);
@@ -12651,6 +12654,13 @@ impl WordDocument {
         {
             return Ok(Some(id));
         }
+        // Chosen by the file, not the model (which an edit may already have
+        // changed): a file with section properties only on paragraphs lays
+        // its last section out with the document's page; one with none at
+        // all, with Word's default section.
+        let mut sect_pr_ids = Vec::new();
+        Self::collect_element_ids_by_name(raw.root(), "w:sectPr", &mut sect_pr_ids);
+        let inherited_page = document_page.filter(|_| !sect_pr_ids.is_empty());
         let mut body_ids = Vec::new();
         Self::collect_element_ids_by_name(raw.root(), "w:body", &mut body_ids);
         let body_id = body_ids

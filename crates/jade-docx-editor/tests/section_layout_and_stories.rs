@@ -15,7 +15,7 @@ use jade_docx_editor::word_document::WordDocument;
 use jade_docx_headless_api::{
     HeadlessCommand, HeadlessDocGrid, HeadlessEditRequest, HeadlessLineNumbering,
     HeadlessPageNumbering, HeadlessQuery, HeadlessQueryRequest, HeadlessQueryResult,
-    HeadlessSectionBreakType, HeadlessSectionColumn, HeadlessSectionColumns,
+    HeadlessSectionBreakType, HeadlessSectionColumn, HeadlessSectionColumns, HeadlessSectionLayout,
     HeadlessSectionLayoutPatch, HeadlessSectionScope,
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -1580,5 +1580,90 @@ fn a_break_in_a_last_section_without_properties_leaves_section_one_alone() {
             "continuous",
             "{label}"
         );
+    }
+}
+
+/// [`without_body_section_properties`] with a first section on a page that
+/// is nothing like Word's default: landscape, its own margins, two columns
+/// and a line grid.
+fn without_body_section_properties_on_an_odd_page() -> Vec<u8> {
+    with_document_xml(&without_body_section_properties(), |xml| {
+        let page = r#"<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="709" w:footer="709" w:gutter="0"/>"#;
+        assert_eq!(xml.matches(page).count(), 1, "{xml}");
+        xml.replacen(
+            page,
+            r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="500" w:right="600" w:bottom="700" w:left="800" w:header="300" w:footer="400" w:gutter="100"/><w:cols w:num="2" w:space="720"/>"#,
+            1,
+        )
+        .replacen(
+            "<w:titlePg/>",
+            r#"<w:titlePg/><w:docGrid w:type="lines" w:linePitch="400"/>"#,
+            1,
+        )
+    })
+}
+
+/// A section's whole layout, wherever it sits and however it starts.
+fn page_of(document: &WordDocument, section: usize) -> HeadlessSectionLayout {
+    let mut layout = document.section_layout(Some(section));
+    layout.section = 0;
+    layout.section_count = 0;
+    layout.start = String::new();
+    layout
+}
+
+#[test]
+fn a_last_section_without_properties_keeps_its_page_when_it_gets_them() {
+    // The created w:sectPr took Word's default page whenever the edit had
+    // already given the model's last section properties: a landscape
+    // last section was saved portrait with a line grid.
+    let bytes = without_body_section_properties_on_an_odd_page();
+    let original = load_bytes(&bytes);
+    assert_eq!(original.section_count(), 2);
+    let first = page_of(&original, 0);
+    let last = page_of(&original, 1);
+    assert!(last.landscape, "{last:?}");
+
+    let mut edited = load_bytes(&bytes);
+    let caret = SelectionRange::collapsed(TextPosition::new(edited.paragraph_count() - 1, 0));
+    apply(
+        &mut edited,
+        Some(caret),
+        vec![HeadlessCommand::SetSectionLayout {
+            scope: HeadlessSectionScope::Caret,
+            patch: Box::new(HeadlessSectionLayoutPatch {
+                margin_top: Some(100.0),
+                ..Default::default()
+            }),
+        }],
+    );
+    let mut expected = last.clone();
+    expected.margin_top = 100.0;
+    for (label, document) in [
+        ("in the session", &edited),
+        ("reopened", &load_bytes(&edited.export_docx().unwrap())),
+    ] {
+        assert_eq!(page_of(document, 0), first, "page setup, {label}");
+        assert_eq!(page_of(document, 1), expected, "page setup, {label}");
+    }
+
+    let mut split = load_bytes(&bytes);
+    apply(
+        &mut split,
+        None,
+        vec![HeadlessCommand::InsertSectionBreak {
+            paragraph: 5,
+            offset: 3,
+            break_type: HeadlessSectionBreakType::Continuous,
+        }],
+    );
+    for (label, document) in [
+        ("in the session", &split),
+        ("reopened", &load_bytes(&split.export_docx().unwrap())),
+    ] {
+        assert_eq!(document.section_count(), 3, "{label}");
+        assert_eq!(page_of(document, 0), first, "break, {label}");
+        assert_eq!(page_of(document, 1), last, "break, {label}");
+        assert_eq!(page_of(document, 2), last, "break, {label}");
     }
 }
