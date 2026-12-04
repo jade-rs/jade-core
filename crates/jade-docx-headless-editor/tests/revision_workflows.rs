@@ -485,14 +485,26 @@ fn tracked_heading_table_decisions_can_be_reviewed_separately() {
         .into_iter()
         .filter(|id| !row_ids.contains(id))
         .collect();
-    // Joining the heading while its table survives would lose the grid.
-    assert!(apply_headless_commands(
-        &tracked,
-        &HeadlessEditRequest {
-            commands: vec![decide(true, heading_ids.clone())]
-        }
-    )
-    .is_err());
+    // Deciding the heading alone clears its mark without joining across
+    // the surviving table or changing the table's pending row decisions.
+    let heading_first = edit(&tracked, vec![decide(true, heading_ids.clone())]);
+    let heading_xml = part(&heading_first, "word/document.xml");
+    let heading_doc = roxmltree::Document::parse(&heading_xml).unwrap();
+    let table_xml = |document: &roxmltree::Document<'_>| {
+        let table = document
+            .descendants()
+            .find(|n| n.has_tag_name((NS, "tbl")))
+            .unwrap();
+        document.input_text()[table.range()].to_owned()
+    };
+    assert_eq!(table_xml(&heading_doc), table_xml(&doc));
+    assert_eq!(body_paragraph_count(&heading_first), 2);
+    assert_eq!(final_text(&heading_first), "HETAIL");
+    let decided = edit(&heading_first, vec![decide(true, row_ids.clone())]);
+    assert_eq!(table_shape(&decided), None);
+    // The earlier decision already kept this paragraph boundary.
+    assert_eq!(body_paragraph_count(&decided), 2);
+    assert_eq!(final_text(&decided), "HETAIL");
     for accept in [false, true] {
         let rows_first = edit(&tracked, vec![decide(accept, row_ids.clone())]);
         let decided = edit(&rows_first, vec![decide(accept, heading_ids.clone())]);
@@ -572,7 +584,7 @@ fn heading_table_review_and_delete_undo_redo_restore_the_package() {
             part(&document.export_docx().unwrap(), "word/document.xml"),
             tracked_xml
         );
-        // A refused selective decision must leave the live document untouched.
+        // A selective decision keeps the table and can be undone independently.
         let xml = part(&tracked, "word/document.xml");
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let heading_mark = doc
@@ -585,13 +597,49 @@ fn heading_table_review_and_delete_undo_redo_restore_the_package() {
             .attribute((NS, "id"))
             .unwrap()
             .to_owned();
-        assert!(document
-            .accept_revisions(None, None, None, Some(&heading_mark))
-            .is_err());
+        selection = apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            selection,
+            &HeadlessEditRequest {
+                commands: vec![decide(true, vec![heading_mark])],
+            },
+        )
+        .unwrap();
+        let selective = document.export_docx().unwrap();
+        assert_eq!(table_shape(&selective), table_shape(&tracked));
+        assert_eq!(body_paragraph_count(&selective), 2);
+        assert_eq!(final_text(&selective), final_text(&tracked));
+        let selective_xml = part(&selective, "word/document.xml");
+        let selective_doc = roxmltree::Document::parse(&selective_xml).unwrap();
+        let table = |document: &roxmltree::Document<'_>| {
+            let node = document
+                .descendants()
+                .find(|n| n.has_tag_name((NS, "tbl")))
+                .unwrap();
+            document.input_text()[node.range()].to_owned()
+        };
+        assert_eq!(table(&selective_doc), table(&doc));
+        {
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap());
+        }
         assert_eq!(
             part(&document.export_docx().unwrap(), "word/document.xml"),
             tracked_xml
         );
+        {
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.redo(&mut ctx).unwrap());
+        }
+        assert_eq!(
+            part(&document.export_docx().unwrap(), "word/document.xml"),
+            selective_xml
+        );
+        {
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap());
+        }
         selection = apply_headless_commands_with_executor_to_document(
             &mut document,
             &mut executor,
@@ -650,7 +698,7 @@ fn normalize_heading_runs(runs: Vec<(String, bool)>) -> Vec<(String, bool)> {
 // The model consists only of ordered body blocks, text chunks, and pending
 // deletions. It does not call document/model helpers. Each step exports a DOCX
 // and the next public operation reloads that package, including selective
-// decisions, dependency errors, empty selections, and invalid coordinates.
+// decisions, surviving-table boundaries, empty selections, and invalid coordinates.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
@@ -699,18 +747,7 @@ proptest! {
                 }).filter_map(|n| n.attribute((NS, "id")).map(str::to_owned))
             }).collect();
             let mut expected = model.clone();
-            let mut invalid = scope == 6;
-            // A paragraph boundary can join only when every intervening table
-            // is physically removed in this same decision (or already gone).
-            if accept {
-                for i in 0..model.len() {
-                    if matches!(model[i], HeadingTableBlock::Paragraph { deleted_break: true, .. }) && selected[i].1 {
-                        let mut next = i+1;
-                        while next < model.len() && matches!(model[next], HeadingTableBlock::Table { deleted: true }) && selected[next].0 { next += 1; }
-                        if !matches!(model.get(next), Some(HeadingTableBlock::Paragraph { .. })) { invalid = true; }
-                    }
-                }
-            }
+            let invalid = scope == 6;
             let mut remove = Vec::new();
             for (i, block) in expected.iter_mut().enumerate() {
                 match block {
@@ -733,6 +770,9 @@ proptest! {
                     if accept && selected[i].1 && matches!(model[i], HeadingTableBlock::Paragraph { deleted_break:true, .. }) {
                         let mut next = i+1;
                         while remove.contains(&next) { next += 1; }
+                        // A surviving table prevents a join, but the selected
+                        // paragraph mark is still decided above.
+                        if !matches!(expected.get(next), Some(HeadingTableBlock::Paragraph { .. })) { continue; }
                         let right = expected[next].clone();
                         if let (HeadingTableBlock::Paragraph { runs, deleted_break }, HeadingTableBlock::Paragraph { runs:right_runs, deleted_break:right_break }) = (&mut expected[i], right) {
                             runs.extend(right_runs);
