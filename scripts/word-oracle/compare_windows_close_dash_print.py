@@ -122,54 +122,54 @@ def compare_close_dash_sides(capture_path, _word_pdf, native_pdf, fixture):
                     f'{fixture}: page {page} close-dash side differs: missing {missing[:2]}, extra {extra[:2]}')
 
 
-def _leading_pdf_tiles(path):
-    """Read the complete tiles of the leading side; clipped tail tiles are distinct."""
+def _pdf_side_tiles(document, page):
+    """Read complete Word side tiles, with their binary soft-mask runs."""
     result = {colour: [] for colour in SIDE_INKS}
-    with pymupdf.open(path) as document:
-        page = document[0]
-        masks = {entry[0]: entry[1] for entry in page.get_images(full=True)}
-        sources = {}
-        for record in page.get_image_info(xrefs=True):
-            x0, y0, x1, y1 = rect(record['bbox'])
-            if abs((y1 - y0) - 5 * (x1 - x0)) > .07:
-                continue
-            xref = record['xref']
-            if xref not in sources:
-                require(masks.get(xref), 'Expected a Word side tile with a soft mask')
-                image = pymupdf.Pixmap(document, xref)
-                mask = pymupdf.Pixmap(document, masks[xref])
-                colour = bytes(image.pixel(0, 0))
-                require(colour in result and image.n == 3 and mask.n == 1
-                        and image.width == mask.width and image.height == mask.height,
-                        'Unsupported Word side tile')
-                alpha = mask.samples
-                rows = []
-                for line in range(mask.height):
-                    row = alpha[line * mask.stride:line * mask.stride + mask.width]
-                    require(row in (b'\x00' * mask.width, b'\xff' * mask.width), 'Nonuniform Word side mask row')
-                    if row[0]:
-                        require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
-                                'Unexpected colour in Word side tile')
-                    rows.append(bool(row[0]))
-                require(any(rows), 'Word side tile contains no ink')
-                sources[xref] = colour, rows
-            colour, rows = sources[xref]
-            require(record['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
-            pixel_height = (y1 - y0) / len(rows)
-            start = 0
-            marks = []
-            for painted, run in groupby(rows):
-                end = start + len(list(run))
-                if painted:
-                    marks.append((x0, y0 + start * pixel_height, x1, y0 + end * pixel_height))
-                start = end
-            result[colour].append((y0, y1, marks))
+    masks = {entry[0]: entry[1] for entry in page.get_images(full=True)}
+    sources = {}
+    for record in page.get_image_info(xrefs=True):
+        x0, y0, x1, y1 = rect(record['bbox'])
+        if abs((y1 - y0) - 5 * (x1 - x0)) > .07:
+            continue
+        xref = record['xref']
+        if xref not in sources:
+            require(masks.get(xref), 'Expected a Word side tile with a soft mask')
+            image = pymupdf.Pixmap(document, xref)
+            mask = pymupdf.Pixmap(document, masks[xref])
+            colour = bytes(image.pixel(0, 0))
+            require(colour in result and image.n == 3 and mask.n == 1
+                    and image.width == mask.width and image.height == mask.height,
+                    'Unsupported Word side tile')
+            alpha = mask.samples
+            rows = []
+            for line in range(mask.height):
+                row = alpha[line * mask.stride:line * mask.stride + mask.width]
+                require(row in (b'\x00' * mask.width, b'\xff' * mask.width), 'Nonuniform Word side mask row')
+                if row[0]:
+                    require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
+                            'Unexpected colour in Word side tile')
+                rows.append(bool(row[0]))
+            require(any(rows), 'Word side tile contains no ink')
+            sources[xref] = colour, rows
+        colour, rows = sources[xref]
+        require(record['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
+        pixel_height = (y1 - y0) / len(rows)
+        start = 0
+        marks = []
+        for painted, run in groupby(rows):
+            end = start + len(list(run))
+            if painted:
+                marks.append((x0, y0 + start * pixel_height, x1, y0 + end * pixel_height))
+            start = end
+        result[colour].append((y0, y1, marks))
     return result
 
 
 def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
     compare_close_dash_sides(capture_path, word_pdf, native_pdf, fixture)
-    for colour, tiles in _leading_pdf_tiles(word_pdf).items():
+    with pymupdf.open(word_pdf) as document:
+        tiles_by_colour = _pdf_side_tiles(document, document[0])
+    for colour, tiles in tiles_by_colour.items():
         expected = []
         for _, _, marks in sorted(tiles):
             for mark in marks:
@@ -191,3 +191,38 @@ def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
         for word, rendered in zip(expected[1:-1], actual, strict=True):
             require(all(abs(a - b) <= TOLERANCE_PT for a, b in zip(word, rendered)),
                     f'{fixture}: leading PDF dash differs: Word {word}, native {rendered}')
+
+
+
+def compare_close_resumed_pdf(word_pdf, native_pdf, fixture):
+    native_sides = {
+        colour: rectangles(native_pdf, ink=tuple(channel / 255 for channel in colour))
+        for colour in SIDE_INKS
+    }
+    compared = 0
+    with pymupdf.open(word_pdf) as document:
+        # The new fixtures contain one box, beginning on the first page.
+        for page_index in range(1, len(document)):
+            for colour, tiles in _pdf_side_tiles(document, document[page_index]).items():
+                for tile_top, tile_bottom, marks in tiles:
+                    left, _, right, _ = marks[0]
+                    actual = [
+                        (top, bottom)
+                        for x0, top, x1, bottom in native_sides[colour][page_index]
+                        if abs(x0 - left) <= TOLERANCE_PT and abs(x1 - right) <= TOLERANCE_PT
+                        and top < tile_bottom and tile_top < bottom
+                    ]
+                    cuts = sorted({tile_top, tile_bottom, *(y for _, top, _, bottom in marks for y in (top, bottom))})
+                    for first, last in zip(cuts, cuts[1:]):
+                        low, high = first + TOLERANCE_PT, last - TOLERANCE_PT
+                        if low > high:
+                            continue
+                        middle = (low + high) / 2
+                        word_ink = any(top <= middle <= bottom for _, top, _, bottom in marks)
+                        for sample in range(5):
+                            y = low + (high - low) * sample / 4
+                            native_ink = any(top <= y <= bottom for top, bottom in actual)
+                            require(native_ink == word_ink,
+                                    f'{fixture}: page {page_index + 1} PDF tile differs at {y:.3f}pt')
+                            compared += 1
+    require(compared, f'{fixture}: no complete resumed PDF side tiles')
