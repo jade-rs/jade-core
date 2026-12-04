@@ -54,6 +54,18 @@ def shape_contour_contact_variants():
         yield name, wrap, y, offset
 
 
+def shape_wrap_compat12_variants():
+    stems = (
+        'shape-wrap-distance-square-conflict', 'textbox-wrap-distance-square-conflict',
+        'shape-wrap-distance-square-missing', 'textbox-wrap-distance-square-missing',
+        'shape-wrap-distance-top-bottom-conflict', 'textbox-wrap-distance-top-bottom-missing',
+        'shape-contour-tight-rect-top18-bottom12', 'shape-contour-through-triangle-top18-bottom12',
+    )
+    for stem in stems:
+        prefix = f'word-windows-edge-{stem}'
+        yield f'{prefix}-compat12', f'{prefix}-compat14'
+
+
 def shape_graphic(kind):
     has_text = kind == 'textbox'
     story = (
@@ -146,5 +158,15 @@ def generate_shape_contour_contact_cases(output, fixtures=FIXTURES):
         )
         assert count == 1
         parts['word/document.xml'] = xml
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_wrap_compat12_cases(output, fixtures=FIXTURES):
+    for name, seed in shape_wrap_compat12_variants():
+        parts = read_seed(fixtures, seed)
+        settings = parts['word/settings.xml']
+        assert settings.count(COMPATIBILITY) == 1
+        parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="12"'))
         write(output / f'{name}.docx', parts)
         yield name
