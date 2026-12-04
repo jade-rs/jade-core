@@ -145,19 +145,24 @@ impl InsertTextCommand {
         // paragraphs until review. The selected text and every intervening
         // paragraph mark are deleted revisions; replacement text is inserted
         // after the struck-through text in the first paragraph.
-        if start.paragraph != end.paragraph
-            && ctx.document.revision_session().is_some()
-            && (start.paragraph + 1..=end.paragraph).all(|index| {
-                ctx.document
-                    .paragraphs_share_a_container(start.paragraph, index)
-            })
-        {
+        // The paragraphs of other stories listed between them (a footnote
+        // after the paragraph that references it, a text box after its host)
+        // are not part of the range.
+        let tracked_story_paragraphs = (start.paragraph != end.paragraph
+            && ctx.document.revision_session().is_some())
+        .then(|| sibling_story_paragraphs(ctx.document, start.paragraph, end.paragraph))
+        .flatten();
+        if let Some(story_paragraphs) = tracked_story_paragraphs {
+            let (_, joined) = story_paragraphs
+                .split_last()
+                .expect("a range spans its first and last paragraphs");
             // A note keeps its paragraphs' XML in its own part, which the
             // journal does not cover.
             let (mut tracked_range, snapshot) =
                 if ctx.document.is_note_paragraph_surface(start.paragraph)
-                    || (start.paragraph..end.paragraph)
-                        .any(|index| ctx.document.is_own_inserted_paragraph_break(index))
+                    || joined
+                        .iter()
+                        .any(|&index| ctx.document.is_own_inserted_paragraph_break(index))
                 {
                     let snapshot = ctx
                         .document
@@ -170,7 +175,7 @@ impl InsertTextCommand {
                 };
             let result = (|| -> Result<usize, String> {
                 let mut insert_offset = start_len;
-                for index in start.paragraph..=end.paragraph {
+                for &index in &story_paragraphs {
                     let (from, to) = if index == start.paragraph {
                         (start_offset, start_len)
                     } else if index == end.paragraph {
@@ -211,7 +216,7 @@ impl InsertTextCommand {
                         ctx.document.sync_paragraph_text_preserving_drawings(index);
                     }
                 }
-                for index in (start.paragraph..end.paragraph).rev() {
+                for &index in joined.iter().rev() {
                     ctx.document.mark_deleted_paragraph_break(index)?;
                 }
                 if !self.text.is_empty() {
@@ -1043,6 +1048,26 @@ impl InsertTextCommand {
     }
 }
 
+/// The paragraphs of the story from `start` to the later sibling `end`, in
+/// order, skipping the paragraphs of other stories listed between them.
+/// `None` when `end` is not a sibling that `start`'s story reaches.
+fn sibling_story_paragraphs(
+    document: &crate::word_document::WordDocument,
+    start: usize,
+    end: usize,
+) -> Option<Vec<usize>> {
+    let mut paragraphs = vec![start];
+    let mut paragraph = start;
+    while paragraph < end {
+        paragraph = document.story_neighbor(paragraph, true)?;
+        if paragraph > end || !document.paragraphs_share_a_container(start, paragraph) {
+            return None;
+        }
+        paragraphs.push(paragraph);
+    }
+    Some(paragraphs)
+}
+
 /// For a range from one body paragraph to a later sibling with paragraphs of
 /// other stories listed between them — a footnote follows the paragraph that
 /// references it, a text box its host — the number of paragraph marks the
@@ -1055,17 +1080,8 @@ fn joins_across_hosted_stories(
     if start.paragraph == end.paragraph || document.revision_session().is_some() {
         return None;
     }
-    let mut joins = 0;
-    let mut paragraph = start.paragraph;
-    while paragraph < end.paragraph {
-        let next = document.story_neighbor(paragraph, true)?;
-        if next > end.paragraph || !document.paragraphs_share_a_container(start.paragraph, next) {
-            return None;
-        }
-        joins += 1;
-        paragraph = next;
-    }
-    (paragraph == end.paragraph && end.paragraph - start.paragraph > joins).then_some(joins)
+    let joins = sibling_story_paragraphs(document, start.paragraph, end.paragraph)?.len() - 1;
+    (end.paragraph - start.paragraph > joins).then_some(joins)
 }
 
 impl InsertTextCommand {

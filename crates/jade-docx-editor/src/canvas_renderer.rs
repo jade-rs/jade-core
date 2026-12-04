@@ -266,6 +266,25 @@ struct SectionSeekGeometry {
     footer_distance: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrailingParagraphSpacing {
+    flow: (usize, usize),
+    end_y: f64,
+    amount: f64,
+    border_box_crossed_flow: bool,
+}
+
+impl TrailingParagraphSpacing {
+    fn new(page: usize, column: usize, end_y: f64, amount: f64) -> Self {
+        Self {
+            flow: (page, column),
+            end_y,
+            amount,
+            border_box_crossed_flow: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PageStartSeekSnapshot {
     paragraph_index: usize,
@@ -276,7 +295,7 @@ struct PageStartSeekSnapshot {
     page_offset_y: f64,
     current_y: f64,
     last_line_baseline: f64,
-    trailing_spacing_after: Option<(usize, usize, f64, f64)>,
+    trailing_spacing_after: Option<TrailingParagraphSpacing>,
     column_layout: ColumnLayout,
     current_text_direction: Option<TextDirection>,
     current_doc_grid: Option<DocGrid>,
@@ -598,9 +617,8 @@ mod valign_justified_tests;
 #[cfg(test)]
 mod watermark_section_tests;
 
-// Word for Mac treats left and right as leading and trailing in bidi paragraphs.
-fn word_bidi_alignment(alignment: &str, bidi: bool, mac: bool) -> &str {
-    match (bidi && mac, alignment) {
+fn word_bidi_alignment(alignment: &str, bidi: bool, logical_legacy_sides: bool) -> &str {
+    match (bidi && logical_legacy_sides, alignment) {
         (true, "left") => "start",
         (true, "right") => "end",
         _ => alignment,
@@ -3216,6 +3234,41 @@ fn border_edge_width_px(size_eighths: Option<u32>) -> f64 {
     points_to_px(points as f32).max(1.0)
 }
 
+fn windows_word_dash_width_px(width_px: f64) -> f64 {
+    // Windows Word rounds down to whole dots on its 600 dpi print grid.
+    let device_dot = 96.0 / 600.0;
+    (width_px / device_dot).floor().max(1.0) * device_dot
+}
+
+fn windows_paragraph_dash_width_px(width_px: f64) -> f64 {
+    // Without w:sz, Windows Word paints a centered 0.14pt hairline in its
+    // PDF export. The edge still occupies zero width in paragraph layout.
+    if width_px == 0.0 {
+        0.14 * 96.0 / 72.0
+    } else {
+        windows_word_dash_width_px(width_px)
+    }
+}
+
+fn windows_paragraph_solid_hairline_width_px(kind: BorderKind) -> f64 {
+    let device_dot = windows_word_dash_width_px(0.0);
+    if kind == BorderKind::Double {
+        3.0 * device_dot
+    } else {
+        device_dot
+    }
+}
+
+fn windows_paragraph_dash_pattern(kind: BorderKind) -> Option<&'static [f64]> {
+    match kind {
+        BorderKind::Dashed => Some(&[3.0, 1.0]),
+        BorderKind::Dotted => Some(&[1.0, 1.0]),
+        BorderKind::DotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
+        BorderKind::DashSmallGap => Some(&[4.0, 1.0]),
+        _ => None,
+    }
+}
+
 /// Renderer-ready single paragraph border edge: a stroke thickness in px, a
 /// CSS color, and the line style ([`BorderKind`]). Built from a
 /// [`jade_docx_reader::document::BorderEdge`]. The kind lets the draw seam render
@@ -3254,10 +3307,31 @@ fn border_dash_segments(kind: BorderKind, length: f64, thickness: f64) -> Vec<(f
     border_styles::pattern_runs(border_styles::pattern(kind), length, thickness)
 }
 
-/// Renderer-ready paragraph borders. `bar` is Word's additional vertical rule
-/// on the paragraph's left; `between` remains a grouped-paragraph layout gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ParagraphBorderContinuation {
+    flow: (usize, usize),
+    previous_line_bottom: f64,
+    separator_text_top: f64,
+    preserve_subdot_end: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ParagraphBorderAfter {
+    spacing: f64,
+    separator: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+struct DoubleParagraphBorderJoin {
+    end_trim: [f64; 2],
+    inner_gap: Option<[f64; 2]>,
+}
+
+/// Renderer-ready paragraph borders, including the incoming edge of a group.
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
+    incoming: Option<ParagraphBorderContinuation>,
+    outgoing: Option<ParagraphBorderAfter>,
     top: Option<ResolvedBorderEdge>,
     bottom: Option<ResolvedBorderEdge>,
     left: Option<ResolvedBorderEdge>,
@@ -3273,6 +3347,28 @@ impl ResolvedParagraphBorders {
             && self.right.is_none()
             && self.bar.is_none()
     }
+
+    fn continues_from_other_flow(&self, flow: (usize, usize)) -> bool {
+        self.incoming.is_some_and(|join| join.flow != flow)
+    }
+
+    fn incoming_in_flow(
+        &self,
+        flow: (usize, usize),
+        text_top: f64,
+    ) -> Option<ParagraphBorderContinuation> {
+        let incoming = self.incoming?;
+        if incoming.flow == flow {
+            return Some(incoming);
+        }
+        let separator = self.top.as_ref()?;
+        Some(ParagraphBorderContinuation {
+            flow,
+            previous_line_bottom: text_top - separator.space_px - separator.width_px,
+            separator_text_top: text_top,
+            preserve_subdot_end: true,
+        })
+    }
 }
 
 /// Resolves a parsed [`jade_docx_reader::document::ParagraphBorders`] into the
@@ -3284,24 +3380,49 @@ fn resolve_paragraph_borders(
 ) -> Option<ResolvedParagraphBorders> {
     fn resolve(
         edge: &Option<jade_docx_reader::document::BorderEdge>,
+        vertical_side: bool,
     ) -> Option<ResolvedBorderEdge> {
         let edge = edge.as_ref()?;
         if !edge.is_visible() {
             return None;
         }
+        let kind = parse_border_kind(edge.val.as_ref());
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let width_px = match (windows, kind) {
+            (true, kind)
+                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
+            {
+                edge.size_eighths
+                    .map_or(0.0, |size| points_to_px(size.max(2) as f32 / 8.0))
+            }
+            (true, BorderKind::Double) => {
+                let width = points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge));
+                // Word's vertical double rules occupy three separately
+                // quantized lanes: two strokes and their gap.
+                if vertical_side && width > 0.0 {
+                    3.0 * windows_word_dash_width_px(width / 3.0)
+                } else {
+                    width
+                }
+            }
+            _ => border_edge_width_px(edge.size_eighths),
+        };
         Some(ResolvedBorderEdge {
-            width_px: border_edge_width_px(edge.size_eighths),
+            width_px,
             space_px: points_to_px(edge.space.unwrap_or(0) as f32),
             color: Rc::from(edge.color.as_deref().unwrap_or("#000000")),
-            kind: parse_border_kind(edge.val.as_ref()),
+            kind,
         })
     }
     let resolved = ResolvedParagraphBorders {
-        top: resolve(&borders.top),
-        bottom: resolve(&borders.bottom),
-        left: resolve(&borders.left),
-        right: resolve(&borders.right),
-        bar: resolve(&borders.bar),
+        incoming: None,
+        outgoing: None,
+        top: resolve(&borders.top, false),
+        bottom: resolve(&borders.bottom, false),
+        left: resolve(&borders.left, true),
+        right: resolve(&borders.right, true),
+        bar: resolve(&borders.bar, false),
     };
     if resolved.is_empty() {
         None
@@ -3312,23 +3433,42 @@ fn resolve_paragraph_borders(
 
 /// [`resolve_paragraph_borders`] for one paragraph of a border box: the top
 /// border only on the box's first paragraph, the bottom one only on its last,
-/// and the `w:between` border under each paragraph the box continues past.
+/// and the `w:between` border at the join between members.
 fn resolve_paragraph_box_borders(
     borders: &jade_docx_reader::document::ParagraphBorders,
     continues_from_previous: bool,
     continues: bool,
+    windows_grouped_border: bool,
+    incoming: Option<ParagraphBorderContinuation>,
+    outgoing: Option<ParagraphBorderAfter>,
 ) -> Option<ResolvedParagraphBorders> {
     if !continues_from_previous && !continues {
-        return resolve_paragraph_borders(borders);
+        let mut resolved = resolve_paragraph_borders(borders)?;
+        resolved.outgoing = outgoing;
+        return Some(resolved);
     }
     let mut boxed = borders.clone();
     if continues_from_previous {
-        boxed.top = None;
+        // On Windows the separator is drawn above the lower paragraph.
+        boxed.top = incoming.and(boxed.between.clone());
     }
     if continues {
-        boxed.bottom = boxed.between.clone();
+        boxed.bottom = if windows_grouped_border {
+            None
+        } else {
+            boxed.between.clone()
+        };
     }
-    resolve_paragraph_borders(&boxed)
+    let mut resolved = resolve_paragraph_borders(&boxed)?;
+    if let Some(divider) = resolved.top.as_mut().filter(|edge| {
+        incoming.is_some() && edge.kind == BorderKind::DashSmallGap && edge.width_px == 0.0
+    }) {
+        // Word's widthless close-dash separator paints one continuous printer dot.
+        divider.kind = BorderKind::Single;
+    }
+    resolved.incoming = incoming;
+    resolved.outgoing = outgoing;
+    Some(resolved)
 }
 
 /// Resolves a run's character border (`w:bdr`, ECMA-376 Part 1 §17.3.2.4) into
@@ -5111,7 +5251,7 @@ where
     /// exactly that spot overlaps its spacing-before with it
     /// ([`collapsed_spacing_before`]); anything drawn in between (a table, a
     /// page break) moves the cursor and so leaves both in full.
-    trailing_spacing_after: Option<(usize, usize, f64, f64)>,
+    trailing_spacing_after: Option<TrailingParagraphSpacing>,
     /// Shared so a render handed the same lines again (a page-bitmap fetch,
     /// a keystroke) keeps them instead of copying them; see
     /// [`Self::adopt_header_footer_lines`].
@@ -7982,7 +8122,8 @@ where
         }
 
         jade_docx_layout::line_metrics::resolve_preceding_body_spacing_after(
-            self.trailing_spacing_after,
+            self.trailing_spacing_after
+                .map(|tail| (tail.flow.0, tail.flow.1, tail.end_y, tail.amount)),
             self.current_page_number,
             self.column_index,
             self.current_y,
@@ -20454,7 +20595,7 @@ where
         self.column_index = after.column_index;
         self.last_line_baseline = after.last_line_baseline;
         self.trailing_spacing_after = layout.trailing_spacing_after.map(|amount| {
-            (
+            TrailingParagraphSpacing::new(
                 self.current_page_number,
                 self.column_index,
                 self.current_y,
@@ -20700,12 +20841,11 @@ where
             .map_or(0.0, |amount| amount.px_with_line_unit(line_box.height));
         let preceding_after = self
             .trailing_spacing_after
-            .filter(|&(page, column, y, _)| {
-                page == self.current_page_number
-                    && column == self.column_index
-                    && (y - self.current_y).abs() <= 0.01
+            .filter(|tail| {
+                tail.flow == (self.current_page_number, self.column_index)
+                    && (tail.end_y - self.current_y).abs() <= 0.01
             })
-            .map_or(0.0, |(_, _, _, amount)| amount);
+            .map_or(0.0, |tail| tail.amount);
         let before = collapsed_spacing_before(before, preceding_after);
         if self.rendering_page_footnotes
             && self.note_area_bottom.is_some_and(|bottom| {
@@ -20859,7 +20999,7 @@ where
     fn advance_past_math_block(&mut self, line_height: f64, baseline: f64, after: f64) {
         self.last_line_baseline = self.current_y + baseline;
         self.current_y += line_height + after;
-        self.trailing_spacing_after = Some((
+        self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
             self.current_page_number,
             self.column_index,
             self.current_y,
@@ -22216,7 +22356,7 @@ where
             let previous_page = self.current_page_number;
             self.force_page_break()?;
             if preceding_after > 0.0 && self.current_page_number != previous_page {
-                self.trailing_spacing_after = Some((
+                self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
                     self.current_page_number,
                     self.column_index,
                     self.current_y,
@@ -22377,6 +22517,57 @@ where
             false
         };
 
+        let previous_body_element = body_element_index.checked_sub(1);
+        let border_box_continues_from_previous = previous_body_element
+            .is_some_and(|previous| self.paragraph_border_box_continues_after(previous));
+        let border_box_continues = self.paragraph_border_box_continues_after(body_element_index);
+        let paragraph_box_borders = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.borders.as_ref());
+        let vector_pattern = |kind| {
+            kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
+        };
+        let windows_word = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
+            && windows_word
+            && paragraph_box_borders.is_some_and(|borders| {
+                borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
+                    && [
+                        (&borders.top, false), (&borders.bottom, false),
+                        (&borders.left, true), (&borders.right, true),
+                    ]
+                        .into_iter()
+                        .all(|(edge, vertical)| edge.as_ref().is_none_or(|edge| {
+                            let kind = parse_border_kind(edge.val.as_ref());
+                            !edge.is_visible()
+                                || matches!(kind, BorderKind::Single | BorderKind::Double)
+                                || vector_pattern(kind)
+                                || vertical && kind == BorderKind::DashSmallGap && edge.size_eighths.is_some()
+                        }))
+                    && borders.between.as_ref().is_none_or(|edge| {
+                        let kind = parse_border_kind(edge.val.as_ref());
+                        !edge.is_visible()
+                            || matches!(kind, BorderKind::Single | BorderKind::Double)
+                            || windows_paragraph_dash_pattern(kind).is_some()
+                    })
+            });
+        // Without a bottom rule, Word extends the patterned sides through the
+        // space after the paragraph. An explicit nil bottom stops at the line.
+        let windows_open_bottom = windows_word
+            && paragraph_box_borders.is_some_and(|borders| {
+                borders
+                    .bottom
+                    .as_ref()
+                    .and_then(|edge| edge.val.as_deref())
+                    .is_none_or(|value| value == "none")
+                    && borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
+                    && [&borders.left, &borders.right]
+                        .into_iter()
+                        .flatten()
+                        .any(|edge| vector_pattern(parse_border_kind(edge.val.as_ref())))
+            });
         let prefix_replay = self
             .prefix_replay_until
             .map(|until| paragraph_index < until)
@@ -22401,6 +22592,8 @@ where
         // entries from earlier render modes (e.g. before toggling comments/formatting marks) could
         // be replayed incorrectly.
         if (prefix_replay || fast_replay || shift_replay)
+            && !windows_grouped_border
+            && !windows_open_bottom
             && self.active_float_exclusions.is_empty()
             && !wraps_future_table
             && self.float_lookahead.is_none()
@@ -22529,7 +22722,7 @@ where
                                 self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                                 self.trailing_spacing_after =
                                     entry.end_spacing_after.map(|amount| {
-                                        (
+                                        TrailingParagraphSpacing::new(
                                             self.current_page_number,
                                             self.column_index,
                                             self.current_y,
@@ -22634,7 +22827,7 @@ where
                             self.current_y = entry.end_y + y_offset;
                             self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                             self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                                (
+                                TrailingParagraphSpacing::new(
                                     self.current_page_number,
                                     self.column_index,
                                     self.current_y,
@@ -22730,7 +22923,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -22758,6 +22951,9 @@ where
             && options.render_comments
             && Self::paragraph_contains_comment_anchors(paragraph);
         let cache_eligible = !has_comment_anchors
+            // The grouped outline spans the preceding paragraph's spacing.
+            && !windows_grouped_border
+            && !windows_open_bottom
             // Full diagnostics must rebuild auxiliary metadata absent from
             // cached draw commands. Keep normal editing caches intact.
             && self.auxiliary_story_capture_mode != AuxiliaryStoryCaptureMode::Full
@@ -22932,7 +23128,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -23086,7 +23282,7 @@ where
                                 self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                                 self.trailing_spacing_after =
                                     entry.end_spacing_after.map(|amount| {
-                                        (
+                                        TrailingParagraphSpacing::new(
                                             self.current_page_number,
                                             self.column_index,
                                             self.current_y,
@@ -23192,7 +23388,7 @@ where
                             self.current_y = entry.end_y + y_offset;
                             self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                             self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                                (
+                                TrailingParagraphSpacing::new(
                                     self.current_page_number,
                                     self.column_index,
                                     self.current_y,
@@ -23366,7 +23562,7 @@ where
                         self.current_y = entry.end_y + y_offset;
                         self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                         self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                            (
+                            TrailingParagraphSpacing::new(
                                 self.current_page_number,
                                 self.column_index,
                                 self.current_y,
@@ -23468,7 +23664,7 @@ where
                     self.current_y = entry.end_y + y_offset;
                     self.last_line_baseline = entry.end_last_line_baseline + y_offset;
                     self.trailing_spacing_after = entry.end_spacing_after.map(|amount| {
-                        (
+                        TrailingParagraphSpacing::new(
                             self.current_page_number,
                             self.column_index,
                             self.current_y,
@@ -23492,6 +23688,7 @@ where
             self.drawing_uncached_paragraph = true;
         }
 
+        let mut first_border_flow = None;
         let mut cache_commands: Vec<DrawCommand> = Vec::new();
         let mut cache_selection_text = String::new();
         let mut cache_selection_lines: Vec<SelectionLineLayout> = Vec::new();
@@ -23527,15 +23724,28 @@ where
         if let Some(props) = &paragraph.properties {
             paragraph_style.bidi = props.bidi.unwrap_or(false);
             if let Some(alignment) = &props.alignment {
-                paragraph_style.alignment = word_bidi_alignment(
-                    alignment,
-                    paragraph_style.bidi,
-                    jade_docx_layout::line_metrics::word_layout_platform()
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
-                )
-                .to_owned();
+                paragraph_style.alignment =
+                    word_bidi_alignment(alignment, paragraph_style.bidi, true).to_owned();
             }
             if let Some(indent) = &props.indent {
+                // Windows Word also treats legacy left and right as logical
+                // indents for an RTL body paragraph. Resolve them before mirroring.
+                let bidi_indent;
+                let indent = if paragraph_style.bidi
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    bidi_indent = Indent {
+                        left: indent.right,
+                        right: indent.left,
+                        left_chars: indent.right_chars,
+                        right_chars: indent.left_chars,
+                        ..indent.clone()
+                    };
+                    &bidi_indent
+                } else {
+                    indent
+                };
                 // `w:numId="0"` switches numbering off: no list, ordinary indents.
                 let has_numbering = props
                     .numbering
@@ -23666,6 +23876,55 @@ where
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
+        let windows_border_continues = windows_grouped_border && border_box_continues;
+        let outgoing_border = paragraph_box_borders
+            .filter(|_| windows_border_continues || windows_open_bottom)
+            .map(|borders| {
+                let spacing = if self.contextual_suppresses_spacing_after(body_element_index) {
+                    0.0
+                } else {
+                    jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                        paragraph, line_height_points, self.paragraph_spacing_grid_pitch_pt(paragraph),
+                    )
+                };
+                let separator = borders.between.as_ref()
+                    .filter(|separator| windows_border_continues && separator.is_visible())
+                    .map(|separator| (
+                        points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(separator)),
+                        points_to_px(separator.space.unwrap_or_default() as f32),
+                    ));
+                ParagraphBorderAfter { spacing, separator }
+            });
+        let incoming_border = paragraph_box_borders
+            .filter(|_| windows_grouped_border && border_box_continues_from_previous)
+            .map(|borders| {
+                let current_flow = (self.current_page_number, self.column_index);
+                // A keepNext group can already have moved before its first
+                // paragraph arrives here. Its divider still joins the prior
+                // box on the recorded page and column.
+                let trailing = self.trailing_spacing_after.filter(|tail| {
+                    tail.flow != current_flow || (tail.end_y - self.current_y).abs() <= 1e-3
+                });
+                let (flow, end, after) =
+                    trailing.map_or((current_flow, self.current_y, 0.0), |tail| {
+                        (tail.flow, tail.end_y, tail.amount)
+                    });
+                let after = if previous_body_element.is_some_and(|previous| {
+                    self.contextual_suppresses_spacing_after(previous)
+                }) {
+                    0.0
+                } else {
+                    after
+                };
+                let separator = points_to_px(word_paragraph_between_border_extent_pt(borders.between.as_ref()));
+                let preserve_subdot_end = trailing.is_some_and(|tail| tail.border_box_crossed_flow);
+                ParagraphBorderContinuation {
+                    flow,
+                    previous_line_bottom: end - after - separator,
+                    separator_text_top: end,
+                    preserve_subdot_end,
+                }
+            });
         let mut applied_spacing_before = 0.0;
         let page_before_spacing = self.current_page_number;
         if spacing_ref
@@ -23796,14 +24055,6 @@ where
         // the first line, and leaves the bottom one's (or the `w:between`
         // border's) below the last. Taken after the snapshot so a resumed
         // layout adds it once.
-        let border_box_continues_from_previous = body_element_index
-            .checked_sub(1)
-            .is_some_and(|previous| self.paragraph_border_box_continues_after(previous));
-        let border_box_continues = self.paragraph_border_box_continues_after(body_element_index);
-        let paragraph_box_borders = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.borders.as_ref());
         if let Some(borders) = paragraph_box_borders
             .filter(|_| !border_box_continues_from_previous && !continuing_note_paragraph)
         {
@@ -25633,9 +25884,13 @@ where
                                 borders,
                                 border_box_continues_from_previous,
                                 border_box_continues,
+                                windows_grouped_border,
+                                incoming_border.filter(|_| !resuming),
+                                outgoing_border,
                             )
                         })
                         .map(Rc::new),
+                    &mut first_border_flow,
                     if cache_eligible {
                         Some(&mut cache_commands)
                     } else {
@@ -25960,12 +26215,31 @@ where
             }
             // Word collapses the next paragraph's before spacing against the
             // specified after spacing even when contextual spacing hides it.
-            self.trailing_spacing_after = Some((
+            self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
                 self.current_page_number,
                 self.column_index,
                 self.current_y,
                 spacing_after,
             ));
+        } else if windows_grouped_border && border_box_continues && !paragraph_ended_with_page_break {
+            // Preserve the join's original flow even with no authored spacing.
+            self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
+                self.current_page_number,
+                self.column_index,
+                self.current_y,
+                0.0,
+            ));
+        }
+
+        if windows_grouped_border && border_box_continues {
+            if let Some(tail) = self.trailing_spacing_after.as_mut() {
+                let flow = tail.flow;
+                // This paragraph can resume the box or cross a break itself.
+                // Later paragraphs in the same box use the same clipping rule.
+                tail.border_box_crossed_flow = incoming_border.is_some_and(|join| {
+                    join.preserve_subdot_end || join.flow != flow
+                }) || first_border_flow.is_some_and(|first| first != flow);
+            }
         }
 
         for object in floating_paint_objects
@@ -26070,7 +26344,7 @@ where
                         ),
                         end_spacing_after: self
                             .trailing_spacing_after
-                            .map(|(_, _, _, amount)| amount),
+                            .map(|tail| tail.amount),
                         end_spacing_after_consumed: self
                             .current_spacing_after_consumed()
                             .unwrap_or(f64::NAN),
@@ -26377,7 +26651,7 @@ where
                 self.last_line_baseline + self.page_offset_y,
             );
             result.trailing_spacing_after =
-                self.trailing_spacing_after.map(|(_, _, _, amount)| amount);
+                self.trailing_spacing_after.map(|tail| tail.amount);
             result.trailing_spacing_after_consumed =
                 self.current_spacing_after_consumed().unwrap_or(f64::NAN);
             let marks = self.band_paint_marks.take();
@@ -27675,23 +27949,22 @@ where
     // Adjacent line backgrounds must meet at their original vector edges.
     // Encoding each line's fractional-pixel coverage separately creates pale
     // seams where the partially transparent edge rectangles overlap.
-    fn paint_vector_shading(
+    fn fill_vector_rect(
         &self,
-        shading: &ShadingPaint,
-        rect: (f64, f64, f64, f64),
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        color: &Rc<str>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
-        let Some(fill) = shading.fill.as_ref() else {
-            return;
-        };
-        let (x, y, width, height) = rect;
         if width <= 0.0 || height <= 0.0 {
             return;
         }
         if self.should_draw_current_page_for_render() {
             let context = self.host.painter();
             context.save();
-            context.set_fill_style_str(fill);
+            context.set_fill_style_str(color);
             context.begin_path();
             context.rect(x, y, width, height);
             context.fill();
@@ -27704,7 +27977,7 @@ where
                 y,
                 width,
                 height,
-                color: Rc::clone(fill),
+                color: Rc::clone(color),
             });
         }
     }
@@ -27758,80 +28031,234 @@ where
         line_box_height: f64,
         is_first_line: bool,
         is_last_line: bool,
+        windows_box: bool,
+        incoming: Option<ParagraphBorderContinuation>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         let left_w = borders.left.as_ref().map(|e| e.width_px).unwrap_or(0.0);
         let right_w = borders.right.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let bar_w = borders.bar.as_ref().map(|e| e.width_px).unwrap_or(0.0);
         let left_space = borders.left.as_ref().map(|e| e.space_px).unwrap_or(0.0);
         let right_space = borders.right.as_ref().map(|e| e.space_px).unwrap_or(0.0);
         // Horizontal rules span the full outer box so the corners meet.
         let box_left = base_x - left_space - left_w;
         let box_right = right_limit + right_space + right_w;
         let box_width = (box_right - box_left).max(0.0);
-
         use border_styles::BorderSide;
-        // Vertical rules run down this line's box; their bands are given by
-        // their outer edge.
-        if let Some(edge) = &borders.left {
-            self.paint_paragraph_border_edge(
-                edge,
-                BorderSide::Left,
-                top,
-                line_box_height,
-                box_left,
-                left_w,
-                commands_out,
-            );
-        }
-        if let Some(edge) = &borders.bar {
-            self.paint_paragraph_border_edge(
-                edge,
-                BorderSide::Left,
-                top,
-                line_box_height,
-                base_x - left_space - left_w - edge.space_px - bar_w,
-                bar_w,
-                commands_out,
-            );
-        }
-        if let Some(edge) = &borders.right {
-            self.paint_paragraph_border_edge(
-                edge,
-                BorderSide::Right,
-                top,
-                line_box_height,
-                right_limit + right_space + right_w,
-                right_w,
-                commands_out,
-            );
-        }
-        // Horizontal rules span the box.
-        if is_first_line {
-            if let Some(edge) = &borders.top {
-                self.paint_paragraph_border_edge(
-                    edge,
-                    BorderSide::Top,
-                    box_left,
-                    box_width,
-                    top - edge.space_px - edge.width_px,
-                    edge.width_px,
-                    commands_out,
-                );
+        let top_edge = borders.top.as_ref().filter(|_| is_first_line);
+        let bottom_edge = borders.bottom.as_ref().filter(|_| is_last_line);
+        let solid_hairline_separator = incoming.is_some()
+            && top_edge.is_some_and(|edge| {
+                edge.width_px == 0.0 && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+            });
+        // Word keeps a clipped side mark where a box resumes in a new flow.
+        let trim_subdot_end = solid_hairline_separator
+            && is_last_line
+            && incoming.is_some_and(|join| !join.preserve_subdot_end);
+        let double_width = |edge: Option<&ResolvedBorderEdge>| {
+            edge.filter(|edge| edge.kind == BorderKind::Double)
+                .map_or(0.0, |edge| edge.width_px)
+        };
+        let horizontal_corners = [
+            double_width(borders.left.as_ref()),
+            double_width(borders.right.as_ref()),
+        ];
+        let bar_outer = borders.bar.as_ref().map_or(base_x, |edge| {
+            box_left - edge.space_px - edge.width_px
+        });
+        let double_separator = incoming.zip(top_edge)
+            .filter(|(_, edge)| edge.kind == BorderKind::Double);
+        let separator_gap = double_separator.map(|(join, edge)| {
+            let inner = join.separator_text_top - edge.space_px;
+            [inner - edge.width_px * (2.0 / 3.0), inner - edge.width_px / 3.0]
+        });
+        for (edge, side, outer) in [
+            (borders.left.as_ref(), BorderSide::Left, box_left),
+            (borders.bar.as_ref(), BorderSide::Left, bar_outer),
+            (borders.right.as_ref(), BorderSide::Right, box_right),
+        ] {
+            let Some(edge) = edge else { continue };
+            let double = windows_box && edge.kind == BorderKind::Double;
+            let extension = |horizontal: Option<&ResolvedBorderEdge>| {
+                horizontal.filter(|_| windows_box)
+                    .map_or((0.0, 0.0), |horizontal| {
+                        // At a mixed corner the horizontal rule crosses the
+                        // full box and the side ends at its inner edge.
+                        let corner = if double { double_width(Some(horizontal)) } else { 0.0 };
+                        (horizontal.space_px + corner, corner)
+                    })
+            };
+            let (mut top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
+            let (mut bottom_gap, bottom_corner) = extension(bottom_edge);
+            let patterned = windows_box && windows_paragraph_dash_pattern(edge.kind).is_some();
+            if let Some(join) = incoming {
+                if patterned {
+                    let restart = top_edge.map_or(join.separator_text_top, |separator| {
+                        // Word restarts a side's pattern at both edges of the separator band.
+                        let separator_inner = join.separator_text_top - separator.space_px;
+                        let width = if solid_hairline_separator {
+                            windows_paragraph_solid_hairline_width_px(separator.kind)
+                        } else if separator.kind == BorderKind::Double {
+                            3.0 * windows_word_dash_width_px(separator.width_px / 3.0)
+                        } else {
+                            windows_paragraph_dash_width_px(separator.width_px)
+                        };
+                        self.paint_paragraph_border_edge(
+                            edge, side, separator_inner - separator.width_px, width, outer,
+                            edge.width_px, None, true, 0.0, false, commands_out,
+                        );
+                        separator_inner + if solid_hairline_separator { width } else { 0.0 }
+                    });
+                    // A zero-padding hairline still occupies painted space
+                    // below the next paragraph's text top.
+                    let gap = top - restart;
+                    top_gap = if solid_hairline_separator { gap } else { gap.max(0.0) };
+                } else {
+                    top_gap = top_gap.max(top - join.previous_line_bottom);
+                }
             }
-        }
-        if is_last_line {
-            if let Some(edge) = &borders.bottom {
-                self.paint_paragraph_border_edge(
-                    edge,
-                    BorderSide::Bottom,
-                    box_left,
-                    box_width,
-                    top + line_box_height + edge.space_px + edge.width_px,
-                    edge.width_px,
-                    commands_out,
-                );
+            if let Some(outgoing) = borders.outgoing.filter(|outgoing| {
+                windows_box && is_last_line && (patterned || outgoing.separator.is_some())
+            }) {
+                let line_bottom = top + line_box_height;
+                // Space after stops at the body foot. The side still crosses
+                // the separator's leading padding before the flow advances.
+                let body_space = (self.effective_body_bottom() - line_bottom).max(0.0);
+                let page_space = (self.page_height - line_bottom).max(0.0);
+                let separator_space = outgoing.separator.map_or(0.0, |(_, space)| space);
+                bottom_gap = (outgoing.spacing.min(body_space) + separator_space).min(page_space);
             }
+            self.paint_paragraph_border_edge(
+                edge,
+                side,
+                top - top_gap,
+                line_box_height + top_gap + bottom_gap,
+                outer,
+                edge.width_px,
+                double.then_some(DoubleParagraphBorderJoin {
+                    end_trim: [top_corner, bottom_corner],
+                    inner_gap: separator_gap.filter(|_| {
+                        top_edge.is_some_and(|separator| separator.color == edge.color)
+                    }),
+                }),
+                windows_box,
+                0.0,
+                trim_subdot_end,
+                commands_out,
+            );
+        }
+        let side_edges = [borders.left.as_ref(), borders.right.as_ref()];
+        for (edge, side) in [(top_edge, BorderSide::Top), (bottom_edge, BorderSide::Bottom)] {
+            let Some(edge) = edge else { continue };
+            let separator = incoming.filter(|_| side == BorderSide::Top);
+            // Place the separator after the upper paragraph's space after
+            // and before any extra space before the lower paragraph.
+            let band = edge.space_px + edge.width_px;
+            let outer = if side == BorderSide::Top {
+                separator.map_or(top, |join| join.separator_text_top) - band
+            } else {
+                top + line_box_height + band
+            };
+            if windows_box
+                && separator.is_none()
+                && side_edges.iter().any(Option::is_some)
+                && windows_paragraph_dash_pattern(edge.kind).is_some()
+            {
+                self.paint_windows_patterned_box_edge(
+                    edge, side, box_left, box_right, outer, side_edges, commands_out,
+                );
+                continue;
+            }
+            let trim = |side: Option<&ResolvedBorderEdge>| side.map_or(0.0, |side| {
+                // A different-coloured side keeps both strokes at the
+                // crossing, and the separator starts at its inner edge.
+                if side.kind == BorderKind::Double && side.color == edge.color {
+                    side.width_px * (2.0 / 3.0)
+                } else {
+                    side.width_px
+                }
+            });
+            let ([left_trim, right_trim], end_trim) = if separator.is_some() {
+                (side_edges.map(trim), [0.0; 2])
+            } else {
+                ([0.0; 2], horizontal_corners)
+            };
+            self.paint_paragraph_border_edge(
+                edge,
+                side,
+                box_left + left_trim,
+                box_width - left_trim - right_trim,
+                outer,
+                edge.width_px,
+                (windows_box && edge.kind == BorderKind::Double).then_some(DoubleParagraphBorderJoin {
+                    end_trim,
+                    inner_gap: None,
+                }),
+                windows_box,
+                // Word positions the divider's close dashes on its PDF tile grid.
+                if separator.is_some() { points_to_px(0.375) } else { 0.0 },
+                false,
+                commands_out,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_windows_patterned_box_edge(
+        &self,
+        edge: &ResolvedBorderEdge,
+        side: border_styles::BorderSide,
+        left: f64,
+        right: f64,
+        outer: f64,
+        sides: [Option<&ResolvedBorderEdge>; 2],
+        commands_out: &mut Option<&mut Vec<DrawCommand>>,
+    ) {
+        let [left_width, right_width] = sides.map(|edge| edge.map_or(0.0, |edge| edge.width_px));
+        let [left_matches, right_matches] = sides.map(|side| {
+            side.is_some_and(|side| side.kind == edge.kind && side.width_px == edge.width_px)
+        });
+        let [left_print_width, right_print_width] = sides.map(|side| {
+            side.map_or(0.0, |side| {
+                if side.width_px == 0.0 && matches!(side.kind, BorderKind::Single | BorderKind::Double) {
+                    windows_paragraph_solid_hairline_width_px(side.kind)
+                } else if side.kind == BorderKind::Double {
+                    side.width_px
+                } else {
+                    windows_paragraph_dash_width_px(side.width_px)
+                }
+            })
+        });
+        let left_corner = left + left_width;
+        let right_corner = right - right_width;
+        let left = left_corner - left_print_width;
+        let top = if side == border_styles::BorderSide::Top {
+            outer
+        } else {
+            outer - edge.width_px
+        };
+        let fill = if self.page_export_mode {
+            Self::fill_vector_rect
+        } else {
+            Self::fill_border_rect
+        };
+        // Equal styles and widths form a solid corner in the horizontal
+        // edge's colour. Different edges get a separately patterned cap.
+        let start = if left_matches {
+            fill(self, left, top, left_print_width, edge.width_px, &edge.color, commands_out);
+            left_corner
+        } else {
+            left
+        };
+        self.paint_paragraph_border_edge(
+            edge, side, start, right_corner - start, outer, edge.width_px, None, true, 0.0, false, commands_out,
+        );
+        if right_matches {
+            fill(self, right_corner, top, right_print_width, edge.width_px, &edge.color, commands_out);
+        } else {
+            self.paint_paragraph_border_edge(
+                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, 0.0, false,
+                commands_out,
+            );
         }
     }
 
@@ -27848,18 +28275,105 @@ where
         length: f64,
         outer: f64,
         thickness: f64,
+        double_join: Option<DoubleParagraphBorderJoin>,
+        windows_pattern: bool,
+        dash_origin: f64,
+        trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         use border_styles::BorderSide;
-        if length <= 0.0 || thickness <= 0.0 {
+        if length <= 0.0 {
             return;
         }
+        let (outer, thickness) = if thickness == 0.0
+            && windows_pattern
+            && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+        {
+            // A solid hairline has no layout width. Word puts its ink
+            // outside the box, with the top rule starting at the top edge.
+            let width = windows_paragraph_solid_hairline_width_px(edge.kind);
+            let outer = match side {
+                BorderSide::Top => outer,
+                BorderSide::Left => outer - width,
+                BorderSide::Bottom | BorderSide::Right => outer + width,
+            };
+            (outer, width)
+        } else {
+            (outer, thickness)
+        };
         // Position across the band, measured inwards from its outer edge.
         let across = |from_outer: f64| match side {
             BorderSide::Top | BorderSide::Left => outer + from_outer,
             BorderSide::Bottom | BorderSide::Right => outer - from_outer,
         };
         let horizontal = matches!(side, BorderSide::Top | BorderSide::Bottom);
+        if let Some(pattern) = windows_paragraph_dash_pattern(edge.kind)
+            .filter(|_| windows_pattern)
+        {
+            let width = windows_paragraph_dash_width_px(thickness);
+            let end = start + length;
+            // Word tiles the close-dash design relative to the page, then
+            // clips the tiles to the paragraph rule's span.
+            let pattern_start = if edge.kind == BorderKind::DashSmallGap {
+                let period = width * pattern.iter().sum::<f64>();
+                dash_origin + ((start - dash_origin) / period).floor() * period
+            } else {
+                start
+            };
+            let pattern = border_styles::Pattern::Dash(pattern);
+            let center = across(thickness * 0.5);
+            let fill = if self.page_export_mode {
+                Self::fill_vector_rect
+            } else {
+                Self::fill_border_rect
+            };
+            let device_dot = windows_word_dash_width_px(0.0);
+            // Round to a hundredth of a dot before resolving half-dot ties.
+            let pixel = |position: f64| {
+                let dots = position / device_dot;
+                ((dots * 100.0).round() / 100.0).round()
+            };
+            let clip_to_dot = !horizontal && edge.kind == BorderKind::DashSmallGap;
+            // The vertical close-dash masks in Word's print layout clip at
+            // whole printer dots, including the start and end of each band.
+            let clip = |position| {
+                if clip_to_dot { pixel(position) * device_dot } else { position }
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
+                let mark = pattern_start + offset * width;
+                let visible_start = clip(start.max(mark));
+                let visible_end = clip((mark + run * width).min(end));
+                let span = visible_end - visible_start;
+                if span <= 0.0 {
+                    continue;
+                }
+                if trim_subdot_end && span < device_dot * 0.5
+                    && pixel(visible_start) == pixel(end)
+                {
+                    continue;
+                }
+                let band = center - width * 0.5;
+                let (x, y, w, h) = if horizontal {
+                    (visible_start, band, span, width)
+                } else {
+                    (band, visible_start, width, span)
+                };
+                fill(self, x, y, w, h, &edge.color, commands_out);
+            }
+            return;
+        }
+        if thickness <= 0.0 {
+            return;
+        }
+        let fill = if self.page_export_mode
+            && (edge.kind == BorderKind::Single || double_join.is_some())
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            Self::fill_vector_rect
+        } else {
+            Self::fill_border_rect
+        };
         let pattern = border_styles::pattern(edge.kind);
         let (line_width, polylines) = border_styles::pattern_polylines(pattern, length, thickness);
         if !polylines.is_empty() {
@@ -27880,6 +28394,12 @@ where
             return;
         }
         for stripe in border_styles::stripes(edge.kind) {
+            // The outer stroke spans the corner. The inner stroke meets the
+            // inner stripe of the perpendicular rule.
+            let [leading_trim, trailing_trim] =
+                double_join.map_or([0.0, 0.0], |join| join.end_trim.map(|w| w * stripe.start));
+            let stripe_length = (length - leading_trim - trailing_trim).max(0.0);
+            let start = start + leading_trim;
             let near = stripe.start * thickness;
             let far = (stripe.start + stripe.width) * thickness;
             let band_start = across(near).min(across(far));
@@ -27888,25 +28408,45 @@ where
                 border_styles::Tone::Line => Rc::clone(&edge.color),
                 tone => Rc::from(border_styles::tone_color(&edge.color, tone, side)),
             };
-            for (offset, run) in border_styles::pattern_runs(pattern, length, thickness) {
+            let paint = |from: f64, to: f64, commands_out: &mut Option<&mut Vec<DrawCommand>>| {
+                if to <= from {
+                    return;
+                }
+                let span = to - from;
                 if horizontal {
-                    self.fill_border_rect(
-                        start + offset,
+                    fill(
+                        self,
+                        from,
                         band_start,
-                        run,
+                        span,
                         band,
                         &color,
                         commands_out,
                     );
                 } else {
-                    self.fill_border_rect(
+                    fill(
+                        self,
                         band_start,
-                        start + offset,
+                        from,
                         band,
-                        run,
+                        span,
                         &color,
                         commands_out,
                     );
+                }
+            };
+            for (offset, run) in border_styles::pattern_runs(pattern, stripe_length, thickness) {
+                let from = start + offset;
+                let to = from + run;
+                // At an internal double separator the outside rail remains
+                // continuous. The inside rail meets both separator strokes.
+                if let Some([gap_top, gap_bottom]) =
+                    double_join.and_then(|join| join.inner_gap).filter(|_| stripe.start > 0.0)
+                {
+                    paint(from, to.min(gap_top), commands_out);
+                    paint(from.max(gap_bottom), to, commands_out);
+                } else {
+                    paint(from, to, commands_out);
                 }
             }
         }
@@ -27979,6 +28519,7 @@ where
         paragraph_shading: Option<ShadingPaint>,
         windows_shading_continuation: bool,
         paragraph_borders: Option<Rc<ResolvedParagraphBorders>>,
+        first_border_flow: &mut Option<(usize, usize)>,
         commands_out: Option<&mut Vec<DrawCommand>>,
         selection_lines_out: Option<&mut Vec<SelectionLineLayout>>,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
@@ -29682,7 +30223,43 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
+                let outgoing_extent = paragraph_borders.as_ref()
+                    .filter(|_| line_index + 1 == lines_len
+                        && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
+                    .and_then(|borders| {
+                        // Word fits the divider with the last line of a
+                        // continuing box. A closing edge also reserves space
+                        // when the Word line has an exact height.
+                        borders.outgoing.and_then(|outgoing| outgoing.separator)
+                            .map(|(width, padding)| width + padding)
+                            .or_else(|| {
+                                if paragraph_style.exact_line_spacing {
+                                    borders.incoming
+                                        .and(borders.bottom.as_ref())
+                                        .map(|edge| edge.width_px + edge.space_px)
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .unwrap_or(0.0);
+                let fit_height = fit_height + outgoing_extent;
                 self.ensure_space(fit_height)?;
+                if line_index == 0 && leading_page_breaks == 0 {
+                    let flow = (self.current_page_number, self.column_index);
+                    if let Some(borders) = paragraph_borders.as_ref()
+                        .filter(|borders| borders.continues_from_other_flow(flow))
+                    {
+                        // Word prints a group's incoming separator at the
+                        // top of the new column or page, before its first line.
+                        let extent = borders.top.as_ref().map_or(0.0, |edge| edge.width_px + edge.space_px);
+                        self.current_y = self.current_column_top();
+                        if extent > 0.0 && fit_height + extent <= self.effective_body_bottom() - self.current_y {
+                            self.ensure_space(fit_height + extent)?;
+                        }
+                        self.current_y += extent;
+                    }
+                }
             }
             if line_index < leading_page_breaks && self.current_page_number != page_before_space {
                 // A leading break's line box can fail to fit at the foot of
@@ -29887,9 +30464,20 @@ where
             let default_base_width = (default_right_limit - paragraph_base_x).max(0.0);
             let base_x = paragraph_style.line_base_x(paragraph_base_x, line_index);
 
-            let first_line_offset = paragraph_style.line_indent(line_index);
-            let right_limit =
-                base_x + paragraph_style.line_base_width(default_base_width, line_index);
+            let windows_rtl = paragraph_style.bidi
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            let right_first_line_indent =
+                if windows_rtl && line_index == paragraph_style.leading_page_breaks {
+                    paragraph_style.first_line_indent
+                } else {
+                    0.0
+                };
+            let first_line_offset =
+                paragraph_style.line_indent(line_index) - right_first_line_indent;
+            let right_limit = base_x
+                + paragraph_style.line_base_width(default_base_width, line_index)
+                - right_first_line_indent;
 
             // 変更された行: a bar in the left margin beside a line a change is
             // on, as Word marks changed lines.
@@ -29954,7 +30542,16 @@ where
                 if let Some(band_w) = paragraph_shading_band_width(band_x, band_right) {
                     let rect = (band_x, band_top, band_w, top + line_box_height - band_top);
                     if windows_shading && self.page_export_mode && shading.pattern.is_none() {
-                        self.paint_vector_shading(shading, rect, &mut commands_out);
+                        if let Some(fill) = shading.fill.as_ref() {
+                            self.fill_vector_rect(
+                                rect.0,
+                                rect.1,
+                                rect.2,
+                                rect.3,
+                                fill,
+                                &mut commands_out,
+                            );
+                        }
                     } else {
                         self.paint_shading(shading, rect, &mut commands_out);
                     }
@@ -29967,14 +30564,62 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             if let Some(borders) = paragraph_borders.as_deref() {
+                let horizontal_only = borders.left.is_none() && borders.right.is_none();
+                let windows_box_edge = |edge: &ResolvedBorderEdge| {
+                    matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                        || windows_paragraph_dash_pattern(edge.kind).is_some()
+                            && (horizontal_only || edge.kind != BorderKind::DashSmallGap)
+                };
+                let windows_box = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && borders.bar.is_none()
+                    && borders.top.as_ref().is_none_or(|edge| {
+                        windows_box_edge(edge)
+                            || borders.incoming.is_some() && edge.kind == BorderKind::DashSmallGap
+                    })
+                    && borders.bottom.as_ref().is_none_or(windows_box_edge)
+                    && [&borders.left, &borders.right]
+                        .into_iter()
+                        .flatten()
+                        .all(|edge| {
+                            windows_box_edge(edge)
+                                // Word's print mask tiles sized close dashes
+                                // against the page's vertical origin.
+                                || edge.kind == BorderKind::DashSmallGap && edge.width_px > 0.0
+                                    && (borders.incoming.is_some() || borders.outgoing.is_some())
+                        });
+                let (border_left, border_right) = if windows_box {
+                    let outset = points_to_px(1.5);
+                    let hang = paragraph_style.first_line_indent.min(0.0);
+                    if windows_rtl {
+                        (paragraph_base_x - outset, default_right_limit + outset - hang)
+                    } else {
+                        (paragraph_base_x + hang - outset, default_right_limit + outset)
+                    }
+                } else {
+                    (paragraph_base_x, default_right_limit)
+                };
+                let flow = (self.current_page_number, self.column_index);
+                if windows_box {
+                    first_border_flow.get_or_insert(flow);
+                }
+                let incoming = if line_index != 0 {
+                    None
+                } else if leading_page_breaks == 0 {
+                    borders.incoming_in_flow(flow, top)
+                } else {
+                    borders.incoming.filter(|join| join.flow == flow)
+                };
                 self.paint_paragraph_border_band(
                     borders,
-                    paragraph_base_x,
-                    default_right_limit,
+                    border_left,
+                    border_right,
                     top,
                     line_box_height,
-                    line_index == 0,
+                    line_index == 0 && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
+                    windows_box,
+                    incoming,
                     &mut commands_out,
                 );
             }
@@ -42346,6 +42991,10 @@ where
                     length,
                     outer,
                     thickness,
+                    None,
+                    false,
+                    0.0,
+                    false,
                     &mut commands_out,
                 );
             }
@@ -44368,9 +45017,9 @@ where
                 {
                     let delta = natural_start + gap.shift - self.current_y;
                     self.current_y += delta;
-                    if let Some((page, _, y, _)) = self.trailing_spacing_after.as_mut() {
-                        if *page == gap.page {
-                            *y += delta;
+                    if let Some(tail) = self.trailing_spacing_after.as_mut() {
+                        if tail.flow.0 == gap.page {
+                            tail.end_y += delta;
                         }
                     }
                     self.valign_gap_applied = (gap.page, gap.shift);
@@ -49442,6 +50091,14 @@ fn adjacent_paragraphs(
 /// right after it: one entry of [`compute_paragraph_border_box_continuations`].
 fn paragraph_border_box_continues_at(elements: &[BodyElement], upper_index: usize) -> bool {
     adjacent_paragraphs(elements, upper_index).is_some_and(|(upper, lower)| {
+        // Word for Windows closes the upper box and opens another when the
+        // lower paragraph itself requests a new page.
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && lower.properties.as_ref().is_some_and(|props| props.page_break_before == Some(true))
+        {
+            return false;
+        }
         word_paragraphs_share_border_box(upper.properties.as_ref(), lower.properties.as_ref())
     })
 }
@@ -54024,7 +54681,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let trailing = Some((1, 0, renderer.current_y, 8.0));
+        let trailing = Some(TrailingParagraphSpacing::new(1, 0, renderer.current_y, 8.0));
         renderer.trailing_spacing_after = trailing;
         let body = doc_with_paragraph_texts(&["header"]).body.unwrap();
         renderer
