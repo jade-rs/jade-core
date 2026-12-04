@@ -744,12 +744,20 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
         cell_vertical_padding_variants,
         cell_vertical_picture_variants,
     )
+    from generate_windows_local_picture_anchor_cases import (
+        cell_padding_alignment_variants,
+        paragraph_relative_picture_variants,
+    )
     from generate_windows_vertical_picture_cases import (
         vertical_picture_rule_variants,
         vertical_picture_variants,
     )
 
     for group, digest, variants in (
+        ('paragraph-relative-pictures', '096fcf9478bcb942c172b8f301533c53b3269814448a75e8794aff9b7f6f8fde',
+         paragraph_relative_picture_variants),
+        ('cell-padding-aligned-pictures', '51ce8d3c437eeaa76c3ee1c490a24c0526fa9a0ad0c476cb260d45df047859ba',
+         cell_padding_alignment_variants),
         ('cell-fixed-margin-pictures', '35bc9ecaf61de411bff426a9c7e6e4f5d68e3886735633b92c6c56b45b6e6a2d',
          cell_fixed_margin_variants),
         ('cell-vertical-padding-pictures', '9da6317b44d9b08caed27c8c7cb5cb4bd678fa638163ac39ab7b5f43bf1e4a2b',
