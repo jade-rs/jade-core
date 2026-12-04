@@ -26212,10 +26212,24 @@ where
             let mut exclusions = current_float_exclusions.clone();
             if let Some(lookahead) = lookahead {
                 let lookahead_exclusions = if lookahead.needs_windows_drawing_measurement() {
+                    let trailing_auto_leading =
+                        jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+                            .filter(|&multiple| {
+                                multiple > 1.0 && paragraph_style.word_grid_line_sizing.is_none()
+                            })
+                            .zip(natural_lines.last())
+                            .filter(|(_, line)| {
+                                line.clusters.iter().all(|cluster| cluster.inline_object.is_none())
+                            })
+                            .map_or(0.0, |(multiple, line)| {
+                                line.line_height_px(&paragraph_style, line_height)
+                                    * (1.0 - 1.0 / multiple)
+                            });
                     self.measure_windows_drawing_lookahead(
                         &lookahead,
                         natural_height,
                         bottom_border,
+                        trailing_auto_leading,
                         options,
                         numbering_part,
                         numbering_counter,

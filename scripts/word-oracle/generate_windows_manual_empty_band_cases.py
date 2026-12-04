@@ -3,6 +3,7 @@ from itertools import product
 import re
 
 from generate_windows_local_picture_anchor_cases import FIXTURES, LABEL, read_seed
+from generate_windows_picture_stack_cases import set_offset
 from generate_windows_script_cases import write
 
 SEED = 'word-windows-edge-mixed-line-spacing-auto-shape-shape-square'
@@ -86,5 +87,23 @@ def generate_single_line_shape_cases(output, fixtures=FIXTURES):
         replace_second_paragraph(parts, content)
         spacing = f'w:lineRule="{rule}"'.encode()
         parts['word/document.xml'] = parts['word/document.xml'].replace(b'w:lineRule="auto"', spacing)
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def lookahead_auto_line_variants():
+    for offset in (-24, -20, -18, -16, -15, -14, -12, -10):
+        name = f'word-windows-edge-single-line-auto-lookahead-above{-offset}'
+        yield name, offset
+
+
+def generate_lookahead_auto_line_cases(output, fixtures=FIXTURES):
+    for name, offset in lookahead_auto_line_variants():
+        parts = read_seed(fixtures, 'word-windows-edge-single-line-shape-auto-square-center')
+        document = parts['word/document.xml'].decode()
+        anchor = re.search(r'<wp:anchor\b.*?</wp:anchor>', document)
+        assert anchor is not None
+        drawing = set_offset('V', 'line', offset, anchor[0])
+        parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name

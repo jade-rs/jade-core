@@ -23116,7 +23116,7 @@ impl WordDocument {
         }
 
         for paragraph_index in touched {
-            self.sync_paragraph_text(paragraph_index);
+            self.sync_paragraph_text_preserving_drawings(paragraph_index);
         }
 
         if let Some(raw) = self.raw_document.as_mut() {
@@ -51702,6 +51702,48 @@ mod tests {
             .map(|i| text(&reopened, i))
             .collect();
         assert_eq!(reread, before, "after reopening");
+    }
+
+    #[test]
+    fn deleting_a_comment_preserves_the_vml_drawing_in_its_paragraph() {
+        let text_box = concat!(
+            r#"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="comment-shape" "#,
+            r#"style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt">"#,
+            "<v:textbox><w:txbxContent><w:p><w:r><w:t>in the box</w:t></w:r></w:p>",
+            "</w:txbxContent></v:textbox></v:shape></w:pict>"
+        );
+        let source = format!("<w:p><w:r><w:t>host</w:t></w:r><w:r>{text_box}</w:r></w:p>");
+        let mut word_doc = load_single_paragraph_document(&source);
+        let comment = word_doc
+            .add_comment(AddCommentRequest {
+                start_paragraph: 0,
+                start_offset: 1,
+                end_paragraph: 0,
+                end_offset: 3,
+                text: "Keep this drawing".into(),
+                author: Some("Reviewer".into()),
+                initials: None,
+                date: None,
+            })
+            .unwrap();
+        let before = exported_body_xml(&word_doc);
+        assert!(before.contains(text_box), "{before}");
+        word_doc.delete_comment(&comment).unwrap();
+        let after = exported_body_xml(&word_doc);
+        assert!(after.contains(text_box), "{after}");
+        assert!(!after.contains("commentRange"), "{after}");
+        assert!(!after.contains("commentReference"), "{after}");
+        let reopened = load_single_paragraph_document(&after);
+        for (index, expected) in [(0, "host"), (1, "in the box")] {
+            let text: String = reopened
+                .paragraph(index)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

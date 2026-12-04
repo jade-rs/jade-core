@@ -1340,6 +1340,18 @@ def check_single_line_shapes(output_dir, native_executable, system_fonts):
     )
 
 
+def check_lookahead_auto_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_manual_empty_band_cases import lookahead_auto_line_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'single-shape-auto-lookahead' / f'word-{WORD_VERSION}.zip',
+        'a8c7b6098f7dd847b3421de0703e402fe65f1a012a82785eee9a27201be01008',
+        {name for name, *_ in lookahead_auto_line_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1503,6 +1515,7 @@ def check(output_dir, native_executable, system_fonts):
     check_auto_terminal_mark_lines(output_dir, native_executable, system_fonts)
     check_manual_empty_bands(output_dir, native_executable, system_fonts)
     check_single_line_shapes(output_dir, native_executable, system_fonts)
+    check_lookahead_auto_lines(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

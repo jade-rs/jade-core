@@ -376,6 +376,7 @@ where
         lookahead: &FloatLookahead,
         natural_height: f64,
         bottom_border: f64,
+        trailing_auto_leading: f64,
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
@@ -447,7 +448,19 @@ where
                     },
                     column,
                 )?;
-                (bounds.top < natural_end && bounds.bottom > saved_y).then_some(bounds)
+                // Line-relative shapes wrap the preceding paragraph when they
+                // reach its line box, excluding extra automatic leading below it.
+                let wrap_end = if lookahead.modern
+                    && object.kind == FloatingObjectKind::TextBox
+                    && object.layout.position_v.as_ref().is_some_and(|position| {
+                        position.relative_from.as_deref() == Some("line")
+                    })
+                {
+                    natural_end - trailing_auto_leading
+                } else {
+                    natural_end
+                };
+                (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
             })
             .collect::<Vec<_>>();
         Ok((!exclusions.is_empty()).then_some(exclusions))
