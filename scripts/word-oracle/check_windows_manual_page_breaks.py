@@ -1328,6 +1328,18 @@ def check_manual_empty_bands(output_dir, native_executable, system_fonts):
     )
 
 
+def check_single_line_shapes(output_dir, native_executable, system_fonts):
+    from generate_windows_manual_empty_band_cases import single_line_shape_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'single-line-shapes' / f'word-{WORD_VERSION}.zip',
+        '91795bb2ca1431651ed13da2a85dd1488ad48b5bac6dc06f73f7a23a71ce2d70',
+        {name for name, *_ in single_line_shape_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1490,6 +1502,7 @@ def check(output_dir, native_executable, system_fonts):
     check_natural_drawing_collisions(output_dir, native_executable, system_fonts)
     check_auto_terminal_mark_lines(output_dir, native_executable, system_fonts)
     check_manual_empty_bands(output_dir, native_executable, system_fonts)
+    check_single_line_shapes(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

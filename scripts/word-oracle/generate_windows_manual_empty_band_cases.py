@@ -54,3 +54,37 @@ def generate_empty_band_cases(output, fixtures=FIXTURES):
             parts['word/settings.xml'] = settings
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def single_line_shape_variants():
+    for rule, wrap, align in product(
+        ('exact', 'atLeast', 'auto'), ('none', 'square'), ('top', 'center', 'bottom'),
+    ):
+        name = f'word-windows-edge-single-line-shape-{rule}-{wrap}-{align}'
+        yield name, rule, wrap, align
+
+
+def generate_single_line_shape_cases(output, fixtures=FIXTURES):
+    for name, rule, wrap, align in single_line_shape_variants():
+        parts = read_seed(fixtures, SEED)
+
+        def content(paragraph):
+            drawings = list(re.finditer(r'<w:r><w:drawing>.*?</w:drawing></w:r>', paragraph))
+            assert len(drawings) == 2
+            drawing, companion = drawings
+            anchor, count = re.subn(
+                r'<wp:positionV\b.*?</wp:positionV>',
+                f'<wp:positionV relativeFrom="line"><wp:align>{align}</wp:align></wp:positionV>',
+                drawing[0],
+            )
+            assert count == 1
+            if wrap == 'none':
+                anchor = anchor.replace('<wp:wrapSquare wrapText="bothSides"/>', '<wp:wrapNone/>')
+            return (paragraph[:drawing.start()] + LABEL.format('Anchor on this line') + anchor
+                    + paragraph[companion.end():])
+
+        replace_second_paragraph(parts, content)
+        spacing = f'w:lineRule="{rule}"'.encode()
+        parts['word/document.xml'] = parts['word/document.xml'].replace(b'w:lineRule="auto"', spacing)
+        write(output / f'{name}.docx', parts)
+        yield name

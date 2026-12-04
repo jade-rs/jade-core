@@ -25530,7 +25530,7 @@ where
                 }
             }
         }
-        let pin_line_anchors = floating_paint_objects.len() > 1
+        let pin_line_anchors = (floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())
             && floating_paint_objects
                 .iter()
                 .all(|drawing| matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None));

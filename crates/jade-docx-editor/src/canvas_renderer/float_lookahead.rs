@@ -48,13 +48,14 @@ impl FloatLookahead {
     }
 
     pub(super) fn needs_windows_drawing_measurement(&self) -> bool {
+        let multiple = self.objects.len() > 1;
         jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self.objects.len() > 1
             && self.objects.iter().any(|object| {
                 object.allow_overlap.is_some()
-                    && (object.allow_overlap == Some(false)
-                        || (object.layout.simple_position.is_none()
+                    && ((multiple && object.allow_overlap == Some(false))
+                        || ((multiple || object.kind == FloatingObjectKind::TextBox)
+                            && object.layout.simple_position.is_none()
                             && object.layout.position_v.as_ref().is_some_and(|position| {
                                 position.relative_from.as_deref() == Some("line")
                             })))
