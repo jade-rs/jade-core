@@ -720,7 +720,7 @@ def raster_picture_ink_bounds(pdf, page_number, image_index):
 
 def compare_facing_picture_bounds(
     word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False,
-    pictures_per_page=1, allow_transparent_padding=False,
+    pictures_per_page=1, allow_transparent_padding=False, grid_edge_tolerance=0.0,
 ):
     import math
     import pymupdf
@@ -741,18 +741,30 @@ def compare_facing_picture_bounds(
         require(len(word) == pictures_per_page,
                 f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
         for index, (expected, actual) in enumerate(zip(word, native), 1):
+            lower = upper = expected
             if raster_grid:
                 # Fractional origins expand to whole pixels in the native
-                # PDF's 96 dpi image layer.
-                expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
-                                 zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
+                # PDF's 96 dpi image layer. A PDF edge within the supplied
+                # precision of a grid line can project to either pixel.
+                directions = (math.floor, math.floor, math.ceil, math.ceil)
+                lower, upper = (
+                    tuple(snap((value + offset) / .75) * .75
+                          for value, snap in zip(expected, directions))
+                    for offset in (-grid_edge_tolerance, grid_edge_tolerance)
+                )
             tolerance = .03 if raster_grid else .375
-            if allow_transparent_padding and any(abs(a - b) > tolerance for a, b in zip(expected, actual)):
+
+            def fits(bounds):
+                return all(lo - tolerance <= value <= hi + tolerance
+                           for lo, value, hi in zip(lower, bounds, upper))
+
+            if allow_transparent_padding and not fits(actual):
                 # A quarter-turn can expand the raster allocation by a
                 # transparent pixel at a grid edge. Compare the painted bounds.
                 actual = raster_picture_ink_bounds(native_pdf, page - 1, index - 1)
-            require(all(abs(a - b) <= tolerance for a, b in zip(expected, actual)),
-                    f'{label} page {page} picture {index}: bounds {expected} differ from {actual}')
+            snapped = lower if lower == upper else (lower, upper)
+            require(fits(actual),
+                    f'{label} page {page} picture {index}: bounds {snapped} differ from {actual}')
 
 
 def check_facing_drawings(output_dir, native_executable, system_fonts):
@@ -988,6 +1000,23 @@ def check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     )
 
 
+
+def check_inline_picture_rotation(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_inline_rotation_cases import inline_rotation_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'inline-picture-rotation' / f'word-{WORD_VERSION}.zip',
+        'adcbe748f961fa9b94590ffdcfcd8e67263fba1da81199034a5eb746787a1dfc',
+        {name for name, *_ in inline_rotation_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.01),
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1089,6 +1118,7 @@ def check(output_dir, native_executable, system_fonts):
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
+    check_inline_picture_rotation(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
