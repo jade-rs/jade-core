@@ -77,6 +77,12 @@ fn clip_references(element: &XmlElement, ids: &mut HashSet<String>) {
     }
 }
 
+/// The `relativeHeight` Word gives the first floating object, which the
+/// writer also falls back to for one without a height.
+pub(crate) const BASE_RELATIVE_HEIGHT: u32 = 251_659_264;
+/// How far apart Word spaces the heights of objects stacked one on another.
+pub(crate) const RELATIVE_HEIGHT_STEP: u32 = 1_024;
+
 /// What deleting a drawing object with changes tracked comes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackedObjectDeletion {
@@ -90,6 +96,42 @@ pub(crate) enum TrackedObjectDeletion {
 }
 
 impl WordDocument {
+    /// The `relativeHeight` that puts a new floating object in front of
+    /// every other one, as Word stacks an object it inserts, or takes out of
+    /// line with the text, on top.
+    pub(crate) fn front_relative_height(&self) -> u32 {
+        (0..self.paragraph_count())
+            .filter_map(|index| self.paragraph(index))
+            .flat_map(|paragraph| &paragraph.runs)
+            .filter_map(|run| {
+                run.image
+                    .as_ref()
+                    .map(|image| &image.layout)
+                    .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout))
+            })
+            .filter(|layout| layout.kind != RunImageKind::Inline)
+            .map(|layout| layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT))
+            .max()
+            .map_or(BASE_RELATIVE_HEIGHT, |front| {
+                front.saturating_add(RELATIVE_HEIGHT_STEP)
+            })
+    }
+
+    pub(crate) fn front_relative_height_if_inline(
+        &self,
+        target: FloatingObjectTarget,
+    ) -> Option<u32> {
+        let run = self
+            .paragraph(target.paragraph_index)?
+            .runs
+            .get(target.run_index)?;
+        let layout = match target.kind {
+            FloatingObjectKind::Image => &run.image.as_ref()?.layout,
+            FloatingObjectKind::TextBox => &run.text_box.as_ref()?.layout,
+        };
+        (layout.kind == RunImageKind::Inline).then(|| self.front_relative_height())
+    }
+
     /// What deleting `target` comes to while change tracking records, as
     /// Word deletes a picture, shape or text box; `None` when nothing
     /// records. Changes nothing.
@@ -358,6 +400,28 @@ impl WordDocument {
         self.ensure_roundtrip_xml()
             .map_err(|error| error.to_string())?;
         let mut drawing = clip.drawing.clone();
+        // Word pastes a floating object in front of every other one, its
+        // original included.
+        fn bring_to_front(element: &mut XmlElement, height: &mut impl FnMut() -> String) {
+            if element.name == "wp:anchor" {
+                for attr in &mut element.attributes {
+                    if attr.name == "relativeHeight" {
+                        attr.value = height();
+                    }
+                }
+            }
+            for node in &mut element.children {
+                if let XmlNode::Element(child) = node {
+                    bring_to_front(child, height);
+                }
+            }
+        }
+        let mut front = None;
+        bring_to_front(&mut drawing, &mut || {
+            front
+                .get_or_insert_with(|| self.front_relative_height().to_string())
+                .clone()
+        });
         let mut paths = HashMap::new();
         let mut next = 1u32;
         for old in clip.parts.keys() {

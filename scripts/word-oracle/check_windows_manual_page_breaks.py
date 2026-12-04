@@ -838,6 +838,27 @@ def check_picture_stacks(output_dir, native_executable, system_fonts):
     )
 
 
+
+def check_floating_picture_overlap(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_overlap_cases import line_overlap_variants, picture_overlap_variants
+
+    for group, digest, variants in (
+        ('floating-picture-overlap', '5acabeca2878d20f3a7a485eab2c5526d13a000bc89331275967dac06f762e46', picture_overlap_variants),
+        ('line-anchored-picture-overlap', '61e414b8034e17041f3062a1d53dc91d663739040b2e79e7ecfdc20978e36ef8', line_overlap_variants),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants()},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                          allow_transparent_padding=True, pictures_per_page=2,
+                                          grid_edge_tolerance=.01),
+        )
+
+
 def check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -967,6 +988,34 @@ def check_modern_contour_pictures(output_dir, native_executable, system_fonts):
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         page_size_tolerance=.05, independent_print_layout=True,
         compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+
+
+def check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_side_cases import contour_side_variants, legacy_contour_edge_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-picture-wrap-sides' / f'word-{WORD_VERSION}.zip',
+        '6f43d6eb6cb0a3129ff36459b1f99c0d8cd2d4775cbe9577a966f4b03548e92c',
+        {name for name, *_ in contour_side_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+    check_capture(
+        CAPTURE_ROOT / 'legacy-contour-left-edge' / f'word-{WORD_VERSION}.zip',
+        '74fcd98a90c7d539204d809070760f32ad67ac16bfbb9f021c2071145043b62c',
+        {name for name, *_ in legacy_contour_edge_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
     )
 
 
@@ -1125,6 +1174,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_picture_stacks(output_dir, native_executable, system_fonts)
+    check_floating_picture_overlap(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
@@ -1134,6 +1184,7 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_modern_contour_pictures(output_dir, native_executable, system_fonts)
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
+    check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
