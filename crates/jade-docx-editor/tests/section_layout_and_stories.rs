@@ -879,7 +879,7 @@ fn text_typed_into_a_tracked_table_break_goes_with_it_on_reject() {
     // Reject All takes the typed text out and then the mark: the paragraph
     // is empty by then, so it goes and the halves join. Judged before the
     // text went, the break and the split stayed with nothing left to reject.
-    for row in 0..3 {
+    for row in 1..3 {
         let (mut document, mut executor, with_table) =
             table_with_tracked_break(row, HeadlessSectionBreakType::NextPage);
         let at = break_paragraph(&document);
@@ -900,6 +900,32 @@ fn text_typed_into_a_tracked_table_break_goes_with_it_on_reject() {
         apply(&mut reopened, None, vec![all_revisions(false)]);
         assert_eq!(document_xml(&reopened), with_table, "row {row}, reopened");
     }
+}
+
+#[test]
+fn a_leading_table_break_keeps_its_section_when_rejected_text_empties_it() {
+    let (mut document, mut executor, _) =
+        table_with_tracked_break(0, HeadlessSectionBreakType::NextPage);
+    let at = break_paragraph(&document);
+    run(
+        &mut document,
+        &mut executor,
+        vec![HeadlessCommand::InsertText {
+            paragraph: at,
+            offset: 0,
+            text: "hello".into(),
+        }],
+    );
+    let tracked = document.export_docx().unwrap();
+    run(&mut document, &mut executor, vec![all_revisions(false)]);
+    let xml = document_xml(&document);
+    assert_eq!(document.section_count(), 3);
+    assert_eq!(xml.matches("<w:tbl>").count(), 1);
+    assert!(!xml.contains(">hello</w:t>"), "{xml}");
+    assert!(!xml.contains("<w:ins "), "{xml}");
+    let (sections, reopened) = rejected_xml(&tracked);
+    assert_eq!(sections, 3);
+    assert_eq!(reopened, xml);
 }
 
 #[test]

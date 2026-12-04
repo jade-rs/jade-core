@@ -102,9 +102,10 @@ impl WordDocument {
     /// same layout. Between tables that do not share one it is `None`: the
     /// paragraph stays, so the rows keep their own grid.
     ///
-    /// What the paragraph holds is not looked at: a review decision deletes
-    /// the mark after it has taken out the text it rejects, and
-    /// [`Self::remove_table_break`] keeps a paragraph that still holds some.
+    /// Between compatible tables, the decision can empty the paragraph
+    /// before removing it. Before a single table, only a properties-only
+    /// paragraph qualifies: a revision on an ordinary paragraph can carry
+    /// an existing section boundary.
     fn table_break_at(&self, index: usize) -> Option<(usize, bool)> {
         let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(index) else {
             return None;
@@ -142,7 +143,14 @@ impl WordDocument {
                     && a.iter().zip(&b).all(|(a, b)| same_markup(a, b));
                 joinable.then_some((body_index, true))
             }
-            _ => Some((body_index, false)),
+            _ => raw
+                .element(paragraph.node_id?)?
+                .children
+                .iter()
+                .all(|node| {
+                    matches!(node, XmlNode::Element(element) if local(&element.name) == "pPr")
+                })
+                .then_some((body_index, false)),
         }
     }
 
