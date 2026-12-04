@@ -627,8 +627,8 @@ def single_column_mirror_variants():
         yield seed, name, height, right, kind, single
 
 
-def generate_single_column_mirrors(output, fixtures=FIXTURES):
-    for seed, name, height, right, kind, single in single_column_mirror_variants():
+def generate_single_column_mirrors(output, fixtures=FIXTURES, *, variants=single_column_mirror_variants):
+    for seed, name, height, right, kind, single in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {key: archive.read(key) for key in archive.namelist()}
         source = parts['word/document.xml'].decode()
