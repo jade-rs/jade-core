@@ -139,6 +139,21 @@ fn deleting_inside_a_table_clears_whole_cells_and_keeps_the_table() {
 }
 
 #[test]
+fn cutting_the_text_inside_a_one_cell_table_keeps_its_grid() {
+    let body = format!(
+        "<w:tbl><w:tr>{}</w:tr></w:tbl>{}",
+        cell("inside"),
+        paragraph("after")
+    );
+    for tracked in [false, true] {
+        let document = edit(&body, (0, 0), (0, "inside".len()), "", tracked);
+        assert_eq!(document.table_dimensions(0), Some((1, 1)));
+        assert_eq!(contents(&document), ["", "after"]);
+        assert!(document.table_row_revisions().is_empty());
+    }
+}
+
+#[test]
 fn rectangle_uses_grid_columns_and_keeps_one_paragraph_per_cleared_cell() {
     let merged = format!(
         r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>{}{}</w:tc>"#,
