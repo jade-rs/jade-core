@@ -42273,17 +42273,12 @@ impl WordDocument {
             vec![attr("cx", width_emu), attr("cy", height_emu)],
             Vec::new(),
         );
-        for (name, value) in [
-            ("distT", layout.dist_top),
-            ("distB", layout.dist_bottom),
-            ("distL", layout.dist_left),
-            ("distR", layout.dist_right),
-        ] {
-            upsert(
-                &mut attributes,
-                name,
-                px_to_emu(value.unwrap_or(0.0)).to_string(),
-            );
+        for (name, value) in Self::picture_distance_attributes(layout) {
+            if let Some(value) = value {
+                upsert(&mut attributes, name, px_to_emu(value).to_string());
+            } else {
+                attributes.retain(|attribute| attribute.name != name);
+            }
         }
         let mut children: Vec<XmlElement> = Vec::new();
         let name = match layout.kind {
@@ -42732,12 +42727,11 @@ impl WordDocument {
                     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
                 ));
             }
-            attributes.extend([
-                attr("distT", px_to_emu(image.layout.dist_top.unwrap_or(0.0))),
-                attr("distB", px_to_emu(image.layout.dist_bottom.unwrap_or(0.0))),
-                attr("distL", px_to_emu(image.layout.dist_left.unwrap_or(0.0))),
-                attr("distR", px_to_emu(image.layout.dist_right.unwrap_or(0.0))),
-            ]);
+            attributes.extend(
+                Self::picture_distance_attributes(&image.layout)
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|value| attr(name, px_to_emu(value)))),
+            );
             attributes
         };
 
@@ -42832,6 +42826,27 @@ impl WordDocument {
             }
         };
         doc.create_element("w:drawing", Vec::new(), vec![XmlNode::Element(container)])
+    }
+
+    fn picture_distance_attributes(layout: &RunImageLayout) -> [(&'static str, Option<f64>); 4] {
+        let anchor = layout
+            .options()
+            .wrap_distances
+            .filter(|_| layout.kind == RunImageKind::Floating);
+        let distances = anchor.unwrap_or_else(|| layout.wrap_distances());
+        let written = |distance: Option<f64>| {
+            if anchor.is_some() {
+                distance
+            } else {
+                Some(distance.unwrap_or(0.0))
+            }
+        };
+        [
+            ("distT", written(distances.top)),
+            ("distB", written(distances.bottom)),
+            ("distL", written(distances.left)),
+            ("distR", written(distances.right)),
+        ]
     }
 
     /// `(choice index, drawing index)` of the `w:drawing` inside an
