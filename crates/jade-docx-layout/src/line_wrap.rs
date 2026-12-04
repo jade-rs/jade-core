@@ -11321,6 +11321,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         &mut snap_to_chars_cell_width_cache,
     )?;
 
+    if windows_float_words
+        && paragraph_style
+            .east_asian_rules
+            .compatibility_mode
+            .unwrap_or(15)
+            >= 15
+    {
+        keep_terminal_word_clear_of_contour(
+            text,
+            base_offset,
+            paragraph_style,
+            base_available,
+            &mut lines,
+        );
+    }
+
     let single_line = lines.len() == 1;
     let mut line_iter = lines.iter_mut().enumerate().peekable();
     while let Some((epoch, line)) = line_iter.next() {
@@ -12605,6 +12621,75 @@ fn fitting_ascii_word_end(text: &str, start: usize) -> Option<usize> {
         .count();
     (word_len > 1 && matches!(bytes.get(word_len), None | Some(b' ' | b'\t')))
         .then_some(start + word_len)
+}
+
+/// A word moved to the last line by the Latin boundary repair can arrive
+/// after the initial segment fitting. Word advances it to a band that holds
+/// the whole word when the last line still borders a one-sided contour.
+fn keep_terminal_word_clear_of_contour(
+    text: &str,
+    base_offset: usize,
+    style: &ParagraphStyle,
+    base_available: f64,
+    lines: &mut Vec<WrappedLine>,
+) {
+    let Some(index) = lines.len().checked_sub(1) else {
+        return;
+    };
+    if !style
+        .float_line_segments
+        .get(index)
+        .is_some_and(|segment| segment.windows_one_sided_contour)
+    {
+        return;
+    }
+    let terminal = &lines[index];
+    let Some(start) = terminal.clusters.first().map(|cluster| cluster.start) else {
+        return;
+    };
+    let Some(word_end) = start
+        .checked_sub(base_offset)
+        .and_then(|local| fitting_ascii_float_word_end(text, local))
+    else {
+        return;
+    };
+    if !text[word_end..]
+        .bytes()
+        .all(|byte| byte.is_ascii_whitespace())
+    {
+        return;
+    }
+    let width = terminal
+        .clusters
+        .iter()
+        .rev()
+        .skip_while(|cluster| cluster.is_whitespace)
+        .map(|cluster| cluster.width)
+        .sum::<f64>();
+    let fits = |index| {
+        width
+            <= style.available_width_for_wrapped_line(base_available, index, terminal)
+                - WRAP_SAFETY_PX
+                + WRAP_FIT_TOLERANCE_PX
+    };
+    if fits(index) {
+        return;
+    }
+    if let Some(next) = (index + 1..style.float_line_segments.len()).find(|&index| fits(index)) {
+        lines.splice(
+            index..index,
+            (index..next).map(|_| WrappedLine {
+                segments: Vec::new(),
+                break_kind: LineBreakKind::Soft,
+                break_range: Some((start, start)),
+                break_properties: None,
+                leaders: Vec::new(),
+                tab_stops: Vec::new(),
+                clusters: Vec::new(),
+                hyphen: None,
+            }),
+        );
+    }
 }
 
 fn fitting_ascii_float_word_end(text: &str, start: usize) -> Option<usize> {

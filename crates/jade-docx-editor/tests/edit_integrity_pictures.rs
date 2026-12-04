@@ -9,6 +9,7 @@ use jade_docx_editor::commands::delete_object::DeleteObjectCommand;
 use jade_docx_editor::commands::format_image::{
     FormatImageCommand, ImageFormatSpec, ImageLayoutPreset,
 };
+use jade_docx_editor::commands::format_text_box::{FormatTextBoxCommand, TextBoxFormatSpec};
 use jade_docx_editor::commands::insert_image::InsertImageCommand;
 use jade_docx_editor::commands::paste_object::PasteObjectCommand;
 use jade_docx_editor::commands::replace_image::ReplaceImageCommand;
@@ -1471,6 +1472,114 @@ fn seed_package_is_valid() {
     assert_eq!(pictures(&document).len(), 2);
     assert_eq!(pictures(&story(&document, "header")).len(), 1);
     assert_eq!(pictures(&story(&document, "footer")).len(), 1);
+}
+
+#[test]
+fn picture_edits_keep_anchor_and_wrap_distances_distinct() {
+    let mut document = load(include_bytes!(
+        "../../../public/fixtures/word-windows-edge-contour-no-anchor-left-l24-r0-compat15.docx"
+    ));
+    let target = pictures(&document)
+        .into_iter()
+        .find(|target| picture(&document, *target).layout.kind == RunImageKind::Floating)
+        .expect("floating picture");
+    let mut executor = CommandExecutor::new();
+    let mut selection = None;
+
+    for (spec, anchor_right, wrap_right) in [
+        (
+            ImageFormatSpec {
+                width_px: Some(160.0),
+                ..Default::default()
+            },
+            None,
+            "0",
+        ),
+        (
+            ImageFormatSpec {
+                dist_right: Some(16.0),
+                ..Default::default()
+            },
+            Some("152400"),
+            "152400",
+        ),
+    ] {
+        execute(
+            &mut document,
+            &mut executor,
+            &mut selection,
+            Box::new(FormatImageCommand::new(target, spec)),
+        )
+        .unwrap();
+        assert_saved_wrap_distances(&document, "wrapThrough", anchor_right, wrap_right);
+    }
+}
+
+#[test]
+fn shape_edits_keep_anchor_and_wrap_distances_distinct() {
+    let fixtures: [&[u8]; 2] = [
+        include_bytes!("../../../public/fixtures/word-windows-edge-shape-wrap-distance-square-missing-compat15.docx"),
+        include_bytes!("../../../public/fixtures/word-windows-edge-textbox-wrap-distance-square-missing-compat15.docx"),
+    ];
+    for fixture in fixtures {
+        let mut document = load(fixture);
+        let (paragraph_index, _) = text_boxes(&document)[0];
+        let run_index = document
+            .paragraph(paragraph_index)
+            .unwrap()
+            .runs
+            .iter()
+            .position(|run| run.text_box.is_some())
+            .expect("floating shape");
+        let target = FloatingObjectTarget {
+            paragraph_index,
+            run_index,
+            kind: FloatingObjectKind::TextBox,
+        };
+        let mut executor = CommandExecutor::new();
+        let mut selection = None;
+        for (dist_right, anchor_right, wrap_right) in
+            [(None, None, "0"), (Some(16.0), Some("152400"), "152400")]
+        {
+            let spec = TextBoxFormatSpec {
+                width_px: Some(160.0),
+                dist_right,
+                ..Default::default()
+            };
+            execute(
+                &mut document,
+                &mut executor,
+                &mut selection,
+                Box::new(FormatTextBoxCommand::new(target, spec)),
+            )
+            .unwrap();
+            assert_saved_wrap_distances(&document, "wrapSquare", anchor_right, wrap_right);
+        }
+    }
+}
+
+fn assert_saved_wrap_distances(
+    document: &WordDocument,
+    wrap_name: &str,
+    anchor_right: Option<&str>,
+    wrap_right: &str,
+) {
+    let bytes = document.export_docx().unwrap();
+    let files = package_files(&bytes);
+    let xml = std::str::from_utf8(&files["word/document.xml"]).unwrap();
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    let anchor = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((WP, "anchor")))
+        .expect("saved anchor");
+    let wrap = anchor
+        .children()
+        .find(|node| node.has_tag_name((WP, wrap_name)))
+        .expect("saved wrap element");
+    assert_eq!(anchor.attribute("distL"), None);
+    assert_eq!(anchor.attribute("distR"), anchor_right);
+    assert_eq!(wrap.attribute("distL"), Some("304800"));
+    assert_eq!(wrap.attribute("distR"), Some(wrap_right));
 }
 
 /// Record only: what the editor writes into `wp:effectExtent` once a picture

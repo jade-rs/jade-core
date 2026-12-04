@@ -325,7 +325,7 @@ impl PackageSnapshotCommand {
                     .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?,
             )
         };
-        let before = ctx.document.referenced_comment_ids();
+        let before = (!ctx.document.comments.is_empty()).then(|| ctx.document.comment_anchor_ids());
 
         if redo {
             self.inner.redo(ctx)?;
@@ -333,12 +333,16 @@ impl PackageSnapshotCommand {
             self.inner.apply(ctx)?;
         }
 
-        let after = ctx.document.referenced_comment_ids();
-        let mut orphaned: Vec<&String> = before.difference(&after).collect();
-        orphaned.sort();
+        let orphaned = before.as_ref().map_or_else(Vec::new, |before| {
+            before.removed_after(&ctx.document.comment_anchor_ids())
+        });
         let undo = match snapshot {
             Some(snapshot) => {
-                delete_orphaned_comments(ctx.document, &orphaned).map_err(CommandError::Custom)?;
+                if let Err(error) = delete_orphaned_comments(ctx.document, &orphaned) {
+                    ctx.document.restore_snapshot(snapshot);
+                    *ctx.selection = previous_selection;
+                    return Err(CommandError::Custom(error));
+                }
                 PackageUndo::Snapshot(Box::new(snapshot))
             }
             None if orphaned.is_empty() => PackageUndo::Comments(None),
@@ -404,6 +408,12 @@ impl Command for PackageSnapshotCommand {
 
     fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.run(ctx, true)
+    }
+
+    fn should_record_history(&self) -> bool {
+        !self.inner_undo_is_exact
+            || self.inner.should_record_history()
+            || matches!(self.undo, Some(PackageUndo::Comments(Some(_))))
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {

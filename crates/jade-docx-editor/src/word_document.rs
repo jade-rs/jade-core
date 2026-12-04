@@ -932,6 +932,8 @@ mod page_fill;
 mod table_options;
 #[path = "word_document/table_tools.rs"]
 mod table_tools;
+#[path = "word_document/table_wrappers.rs"]
+mod table_wrappers;
 
 // How many full paragraph-surface rebuilds this thread has made, for tests
 // that bound an edit's work by counting them rather than timing it.
@@ -1667,7 +1669,7 @@ pub(crate) struct ParagraphStoryPosition {
     pub note_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NoteKind {
     Footnote,
     Endnote,
@@ -1951,10 +1953,91 @@ impl NoteKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PathEntry {
     Element(usize),
     TableCell { row: usize, cell: usize },
+}
+
+#[derive(Default)]
+pub(crate) struct CommentAnchorIds {
+    ids: HashSet<String>,
+    references: HashSet<String>,
+}
+
+impl CommentAnchorIds {
+    pub(crate) fn removed_after<'a>(&'a self, after: &Self) -> Vec<&'a String> {
+        // A body range can start outside the structure being removed. If
+        // its last reference went with the edit, its surviving range start
+        // is orphaned too.
+        let mut removed: Vec<_> = self
+            .ids
+            .iter()
+            .filter(|id| !after.ids.contains(*id))
+            .chain(
+                self.references
+                    .iter()
+                    .filter(|id| !after.references.contains(*id)),
+            )
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        removed
+    }
+}
+
+/// A selection of whole cells within one body table. Paths stay valid when
+/// cell contents change, even when a note or text box shifts surface indices.
+pub(crate) struct TableCellRectangle {
+    table_path: Vec<PathEntry>,
+    cells: Vec<(usize, usize)>,
+}
+
+impl TableCellRectangle {
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub(crate) fn cell_range(
+        &self,
+        document: &WordDocument,
+        index: usize,
+    ) -> Option<SelectionRange> {
+        let (row, cell) = *self.cells.get(index)?;
+        let mut path = self.table_path.clone();
+        path.push(PathEntry::TableCell { row, cell });
+        let surfaces = &document.body_surface_indices;
+        let prefix_order = |surface: usize| {
+            let ParagraphSurface::Body { path: actual } = &document.paragraph_surfaces[surface]
+            else {
+                unreachable!("body_surface_indices only contains body paragraphs");
+            };
+            actual[..actual.len().min(path.len())].cmp(&path)
+        };
+        let first = surfaces.partition_point(|&index| prefix_order(index).is_lt());
+        let after_last = surfaces.partition_point(|&index| prefix_order(index).is_le());
+        if first == after_last {
+            return None;
+        }
+        let first = surfaces[first];
+        let last = surfaces[after_last - 1];
+        Some(SelectionRange::new(
+            TextPosition::new(first, 0),
+            TextPosition::new(last, document.rendered_paragraph_len(last)),
+        ))
+    }
+
+    pub(crate) fn has_nested_tables(&self, document: &WordDocument, index: usize) -> bool {
+        let (row, cell) = self.cells[index];
+        document
+            .body_table_at_path(&self.table_path)
+            .is_some_and(|table| {
+                table.rows[row].cells[cell]
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, BodyElement::Table(_)))
+            })
+    }
 }
 
 /// Minimal wrapper around an individual OPC part. Stores raw XML along with
@@ -12368,7 +12451,7 @@ impl WordDocument {
         body_index: usize,
         row: usize,
     ) -> Result<(usize, usize), String> {
-        let (table_node_id, row_count) = {
+        let (table_node_id, row_count, split_rows) = {
             let document = self
                 .document
                 .as_ref()
@@ -12378,7 +12461,17 @@ impl WordDocument {
                 .as_ref()
                 .ok_or_else(|| "document body is unavailable".to_string())?;
             match body.elements.get(body_index) {
-                Some(BodyElement::Table(table)) => (table.node_id, table.rows.len()),
+                Some(BodyElement::Table(table)) => (
+                    table.node_id,
+                    table.rows.len(),
+                    row.checked_sub(1).and_then(|prior| {
+                        table
+                            .rows
+                            .get(prior)?
+                            .node_id
+                            .zip(table.rows.get(row)?.node_id)
+                    }),
+                ),
                 _ => return Err("section break table is unavailable".into()),
             }
         };
@@ -12418,20 +12511,32 @@ impl WordDocument {
                     .ok_or_else(|| "table XML is not indexed".to_string())?;
                 let paragraph = raw.create_element("w:p", Vec::new(), Vec::new());
                 if split {
-                    let (attributes, properties, tail_indices) = {
-                        let table = raw
-                            .element(table_id)
-                            .ok_or_else(|| "table XML is unavailable".to_string())?;
-                        let split_at = table
+                    let (left_row, right_row) = split_rows
+                        .ok_or_else(|| "split rows are not bound to document XML".to_string())?;
+                    let table_path = raw.path(table_id).ok_or("table XML is not indexed")?;
+                    let left_path = raw
+                        .path(left_row)
+                        .ok_or("previous row XML is not indexed")?;
+                    let right_path = raw.path(right_row).ok_or("split row XML is not indexed")?;
+                    let left_branch = left_path
+                        .as_slice()
+                        .strip_prefix(table_path.as_slice())
+                        .ok_or("previous row is outside its table")?;
+                    let right_branch = right_path
+                        .as_slice()
+                        .strip_prefix(table_path.as_slice())
+                        .ok_or("split row is outside its table")?;
+                    let split_at = *right_branch.first().ok_or("split row is missing")?;
+                    let shared = left_branch
+                        .iter()
+                        .zip(right_branch)
+                        .take_while(|(left, right)| left == right)
+                        .count();
+
+                    let (attributes, properties, tail_indices, wrapper) = {
+                        let table = raw.element(table_id).ok_or("table XML is unavailable")?;
+                        let properties = table
                             .children
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, child)| {
-                                matches!(child, XmlNode::Element(element) if element.name == "w:tr")
-                            })
-                            .nth(row)
-                            .map_or(table.children.len(), |(index, _)| index);
-                        let properties = table.children[..split_at]
                             .iter()
                             .filter(|child| {
                                 matches!(child, XmlNode::Element(element)
@@ -12440,11 +12545,34 @@ impl WordDocument {
                             .cloned()
                             .collect::<Vec<_>>();
                         let tail_indices = (split_at..table.children.len()).collect::<Vec<_>>();
-                        (table.attributes.clone(), properties, tail_indices)
+                        let wrapper = (shared > 0).then(|| table.children[split_at].clone());
+                        (table.attributes.clone(), properties, tail_indices, wrapper)
                     };
-                    let tail = raw
+
+                    // Both tables share a wrapper only if the adjacent rows
+                    // are both inside it. Prepare the two shells while the
+                    // original XML and its row bindings are still in place.
+                    let split_wrapper = if let Some(XmlNode::Element(mut left)) = wrapper {
+                        let mut next_sdt_id = content_controls::edit::next_sdt_id(&raw);
+                        let right = table_wrappers::split_row_wrapper(
+                            &mut raw,
+                            &mut left,
+                            &right_branch[1..],
+                            shared - 1,
+                            &mut next_sdt_id,
+                        )?;
+                        Some((left, right))
+                    } else {
+                        None
+                    };
+                    let mut tail = raw
                         .remove_child_nodes(table_id, &tail_indices)
                         .map_err(|error| error.to_string())?;
+                    if let Some((left, right)) = split_wrapper {
+                        tail[0] = XmlNode::Element(right);
+                        raw.insert_node_preserving_ids(table_id, split_at, XmlNode::Element(left))
+                            .map_err(|error| error.to_string())?;
+                    }
                     // Property copies need fresh ids; the moved rows keep theirs
                     // so the model's row/cell/paragraph bindings stay valid.
                     let mut children = Vec::with_capacity(properties.len() + tail.len());
@@ -22529,6 +22657,107 @@ impl WordDocument {
         Ok(reply_id)
     }
 
+    fn body_table_at_path(&self, path: &[PathEntry]) -> Option<&Table> {
+        let mut elements = &self.document.as_ref()?.body.as_ref()?.elements;
+        let mut path = path.iter();
+        loop {
+            let PathEntry::Element(index) = path.next()? else {
+                return None;
+            };
+            let BodyElement::Table(table) = elements.get(*index)? else {
+                return None;
+            };
+            match path.next() {
+                None => return Some(table),
+                Some(PathEntry::TableCell { row, cell }) => {
+                    elements = &table.rows.get(*row)?.cells.get(*cell)?.blocks;
+                }
+                Some(PathEntry::Element(_)) => return None,
+            }
+        }
+    }
+
+    /// If the endpoints diverge at two cells of one table, select the grid
+    /// rectangle spanned by those cells. The common path also works when an
+    /// endpoint lies in a nested table inside one of the selected cells.
+    pub(crate) fn table_cell_rectangle(
+        &self,
+        first: usize,
+        last: usize,
+    ) -> Option<TableCellRectangle> {
+        if first == last {
+            return None;
+        }
+        let (ParagraphSurface::Body { path: first }, ParagraphSurface::Body { path: last }) = (
+            self.paragraph_surfaces.get(first)?,
+            self.paragraph_surfaces.get(last)?,
+        ) else {
+            return None;
+        };
+        let common = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+        let (
+            PathEntry::TableCell {
+                row: first_row,
+                cell: first_cell,
+            },
+            PathEntry::TableCell {
+                row: last_row,
+                cell: last_cell,
+            },
+        ) = (*first.get(common)?, *last.get(common)?)
+        else {
+            return None;
+        };
+        let table_path = &first[..common];
+        let table = self.body_table_at_path(table_path)?;
+        let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
+        let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
+        let left = first.start.min(last.start);
+        let right = first.end.max(last.end);
+        let cells = (first_row.min(last_row)..=first_row.max(last_row))
+            .flat_map(|row| {
+                Self::row_cell_boundaries(&table.rows[row])
+                    .into_iter()
+                    .filter(move |cell| cell.start < right && left < cell.end)
+                    .map(move |cell| (row, cell.cell_index))
+            })
+            .collect();
+        Some(TableCellRectangle {
+            table_path: table_path.to_vec(),
+            cells,
+        })
+    }
+
+    /// Where each original editable paragraph lands after a cell edit. Body
+    /// and text box paragraphs share one XML tree; notes keep their own paths.
+    /// Block equations have no editable text offsets.
+    pub(crate) fn paragraph_indices_after_cell_edit(&self, after: &Self) -> Vec<Option<usize>> {
+        #[derive(PartialEq, Eq, Hash)]
+        enum Key<'a> {
+            Body(XmlNodeId),
+            Note(NoteKind, &'a str, &'a [PathEntry]),
+        }
+        fn key(document: &WordDocument, index: usize) -> Option<Key<'_>> {
+            match document.paragraph_surfaces.get(index)? {
+                ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. } => {
+                    Some(Key::Body(document.paragraph(index)?.node_id?))
+                }
+                ParagraphSurface::Note {
+                    kind,
+                    note_id,
+                    path,
+                } => Some(Key::Note(*kind, note_id, path)),
+                ParagraphSurface::Math { .. } => None,
+            }
+        }
+        let indices: HashMap<_, _> = (0..after.paragraph_count())
+            .filter_map(|index| Some((key(after, index)?, index)))
+            .collect();
+        (0..self.paragraph_count())
+            .map(|index| indices.get(&key(self, index)?).copied())
+            .collect()
+    }
+
     /// Whether two paragraphs sit in the same container: the same table cell,
     /// the same footnote, or both directly in the body.
     ///
@@ -22656,24 +22885,29 @@ impl WordDocument {
     /// outside the body (a header story, say) is in neither the before nor the
     /// after set, so it is never taken for an orphan.
     pub fn referenced_comment_ids(&self) -> HashSet<String> {
-        let mut ids = HashSet::new();
+        self.comment_anchor_ids().ids
+    }
+
+    pub(crate) fn comment_anchor_ids(&self) -> CommentAnchorIds {
+        let mut anchors = CommentAnchorIds::default();
         for index in 0..self.paragraph_count() {
             let Some(paragraph) = self.paragraph(index) else {
                 continue;
             };
             for range in &paragraph.comment_ranges {
-                ids.insert(range.id.clone());
+                anchors.ids.insert(range.id.clone());
             }
             for marker in &paragraph.comment_markers {
-                ids.insert(marker.id.clone());
+                anchors.ids.insert(marker.id.clone());
             }
             for run in &paragraph.runs {
                 for id in &run.comment_reference_ids {
-                    ids.insert(id.clone());
+                    anchors.ids.insert(id.clone());
+                    anchors.references.insert(id.clone());
                 }
             }
         }
-        ids
+        anchors
     }
 
     /// The comment a reply to `comment_id` answers: replying to a reply still
@@ -30771,6 +31005,23 @@ impl WordDocument {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            // The old ids of the rows and cells, read before the rebuild
+            // gives the model new ones.
+            let old_ids: Vec<(Option<XmlNodeId>, Vec<Option<XmlNodeId>>)> = self
+                .table_by_order(table_order_index)
+                .map(|table| {
+                    table
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.node_id,
+                                row.cells.iter().map(|cell| cell.node_id).collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let table_path = raw
                 .path(table_node_id)
                 .ok_or_else(|| "table xml path is unavailable".to_string())?;
@@ -30783,13 +31034,16 @@ impl WordDocument {
                 .copied()
                 .ok_or_else(|| "table xml path is empty".to_string())?;
 
-            raw.remove_node(&table_path)
+            let removed = raw
+                .remove_node(&table_path)
                 .map_err(|err| err.to_string())?;
-            let table = self
-                .table_mut_by_order(table_order_index)
-                .ok_or_else(|| format!("table {table_order_index} was not found"))?;
+            let Some(table) = self.table_mut_by_order(table_order_index) else {
+                raw.insert_node_preserving_ids(parent_id, insert_index, removed)
+                    .map_err(|err| err.to_string())?;
+                return Err(format!("table {table_order_index} was not found"));
+            };
             let mut table_element = Self::create_table_element(&mut raw, table);
-            table_element.attributes = old_table_element.attributes;
+            table_element.attributes = old_table_element.attributes.clone();
             Self::restore_table_row_and_cell_xml(&mut table_element, &preserved_rows);
             if let Some(old_tbl_pr) = old_tbl_pr {
                 if let Some(position) = table_element.children.iter().position(
@@ -30802,39 +31056,26 @@ impl WordDocument {
                         .insert(0, XmlNode::Element(old_tbl_pr));
                 }
             }
-            let preserved_children: Vec<XmlNode> = old_table_element
-                .children
-                .into_iter()
-                .filter(|node| {
-                    !matches!(
-                        node,
-                        XmlNode::Element(element)
-                            if element.name == "w:tblPr"
-                                || element.name == "w:tblGrid"
-                                || element.name == "w:tr"
-                    )
-                })
-                .collect();
-            if !preserved_children.is_empty() {
-                let insert_at = table_element
-                    .children
-                    .iter()
-                    .position(
-                        |node| matches!(node, XmlNode::Element(element) if element.name == "w:tr"),
-                    )
-                    .unwrap_or(table_element.children.len());
-                table_element
-                    .children
-                    .splice(insert_at..insert_at, preserved_children);
-            }
-            let inserted_id = raw
-                .insert_node_preserving_ids(
-                    parent_id,
-                    insert_index,
-                    XmlNode::Element(table_element),
-                )
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "failed to rewrite table xml".to_string())?;
+            Self::weave_table_wrappers(&mut table_element, &old_table_element, old_ids, raw.root());
+            let inserted_id = match raw.insert_node_preserving_ids(
+                parent_id,
+                insert_index,
+                XmlNode::Element(table_element),
+            ) {
+                Ok(Some(id)) => id,
+                // Put the table back as it was rather than lose it.
+                failed => {
+                    // `create_table_element` gave the model the id of the
+                    // table that was never inserted.
+                    table.node_id = Some(table_node_id);
+                    raw.insert_node_preserving_ids(parent_id, insert_index, removed)
+                        .map_err(|err| err.to_string())?;
+                    return Err(match failed {
+                        Err(err) => err.to_string(),
+                        Ok(_) => "failed to rewrite table xml".to_string(),
+                    });
+                }
+            };
             table.node_id = Some(inserted_id);
             raw.rebuild_index();
             Ok(())
@@ -31469,6 +31710,108 @@ impl WordDocument {
             XmlNode::Element(element) if element.name == name => Some(element.clone()),
             _ => None,
         })
+    }
+
+    /// Puts `table`'s rebuilt rows, and each row's cells, back inside the
+    /// content controls and custom XML that held them in `old_table`, with
+    /// the markers between them where they were. `old_ids` are the model's
+    /// rows, in order, with their cells: the ids they had in `old_table`.
+    fn weave_table_wrappers(
+        table: &mut XmlElement,
+        old_table: &XmlElement,
+        old_ids: Vec<(Option<XmlNodeId>, Vec<Option<XmlNodeId>>)>,
+        document_root: &XmlElement,
+    ) {
+        let is_unit = |node: &XmlNode, unit: &str| matches!(node, XmlNode::Element(element) if element.name == unit);
+        let (mut rows, rest): (Vec<XmlNode>, Vec<XmlNode>) = std::mem::take(&mut table.children)
+            .into_iter()
+            .partition(|node| is_unit(node, "w:tr"));
+        table.children = rest;
+
+        // The range ends the edited document keeps: the rest of the
+        // document's, the rebuilt rows', and the old table's between the
+        // rows and cells that stay. Read only once a deleted row or cell
+        // turns out to hold one.
+        let mut found = Vec::new();
+        for row in &rows {
+            table_wrappers::range_markers(row, &mut found);
+        }
+        let in_rows: Vec<table_wrappers::RangeKey> = found
+            .into_iter()
+            .filter_map(table_wrappers::range_key)
+            .collect();
+        let surviving_rows: HashSet<XmlNodeId> = old_ids.iter().filter_map(|(id, _)| *id).collect();
+        let mut kept: Option<HashSet<table_wrappers::RangeKey>> = None;
+        let mut rescue = |deleted: &XmlElement| -> Vec<XmlNode> {
+            let mut markers = Vec::new();
+            for child in &deleted.children {
+                table_wrappers::range_markers(child, &mut markers);
+            }
+            if markers.is_empty() {
+                return Vec::new();
+            }
+            let kept = kept.get_or_insert_with(|| {
+                let mut found = Vec::new();
+                for child in &document_root.children {
+                    table_wrappers::range_markers(child, &mut found);
+                }
+                for child in &old_table.children {
+                    table_wrappers::between_unit_markers(child, &surviving_rows, &mut found);
+                }
+                found
+                    .into_iter()
+                    .filter_map(table_wrappers::range_key)
+                    .chain(in_rows.iter().cloned())
+                    .collect()
+            });
+            markers
+                .into_iter()
+                .filter(|marker| {
+                    table_wrappers::range_key(marker).is_some_and(|(kind, start, id)| {
+                        kept.contains(&(kind, !start, id.clone()))
+                            && !kept.contains(&(kind, start, id))
+                    })
+                })
+                .map(|marker| XmlNode::Element(marker.clone()))
+                .collect()
+        };
+        for (row, (old_row_id, old_cell_ids)) in rows.iter_mut().zip(&old_ids) {
+            let (XmlNode::Element(row), Some(old_row)) = (
+                row,
+                old_row_id
+                    .and_then(|id| table_wrappers::find_unit(&old_table.children, "w:tr", id)),
+            ) else {
+                continue;
+            };
+            let (cells, rest): (Vec<XmlNode>, Vec<XmlNode>) = std::mem::take(&mut row.children)
+                .into_iter()
+                .partition(|node| is_unit(node, "w:tc"));
+            row.children = rest;
+            let cells = cells
+                .into_iter()
+                .enumerate()
+                .map(|(index, cell)| (old_cell_ids.get(index).copied().flatten(), cell))
+                .collect();
+            row.children.extend(table_wrappers::weave_units(
+                &old_row.children,
+                &["w:tblPrEx", "w:trPr"],
+                "w:tc",
+                cells,
+                &mut rescue,
+            ));
+        }
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| (old_ids.get(index).and_then(|(id, _)| *id), row))
+            .collect();
+        table.children.extend(table_wrappers::weave_units(
+            &old_table.children,
+            &["w:tblPr", "w:tblGrid"],
+            "w:tr",
+            rows,
+            &mut rescue,
+        ));
     }
 
     fn restore_table_row_and_cell_xml(
@@ -37746,64 +38089,67 @@ impl WordDocument {
     /// their authored references but do not contribute visible markers.
     fn note_reference_marker(&self, kind: NoteKind, note_id: &str) -> Option<String> {
         let document = self.document.as_ref()?;
-        let properties_for_section = |section_index: usize| {
-            document.resolved_note_numbering(Some(section_index), kind == NoteKind::Footnote)
+        let footnote = kind == NoteKind::Footnote;
+        let custom_marks = if footnote {
+            &document.custom_mark_footnotes
+        } else {
+            &document.custom_mark_endnotes
         };
 
         let mut seen = HashSet::new();
         let mut ordinal = 0usize;
         let mut previous_section = None;
-        for surface_index in 0..self.paragraph_surfaces.len() {
-            if !matches!(
-                self.paragraph_surfaces.get(surface_index),
-                Some(ParagraphSurface::Body { .. })
-            ) {
-                continue;
-            }
-            let section_index = self.section_index_for_paragraph(surface_index).unwrap_or(0);
-            let properties = properties_for_section(section_index);
-            let restart_each_section = properties
-                .number_restart
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("eachSect"));
+        for &surface_index in &self.body_surface_indices {
             let Some(paragraph) = self.paragraph(surface_index) else {
                 continue;
             };
+            let mut numbering = None;
             for run in &paragraph.runs {
-                let ids = match kind {
-                    NoteKind::Footnote => &run.footnote_reference_ids,
-                    NoteKind::Endnote => &run.endnote_reference_ids,
-                };
-                let custom_marks = match kind {
-                    NoteKind::Footnote => &document.custom_mark_footnotes,
-                    NoteKind::Endnote => &document.custom_mark_endnotes,
+                let ids = if footnote {
+                    &run.footnote_reference_ids
+                } else {
+                    &run.endnote_reference_ids
                 };
                 for id in ids {
                     if !seen.insert(id.as_str()) {
                         continue;
                     }
-                    // A custom mark is the text after the reference: no
-                    // number, and none of the sequence taken.
+                    // A custom mark takes no number from the sequence.
                     if custom_marks.contains(id) {
                         if id == note_id {
                             return Some(String::new());
                         }
                         continue;
                     }
+
+                    // Resolve section properties only for paragraphs that
+                    // actually contribute a numbered note.
+                    let (section_index, properties, restart_each_section) = numbering
+                        .get_or_insert_with(|| {
+                            let section =
+                                self.section_index_for_paragraph(surface_index).unwrap_or(0);
+                            let properties =
+                                document.resolved_note_numbering(Some(section), footnote);
+                            let restart = properties
+                                .number_restart
+                                .as_deref()
+                                .is_some_and(|value| value.eq_ignore_ascii_case("eachSect"));
+                            (section, properties, restart)
+                        });
                     if ordinal > 0
-                        && restart_each_section
-                        && previous_section != Some(section_index)
+                        && *restart_each_section
+                        && previous_section != Some(*section_index)
                     {
                         ordinal = 0;
                     }
                     ordinal += 1;
-                    previous_section = Some(section_index);
+                    previous_section = Some(*section_index);
                     if id == note_id {
                         return Some(format_note_marker(
                             ordinal,
                             properties.number_format.as_deref(),
                             properties.number_start,
-                            kind == NoteKind::Footnote,
+                            footnote,
                         ));
                     }
                 }
@@ -42479,17 +42825,12 @@ impl WordDocument {
             vec![attr("cx", width_emu), attr("cy", height_emu)],
             Vec::new(),
         );
-        for (name, value) in [
-            ("distT", layout.dist_top),
-            ("distB", layout.dist_bottom),
-            ("distL", layout.dist_left),
-            ("distR", layout.dist_right),
-        ] {
-            upsert(
-                &mut attributes,
-                name,
-                px_to_emu(value.unwrap_or(0.0)).to_string(),
-            );
+        for (name, value) in Self::drawing_distance_attributes(layout) {
+            if let Some(value) = value {
+                upsert(&mut attributes, name, px_to_emu(value).to_string());
+            } else {
+                attributes.retain(|attribute| attribute.name != name);
+            }
         }
         let mut children: Vec<XmlElement> = Vec::new();
         let name = match layout.kind {
@@ -42938,12 +43279,11 @@ impl WordDocument {
                     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
                 ));
             }
-            attributes.extend([
-                attr("distT", px_to_emu(image.layout.dist_top.unwrap_or(0.0))),
-                attr("distB", px_to_emu(image.layout.dist_bottom.unwrap_or(0.0))),
-                attr("distL", px_to_emu(image.layout.dist_left.unwrap_or(0.0))),
-                attr("distR", px_to_emu(image.layout.dist_right.unwrap_or(0.0))),
-            ]);
+            attributes.extend(
+                Self::drawing_distance_attributes(&image.layout)
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|value| attr(name, px_to_emu(value)))),
+            );
             attributes
         };
 
@@ -43038,6 +43378,27 @@ impl WordDocument {
             }
         };
         doc.create_element("w:drawing", Vec::new(), vec![XmlNode::Element(container)])
+    }
+
+    fn drawing_distance_attributes(layout: &RunImageLayout) -> [(&'static str, Option<f64>); 4] {
+        let anchor = layout
+            .options()
+            .wrap_distances
+            .filter(|_| layout.kind == RunImageKind::Floating);
+        let distances = anchor.unwrap_or_else(|| layout.wrap_distances());
+        let written = |distance: Option<f64>| {
+            if anchor.is_some() {
+                distance
+            } else {
+                Some(distance.unwrap_or(0.0))
+            }
+        };
+        [
+            ("distT", written(distances.top)),
+            ("distB", written(distances.bottom)),
+            ("distL", written(distances.left)),
+            ("distR", written(distances.right)),
+        ]
     }
 
     /// `(choice index, drawing index)` of the `w:drawing` inside an
@@ -43187,26 +43548,13 @@ impl WordDocument {
                 ),
             );
         }
-        upsert(
-            &mut attributes,
-            "distT",
-            px_to_emu(layout.dist_top.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distB",
-            px_to_emu(layout.dist_bottom.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distL",
-            px_to_emu(layout.dist_left.unwrap_or(0.0)).to_string(),
-        );
-        upsert(
-            &mut attributes,
-            "distR",
-            px_to_emu(layout.dist_right.unwrap_or(0.0)).to_string(),
-        );
+        for (name, value) in Self::drawing_distance_attributes(layout) {
+            if let Some(value) = value {
+                upsert(&mut attributes, name, px_to_emu(value).to_string());
+            } else {
+                attributes.retain(|attribute| attribute.name != name);
+            }
+        }
 
         let container = match layout.kind {
             RunImageKind::Inline => {

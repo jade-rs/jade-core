@@ -1,5 +1,7 @@
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::{ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon};
+use crate::document::{
+    AnchorWrapDistances, ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon,
+};
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -288,16 +290,12 @@ impl Command for FormatImageCommand {
                 align: None,
             });
         }
-        for (destination, value) in [
-            (&mut image.layout.dist_top, self.spec.dist_top),
-            (&mut image.layout.dist_bottom, self.spec.dist_bottom),
-            (&mut image.layout.dist_left, self.spec.dist_left),
-            (&mut image.layout.dist_right, self.spec.dist_right),
-        ] {
-            if let Some(value) = value {
-                *destination = Some(value);
-            }
-        }
+        image.layout.set_wrap_distances(AnchorWrapDistances {
+            top: self.spec.dist_top,
+            bottom: self.spec.dist_bottom,
+            left: self.spec.dist_left,
+            right: self.spec.dist_right,
+        });
         // Word stacks a picture it takes out of line with the text in front.
         if let Some(front) = front {
             image.layout.relative_height = Some(front);
