@@ -25353,7 +25353,12 @@ where
                 None
             };
             let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
-                let bounds = exclusion(Some(position))?;
+                let mut bounds = exclusion(Some(position))?;
+                if bounds.square_drawing {
+                    // Word still wraps a band that touches the lower edge.
+                    // Keep the contact tolerance out of the painted rectangle.
+                    bounds.bottom += points_to_px(0.05);
+                }
                 // Leave enough space to restart all the text after the picture
                 // on the same page, even if no line fits beside it.
                 let last_line_bottom =
@@ -25713,11 +25718,15 @@ where
                 .cloned()
                 .collect();
             let legacy_shape_pitch = if legacy && !square_shapes.is_empty() {
-                Some(
+                Some(if early_picture_anchor.is_some() {
+                    // Clear a square picture using the authored fixed pitch
+                    // when the picture's anchor was laid out at that pitch.
+                    line_height
+                } else {
                     self.paragraph_word_font_lines_pt(paragraph)?
                         .1
-                        .map_or(line_height, points_to_px),
-                )
+                        .map_or(line_height, points_to_px)
+                })
             } else {
                 None
             };
@@ -25781,9 +25790,22 @@ where
                     }
                     // Text earlier on this band keeps its place. The long
                     // word then starts at the first clear band below it.
+                    let split_word_start = early_picture_anchor.and_then(|_| {
+                        let last = lines[split_line].clusters.last()?;
+                        let prefix = layout_text.get(..last.end)?;
+                        Some(
+                            prefix
+                                .trim_end_matches(|ch: char| !ch.is_ascii_whitespace())
+                                .len(),
+                        )
+                    });
                     let has_text_before_word = lines[band..split_line]
                         .iter()
-                        .any(|line| line.clusters.iter().any(|cluster| !cluster.is_whitespace));
+                        .flat_map(|line| &line.clusters)
+                        .any(|cluster| {
+                            !cluster.is_whitespace
+                                && split_word_start.is_none_or(|start| cluster.start < start)
+                        });
                     let top = if has_text_before_word {
                         band_top(next_band, split_line)
                     } else {
