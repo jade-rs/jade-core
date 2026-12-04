@@ -15252,7 +15252,7 @@ impl WordDocument {
             })
         };
         let removable = |id: XmlNodeId| {
-            paragraph_above_a_table(raw, id) && raw.element(id).is_some_and(emptied)
+            raw.element(id).is_some_and(emptied) && paragraph_above_a_table(raw, id)
         };
         let indices: Vec<_> = (0..self.paragraph_count())
             .filter(|&index| {
@@ -48030,34 +48030,29 @@ fn paragraph_above_a_table(raw: &DocxXmlDocument, id: XmlNodeId) -> bool {
     fn local(element: &XmlElement) -> &str {
         element.name.rsplit(':').next().unwrap_or_default()
     }
-    let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
-        return false;
-    };
-    if !matches!(local(parent), "body" | "tc") {
-        return false;
+    fn block_name(node: &XmlNode) -> Option<&str> {
+        let XmlNode::Element(element) = node else {
+            return None;
+        };
+        let name = local(element);
+        matches!(
+            name,
+            "p" | "tbl" | "sdt" | "customXml" | "altChunk" | "sectPr"
+        )
+        .then_some(name)
     }
-    let blocks: Vec<&XmlElement> = parent
-        .children
-        .iter()
-        .filter_map(|node| match node {
-            XmlNode::Element(element)
-                if matches!(
-                    local(element),
-                    "p" | "tbl" | "sdt" | "customXml" | "altChunk" | "sectPr"
-                ) =>
-            {
-                Some(element)
-            }
-            _ => None,
-        })
-        .collect();
-    let Some(at) = blocks.iter().position(|element| element.id == id) else {
+
+    let Some((parent, position)) = raw.parent_with_child_position(id) else {
         return false;
     };
-    blocks.get(at + 1).is_some_and(|next| local(next) == "tbl")
-        && at
-            .checked_sub(1)
-            .is_none_or(|before| local(blocks[before]) != "tbl")
+    let (before, current_and_after) = parent.children.split_at(position);
+    let Some((current, after)) = current_and_after.split_first() else {
+        return false;
+    };
+    matches!(local(parent), "body" | "tc")
+        && block_name(current).is_some()
+        && after.iter().find_map(block_name) == Some("tbl")
+        && before.iter().rev().find_map(block_name) != Some("tbl")
 }
 
 fn collect_max_revision_id(element: &XmlElement) -> u32 {
