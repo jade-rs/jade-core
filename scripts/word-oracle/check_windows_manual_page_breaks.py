@@ -658,6 +658,16 @@ def check_mirrored_table_page_flow(output_dir, native_executable, system_fonts):
                   compare_vector_shapes=assert_original_vector_borders)
 
 
+def check_floating_facing_anchors(output_dir, native_executable, system_fonts):
+    from generate_windows_floating_facing_cases import floating_facing_variants
+
+    capture = CAPTURE_ROOT / 'floating-facing-anchor' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, '806fa578882219601f7f503cc567e0e434b5a2ca018af562869cd2969ae73251',
+                  {name for name, *_ in floating_facing_variants()}, output_dir, native_executable,
+                  system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=assert_original_vector_borders)
+
+
 def check(output_dir, native_executable, system_fonts):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
@@ -670,6 +680,7 @@ def check(output_dir, native_executable, system_fonts):
             output_dir, native_executable, system_fonts, native_options,
         )
     check_mirrored_table_page_flow(output_dir, native_executable, system_fonts)
+    check_floating_facing_anchors(output_dir, native_executable, system_fonts)
 
 
 if __name__ == '__main__':
