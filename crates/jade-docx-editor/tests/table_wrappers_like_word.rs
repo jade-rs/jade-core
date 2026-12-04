@@ -482,3 +482,53 @@ fn a_table_the_edit_cannot_rebuild_stays_as_it_was() {
     .unwrap();
     assert!(xml(&document).contains(r#"<w:jc w:val="center"/>"#));
 }
+
+#[test]
+fn splitting_at_wrapped_rows_saves_both_tables_with_their_rows() {
+    let rows = format!(
+        "{}{}{}",
+        row(&["a1", "a2"]),
+        sdt(42, &[row(&["b1", "b2"]), row(&["c1", "c2"])].concat()),
+        row(&["d1", "d2"])
+    );
+    for (split_at, wrappers) in [(1, 1), (2, 2), (3, 1)] {
+        let mut document = common::load(&common::package(&table(&rows), &[]));
+        let before = document.export_docx().unwrap();
+        let mut executor = CommandExecutor::new();
+        let request = serde_json::from_value(json!({
+            "commands": [{"type": "split_table", "table_order_index": 0, "row_index": split_at}]
+        }))
+        .unwrap();
+        let mut selection = apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            None,
+            &request,
+        )
+        .unwrap();
+        let saved = document.export_docx().unwrap();
+        let reopened = common::load(&saved);
+        assert_eq!(reopened.table_dimensions(0), Some((split_at, 2)));
+        assert_eq!(reopened.table_dimensions(1), Some((4 - split_at, 2)));
+        let saved_xml = xml(&reopened);
+        assert!(saved_xml.contains("<w:sdtContent><w:tr"));
+        assert_eq!(saved_xml.matches("<w:sdtContent>").count(), wrappers);
+        assert_eq!(saved_xml.matches(r#"<w:id w:val="42""#).count(), 1);
+        assert_eq!(
+            (0..reopened.paragraph_count())
+                .filter_map(|index| reopened.paragraph(index))
+                .flat_map(|paragraph| &paragraph.runs)
+                .map(|run| run.text.as_str())
+                .collect::<Vec<_>>(),
+            ["a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2"]
+        );
+        executor
+            .undo(&mut CommandContext::new(&mut document, &mut selection))
+            .unwrap();
+        assert_eq!(document.export_docx().unwrap(), before);
+        executor
+            .redo(&mut CommandContext::new(&mut document, &mut selection))
+            .unwrap();
+        assert_eq!(document.export_docx().unwrap(), saved);
+    }
+}
