@@ -28067,6 +28067,17 @@ where
         });
         let double_separator = incoming.zip(top_edge)
             .filter(|(_, edge)| edge.kind == BorderKind::Double);
+        // Word's PDF places the first box-side dash tile two printer dots
+        // ahead of the page-grid phase used by the printed close dashes.
+        let side_pdf_dash_origin = if self.page_export_mode
+            && is_first_line
+            && borders.incoming.is_none()
+            && borders.outgoing.is_some_and(|outgoing| outgoing.separator.is_some())
+        {
+            2.0 * windows_word_dash_width_px(0.0)
+        } else {
+            0.0
+        };
         let separator_gap = double_separator.map(|(join, edge)| {
             let inner = join.separator_text_top - edge.space_px;
             [inner - edge.width_px * (2.0 / 3.0), inner - edge.width_px / 3.0]
@@ -28141,7 +28152,7 @@ where
                     }),
                 }),
                 windows_box,
-                0.0,
+                side_pdf_dash_origin,
                 trim_subdot_end,
                 commands_out,
             );
@@ -28316,7 +28327,8 @@ where
             // clips the tiles to the paragraph rule's span.
             let pattern_start = if edge.kind == BorderKind::DashSmallGap {
                 let period = width * pattern.iter().sum::<f64>();
-                dash_origin + ((start - dash_origin) / period).floor() * period
+                let origin = if horizontal { dash_origin } else { 0.0 };
+                origin + ((start - origin) / period).floor() * period
             } else {
                 start
             };
@@ -28339,10 +28351,19 @@ where
             let clip = |position| {
                 if clip_to_dot { pixel(position) * device_dot } else { position }
             };
+            let side_pdf_shift = if clip_to_dot { dash_origin } else { 0.0 };
             for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
                 let mark = pattern_start + offset * width;
-                let visible_start = clip(start.max(mark));
-                let visible_end = clip((mark + run * width).min(end));
+                let mark_end = mark + run * width;
+                // Advance complete PDF side dashes and keep clipped dashes
+                // on the printer grid.
+                let shift = if mark >= start && mark_end + side_pdf_shift <= end {
+                    side_pdf_shift
+                } else {
+                    0.0
+                };
+                let visible_start = clip(start.max(mark + shift));
+                let visible_end = clip((mark_end + shift).min(end));
                 let span = visible_end - visible_start;
                 if span <= 0.0 {
                     continue;

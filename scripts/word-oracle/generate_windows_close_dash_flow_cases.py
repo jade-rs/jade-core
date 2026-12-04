@@ -92,6 +92,26 @@ def generate_close_box_foot(output, fixtures=FIXTURES):
     yield from generate_variants(output, fixtures, close_box_foot_variants, change)
 
 
+def close_leading_pdf_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (1, 7, 17, 23)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-margin-minus{offset}', offset
+
+
+def generate_close_leading_pdf(output, fixtures=FIXTURES):
+    for seed, name, offset in close_leading_pdf_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:top=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) - offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -102,4 +122,6 @@ if __name__ == '__main__':
     for fixture in generate_close_side_exact_lines(FIXTURES):
         print(fixture)
     for fixture in generate_close_box_foot(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_pdf(FIXTURES):
         print(fixture)

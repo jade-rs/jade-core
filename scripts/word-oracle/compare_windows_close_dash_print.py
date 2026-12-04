@@ -4,8 +4,10 @@ import json
 from struct import unpack_from
 from zipfile import ZipFile
 
+import pymupdf
+
 from check_platform_coordinates import require
-from compare_windows_borders import intersect, rectangles, uncovered
+from compare_windows_borders import TOLERANCE_PT, intersect, rect, rectangles, uncovered
 from extract_windows_emf import emf_glyphs
 from generate_windows_mixed_paragraph_border_cases import COLOURS
 
@@ -118,3 +120,74 @@ def compare_close_dash_sides(capture_path, _word_pdf, native_pdf, fixture):
             missing, extra = uncovered(expected[color], actual), uncovered(actual, expected[color])
             require(not missing and not extra,
                     f'{fixture}: page {page} close-dash side differs: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def _leading_pdf_tiles(path):
+    """Read the complete tiles of the leading side; clipped tail tiles are distinct."""
+    result = {colour: [] for colour in SIDE_INKS}
+    with pymupdf.open(path) as document:
+        page = document[0]
+        masks = {entry[0]: entry[1] for entry in page.get_images(full=True)}
+        sources = {}
+        for record in page.get_image_info(xrefs=True):
+            x0, y0, x1, y1 = rect(record['bbox'])
+            if abs((y1 - y0) - 5 * (x1 - x0)) > .07:
+                continue
+            xref = record['xref']
+            if xref not in sources:
+                require(masks.get(xref), 'Expected a Word side tile with a soft mask')
+                image = pymupdf.Pixmap(document, xref)
+                mask = pymupdf.Pixmap(document, masks[xref])
+                colour = bytes(image.pixel(0, 0))
+                require(colour in result and image.n == 3 and mask.n == 1
+                        and image.width == mask.width and image.height == mask.height,
+                        'Unsupported Word side tile')
+                alpha = mask.samples
+                rows = []
+                for line in range(mask.height):
+                    row = alpha[line * mask.stride:line * mask.stride + mask.width]
+                    require(row in (b'\x00' * mask.width, b'\xff' * mask.width), 'Nonuniform Word side mask row')
+                    if row[0]:
+                        require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
+                                'Unexpected colour in Word side tile')
+                    rows.append(bool(row[0]))
+                require(any(rows), 'Word side tile contains no ink')
+                sources[xref] = colour, rows
+            colour, rows = sources[xref]
+            require(record['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
+            pixel_height = (y1 - y0) / len(rows)
+            start = 0
+            marks = []
+            for painted, run in groupby(rows):
+                end = start + len(list(run))
+                if painted:
+                    marks.append((x0, y0 + start * pixel_height, x1, y0 + end * pixel_height))
+                start = end
+            result[colour].append((y0, y1, marks))
+    return result
+
+
+def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
+    compare_close_dash_sides(capture_path, word_pdf, native_pdf, fixture)
+    for colour, tiles in _leading_pdf_tiles(word_pdf).items():
+        expected = []
+        for _, _, marks in sorted(tiles):
+            for mark in marks:
+                if expected and mark[1] - expected[-1][3] <= .045:
+                    x0, y0, x1, y1 = expected.pop()
+                    expected.append((min(x0, mark[0]), y0, max(x1, mark[2]), max(y1, mark[3])))
+                else:
+                    expected.append(mark)
+        require(len(expected) >= 3, f'{fixture}: expected repeated Word side dashes')
+        # Compare uncut marks inside the repeating tiles. The first and
+        # last marks can be clipped by the border and by the final tile.
+        top = (expected[0][3] + expected[1][1]) * .5
+        bottom = (expected[-2][3] + expected[-1][1]) * .5
+        native = rectangles(native_pdf, ink=tuple(value / 255 for value in colour))[0]
+        actual = sorted((mark for mark in native if top < (mark[1] + mark[3]) * .5 < bottom),
+                        key=lambda mark: mark[1])
+        require(len(actual) == len(expected) - 2,
+                f'{fixture}: expected {len(expected) - 2} complete PDF side dashes, found {len(actual)}')
+        for word, rendered in zip(expected[1:-1], actual, strict=True):
+            require(all(abs(a - b) <= TOLERANCE_PT for a, b in zip(word, rendered)),
+                    f'{fixture}: leading PDF dash differs: Word {word}, native {rendered}')
