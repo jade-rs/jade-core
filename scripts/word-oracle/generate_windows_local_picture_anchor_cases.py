@@ -108,3 +108,34 @@ def generate_cell_padding_alignments(output, fixtures=FIXTURES):
         parts['word/document.xml'] = document.encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+WRAPPED_PREFIXES = (
+    'Amber green coral violet sapphire ivory',
+    'Page layout data requires stable anchor points',
+    'Image position follows the end of these words',
+    'Anchor alpha beta gamma grouped symbols',
+)
+
+
+def wrapped_text_anchor_variants():
+    for narrow, (index, prefix) in product((0, 1), enumerate(WRAPPED_PREFIXES, 1)):
+        yield f'word-windows-edge-wrapped-text-anchor-picture-narrow{narrow}-case{index}', narrow, prefix
+
+
+def generate_wrapped_text_anchor_pictures(output, fixtures=FIXTURES):
+    seed, opening, section, anchor = text_relative_picture_seed(fixtures)
+    anchor = re.sub(r'<wp:positionH\b.*?</wp:positionH>',
+                    '<wp:positionH relativeFrom="character"><wp:posOffset>152400</wp:posOffset></wp:positionH>',
+                    anchor)
+    anchor = re.sub(r'<wp:positionV\b.*?</wp:positionV>',
+                    '<wp:positionV relativeFrom="line"><wp:posOffset>762000</wp:posOffset></wp:positionV>', anchor)
+    for name, narrow, prefix in wrapped_text_anchor_variants():
+        right = 7200 if narrow else 6000
+        parts = seed.copy()
+        paragraph = (f'<w:p><w:pPr><w:spacing w:after="0" w:line="360" w:lineRule="exact"/>'
+                     f'<w:ind w:left="240" w:right="{right}"/></w:pPr>'
+                     + LABEL.format(prefix) + DRAWING.format(anchor) + LABEL.format('Tail') + '</w:p>')
+        parts['word/document.xml'] = (opening + PRECEDING + paragraph + section + '</w:body></w:document>').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
