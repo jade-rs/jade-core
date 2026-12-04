@@ -25309,26 +25309,80 @@ where
         let float_anchor_page = self.current_page_number;
         let mut paragraph_float_exclusions = Vec::new();
         let mut text_anchored_picture_exclusions = HashMap::new();
-        for (run_index, image, _) in &floating_images {
+        let mut early_picture_anchor = None;
+        let unobstructed_picture_paragraph = floating_images.len() == 1
+            && floating_text_boxes.is_empty()
+            && self.active_float_exclusions.is_empty()
+            && !wraps_future_table
+            && !self.pageless_mode
+            && self.column_layout.count() == 1
+            && facing_indent.is_none()
+            && pending_numbering.is_none()
+            && paragraph_style.drop_cap.is_none()
+            && paragraph_box_borders.is_none()
+            && self.paragraph_frame_column.is_none()
+            && self.unplaced_footnote_refs.is_empty()
+            && !keep_lines_enabled
+            && !keep_next_enabled
+            && current_direction.is_none();
+        for (run_index, image, anchor_offset) in &floating_images {
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
                 kind: FloatingObjectKind::Image,
             };
-            if let Some(bounds) = self.floating_object_wrap_exclusion_in_column(
-                target,
-                image.width_px.unwrap_or(line_height).max(1.0),
-                image.height_px.unwrap_or(line_height).max(1.0),
-                &image.layout,
-                float_anchor_top,
-                line_height,
-                float_anchor_column,
-                None,
-            ) {
-                if !image.layout.behind_doc
-                    && matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom)
-                    && Self::windows_picture_uses_text_anchor(&image.layout)
-                {
+            let width = image.width_px.unwrap_or(line_height).max(1.0);
+            let height = image.height_px.unwrap_or(line_height).max(1.0);
+            let uses_text_anchor = !image.layout.behind_doc
+                && matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom)
+                && Self::windows_picture_uses_text_anchor(&image.layout);
+            let exclusion = |text_anchor| {
+                self.floating_object_wrap_exclusion_in_column(
+                    target,
+                    width,
+                    height,
+                    &image.layout,
+                    float_anchor_top,
+                    line_height,
+                    float_anchor_column,
+                    text_anchor,
+                )
+            };
+            let natural_anchor = if uses_text_anchor && unobstructed_picture_paragraph {
+                self.natural_fixed_line_picture_anchor(
+                    *anchor_offset,
+                    &layout_text,
+                    &run_styles,
+                    &paragraph_style,
+                    x,
+                    column_right,
+                    line_height,
+                )?
+            } else {
+                None
+            };
+            let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
+                let mut bounds = exclusion(Some(position))?;
+                if bounds.square_drawing {
+                    // Word still wraps a band that touches the lower edge.
+                    // Keep the contact tolerance out of the painted rectangle.
+                    bounds.bottom += points_to_px(0.05);
+                }
+                // Leave enough space to restart all the text after the picture
+                // on the same page, even if no line fits beside it.
+                let last_line_bottom =
+                    bounds.bottom.max(self.current_y) + (natural_bottom - self.current_y);
+                (bounds.top < natural_bottom && last_line_bottom < self.effective_body_bottom())
+                    .then_some((position, bounds))
+            });
+            let bounds = if let Some((position, bounds)) = resolved {
+                early_picture_anchor = Some(position);
+                Some(bounds)
+            } else {
+                exclusion(None)
+            };
+            if let Some(bounds) = bounds {
+                if uses_text_anchor && early_picture_anchor.is_none() {
                     text_anchored_picture_exclusions.insert(*run_index, bounds.clone());
                 }
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&image.layout)));
@@ -25673,11 +25727,15 @@ where
                 .cloned()
                 .collect();
             let legacy_shape_pitch = if legacy && !square_shapes.is_empty() {
-                Some(
+                Some(if early_picture_anchor.is_some() {
+                    // Clear a square picture using the authored fixed pitch
+                    // when the picture's anchor was laid out at that pitch.
+                    line_height
+                } else {
                     self.paragraph_word_font_lines_pt(paragraph)?
                         .1
-                        .map_or(line_height, points_to_px),
-                )
+                        .map_or(line_height, points_to_px)
+                })
             } else {
                 None
             };
@@ -25693,12 +25751,36 @@ where
                     paragraph_offset,
                     column_right,
                 )?;
-                let Some(split_line) = floating_table_wrap::first_word_between_float_edges(
+                let full_width = content_right - x;
+                let split_line = floating_table_wrap::first_word_between_float_edges(
                     &layout_text,
                     &lines,
                     &paragraph_style,
-                    content_right - x,
-                ) else {
+                    full_width,
+                )
+                .or_else(|| {
+                    if !legacy || early_picture_anchor.is_none() {
+                        return None;
+                    }
+                    // A final word can remain intact but extend past a narrow
+                    // segment, where its last letters would be clipped. It
+                    // needs the same clearance as a word split across bands.
+                    let index = lines.len().checked_sub(1)?;
+                    let line = &lines[index];
+                    let text = layout_text.get(line.first_source_offset()?..)?.trim_end();
+                    let available = paragraph_style.line_base_width(full_width, index);
+                    let advance = line
+                        .clusters
+                        .iter()
+                        .map(|cluster| cluster.width)
+                        .sum::<f64>();
+                    (!text.is_empty()
+                        && !text.contains(' ')
+                        && available < full_width
+                        && advance > available + 0.01)
+                        .then_some(index)
+                });
+                let Some(split_line) = split_line else {
                     break;
                 };
                 let mut band = split_line;
@@ -25741,9 +25823,22 @@ where
                     }
                     // Text earlier on this band keeps its place. The long
                     // word then starts at the first clear band below it.
+                    let split_word_start = early_picture_anchor.and_then(|_| {
+                        let last = lines[split_line].clusters.last()?;
+                        let prefix = layout_text.get(..last.end)?;
+                        Some(
+                            prefix
+                                .trim_end_matches(|ch: char| !ch.is_ascii_whitespace())
+                                .len(),
+                        )
+                    });
                     let has_text_before_word = lines[band..split_line]
                         .iter()
-                        .any(|line| line.clusters.iter().any(|cluster| !cluster.is_whitespace));
+                        .flat_map(|line| &line.clusters)
+                        .any(|cluster| {
+                            !cluster.is_whitespace
+                                && split_word_start.is_none_or(|start| cluster.start < start)
+                        });
                     let top = if has_text_before_word {
                         band_top(next_band, split_line)
                     } else {
@@ -26562,11 +26657,13 @@ where
                     image,
                     anchor_offset,
                 } => {
-                    let mut text_anchor = self.floating_picture_text_anchor(
-                        paragraph_index,
-                        anchor_offset,
-                        &image.layout,
-                    );
+                    let mut text_anchor = early_picture_anchor.or_else(|| {
+                        self.floating_picture_text_anchor(
+                            paragraph_index,
+                            anchor_offset,
+                            &image.layout,
+                        )
+                    });
                     if self.current_page_number == float_anchor_page {
                         if let Some(provisional) = text_anchored_picture_exclusions.get(&run_index)
                         {
@@ -46406,6 +46503,55 @@ where
         // A paragraph may finish on another page. Its earlier lines cannot
         // be painted into the current page as if they were local coordinates.
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
+    }
+
+    /// Resolve an ordinary fixed-pitch line before applying the exclusion of
+    /// its own picture. Word pins that origin while the body wraps around it.
+    #[allow(clippy::too_many_arguments)]
+    fn natural_fixed_line_picture_anchor(
+        &self,
+        offset: usize,
+        text: &str,
+        run_styles: &[RunStyle],
+        style: &ParagraphStyle,
+        x: f64,
+        column_right: f64,
+        line_height: f64,
+    ) -> Result<Option<((f64, f64), f64)>, JsValue> {
+        if !style.exact_line_spacing
+            || style.bidi
+            || style.word_grid_line_sizing.is_some()
+            || style.hyphenation.is_some()
+            || !matches!(
+                resolve_physical_paragraph_alignment(&style.alignment, style.bidi),
+                PhysicalParagraphAlignment::Left
+            )
+            || !text
+                .bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            return Ok(None);
+        }
+        let lines =
+            self.wrap_text_into_lines_cached(text, run_styles, x, style, 0, column_right)?;
+        let natural_bottom = self.current_y + line_height * lines.len() as f64;
+        let anchor_line = lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.clusters.last().is_some_and(|last| offset <= last.end));
+        let Some((index, line)) = anchor_line else {
+            return Ok(None);
+        };
+        let preceding = offset.saturating_sub(1);
+        let advance = line
+            .clusters
+            .iter()
+            .take_while(|cluster| cluster.start < preceding)
+            .map(|cluster| cluster.width)
+            .sum::<f64>();
+        let left = style.line_base_x(x, index) + style.line_indent(index);
+        let top = self.current_y + line_height * index as f64;
+        Ok(Some(((left + advance, top), natural_bottom)))
     }
 
     /// Use the actual drawing rectangle for subsequent paragraphs when both
