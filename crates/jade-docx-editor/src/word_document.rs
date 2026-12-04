@@ -1663,7 +1663,7 @@ pub(crate) struct ParagraphStoryPosition {
     pub note_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NoteKind {
     Footnote,
     Endnote,
@@ -1947,10 +1947,64 @@ impl NoteKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PathEntry {
     Element(usize),
     TableCell { row: usize, cell: usize },
+}
+
+/// A selection of whole cells within one body table. Paths stay valid when
+/// cell contents change, even when a note or text box shifts surface indices.
+pub(crate) struct TableCellRectangle {
+    table_path: Vec<PathEntry>,
+    cells: Vec<(usize, usize)>,
+}
+
+impl TableCellRectangle {
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub(crate) fn cell_range(
+        &self,
+        document: &WordDocument,
+        index: usize,
+    ) -> Option<SelectionRange> {
+        let (row, cell) = *self.cells.get(index)?;
+        let mut path = self.table_path.clone();
+        path.push(PathEntry::TableCell { row, cell });
+        let surfaces = &document.body_surface_indices;
+        let prefix_order = |surface: usize| {
+            let ParagraphSurface::Body { path: actual } = &document.paragraph_surfaces[surface]
+            else {
+                unreachable!("body_surface_indices only contains body paragraphs");
+            };
+            actual[..actual.len().min(path.len())].cmp(&path)
+        };
+        let first = surfaces.partition_point(|&index| prefix_order(index).is_lt());
+        let after_last = surfaces.partition_point(|&index| prefix_order(index).is_le());
+        if first == after_last {
+            return None;
+        }
+        let first = surfaces[first];
+        let last = surfaces[after_last - 1];
+        Some(SelectionRange::new(
+            TextPosition::new(first, 0),
+            TextPosition::new(last, document.rendered_paragraph_len(last)),
+        ))
+    }
+
+    pub(crate) fn has_nested_tables(&self, document: &WordDocument, index: usize) -> bool {
+        let (row, cell) = self.cells[index];
+        document
+            .body_table_at_path(&self.table_path)
+            .is_some_and(|table| {
+                table.rows[row].cells[cell]
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, BodyElement::Table(_)))
+            })
+    }
 }
 
 /// Minimal wrapper around an individual OPC part. Stores raw XML along with
@@ -22521,6 +22575,107 @@ impl WordDocument {
             comment.resolved = Some(false);
         }
         Ok(reply_id)
+    }
+
+    fn body_table_at_path(&self, path: &[PathEntry]) -> Option<&Table> {
+        let mut elements = &self.document.as_ref()?.body.as_ref()?.elements;
+        let mut path = path.iter();
+        loop {
+            let PathEntry::Element(index) = path.next()? else {
+                return None;
+            };
+            let BodyElement::Table(table) = elements.get(*index)? else {
+                return None;
+            };
+            match path.next() {
+                None => return Some(table),
+                Some(PathEntry::TableCell { row, cell }) => {
+                    elements = &table.rows.get(*row)?.cells.get(*cell)?.blocks;
+                }
+                Some(PathEntry::Element(_)) => return None,
+            }
+        }
+    }
+
+    /// If the endpoints diverge at two cells of one table, select the grid
+    /// rectangle spanned by those cells. The common path also works when an
+    /// endpoint lies in a nested table inside one of the selected cells.
+    pub(crate) fn table_cell_rectangle(
+        &self,
+        first: usize,
+        last: usize,
+    ) -> Option<TableCellRectangle> {
+        if first == last {
+            return None;
+        }
+        let (ParagraphSurface::Body { path: first }, ParagraphSurface::Body { path: last }) = (
+            self.paragraph_surfaces.get(first)?,
+            self.paragraph_surfaces.get(last)?,
+        ) else {
+            return None;
+        };
+        let common = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+        let (
+            PathEntry::TableCell {
+                row: first_row,
+                cell: first_cell,
+            },
+            PathEntry::TableCell {
+                row: last_row,
+                cell: last_cell,
+            },
+        ) = (*first.get(common)?, *last.get(common)?)
+        else {
+            return None;
+        };
+        let table_path = &first[..common];
+        let table = self.body_table_at_path(table_path)?;
+        let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
+        let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
+        let left = first.start.min(last.start);
+        let right = first.end.max(last.end);
+        let cells = (first_row.min(last_row)..=first_row.max(last_row))
+            .flat_map(|row| {
+                Self::row_cell_boundaries(&table.rows[row])
+                    .into_iter()
+                    .filter(move |cell| cell.start < right && left < cell.end)
+                    .map(move |cell| (row, cell.cell_index))
+            })
+            .collect();
+        Some(TableCellRectangle {
+            table_path: table_path.to_vec(),
+            cells,
+        })
+    }
+
+    /// Where each original editable paragraph lands after a cell edit. Body
+    /// and text box paragraphs share one XML tree; notes keep their own paths.
+    /// Block equations have no editable text offsets.
+    pub(crate) fn paragraph_indices_after_cell_edit(&self, after: &Self) -> Vec<Option<usize>> {
+        #[derive(PartialEq, Eq, Hash)]
+        enum Key<'a> {
+            Body(XmlNodeId),
+            Note(NoteKind, &'a str, &'a [PathEntry]),
+        }
+        fn key(document: &WordDocument, index: usize) -> Option<Key<'_>> {
+            match document.paragraph_surfaces.get(index)? {
+                ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. } => {
+                    Some(Key::Body(document.paragraph(index)?.node_id?))
+                }
+                ParagraphSurface::Note {
+                    kind,
+                    note_id,
+                    path,
+                } => Some(Key::Note(*kind, note_id, path)),
+                ParagraphSurface::Math { .. } => None,
+            }
+        }
+        let indices: HashMap<_, _> = (0..after.paragraph_count())
+            .filter_map(|index| Some((key(after, index)?, index)))
+            .collect();
+        (0..self.paragraph_count())
+            .map(|index| indices.get(&key(self, index)?).copied())
+            .collect()
     }
 
     /// Whether two paragraphs sit in the same container: the same table cell,

@@ -106,7 +106,7 @@ pub mod set_watermark;
 pub mod snapshot_edit;
 pub mod split_table;
 pub mod table_format;
-mod table_range;
+pub(crate) mod table_range;
 pub mod table_structure;
 pub(crate) mod text_edit;
 pub mod toggle_paragraph_space_before;

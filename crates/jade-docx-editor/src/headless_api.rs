@@ -564,6 +564,11 @@ enum SnapshotEffect {
     },
 }
 
+struct SnapshotCellReplacement {
+    effects: Vec<SnapshotEffect>,
+    paragraph_indices: Option<Rc<[Option<usize>]>>,
+}
+
 struct SnapshotCommand {
     original_index: usize,
     command: HeadlessCommand,
@@ -572,13 +577,33 @@ struct SnapshotCommand {
     /// For a replacement, the surfaces it removes
     /// ([`snapshot_removed_surfaces`]), read before anything is applied.
     removed: std::rc::Rc<[usize]>,
+    cells: Option<SnapshotCellReplacement>,
 }
 
 impl SnapshotCommand {
+    fn effects(&self) -> &[SnapshotEffect] {
+        self.cells
+            .as_ref()
+            .map_or(std::slice::from_ref(&self.effect), |cells| &cells.effects)
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.effects().iter().any(|&left| {
+            other.effects().iter().any(|&right| {
+                snapshot_effects_overlap(left, right)
+                    && !self.leaves_alone(right)
+                    && !other.leaves_alone(left)
+            })
+        })
+    }
+
     /// Whether `other` lies wholly in a paragraph this replacement spans but
     /// keeps: a footnote or text box paragraph listed between the paragraphs
     /// it joins, which is another story.
     fn leaves_alone(&self, other: SnapshotEffect) -> bool {
+        if self.cells.is_some() {
+            return false;
+        }
         let SnapshotEffect::Replace { start, end } = self.effect else {
             return false;
         };
@@ -1055,6 +1080,9 @@ fn snapshot_effects_overlap(left: SnapshotEffect, right: SnapshotEffect) -> bool
 
 #[derive(Clone, Debug)]
 enum AppliedSnapshotTransform {
+    CellContents {
+        paragraph_indices: Rc<[Option<usize>]>,
+    },
     TextInsert {
         original_at: SnapshotPosition,
         current_at: SnapshotPosition,
@@ -1148,6 +1176,28 @@ fn rebase_snapshot_position(
 ) -> Result<SnapshotPosition, HeadlessApiApplyError> {
     for transform in transforms {
         match *transform {
+            AppliedSnapshotTransform::CellContents {
+                ref paragraph_indices,
+            } => {
+                let Some(mapped) = paragraph_indices.get(original.paragraph).copied().flatten()
+                else {
+                    return Err(snapshot_error(index, format!(
+                        "snapshot coordinate at paragraph {}, offset {} was removed by a cell replacement",
+                        original.paragraph, original.offset,
+                    )));
+                };
+                // Apply the delta to the already rebased position, preserving
+                // shifts from preceding, disjoint operations.
+                current.paragraph = if mapped < original.paragraph {
+                    current
+                        .paragraph
+                        .saturating_sub(original.paragraph - mapped)
+                } else {
+                    current
+                        .paragraph
+                        .saturating_add(mapped - original.paragraph)
+                };
+            }
             AppliedSnapshotTransform::Replace {
                 original_start,
                 original_end,
@@ -1867,6 +1917,56 @@ fn type_over_placeholder(
 /// only their coordinates are transformed through the earlier edits.
 /// Ambiguous edits are rejected during the preflight pass, before the document
 /// or undo history changes.
+fn snapshot_cell_replacement(
+    document: &WordDocument,
+    command: &HeadlessCommand,
+    effect: SnapshotEffect,
+    index: usize,
+) -> Result<Option<SnapshotCellReplacement>, HeadlessApiApplyError> {
+    use crate::commands::table_range::ReplaceTableCellContentsCommand;
+    let (HeadlessCommand::ReplaceRange { text, .. }, SnapshotEffect::Replace { start, end }) =
+        (command, effect)
+    else {
+        return Ok(None);
+    };
+    let Some(rectangle) = document.table_cell_rectangle(start.paragraph, end.paragraph) else {
+        return Ok(None);
+    };
+    let mut may_remove_surfaces = false;
+    let effects = (0..rectangle.len())
+        .filter_map(|cell| {
+            let range = rectangle.cell_range(document, cell)?;
+            let (start, end) = range.normalized();
+            may_remove_surfaces |= start.paragraph != end.paragraph
+                || !document.paragraph_anchors(start.paragraph).is_empty();
+            let start = SnapshotPosition::new(start.paragraph, start.offset);
+            let end = SnapshotPosition::new(end.paragraph, end.offset);
+            if start != end {
+                Some(SnapshotEffect::Replace { start, end })
+            } else {
+                (cell == 0 && !text.is_empty()).then_some(SnapshotEffect::Insert(start))
+            }
+        })
+        .collect();
+
+    // If joins or hosted stories may move paragraph indices, the same edit
+    // projects the new indices before deciding where the other commands go.
+    let paragraph_indices = if may_remove_surfaces {
+        let mut after = document.clone();
+        let mut selection = None;
+        ReplaceTableCellContentsCommand::new(rectangle, text.clone())
+            .apply(&mut CommandContext::new(&mut after, &mut selection))
+            .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+        Some(document.paragraph_indices_after_cell_edit(&after).into())
+    } else {
+        None
+    };
+    Ok(Some(SnapshotCellReplacement {
+        effects,
+        paragraph_indices,
+    }))
+}
+
 pub fn apply_snapshot_headless_commands_with_executor_to_document(
     word_doc: &mut WordDocument,
     command_executor: &mut CommandExecutor,
@@ -1907,8 +2007,9 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
             ),
             _ => None,
         };
-        let removed = match effect {
-            SnapshotEffect::Replace { start, end } => {
+        let cells = snapshot_cell_replacement(word_doc, &command, effect, original_index)?;
+        let removed = match (effect, &cells) {
+            (SnapshotEffect::Replace { start, end }, None) => {
                 snapshot_removed_surfaces(word_doc, start, end).into()
             }
             _ => std::rc::Rc::from([]),
@@ -1919,6 +2020,7 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
             effect,
             inserted_len,
             removed,
+            cells,
         });
     }
 
@@ -1926,10 +2028,7 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
         for left_index in 0..right_index {
             let left = &commands[left_index];
             let right = &commands[right_index];
-            if snapshot_effects_overlap(left.effect, right.effect)
-                && !left.leaves_alone(right.effect)
-                && !right.leaves_alone(left.effect)
-            {
+            if left.conflicts_with(right) {
                 return Err(snapshot_error(
                     right.original_index,
                     format!(
@@ -1948,24 +2047,30 @@ pub fn apply_snapshot_headless_commands_with_executor_to_document(
     let mut transforms = Vec::with_capacity(commands.len());
     let mut rebased_commands = Vec::with_capacity(commands.len());
     for snapshot_command in commands {
-        let current_effect = rebase_snapshot_effect(
-            snapshot_command.effect,
-            snapshot_command.original_index,
-            &transforms,
-        )?;
         let command = rebase_snapshot_command(
             snapshot_command.command,
             snapshot_command.original_index,
             &transforms,
         )?;
-        if let Some(transform) = applied_snapshot_transform(
-            snapshot_command.effect,
-            current_effect,
-            &command,
-            snapshot_command.inserted_len,
-            snapshot_command.removed,
-        ) {
-            transforms.push(transform);
+        if let Some(cells) = snapshot_command.cells {
+            if let Some(paragraph_indices) = cells.paragraph_indices {
+                transforms.push(AppliedSnapshotTransform::CellContents { paragraph_indices });
+            }
+        } else {
+            let current_effect = rebase_snapshot_effect(
+                snapshot_command.effect,
+                snapshot_command.original_index,
+                &transforms,
+            )?;
+            if let Some(transform) = applied_snapshot_transform(
+                snapshot_command.effect,
+                current_effect,
+                &command,
+                snapshot_command.inserted_len,
+                snapshot_command.removed,
+            ) {
+                transforms.push(transform);
+            }
         }
         rebased_commands.push(command);
     }
@@ -2099,6 +2204,43 @@ fn try_apply_headless_text_command(
             validate_text_offset(word_doc, index, *start_paragraph, *start_offset)?;
             if (start_paragraph, start_offset) != (end_paragraph, end_offset) {
                 validate_text_offset(word_doc, index, *end_paragraph, *end_offset)?;
+            }
+            if let Some(rectangle) = word_doc.table_cell_rectangle(*start_paragraph, *end_paragraph)
+            {
+                use crate::commands::table_range::ReplaceTableCellContentsCommand;
+
+                for cell in 0..rectangle.len() {
+                    let Some(range) = rectangle.cell_range(word_doc, cell) else {
+                        continue;
+                    };
+                    let (start, end) = range.normalized();
+                    for at in [start, end] {
+                        word_doc
+                            .restriction_allows("insert_text", Some((at.paragraph, at.offset)))
+                            .map_err(|source| HeadlessApiApplyError::Command {
+                                index,
+                                source: CommandError::Custom(source),
+                            })?;
+                    }
+                }
+                if selection.is_none() {
+                    *selection = Some(range_from_bounds(
+                        *start_paragraph,
+                        *start_offset,
+                        *end_paragraph,
+                        *end_offset,
+                    ));
+                }
+                let command = ReplaceTableCellContentsCommand::new(rectangle, text.clone());
+                command_executor
+                    .execute(
+                        Box::new(PackageSnapshotCommand::wrapping_exact_undo(Box::new(
+                            command,
+                        ))),
+                        &mut CommandContext::new(word_doc, selection),
+                    )
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+                return Ok(true);
             }
             // 同じままの前後の文字を変更履歴や書式変更に巻き込まない。
             // 削除済み文字がある選択は、既存履歴を保護する通常の経路に渡す。
