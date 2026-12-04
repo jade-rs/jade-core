@@ -266,7 +266,7 @@ where
         let saved_y = self.current_y;
         let saved_spacing = self.trailing_spacing_after;
         self.current_y = (natural_end + lookahead.space_after).min(bottom);
-        self.trailing_spacing_after = Some((
+        self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
             self.current_page_number,
             self.column_index,
             self.current_y,

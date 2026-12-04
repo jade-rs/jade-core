@@ -702,6 +702,8 @@ jobs:
         run: |
           python -m unittest discover -s scripts/word-oracle -p test_windows_top_bottom_clearance.py
           python scripts/word-oracle/check_windows_top_bottom_clearance.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
+      - name: Compare Windows paragraph border paint with Word
+        run: python scripts/word-oracle/check_windows_paragraph_borders.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-paragraph-borders
       - name: Upload Windows top-bottom coordinate differences
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

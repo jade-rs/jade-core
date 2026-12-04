@@ -745,6 +745,119 @@ fn structural_edits_and_history_produce_valid_packages() {
     }
 }
 
+/// Found by the `edit_docx` fuzz target: a comment on the "." of a
+/// hyperlink, then Enter before it. The split copied the hyperlink into both
+/// paragraphs with its comment range markers, so the saved document had two
+/// `w:commentRangeStart` and two `w:commentRangeEnd` with one `w:id`.
+#[test]
+fn breaking_a_commented_hyperlink_keeps_comment_range_ids_unique() {
+    let fixture = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../public/fixtures/hyperlink.docx"
+    ))
+    .unwrap();
+    let doc = block_on(WordDocument::load(&fixture, &Options::default())).unwrap();
+    let (paragraph, dot) = (0..doc.paragraph_count())
+        .find_map(|index| {
+            let text: String = doc
+                .paragraph(index)?
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            Some((index, text.find("example.com")? + "example".len()))
+        })
+        .expect("hyperlink paragraph");
+    let bytes = apply_headless_commands(
+        &fixture,
+        &HeadlessEditRequest {
+            commands: vec![
+                HeadlessCommand::AddComment {
+                    start_paragraph: paragraph,
+                    start_offset: Some(dot),
+                    end_paragraph: paragraph,
+                    end_offset: Some(dot + 1),
+                    text: "dot".into(),
+                    author: None,
+                    initials: None,
+                    date: None,
+                },
+                HeadlessCommand::InsertParagraphBreak {
+                    paragraph,
+                    offset: dot,
+                    count: 1,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    package_integrity::assert_valid_package(&bytes);
+}
+
+/// Applies `commands` to `public/fixtures/<fixture>` one at a time, saving
+/// and reopening between them as the `edit_docx` fuzz target does, and checks
+/// every saved package.
+fn apply_to_fixture(fixture: &str, commands: Vec<HeadlessCommand>) {
+    let mut bytes = std::fs::read(format!(
+        "{}/../../public/fixtures/{fixture}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for command in commands {
+        bytes = apply_headless_commands(
+            &bytes,
+            &HeadlessEditRequest {
+                commands: vec![command],
+            },
+        )
+        .unwrap();
+        package_integrity::assert_valid_package(&bytes);
+        block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+    }
+}
+
+fn comment(paragraph: usize, start: usize, end: usize) -> HeadlessCommand {
+    HeadlessCommand::AddComment {
+        start_paragraph: paragraph,
+        start_offset: Some(start),
+        end_paragraph: paragraph,
+        end_offset: Some(end),
+        text: "note".into(),
+        author: None,
+        initials: None,
+        date: None,
+    }
+}
+
+fn enter(paragraph: usize, offset: usize) -> HeadlessCommand {
+    HeadlessCommand::InsertParagraphBreak {
+        paragraph,
+        offset,
+        count: 1,
+    }
+}
+
+/// A comment inside a complex HYPERLINK field's result wraps it in a
+/// `w:hyperlink`; Enter inside the comment cut that hyperlink, and the tail's
+/// rebuilt copy dropped the `w:commentRangeEnd` that was not at its end.
+#[test]
+fn breaking_a_comment_in_a_hyperlink_field_result_keeps_its_range_end() {
+    apply_to_fixture(
+        "hyperlink-field-edge-cases.docx",
+        vec![comment(2, 18, 22), enter(2, 20)],
+    );
+}
+
+/// Enter before a simple field with a comment inside it: the sync rebuilds
+/// the moved field from the model, which dropped the comment's range.
+#[test]
+fn breaking_before_a_commented_simple_field_keeps_its_range() {
+    apply_to_fixture(
+        "hyperlink-field-edge-cases.docx",
+        vec![comment(4, 14, 17), enter(4, 0)],
+    );
+}
+
 #[test]
 fn anonymous_comments_and_replies_have_required_author_attributes() {
     let mut bytes = apply_headless_commands(

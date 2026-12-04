@@ -1,0 +1,413 @@
+"""Generate Word close-dash borders at different flow locations."""
+from itertools import product
+import re
+from zipfile import ZipFile
+
+from generate_windows_close_dash_join_cases import generate_close_dash_sides
+from generate_windows_patterned_box_cases import FIXTURES, PREFIX
+from generate_windows_paragraph_border_property_cases import generate_variants, update_edge
+from generate_windows_script_cases import write
+
+
+def close_divider_spacing_variants():
+    for outer, width, kind, padding in product(('dashed', 'double'), (8, 16), ('hairline', 'sized'), (0, 6)):
+        seed = f'{PREFIX}hairline-join-close-divider-{outer}-size{width}-{kind}'
+        yield seed, f'{seed}-space{padding}', padding
+
+
+def generate_close_divider_spacing(output, fixtures=FIXTURES):
+    def change(box, index, padding):
+        return update_edge(box, 'between', lambda edge: edge.replace('w:space="4"', f'w:space="{padding}"'))
+
+    yield from generate_variants(output, fixtures, close_divider_spacing_variants, change)
+
+
+def close_side_column_variants():
+    for kind, width, padding in product(('single', 'double'), (8, 16), (0, 4)):
+        seed = f'{PREFIX}hairline-{kind}-size{width}-keep-lines-column'
+        name = f'{PREFIX}hairline-join-close-side-{kind}-size{width}-space{padding}-column'
+        yield seed, name, padding
+
+
+def generate_close_side_columns(output, fixtures=FIXTURES):
+    yield from generate_close_dash_sides(output, fixtures, variants=close_side_column_variants)
+
+
+def close_side_origin_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (3, 9, 15, 21)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-margin-plus{offset}', offset
+
+
+def close_side_column_origin_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (-17, -13, 3, 11)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-column'
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-top-margin-{direction}{abs(offset)}', offset
+
+
+def generate_close_side_origins(output, fixtures=FIXTURES, variants=close_side_origin_variants):
+    for seed, name, offset in variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:top=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) + offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_exact_line_variants(heights=(280, 315, 350)):
+    for width, padding, line in product((8, 16), (0, 4), heights):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-line{line}', line
+
+
+def close_resumed_pdf_variants():
+    return close_side_exact_line_variants((290, 330, 360))
+
+
+def generate_close_side_exact_lines(output, fixtures=FIXTURES, variants=close_side_exact_line_variants):
+    for seed, name, line in variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = '<w:spacing w:before="160" w:after="200"/>'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected the spacing of three bordered paragraphs in {seed}')
+        xml = xml.replace(spacing, f'<w:spacing w:before="160" w:after="200" w:line="{line}" w:lineRule="exact"/>')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_box_foot_variants():
+    for width, edge in product((8, 16), ('space0', 'space2', 'space4', 'none')):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-line350'
+        name = f'{PREFIX}hairline-join-dashed-box-size{width}-bottom-{edge}-line350'
+        yield seed, name, edge
+
+
+def generate_close_box_foot(output, fixtures=FIXTURES):
+    def change(box, index, edge):
+        for side in ('left', 'right'):
+            box = update_edge(box, side, lambda value: value.replace('w:val="dashSmallGap"', 'w:val="dashed"'))
+        return update_edge(box, 'bottom', lambda value: (
+            '<w:bottom w:val="nil"/>' if edge == 'none'
+            else value.replace('w:space="4"', f'w:space="{edge.removeprefix("space")}"')
+        ))
+
+    yield from generate_variants(output, fixtures, close_box_foot_variants, change)
+
+
+def close_leading_pdf_variants():
+    for width, padding, offset in product((8, 16), (0, 4), (1, 7, 17, 23)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
+        yield seed, f'{seed}-margin-minus{offset}', offset
+
+
+def generate_close_leading_pdf(output, fixtures=FIXTURES):
+    for seed, name, offset in close_leading_pdf_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:top=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) - offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_box_minimum_variants():
+    for width, padding, line in product((8, 16), (0, 4), (240, 280, 350)):
+        base = f'{PREFIX}hairline-join-dashed-box-size{width}-bottom-space{padding}'
+        yield f'{base}-line350', f'{base}-minimum{line}', line
+
+
+def generate_close_box_minimum(output, fixtures=FIXTURES):
+    for seed, name, line in close_box_minimum_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = 'w:line="350" w:lineRule="exact"'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected three exact-height lines in {seed}')
+        xml = xml.replace(spacing, f'w:line="{line}" w:lineRule="atLeast"')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_footer_threshold_variants(offsets=(-104, -72, 52)):
+    for width, padding, offset in product((8, 16), (0, 4), offsets):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line350'
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-bottom-margin-{direction}{abs(offset)}', offset
+
+
+def close_side_footer_boundary_variants():
+    return close_side_footer_threshold_variants((-87, -82, -77, -67, -62))
+
+
+def generate_close_side_footer_thresholds(output, fixtures=FIXTURES, variants=close_side_footer_threshold_variants):
+    for seed, name, offset in variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgMar\b[^>]* w:bottom=)"(\d+)"',
+                             lambda match: f'{match[1]}"{int(match[2]) + offset}"', xml)
+        if count != 1:
+            raise ValueError(f'Expected one section margin in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_compound_variants():
+    for width, (first, second) in product((8, 16), ((280, 350), (350, 315))):
+        base = f'{PREFIX}hairline-join-close-side-double-size{width}'
+        yield f'{base}-space4-line{first}', f'{base}-compound-{first}-{second}', f'{base}-space4-line{second}'
+
+
+def generate_close_side_compounds(output, fixtures=FIXTURES):
+    def document_parts(seed):
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        body = re.fullmatch(r'(.*?<w:body>)(.*?)(<w:sectPr\b.*)', xml, re.S)
+        if body is None or not body[2].startswith('<w:p><w:pPr></w:pPr>'):
+            raise ValueError(f'Expected one body with an initial reference paragraph in {seed}')
+        return parts, body.groups()
+
+    for seed, name, second in close_side_compound_variants():
+        parts, (opening, first_body, ending) = document_parts(seed)
+        _, (_, second_body, _) = document_parts(second)
+        next_page = second_body.replace('<w:pPr></w:pPr>', '<w:pPr><w:pageBreakBefore/></w:pPr>', 1)
+        parts['word/document.xml'] = (opening + first_body + next_page + ending).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_column_page_variants():
+    for width, height in product((8, 16), (3420, 3500)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-column'
+        yield seed, f'{seed}-paper{height}', height
+
+
+def generate_close_side_column_pages(output, fixtures=FIXTURES):
+    for seed, name, height in close_side_column_page_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        previous = 'w:h="3900"'
+        if xml.count(previous) != 1:
+            raise ValueError(f'Expected one original paper height in {seed}')
+        parts['word/document.xml'] = xml.replace(previous, f'w:h="{height}"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_dashed_divider_variants():
+    for width, padding in product((8, 16), (0, 4)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-dashed-divider'
+
+
+def generate_close_side_dashed_dividers(output, fixtures=FIXTURES):
+    for seed, name in close_side_dashed_divider_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:between\b[^>]* w:val=)"double"', r'\1"dashed"', xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching dividers in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_side_divider_padding_variants():
+    for width, kind, padding in product((8, 16), ('double', 'dashed'), (1, 2, 3)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-line330'
+        yield seed, f'{seed}-between-{kind}-pad{padding}', kind, padding
+
+
+def generate_close_side_divider_paddings(output, fixtures=FIXTURES):
+    for seed, name, kind, padding in close_side_divider_padding_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+
+        def update(match):
+            edge = match[0]
+            if 'w:val="double"' not in edge or 'w:space="4"' not in edge:
+                raise ValueError(f'Unexpected divider in {seed}')
+            return edge.replace('w:val="double"', f'w:val="{kind}"').replace('w:space="4"', f'w:space="{padding}"')
+
+        xml, count = re.subn(r'<w:between\b[^>]*/>', update, xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching dividers in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_leading_tail_variants():
+    for width, padding, after in product((8, 16), (0, 4), (153, 174, 205, 227)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-leading-after{after}', after
+
+
+def generate_close_leading_tails(output, fixtures=FIXTURES):
+    for seed, name, after in close_leading_tail_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = 'w:after="200" w:line="330"'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected one line height in the three bordered paragraphs in {seed}')
+        parts['word/document.xml'] = xml.replace(spacing, f'w:after="{after}" w:line="330"', 1).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_closing_tail_variants():
+    for width, padding, bottom in product((8, 16), (0, 4), (1, 2, 3, 5)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-closing-pad{bottom}', bottom
+
+
+def generate_close_closing_tails(output, fixtures=FIXTURES):
+    for seed, name, bottom in close_closing_tail_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:bottom\b[^>]* w:space=)"\d+"',
+                             lambda match: f'{match[1]}"{bottom}"', xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching bottom borders in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_tail_width_variants():
+    for width, padding, bottom in product((6, 12), (0, 4), (1, 3)):
+        base = f'{PREFIX}hairline-join-close-side-double-size'
+        seed = f'{base}8-space{padding}-line330'
+        yield seed, f'{base}{width}-space{padding}-line330-closing-pad{bottom}', width, bottom
+
+
+def generate_close_tail_width_controls(output, fixtures=FIXTURES):
+    for seed, name, width, bottom in close_tail_width_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, sides = re.subn(r'(<w:(?:left|right)\b[^>]* w:sz=)"8"',
+                             lambda match: f'{match[1]}"{width}"', xml)
+        xml, bottoms = re.subn(r'(<w:bottom\b[^>]* w:space=)"\d+"',
+                               lambda match: f'{match[1]}"{bottom}"', xml)
+        if (sides, bottoms) != (6, 3):
+            raise ValueError(f'Expected the sides and bottoms of three boxes in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_interior_tile_origin_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size16-space4-line360'
+    for offset in (-144, -108, -72, -36, -13, -5, 3, 11, 36, 72, 108, 144):
+        direction = 'plus' if offset > 0 else 'minus'
+        yield seed, f'{seed}-shift{direction}{abs(offset)}', offset
+
+
+def generate_close_interior_tile_origins(output, fixtures=FIXTURES):
+    for seed, name, offset in close_interior_tile_origin_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+
+        def move(match):
+            margins = match[0]
+            if 'w:top="1008"' not in margins or 'w:bottom="1008"' not in margins:
+                raise ValueError(f'Unexpected section margins in {seed}')
+            return margins.replace('w:top="1008"', f'w:top="{1008 + offset}"').replace(
+                'w:bottom="1008"', f'w:bottom="{1008 - offset}"',
+            )
+
+        xml, count = re.subn(r'<w:pgMar\b[^>]*/>', move, xml)
+        if count != 1:
+            raise ValueError(f'Expected one section in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_leading_width_variants():
+    for width, padding, after in product((6, 12), (0, 4), (153, 227)):
+        base = f'{PREFIX}hairline-join-close-side-double-size'
+        seed = f'{base}8-space{padding}-line330'
+        yield seed, f'{base}{width}-space{padding}-line330-leading-after{after}', width, after
+
+
+def generate_close_leading_width_controls(output, fixtures=FIXTURES):
+    for seed, name, width, after in close_leading_width_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, sides = re.subn(r'(<w:(?:left|right)\b[^>]* w:sz=)"8"',
+                             lambda match: f'{match[1]}"{width}"', xml)
+        spacing = 'w:after="200" w:line="330"'
+        if sides != 6 or xml.count(spacing) != 3:
+            raise ValueError(f'Expected the sides and spacing of three boxes in {seed}')
+        parts['word/document.xml'] = xml.replace(spacing, f'w:after="{after}" w:line="330"', 1).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+if __name__ == '__main__':
+    for fixture in generate_close_divider_spacing(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_columns(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_origins(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_origins(FIXTURES, variants=close_side_column_origin_variants):
+        print(fixture)
+    for fixture in generate_close_side_exact_lines(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_exact_lines(FIXTURES, variants=close_resumed_pdf_variants):
+        print(fixture)
+    for fixture in generate_close_box_foot(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_pdf(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_box_minimum(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_footer_thresholds(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_footer_thresholds(FIXTURES, variants=close_side_footer_boundary_variants):
+        print(fixture)
+    for fixture in generate_close_side_compounds(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_column_pages(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_dashed_dividers(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_divider_paddings(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_tails(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_closing_tails(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_tail_width_controls(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_interior_tile_origins(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_width_controls(FIXTURES):
+        print(fixture)
