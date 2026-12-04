@@ -5,6 +5,21 @@ use std::io::{Cursor, Read};
 const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/// Ranges whose `<kind>Start` and `<kind>End` markers share a `w:id`, unique
+/// among the markers of that name in a part; Word's validator reports a repeat
+/// as Sem_UniqueAttributeValue. A start without its end is a lost marker.
+const RANGE_KINDS: &[&str] = &[
+    "bookmark",
+    "commentRange",
+    "perm",
+    "moveFromRange",
+    "moveToRange",
+    "customXmlInsRange",
+    "customXmlDelRange",
+    "customXmlMoveFromRange",
+    "customXmlMoveToRange",
+];
 
 fn resolve_target(source: &str, target: &str) -> String {
     if target.starts_with('#') {
@@ -146,6 +161,43 @@ pub fn assert_valid_package(bytes: &[u8]) {
     }
     assert!(relationships.contains_key(""), "package root relationships");
     for (name, part) in &xml {
+        let mut marker_ids = HashSet::new();
+        // Ends met before any start of their range, in document order.
+        let mut early_ends = Vec::new();
+        for node in part
+            .descendants()
+            .filter(|node| node.tag_name().namespace() == Some(W))
+        {
+            let marker = node.tag_name().name();
+            let Some((kind, is_end)) = marker
+                .strip_suffix("Start")
+                .map(|kind| (kind, false))
+                .or_else(|| marker.strip_suffix("End").map(|kind| (kind, true)))
+                .filter(|(kind, _)| RANGE_KINDS.contains(kind))
+            else {
+                continue;
+            };
+            let id = node.attribute((W, "id")).unwrap_or_default();
+            if is_end && !marker_ids.contains(&(kind, false, id)) {
+                early_ends.push((kind, id));
+            }
+            assert!(
+                marker_ids.insert((kind, is_end, id)),
+                "duplicate {marker} w:id {id} in {name}"
+            );
+        }
+        for (kind, id) in early_ends {
+            assert!(
+                !marker_ids.contains(&(kind, false, id)),
+                "{kind}End w:id {id} comes before its {kind}Start in {name}"
+            );
+        }
+        for &(kind, is_end, id) in &marker_ids {
+            assert!(
+                is_end || marker_ids.contains(&(kind, true, id)),
+                "{kind}Start w:id {id} has no {kind}End in {name}"
+            );
+        }
         for attribute in part.descendants().flat_map(|node| node.attributes()) {
             if attribute.namespace() == Some(R)
                 && matches!(attribute.name(), "id" | "embed" | "link")

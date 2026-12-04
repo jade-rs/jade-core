@@ -33,8 +33,7 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, WrapPolygonPoint,
-    PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -924,6 +923,13 @@ mod page_fill;
 mod table_options;
 #[path = "word_document/table_tools.rs"]
 mod table_tools;
+
+// How many full paragraph-surface rebuilds this thread has made, for tests
+// that bound an edit's work by counting them rather than timing it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SURFACE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[path = "word_document/references.rs"]
 mod references;
@@ -2336,13 +2342,26 @@ impl RevisionDecision {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread scanned for the fields open before a
+    /// paragraph ([`WordDocument::fields_open_before`]).
+    pub(crate) static FIELDS_OPEN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A complex field's marks, as a run holds them.
+enum FieldEvent {
+    Begin,
+    Code(String),
+    Separate,
+    End,
+}
+
 /// What [`WordDocument::split_paragraph_element`] copied into the new
-/// paragraph: each moved XML element mapped to its copy, and each run of a
-/// complex field mapped to the field's `begin` run.
+/// paragraph: each moved XML element mapped to its copy.
 #[derive(Default)]
 struct SplitTailCopies {
     copies: HashMap<XmlNodeId, XmlNodeId>,
-    field_begins: HashMap<XmlNodeId, XmlNodeId>,
 }
 
 // Some header/footer editing helpers are consumed only by the visual editor.
@@ -5733,6 +5752,8 @@ impl WordDocument {
 
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
     pub(crate) fn rebuild_paragraph_surfaces(&mut self) {
+        #[cfg(test)]
+        SURFACE_REBUILDS.with(|count| count.set(count.get() + 1));
         self.text_metrics_cache.get_mut().invalidate_all();
         let Some(doc) = self.document.as_ref() else {
             self.set_paragraph_surfaces(Vec::new());
@@ -16691,10 +16712,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -16857,10 +16887,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // The drawing takes the formatting at the caret, as Word's
+            // drawing run does: its line is measured in that font, before
+            // saving and after reopening alike.
+            let properties = paragraph
+                .runs
+                .last()
+                .or(tail.first())
+                .and_then(|run| run.properties.as_ref())
+                .map(crate::commands::text_edit::drawing_run_properties);
             let run_index = paragraph.runs.len();
             paragraph.runs.push(Run {
                 text: String::new(),
-                properties: None,
+                properties,
                 image: Some(RunImage {
                     signature_line: None,
                     relationship_id: Some(relationship.id),
@@ -37191,6 +37230,230 @@ impl WordDocument {
         self.split_paragraph_at_keeping(index, offset, false)
     }
 
+    /// Rewrites the `w:fldSimple` whose result `offset` falls inside, in the
+    /// paragraph at surface `index`, as the complex field it stands for:
+    /// `begin`, the instruction, `separate`, the result runs as they are, and
+    /// `end`, in the XML and in the model.
+    ///
+    /// A paragraph mark cannot go inside a `w:fldSimple`, a child of one
+    /// paragraph. Word saves a field whose result holds a paragraph mark with
+    /// its `begin` and `separate` in the first paragraph and its `end` in the
+    /// last, as an Enter inside a complex field's result here does. Split as
+    /// written, the simple field kept the first half of its result and the
+    /// second half became plain text.
+    ///
+    /// The result runs keep their elements, so the model stays bound to them;
+    /// the new code runs are bound to new empty model runs, as the reader
+    /// binds a complex field's.
+    fn expand_simple_field_cut_at(&mut self, index: usize, offset: usize) {
+        let (Some(raw), Some(paragraph)) = (self.raw_document.as_ref(), self.paragraph(index))
+        else {
+            return;
+        };
+        // Each field's first and last run, and where its result starts and
+        // ends, by source.
+        let mut spans: Vec<(XmlNodeId, usize, usize, usize, usize)> = Vec::new();
+        let mut position = 0usize;
+        for (run_index, run) in paragraph.runs.iter().enumerate() {
+            let end = position + run.text.len();
+            if let Some(source) = run.field.as_ref().and_then(|field| field.source_field_id) {
+                match spans.iter_mut().find(|span| span.0 == source) {
+                    Some(span) => {
+                        span.2 = run_index;
+                        span.4 = end;
+                    }
+                    None => spans.push((source, run_index, run_index, position, end)),
+                }
+            }
+            position = end;
+        }
+        let Some((source, first, last)) = spans
+            .into_iter()
+            .find(|&(source, _, _, start, end)| {
+                start < offset
+                    && offset < end
+                    && raw
+                        .element(source)
+                        .is_some_and(|element| element.name == "w:fldSimple")
+            })
+            .map(|(source, first, last, _, _)| (source, first, last))
+        else {
+            return;
+        };
+
+        let Some(raw) = self.raw_document.as_mut() else {
+            return;
+        };
+        let (Some(simple), Some(parent_id), Some(path)) = (
+            raw.element(source).cloned(),
+            raw.parent_id(source),
+            raw.path(source),
+        ) else {
+            return;
+        };
+        let Some(&at) = path.as_slice().last() else {
+            return;
+        };
+        let attribute = |name: &str| {
+            simple
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .map(|attribute| attribute.value.clone())
+        };
+        let is_on = |name: &str| {
+            attribute(name).is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "on"
+                )
+            })
+        };
+        let instruction = attribute("w:instr").unwrap_or_default();
+        let mut begin_attributes = vec![("w:fldCharType", "begin")];
+        if is_on("w:fldLock") {
+            begin_attributes.push(("w:fldLock", "true"));
+        }
+        if is_on("w:dirty") {
+            begin_attributes.push(("w:dirty", "true"));
+        }
+        // The code runs take the result's formatting, as Word gives them:
+        // its first run's, inside a revision or not, without the record of
+        // a tracked formatting change, which belongs to that run.
+        fn first_run(nodes: &[XmlNode]) -> Option<&XmlElement> {
+            nodes.iter().find_map(|node| match node {
+                XmlNode::Element(run) if run.name == "w:r" => Some(run),
+                XmlNode::Element(container) => first_run(&container.children),
+                _ => None,
+            })
+        }
+        let properties = first_run(&simple.children)
+            .and_then(|run| {
+                run.children.iter().find_map(|child| match child {
+                    XmlNode::Element(rpr) if rpr.name == "w:rPr" => Some(rpr.clone()),
+                    _ => None,
+                })
+            })
+            .map(|mut rpr| {
+                rpr.children.retain(
+                    |child| !matches!(child, XmlNode::Element(change) if change.name == "w:rPrChange"),
+                );
+                rpr
+            });
+        // A field's private data goes in its `begin`, where a complex field
+        // keeps it: as a paragraph child it is invalid, and the split put a
+        // copy in each paragraph.
+        let (field_data, result): (Vec<XmlNode>, Vec<XmlNode>) =
+            simple.children.iter().cloned().partition(
+                |child| matches!(child, XmlNode::Element(data) if data.name == "w:fldData"),
+            );
+        let element =
+            |name: &str, attributes: &[(&str, &str)], children: Vec<XmlNode>| XmlElement {
+                id: XmlNodeId::new(0),
+                name: name.to_string(),
+                attributes: attributes
+                    .iter()
+                    .map(|(name, value)| XmlAttribute {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    })
+                    .collect(),
+                children,
+            };
+        let mut code_run = |content: XmlElement| {
+            let children = properties
+                .iter()
+                .cloned()
+                .chain([content])
+                .map(XmlNode::Element)
+                .collect();
+            raw.create_element("w:r", Vec::new(), children)
+        };
+        let begin = code_run(element("w:fldChar", &begin_attributes, field_data));
+        let code = code_run(element(
+            "w:instrText",
+            &[("xml:space", "preserve")],
+            vec![XmlNode::Text(instruction)],
+        ));
+        let separate = code_run(element(
+            "w:fldChar",
+            &[("w:fldCharType", "separate")],
+            Vec::new(),
+        ));
+        let end = code_run(element(
+            "w:fldChar",
+            &[("w:fldCharType", "end")],
+            Vec::new(),
+        ));
+        let ids = [begin.id, code.id, separate.id, end.id];
+
+        if raw.remove_node(&path).is_err() {
+            return;
+        }
+        // The result's elements left the index with the field, so they go
+        // back in under their own ids, still bound to the model's runs.
+        let nodes = [begin, code, separate]
+            .into_iter()
+            .map(XmlNode::Element)
+            .chain(result)
+            .chain([XmlNode::Element(end)]);
+        for (inserted, node) in nodes.enumerate() {
+            if raw
+                .insert_node_preserving_ids(parent_id, at + inserted, node)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let Some(paragraph) = self.paragraph_mut(index) else {
+            return;
+        };
+        for run in &mut paragraph.runs[first..=last] {
+            if let Some(field) = run.field.as_mut() {
+                if field.source_field_id == Some(source) {
+                    field.source_field_id = Some(ids[0]);
+                }
+            }
+        }
+        // The code runs take the result's formatting, without its tracked
+        // formatting change. The code is not part of a revision of the
+        // result either: written in the result's tracked insertion,
+        // rejecting it removed the field characters, and in a tracked
+        // deletion, accepting it did.
+        let properties = paragraph.runs[first]
+            .properties
+            .clone()
+            .map(|mut properties| {
+                properties.change = None;
+                properties
+            });
+        let code_model_run = |id: XmlNodeId| Run {
+            revision: None,
+            text: String::new(),
+            text_controls: None,
+            image: None,
+            text_box: None,
+            math: None,
+            field: None,
+            hyperlink: None,
+            node_id: Some(id),
+            text_node_id: None,
+            revision_node_id: None,
+            comment_reference_ids: Vec::new(),
+            footnote_reference_ids: Vec::new(),
+            endnote_reference_ids: Vec::new(),
+            note_separator: None,
+            has_footnote_ref: false,
+            has_endnote_ref: false,
+            properties: properties.clone(),
+        };
+        paragraph.runs.insert(last + 1, code_model_run(ids[3]));
+        paragraph
+            .runs
+            .splice(first..first, ids[..3].iter().map(|&id| code_model_run(id)));
+    }
+
     /// [`Self::split_paragraph_at`], with the note references at `offset`
     /// kept before the split when `references_before`: Enter with the caret
     /// after a reference mark ("Hello¹|") leaves the mark where it is.
@@ -37211,6 +37474,7 @@ impl WordDocument {
                 let Some(body_index) = self.body_index_for_surface(index) else {
                     return false;
                 };
+                self.expand_simple_field_cut_at(index, offset);
                 let (surface_index, original_path) = match self
                     .surface_index_for_body(body_index)
                     .and_then(|idx| self.paragraph_surfaces.get(idx).cloned().map(|s| (idx, s)))
@@ -38224,7 +38488,6 @@ impl WordDocument {
         if let Some(source) = raw.element_mut(paragraph_id) {
             source.children = head_children;
         }
-        let field_begins = Self::complex_field_begins(&tail_children);
         original.children = tail_children;
         let tail = original.clone();
         let insert_index = path
@@ -38246,46 +38509,7 @@ impl WordDocument {
         if let Some(copy) = raw.element(new_node_id) {
             Self::pair_copied_element_ids(&tail, copy, &mut copies);
         }
-        Some((
-            new_node_id,
-            SplitTailCopies {
-                copies,
-                field_begins,
-            },
-        ))
-    }
-
-    /// Each run of a complex field among `children`, from its `begin` to its
-    /// `end`, mapped to the outermost field's `begin` run.
-    fn complex_field_begins(children: &[XmlNode]) -> HashMap<XmlNodeId, XmlNodeId> {
-        let mut begins = HashMap::new();
-        let mut open: Vec<XmlNodeId> = Vec::new();
-        for run_id in Self::bindable_run_ids(children) {
-            let Some(XmlNode::Element(run)) = children
-                .iter()
-                .find_map(|child| Self::find_element_node(child, run_id))
-            else {
-                continue;
-            };
-            let fld_char = run.children.iter().find_map(|child| match child {
-                XmlNode::Element(element) if element.name == "w:fldChar" => element
-                    .attributes
-                    .iter()
-                    .find(|attr| attr.name == "w:fldCharType")
-                    .map(|attr| attr.value.as_str()),
-                _ => None,
-            });
-            if fld_char == Some("begin") {
-                open.push(run_id);
-            }
-            if let Some(&outermost) = open.first() {
-                begins.insert(run_id, outermost);
-            }
-            if fld_char == Some("end") {
-                open.pop();
-            }
-        }
-        begins
+        Some((new_node_id, SplitTailCopies { copies }))
     }
 
     fn find_element_node(node: &XmlNode, id: XmlNodeId) -> Option<&XmlNode> {
@@ -38319,36 +38543,27 @@ impl WordDocument {
     /// Rebuilt runs all went before the first marker the copy kept: a
     /// bookmark around a word collapsed at the end of the paragraph, and a
     /// comment's range ended after its reference mark. A run with no copy
-    /// (none was made, or it sits in a container) is still rebuilt, as is a
-    /// field result: the split drops a complex field's `w:fldChar` runs, and
-    /// rebuilding the result writes the field back as a simple one. A field
-    /// that moved whole, from its `begin` on, keeps its runs: rebuilt, its
-    /// result run dropped the `end`, and the open field hid the paragraphs
-    /// after it.
+    /// (none was made, or it sits in a container) is still rebuilt.
+    ///
+    /// A field's result runs are bound like any other. Rebuilt, a simple
+    /// field that moved whole lost its `w:fldSimple` (a QUOTE or MERGEFIELD
+    /// was saved as plain text, a HYPERLINK as a `w:hyperlink` with no
+    /// target), and the part of a complex HYPERLINK field cut off with its
+    /// `end` was wrapped in a second, target-less link. The split never cuts
+    /// a simple field: [`Self::expand_simple_field_cut_at`] makes it a
+    /// complex one first.
     ///
     /// A text box moves with its paragraphs, bound to their copies inside
     /// it. Rebuilt from the model instead, it lost its paragraphs' styles and
     /// wrote their inherited fonts into its runs.
     fn bind_split_tail_runs(runs: &mut [Run], tail: &SplitTailCopies) {
-        let moved: HashSet<XmlNodeId> = runs.iter().filter_map(|run| run.node_id).collect();
-        let field_moved_whole = |id: &XmlNodeId| {
-            tail.field_begins
-                .get(id)
-                .is_some_and(|begin| moved.contains(begin))
-        };
         for run in runs {
             if let Some(field) = run.field.as_mut() {
                 field.source_field_id = field
                     .source_field_id
                     .and_then(|id| tail.copies.get(&id).copied());
             }
-
-            run.node_id = match run.node_id {
-                Some(id) if run.field.is_none() || field_moved_whole(&id) => {
-                    tail.copies.get(&id).copied()
-                }
-                _ => None,
-            };
+            run.node_id = run.node_id.and_then(|id| tail.copies.get(&id).copied());
             if let Some(text_box) = run.text_box.as_mut() {
                 if run.node_id.is_some() {
                     Self::bind_copied_blocks(&mut text_box.blocks, &tail.copies);
@@ -38455,6 +38670,30 @@ impl WordDocument {
             }
         }
 
+        /// The range a marker opens or closes, by kind, and whether it
+        /// closes it. Every kind carries a `w:id` unique among its markers.
+        fn range_marker(element: &XmlElement) -> Option<(&str, bool)> {
+            let local = element.name.strip_prefix("w:")?;
+            let (kind, is_end) = if let Some(kind) = local.strip_suffix("Start") {
+                (kind, false)
+            } else {
+                (local.strip_suffix("End")?, true)
+            };
+            matches!(
+                kind,
+                "bookmark"
+                    | "commentRange"
+                    | "perm"
+                    | "moveFromRange"
+                    | "moveToRange"
+                    | "customXmlInsRange"
+                    | "customXmlDelRange"
+                    | "customXmlMoveFromRange"
+                    | "customXmlMoveToRange"
+            )
+            .then_some((kind, is_end))
+        }
+
         fn anchor_id(element: &XmlElement) -> Option<&str> {
             element
                 .attributes
@@ -38463,72 +38702,230 @@ impl WordDocument {
                 .map(|attr| attr.value.as_str())
         }
 
-        let mut head = Vec::new();
-        let mut tail = Vec::new();
-        let mut position = 0usize;
-        // Ranges whose start went to the tail, by kind and id.
-        let mut tail_starts: Vec<(bool, Option<&str>)> = Vec::new();
-        for child in children {
-            let anchor = match child {
-                XmlNode::Element(element) => match element.name.as_str() {
-                    "w:bookmarkStart" => Some((false, false, element)),
-                    "w:bookmarkEnd" => Some((false, true, element)),
-                    "w:commentRangeStart" => Some((true, false, element)),
-                    "w:commentRangeEnd" => Some((true, true, element)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            // A result-less simple field (a TC or XE entry, an AUTONUM)
-            // marks a place in the text: it goes to the side that place falls
-            // on. Put in both, a split paragraph listed its TOC entry twice.
-            // At the split, a field the model has a run for goes with the
-            // text after it, as that run does in the model's split: kept
-            // before it, the field stayed in the first paragraph's XML while
-            // the model moved it, and the file had it twice. A TC entry has
-            // no run, and stays with the heading it ends.
-            let zero_width_field = match child {
-                XmlNode::Element(element) if Self::is_zero_width_field_container(element) => {
-                    let modeled = element
-                        .attributes
-                        .iter()
-                        .find(|attribute| attribute.name == "w:instr")
-                        .is_some_and(|instr| {
-                            DocumentParser::parse_field_instruction(&instr.value).is_some()
-                        });
-                    Some(modeled)
-                }
-                _ => None,
-            };
-            if let Some(modeled) = zero_width_field {
-                if position < offset || (position == offset && !modeled) {
-                    head.push(child.clone());
-                } else {
-                    tail.push(child.clone());
-                }
-            } else if let Some((is_comment, is_end_anchor, element)) = anchor {
-                let key = (is_comment, anchor_id(element));
-                // An end at the split stays with the text before it, unless
-                // its start went to the tail: a collapsed range (Word's
-                // `_GoBack`, an empty comment) at the split moves whole
-                // instead of ending a paragraph before it starts.
-                let to_head = position < offset
-                    || (position == offset && is_end_anchor && !tail_starts.contains(&key));
-                if to_head {
-                    head.push(child.clone());
-                } else {
-                    if !is_end_anchor {
-                        tail_starts.push(key);
-                    }
-                    tail.push(child.clone());
-                }
-            } else {
-                head.push(child.clone());
-                tail.push(child.clone());
-            }
-            position = position.saturating_add(text_len(child));
+        fn is_range_marker(node: &XmlNode) -> bool {
+            matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
         }
-        (head, tail)
+
+        /// The range markers anywhere in `nodes`, in document order.
+        fn collect_range_markers(nodes: &[XmlNode], out: &mut Vec<XmlNode>) {
+            for node in nodes {
+                match node {
+                    node if is_range_marker(node) => out.push(node.clone()),
+                    XmlNode::Element(element) => collect_range_markers(&element.children, out),
+                    _ => {}
+                }
+            }
+        }
+
+        fn strip_range_markers(element: &mut XmlElement) {
+            element.children.retain(|node| !is_range_marker(node));
+            for node in &mut element.children {
+                if let XmlNode::Element(child) = node {
+                    strip_range_markers(child);
+                }
+            }
+        }
+
+        fn contains_range_marker(element: &XmlElement) -> bool {
+            element.children.iter().any(|node| {
+                is_range_marker(node)
+                    || matches!(node, XmlNode::Element(child) if contains_range_marker(child))
+            })
+        }
+
+        /// `container` holding `children` instead of its own. A copy that is
+        /// not the `first` drops the content control id it would repeat.
+        fn shell(container: &XmlElement, children: Vec<XmlNode>, first: bool) -> XmlNode {
+            let mut children = children;
+            if !first {
+                for node in &mut children {
+                    if let XmlNode::Element(properties) = node {
+                        if properties.name == "w:sdtPr" {
+                            properties.children.retain(
+                                |node| !matches!(node, XmlNode::Element(id) if id.name == "w:id"),
+                            );
+                        }
+                    }
+                }
+            }
+            XmlNode::Element(XmlElement {
+                id: container.id,
+                name: container.name.clone(),
+                attributes: container.attributes.clone(),
+                children,
+            })
+        }
+
+        /// Pushes `children`, the tail half of `container`, as copies of the
+        /// container cut at each range marker, the markers between them. A
+        /// copy keeps the container's properties (`w:sdtPr`, `w:smartTagPr`,
+        /// ...); a content control is cut inside its `w:sdtContent`.
+        fn segment_at_range_markers(
+            container: &XmlElement,
+            children: Vec<XmlNode>,
+            out: &mut Vec<XmlNode>,
+        ) {
+            let is_properties = |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name.ends_with("Pr"));
+            let (properties, rest): (Vec<XmlNode>, Vec<XmlNode>) =
+                children.into_iter().partition(is_properties);
+            let mut first = true;
+            let mut flush = |segment: Vec<XmlNode>, out: &mut Vec<XmlNode>| {
+                let mut children = properties.clone();
+                children.extend(segment);
+                out.push(shell(container, children, first));
+                first = false;
+            };
+            let mut content = None;
+            let mut pieces = Vec::new();
+            for node in rest {
+                match node {
+                    XmlNode::Element(mut element)
+                        if container.name == "w:sdt" && element.name == "w:sdtContent" =>
+                    {
+                        pieces = std::mem::take(&mut element.children);
+                        content = Some(element);
+                    }
+                    node if container.name != "w:sdt" => pieces.push(node),
+                    _ => {}
+                }
+            }
+            let wrap = |segment: Vec<XmlNode>| match &content {
+                Some(content) => vec![shell(content, segment, true)],
+                None => segment,
+            };
+            let mut segment = Vec::new();
+            for node in pieces {
+                if is_range_marker(&node) {
+                    if !segment.is_empty() {
+                        flush(wrap(std::mem::take(&mut segment)), out);
+                    }
+                    out.push(node);
+                } else {
+                    segment.push(node);
+                }
+            }
+            if !segment.is_empty() {
+                flush(wrap(segment), out);
+            }
+        }
+
+        /// Splits `children` at `offset`, counting from `position`. A
+        /// container of runs (a hyperlink, a content control, a tracked
+        /// insertion) splits too, so each range marker inside it lands on
+        /// one side: copied whole into both halves, a comment range in a
+        /// hyperlink was written twice with one `w:id`, which Word rejects.
+        fn split<'a>(
+            children: &'a [XmlNode],
+            offset: usize,
+            position: &mut usize,
+            // Ranges whose start went to the tail, by kind and id.
+            tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+        ) -> (Vec<XmlNode>, Vec<XmlNode>) {
+            let mut head = Vec::new();
+            let mut tail = Vec::new();
+            for child in children {
+                let element = match child {
+                    XmlNode::Element(element) => Some(element),
+                    _ => None,
+                };
+                // A result-less simple field (a TC or XE entry, an AUTONUM)
+                // marks a place in the text: it goes to the side that place
+                // falls on. Put in both, a split paragraph listed its TOC
+                // entry twice. At the split, a field the model has a run for
+                // goes with the text after it, as that run does in the
+                // model's split: kept before it, the field stayed in the
+                // first paragraph's XML while the model moved it, and the
+                // file had it twice. A TC entry has no run, and stays with
+                // the heading it ends.
+                let zero_width_field = element
+                    .filter(|element| WordDocument::is_zero_width_field_container(element))
+                    .map(|element| {
+                        element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "w:instr")
+                            .is_some_and(|instr| {
+                                DocumentParser::parse_field_instruction(&instr.value).is_some()
+                            })
+                    });
+                let anchor = element.and_then(|element| Some((range_marker(element)?, element)));
+                if let Some(modeled) = zero_width_field {
+                    if *position < offset || (*position == offset && !modeled) {
+                        head.push(child.clone());
+                    } else {
+                        tail.push(child.clone());
+                    }
+                } else if let Some(((kind, is_end_anchor), element)) = anchor {
+                    let key = (kind, anchor_id(element));
+                    // An end at the split stays with the text before it,
+                    // unless its start went to the tail: a collapsed range
+                    // (Word's `_GoBack`, an empty comment) at the split moves
+                    // whole instead of ending a paragraph before it starts.
+                    let to_head = *position < offset
+                        || (*position == offset && is_end_anchor && !tail_starts.contains(&key));
+                    if to_head {
+                        head.push(child.clone());
+                    } else {
+                        if !is_end_anchor {
+                            tail_starts.push(key);
+                        }
+                        tail.push(child.clone());
+                    }
+                } else if let Some(field) = element.filter(|element| {
+                    element.name == "w:fldSimple"
+                        && *position + text_len(child) > offset
+                        && contains_range_marker(element)
+                }) {
+                    // The sync rebuilds a simple field the split reaches from
+                    // the model, dropping the markers in it: they go just
+                    // outside the field instead, starts before it and ends
+                    // after it, on the side of the split each falls on.
+                    let (head_children, tail_children) =
+                        split(&field.children, offset, position, tail_starts);
+                    let mut field = field.clone();
+                    strip_range_markers(&mut field);
+                    for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
+                    {
+                        let mut markers = Vec::new();
+                        collect_range_markers(&children, &mut markers);
+                        let (ends, starts): (Vec<_>, Vec<_>) =
+                            markers.into_iter().partition(|node| {
+                                matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
+                            });
+                        side.extend(starts);
+                        side.push(XmlNode::Element(field.clone()));
+                        side.extend(ends);
+                    }
+                    continue;
+                } else if let Some(container) = element.filter(|element| {
+                    !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
+                        && !element.children.is_empty()
+                }) {
+                    let began_before_split = *position < offset;
+                    let (head_children, tail_children) =
+                        split(&container.children, offset, position, tail_starts);
+                    head.push(shell(container, head_children, true));
+                    if began_before_split && container.name != "w:sdtContent" {
+                        // The tail's sync rebuilds a container the split fell
+                        // inside, and drops the range markers in it. Each
+                        // marker goes between two copies of the container
+                        // instead, at its place in the text; a content
+                        // control's markers do so at the control's level.
+                        segment_at_range_markers(container, tail_children, &mut tail);
+                    } else {
+                        tail.push(shell(container, tail_children, true));
+                    }
+                    continue;
+                } else {
+                    head.push(child.clone());
+                    tail.push(child.clone());
+                }
+                *position = position.saturating_add(text_len(child));
+            }
+            (head, tail)
+        }
+
+        split(children, offset, &mut 0, &mut Vec::new())
     }
 
     #[cfg_attr(
@@ -39506,6 +39903,15 @@ impl WordDocument {
     }
 
     fn sync_paragraph_xml(&mut self, paragraph_index: usize, preserve_drawings: bool) {
+        if self.paragraph(paragraph_index).is_some_and(|paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .any(|run| run.image.is_some() || run.text_box.is_some())
+        }) {
+            // Its drawings are detached while it is rebuilt.
+            self.prime_drawing_object_ids();
+        }
         self.mark_paragraph_text_metrics_dirty(paragraph_index);
         let edited_paragraph_id = self
             .paragraph(paragraph_index)
@@ -39533,16 +39939,30 @@ impl WordDocument {
                     let Some(paragraph_id) = paragraph.node_id else {
                         return;
                     };
+                    // Only an unbound piece of a field's result needs to know
+                    // which fields the paragraph starts inside of. A field
+                    // saved with an empty result is an unbound run for good,
+                    // and is matched to its own `w:fldSimple`: scanning for
+                    // it made every keystroke in its paragraph read the whole
+                    // body before it.
+                    let open_at_start = if paragraph.runs.iter().any(|run| {
+                        run.node_id.is_none() && run.field.is_some() && !run.text.is_empty()
+                    }) {
+                        Self::fields_open_before(doc, paragraph_id)
+                    } else {
+                        Vec::new()
+                    };
                     let Some(paragraph_element) = doc.element_mut(paragraph_id) else {
                         return;
                     };
                     let old_children = std::mem::take(&mut paragraph_element.children);
 
-                    let mut new_children = Self::build_paragraph_children(
+                    let mut new_children = Self::build_paragraph_children_in(
                         doc,
                         old_children,
                         &mut paragraph.runs,
                         preserve_drawings,
+                        &open_at_start,
                     );
                     Self::reanchor_comment_markers(
                         &mut new_children,
@@ -40797,17 +41217,10 @@ impl WordDocument {
         }
 
         fn wrap_polygon(doc: &mut DocxXmlDocument, polygon: Option<&WrapPolygon>) -> XmlElement {
-            const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                WrapPolygonPoint { x: 0, y: 0 },
-                WrapPolygonPoint { x: 0, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 21600 },
-                WrapPolygonPoint { x: 21600, y: 0 },
-                WrapPolygonPoint { x: 0, y: 0 },
-            ];
             let (edited, points) = polygon
                 .filter(|polygon| polygon.points.len() >= 3)
                 .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                .unwrap_or((false, DEFAULT_POINTS));
+                .unwrap_or((false, WrapPolygon::FRAME_POINTS));
             let mut children = Vec::new();
             let first = points[0];
             children.push(XmlNode::Element(doc.create_element(
@@ -41904,7 +42317,14 @@ impl WordDocument {
                                 _ => false,
                             }
                     }
-                    (Some(element), None) => element.name == "a:noFill",
+                    // A visible outline without a colour of its own keeps
+                    // the one the line has: the black a new shape is written
+                    // with, or what the file gave it. Only no outline at all
+                    // takes the line's fill away.
+                    (Some(element), None) => {
+                        text_box.border.style != TextBoxBorderStyle::None
+                            || element.name == "a:noFill"
+                    }
                     (None, None) => text_box.border.style != TextBoxBorderStyle::None,
                     (None, Some(_)) => false,
                 };
@@ -42006,19 +42426,12 @@ impl WordDocument {
                 } else {
                     "wp:wrapThrough"
                 };
-                const DEFAULT_POINTS: &[WrapPolygonPoint] = &[
-                    WrapPolygonPoint { x: 0, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 21600 },
-                    WrapPolygonPoint { x: 21600, y: 0 },
-                    WrapPolygonPoint { x: 0, y: 0 },
-                ];
                 let (edited, points) = layout
                     .wrap_polygon
                     .as_ref()
                     .filter(|polygon| polygon.points.len() >= 3)
                     .map(|polygon| (polygon.edited, polygon.points.as_slice()))
-                    .unwrap_or((false, DEFAULT_POINTS));
+                    .unwrap_or((false, WrapPolygon::FRAME_POINTS));
                 let mut children = Vec::new();
                 let first = points[0];
                 children.push(XmlNode::Element(doc.create_element(
@@ -43636,7 +44049,23 @@ impl WordDocument {
                 None => offset += text_length(child, &run_lengths),
             }
         }
-        for index in misplaced.into_iter().rev() {
+        // Moving one marker shifts the indices of the others: find each by
+        // its node id. A stale index moved the wrong node and left a range's
+        // start after its end.
+        let misplaced: Vec<XmlNodeId> = misplaced
+            .into_iter()
+            .filter_map(|index| match &children[index] {
+                XmlNode::Element(element) => Some(element.id),
+                _ => None,
+            })
+            .collect();
+        for id in misplaced.into_iter().rev() {
+            let Some(index) = children
+                .iter()
+                .position(|child| matches!(child, XmlNode::Element(element) if element.id == id))
+            else {
+                continue;
+            };
             let node = children.remove(index);
             let Some((start, wanted)) = wanted(ranges, &node) else {
                 children.insert(index, node);
@@ -43695,6 +44124,19 @@ impl WordDocument {
         old_children: Vec<XmlNode>,
         runs: &mut [Run],
         preserve_drawings: bool,
+    ) -> Vec<XmlNode> {
+        Self::build_paragraph_children_in(doc, old_children, runs, preserve_drawings, &[])
+    }
+
+    /// [`Self::build_paragraph_children`] for a paragraph that starts inside
+    /// the results of the complex fields `open_at_start`, which an earlier
+    /// paragraph began (see [`Self::fields_open_before`]).
+    fn build_paragraph_children_in(
+        doc: &mut DocxXmlDocument,
+        old_children: Vec<XmlNode>,
+        runs: &mut [Run],
+        preserve_drawings: bool,
+        open_at_start: &[String],
     ) -> Vec<XmlNode> {
         use std::collections::VecDeque;
 
@@ -43780,6 +44222,9 @@ impl WordDocument {
         let in_instructions = Self::runs_in_field_instructions(&old_children);
         let in_field_instruction =
             |run: &Run| run.node_id.is_some_and(|id| in_instructions.contains(&id));
+        // The field each run is in the result of, the fields an earlier
+        // paragraph left open included.
+        let result_codes = Self::result_field_codes(&old_children, runs, open_at_start);
         let mut tokens = VecDeque::new();
         for node in old_children {
             flatten_node(node, &mut tokens);
@@ -43795,6 +44240,12 @@ impl WordDocument {
                 && run.text_box.is_none()
                 && run.image.is_none()
                 && run.math.is_none()
+        }
+
+        fn is_hyperlink_field_result(run: &Run) -> bool {
+            run.field.as_ref().is_some_and(|field| {
+                matches!(field.kind.base_kind(), RunFieldKind::Hyperlink { .. })
+            })
         }
 
         fn source_run_piece_len(element: &XmlElement) -> usize {
@@ -44398,7 +44849,27 @@ impl WordDocument {
             // canonical simple field whose result run carries the same id that
             // the logical Run stores. Subsequent paragraph edits can therefore
             // update the cached result without dropping the field wrapper.
-            if runs[run_index].node_id.is_none() && runs[run_index].field.is_some() {
+            //
+            // A run of the kind of field it sits in the result of is a piece
+            // of that result (cut off by Enter, or by formatting part of it),
+            // whether the field began in this paragraph or an earlier one:
+            // authored as a field of its own, a REF or PAGEREF was nested in
+            // the open field as a second, dirty one. A field inserted into
+            // another field's result (a REF in a TOC) is still authored.
+            let continues_open_field = runs[run_index].field.as_ref().is_some_and(|field| {
+                result_codes
+                    .get(run_index)
+                    .and_then(|code| code.as_deref())
+                    .and_then(DocumentParser::parse_field_instruction)
+                    .is_some_and(|kind| {
+                        std::mem::discriminant(kind.base_kind())
+                            == std::mem::discriminant(field.kind.base_kind())
+                    })
+            });
+            if runs[run_index].node_id.is_none()
+                && runs[run_index].field.is_some()
+                && !continues_open_field
+            {
                 let run = &mut runs[run_index];
                 if let Some((field_element, run_id, text_id)) =
                     Self::create_authored_field_element(doc, run)
@@ -44419,7 +44890,17 @@ impl WordDocument {
             // adjacent run carrying identical metadata into one canonical
             // `w:hyperlink` wrapper so run-boundary formatting does not split
             // a single logical link into unrelated XML elements.
-            if runs[run_index].node_id.is_none() {
+            //
+            // A HYPERLINK field's result is linked by the field around it,
+            // not by a wrapper, and so is a REF's or PAGEREF's with `\h`: a
+            // piece of it cut off by an edit (Enter inside the link text, the
+            // field's `end` going with it to the next paragraph) is a plain
+            // run of the result. Wrapped, it was a second link nested in the
+            // field.
+            if runs[run_index].node_id.is_none()
+                && !continues_open_field
+                && !is_hyperlink_field_result(&runs[run_index])
+            {
                 if let Some(hyperlink) = runs[run_index].hyperlink.clone() {
                     let mut hyperlink_children = Vec::new();
                     while run_index < runs.len()
@@ -44698,6 +45179,157 @@ impl WordDocument {
                 || Self::contains_modeled_equation(doc, element);
         }
         Self::is_source_of_zero_width_field(element, run)
+    }
+
+    /// The field events of the `w:r` elements in `nodes`, in document
+    /// order, by run.
+    fn collect_field_events(nodes: &[XmlNode], events: &mut Vec<(XmlNodeId, FieldEvent)>) {
+        for node in nodes {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            if element.name != "w:r" {
+                Self::collect_field_events(&element.children, events);
+                continue;
+            }
+            for child in &element.children {
+                let XmlNode::Element(child) = child else {
+                    continue;
+                };
+                let event = match child.name.as_str() {
+                    "w:fldChar" => match child
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.name == "w:fldCharType")
+                        .map(|attr| attr.value.as_str())
+                    {
+                        Some("begin") => FieldEvent::Begin,
+                        Some("separate") => FieldEvent::Separate,
+                        Some("end") => FieldEvent::End,
+                        _ => continue,
+                    },
+                    "w:instrText" => FieldEvent::Code(
+                        child
+                            .children
+                            .iter()
+                            .filter_map(|text| match text {
+                                XmlNode::Text(text) | XmlNode::CData(text) => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => continue,
+                };
+                events.push((element.id, event));
+            }
+        }
+    }
+
+    /// The codes of the complex fields still open where the element
+    /// `element_id` starts, outermost first: the fields an earlier paragraph
+    /// began and none has ended, which this one continues the result of.
+    fn fields_open_before(doc: &DocxXmlDocument, element_id: XmlNodeId) -> Vec<String> {
+        #[cfg(test)]
+        FIELDS_OPEN_SCANS.with(|scans| scans.set(scans.get() + 1));
+        let mut open = Vec::new();
+        let mut unmatched_ends = 0usize;
+        let mut code: Vec<String> = Vec::new();
+        let mut current = element_id;
+        while let Some(parent_id) = doc.parent_id(current) {
+            let Some(parent) = doc.element(parent_id) else {
+                break;
+            };
+            let index = parent
+                .children
+                .iter()
+                .position(|child| matches!(child, XmlNode::Element(child) if child.id == current))
+                .unwrap_or(0);
+            let mut events = Vec::new();
+            Self::collect_field_events(&parent.children[..index], &mut events);
+            // Backwards: a field's code comes before its `separate`.
+            for (_, event) in events.into_iter().rev() {
+                match event {
+                    FieldEvent::End => {
+                        unmatched_ends += 1;
+                        code.clear();
+                    }
+                    FieldEvent::Separate => code.clear(),
+                    FieldEvent::Code(text) => code.push(text),
+                    FieldEvent::Begin if unmatched_ends > 0 => {
+                        unmatched_ends -= 1;
+                        code.clear();
+                    }
+                    FieldEvent::Begin => {
+                        open.push(code.drain(..).rev().collect::<String>());
+                    }
+                }
+            }
+            if parent.name == "w:body" {
+                break;
+            }
+            current = parent_id;
+        }
+        open.reverse();
+        open
+    }
+
+    /// For each of `runs`, the code of the innermost complex field whose
+    /// result it is in, starting from the fields `open_at_start` that an
+    /// earlier paragraph left open. Empty when no run needs it: only an
+    /// unbound run of an existing field asks.
+    fn result_field_codes(
+        children: &[XmlNode],
+        runs: &[Run],
+        open_at_start: &[String],
+    ) -> Vec<Option<String>> {
+        if !runs
+            .iter()
+            .any(|run| run.node_id.is_none() && run.field.is_some() && !run.text.is_empty())
+        {
+            return Vec::new();
+        }
+        let mut events: HashMap<XmlNodeId, Vec<FieldEvent>> = HashMap::new();
+        let mut ordered = Vec::new();
+        Self::collect_field_events(children, &mut ordered);
+        for (id, event) in ordered {
+            events.entry(id).or_default().push(event);
+        }
+        // Each open field's code, and whether its code is still being read.
+        let mut stack: Vec<(String, bool)> = open_at_start
+            .iter()
+            .map(|code| (code.clone(), false))
+            .collect();
+        let mut codes = Vec::with_capacity(runs.len());
+        for run in runs {
+            codes.push(
+                stack
+                    .last()
+                    .filter(|(_, in_code)| !in_code)
+                    .map(|(code, _)| code.clone()),
+            );
+            let Some(run_events) = run.node_id.and_then(|id| events.get(&id)) else {
+                continue;
+            };
+            for event in run_events {
+                match event {
+                    FieldEvent::Begin => stack.push((String::new(), true)),
+                    FieldEvent::Code(text) => {
+                        if let Some((code, true)) = stack.last_mut() {
+                            code.push_str(text);
+                        }
+                    }
+                    FieldEvent::Separate => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = false;
+                        }
+                    }
+                    FieldEvent::End => {
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        codes
     }
 
     fn create_hyperlink_element(

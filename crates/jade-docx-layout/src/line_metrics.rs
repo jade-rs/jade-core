@@ -4563,9 +4563,36 @@ pub fn word_space_for_underline_depth_pt(
 /// Calibri paragraph with a 1pt top border 4pt from it 5pt lower, and the one
 /// after a 1pt bottom border 6pt from it 7pt lower.
 pub fn word_paragraph_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
-    edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0 + edge.space.unwrap_or(0) as f32
+    if let Some(edge) = edge.filter(|edge| edge.is_visible()) {
+        word_paragraph_border_width_pt(edge) + edge.space.unwrap_or(0) as f32
+    } else {
+        word_paragraph_invisible_border_padding_pt(edge)
+    }
+}
+
+/// Windows Word keeps the padding of a horizontal paragraph edge marked none.
+pub fn word_paragraph_invisible_border_padding_pt(edge: Option<&BorderEdge>) -> f32 {
+    edge.filter(|edge| {
+        edge.val.as_deref() == Some("none") && word_layout_platform() == WordLayoutPlatform::Windows
     })
+    .and_then(|edge| edge.space)
+    .unwrap_or(0) as f32
+}
+
+/// Painted width of a paragraph border, excluding its spacing.
+pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
+    if word_layout_platform() == WordLayoutPlatform::Windows
+        && edge
+            .val
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("double"))
+    {
+        // The authored width applies to each stroke and to the gap.
+        edge.size_eighths
+            .map_or(0.0, |size| 3.0 * size.max(2) as f32 / 8.0)
+    } else {
+        edge.size_eighths.unwrap_or(0) as f32 / 8.0
+    }
 }
 
 /// How far a `w:between` border pushes apart two paragraphs that share a
@@ -4573,14 +4600,46 @@ pub fn word_paragraph_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
 /// its `w:space` on both sides. Word for Mac 16.113 leaves 5pt for a 1pt
 /// border 2pt away, 9pt for one 4pt away and 3pt for a 3pt one 0pt away.
 pub fn word_paragraph_between_border_extent_pt(edge: Option<&BorderEdge>) -> f32 {
-    edge.filter(|edge| edge.is_visible()).map_or(0.0, |edge| {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0 + 2.0 * edge.space.unwrap_or(0) as f32
-    })
+    if let Some(edge) = edge.filter(|edge| edge.is_visible()) {
+        word_paragraph_border_width_pt(edge) + 2.0 * edge.space.unwrap_or(0) as f32
+    } else {
+        2.0 * word_paragraph_invisible_border_padding_pt(edge)
+    }
+}
+
+fn word_windows_paragraph_border_edges_match(
+    upper: Option<&BorderEdge>,
+    lower: Option<&BorderEdge>,
+    preserve_nil: bool,
+) -> bool {
+    let participates = |edge: &&BorderEdge| {
+        edge.is_visible() || (preserve_nil && edge.val.as_deref() == Some("nil"))
+    };
+    match (upper.filter(participates), lower.filter(participates)) {
+        (None, None) => true,
+        (Some(upper), Some(lower)) => {
+            let BorderEdge {
+                val,
+                size_eighths,
+                space,
+                color,
+                theme_color,
+            } = upper;
+            val == &lower.val
+                && size_eighths == &lower.size_eighths
+                && space.unwrap_or_default() == lower.space.unwrap_or_default()
+                && color == &lower.color
+                && theme_color == &lower.theme_color
+        }
+        _ => false,
+    }
 }
 
 /// Whether Word draws two adjacent paragraphs in one border box: both have
-/// the same `w:pBdr`, side indents, and hanging indents. A positive first-line
-/// indent stays inside the box. The upper paragraph then
+/// matching borders, side indents, and hanging indents. Word for Windows
+/// treats omitted edge spacing as zero and keeps outer `nil` edges distinct
+/// from omitted edges. A positive first-line indent stays inside the box.
+/// The upper paragraph then
 /// leaves out its bottom border and the lower one its top border, with the
 /// `w:between` border, if any, between them. Word for Mac 16.113 sets the
 /// second of two boxed paragraphs at the plain pitch, and one indented by
@@ -4592,10 +4651,28 @@ pub fn word_paragraphs_share_border_box(
     let (Some(upper), Some(lower)) = (upper, lower) else {
         return false;
     };
-    let Some(borders) = upper.borders.as_ref() else {
+    let (Some(borders), Some(lower_borders)) = (upper.borders.as_ref(), lower.borders.as_ref())
+    else {
         return false;
     };
-    if lower.borders.as_ref() != Some(borders) {
+    let matching_borders = borders == lower_borders
+        || (word_layout_platform() == WordLayoutPlatform::Windows
+            && [
+                (&borders.top, &lower_borders.top),
+                (&borders.bottom, &lower_borders.bottom),
+                (&borders.left, &lower_borders.left),
+                (&borders.right, &lower_borders.right),
+            ]
+            .into_iter()
+            .all(|(upper, lower)| {
+                word_windows_paragraph_border_edges_match(upper.as_ref(), lower.as_ref(), true)
+            })
+            && word_windows_paragraph_border_edges_match(
+                borders.between.as_ref(),
+                lower_borders.between.as_ref(),
+                false,
+            ));
+    if !matching_borders {
         return false;
     }
     let box_indents = |properties: &ParagraphProperties| {

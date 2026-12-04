@@ -158,7 +158,7 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *,
             x, y, count, text_at, flags = struct.unpack_from('<iiIII', record, 36)
             dx_at = struct.unpack_from('<I', record, 72)[0]
             translation = state['world_translation']
-            if mode not in (1, 2) or state['alignment'] != 24 or state['unsupported_transform'] or state['rotated_font'] or state['canvas'] is None or translation is None:
+            if mode not in (1, 2) or state['alignment'] not in (24, 26) or state['unsupported_transform'] or state['rotated_font'] or state['canvas'] is None or translation is None:
                 raise ValueError('Unsupported graphics mode, alignment or transform')
             if mode == 1:
                 if translation != (0.0, 0.0):
@@ -192,6 +192,10 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *,
             else:
                 text = record[text_at:text_at + count * 2].decode('utf-16-le')
             advances = struct.unpack_from('<' + 'i' * (count * stride), record, dx_at)
+            # Word emits a right-aligned space after RTL paragraph text.
+            # A whitespace record has no visible origins to compare.
+            if state['alignment'] == 26 and any(not char.isspace() for char in text):
+                raise ValueError('Unsupported right-aligned visible text')
             clip = None
             if outside_text_clip is not None and flags & 4:
                 clip = struct.unpack_from('<iiii', record, 56)

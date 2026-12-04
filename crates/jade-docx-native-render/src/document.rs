@@ -8,7 +8,9 @@
 use crate::{FontEnvironment, LoadedFont, SkiaRenderHost};
 use futures::executor::block_on;
 pub use jade_docx_editor::canvas_renderer::CaretAffinity;
-use jade_docx_editor::canvas_renderer::{CanvasRenderer, FieldShading, FullLayoutDebugSnapshot};
+use jade_docx_editor::canvas_renderer::{
+    CanvasRenderer, FieldShading, FullLayoutDebugSnapshot, WordPdfCloseDashAnchors,
+};
 use jade_docx_editor::commands::transform_object::TransformObjectCommand;
 use jade_docx_editor::commands::{
     Command, CommandContext, CommandError, CommandExecutor, HistoryRenderFootprint,
@@ -244,6 +246,12 @@ pub struct CaretRect {
     pub document_y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+enum WordPdfCloseDashPass {
+    Print,
+    Measure,
+    Replay(WordPdfCloseDashAnchors),
 }
 
 struct PdfRecording {
@@ -948,7 +956,13 @@ impl NativeDocument {
         if !prepared.has_page_total_fields() {
             let options = prepared.pdf_view_options(pdf_options);
             let page_size = (prepared.page_width, prepared.page_height);
-            let recording = prepared.record_pdf(&options, pdf_options, page_size, 1)?;
+            let recording = prepared.record_pdf(
+                &options,
+                pdf_options,
+                page_size,
+                1,
+                WordPdfCloseDashPass::Print,
+            )?;
             if !recording.renderer.rendered_page_total_field()
                 && recording.renderer.layout_page_size() == page_size
             {
@@ -1021,9 +1035,26 @@ impl NativeDocument {
             .map(|(pdf, _)| pdf)
     }
 
+    #[doc(hidden)]
+    pub fn export_pdf_for_word_print_comparison(
+        &self,
+        pdf_options: PdfExportOptions,
+    ) -> Result<Vec<u8>, String> {
+        self.export_pdf_with_word_patterns(pdf_options, false)
+            .map(|(pdf, _)| pdf)
+    }
+
     fn export_pdf_with_page_count(
         &self,
+        pdf_options: PdfExportOptions,
+    ) -> Result<(Vec<u8>, usize), String> {
+        self.export_pdf_with_word_patterns(pdf_options, true)
+    }
+
+    fn export_pdf_with_word_patterns(
+        &self,
         mut pdf_options: PdfExportOptions,
+        word_pdf_patterns: bool,
     ) -> Result<(Vec<u8>, usize), String> {
         if pdf_options.tagged {
             // Marks survive only in vector drawing.
@@ -1036,15 +1067,35 @@ impl NativeDocument {
         // Hiding revisions can change the total the live layout provided.
         // Restart the recording until early NUMPAGES fields use that total.
         let mut page_count_hint = self.page_count();
+        let measure_close_dashes = word_pdf_patterns
+            && pdf_options.rendering == PdfRenderingMode::Vector
+            && word_layout_platform() == WordLayoutPlatform::Windows;
         for _ in 0..4 {
-            let recording = self.record_pdf(
+            let mut recording = self.record_pdf(
                 &options,
                 pdf_options,
                 self.layout_page_size(),
                 page_count_hint,
+                if measure_close_dashes {
+                    WordPdfCloseDashPass::Measure
+                } else {
+                    WordPdfCloseDashPass::Print
+                },
             )?;
             if recording.page_count == page_count_hint {
-                return self.finish_pdf(recording, pdf_options);
+                if let Some(anchors) = recording.renderer.take_word_pdf_close_dash_anchors() {
+                    drop(recording);
+                    recording = self.record_pdf(
+                        &options,
+                        pdf_options,
+                        self.layout_page_size(),
+                        page_count_hint,
+                        WordPdfCloseDashPass::Replay(anchors),
+                    )?;
+                }
+                if recording.page_count == page_count_hint {
+                    return self.finish_pdf(recording, pdf_options);
+                }
             }
             page_count_hint = recording.page_count;
         }
@@ -1073,6 +1124,7 @@ impl NativeDocument {
         pdf_options: PdfExportOptions,
         (width, height): (f64, f64),
         page_count_hint: usize,
+        close_dash_pass: WordPdfCloseDashPass,
     ) -> Result<PdfRecording, String> {
         // Fresh recording pages keep text and tags from earlier passes out
         // of the searchable PDF.
@@ -1092,6 +1144,13 @@ impl NativeDocument {
         renderer.sync_word_document(&self.word_document);
         if pdf_options.rendering == PdfRenderingMode::Vector {
             renderer.set_page_export_mode(true);
+            match close_dash_pass {
+                WordPdfCloseDashPass::Print => {}
+                WordPdfCloseDashPass::Measure => renderer.setup_word_pdf_close_dashes(None),
+                WordPdfCloseDashPass::Replay(anchors) => {
+                    renderer.setup_word_pdf_close_dashes(Some(anchors));
+                }
+            }
         } else {
             // Editor mode preserves the live raster, including table grid guides.
             renderer.set_spelling_export_mode(true);
@@ -3996,7 +4055,15 @@ fn normalize_css_color(color: &str) -> String {
 fn windows_word_pdf_paper_size(logical: (f64, f64)) -> (f64, f64) {
     let extent = |points: f64| {
         let twips = (points * 20.0).round();
-        let pixels = ((twips * 5.0 + 6.0) / 12.0).floor();
+        let fractional_twips = twips.rem_euclid(20.0);
+        // Word rounds a half-dot down at .7 or .9 points. The other
+        // half-dot positions round up, on either axis.
+        let rounding_bias = if fractional_twips == 14.0 || fractional_twips == 18.0 {
+            5.0
+        } else {
+            6.0
+        };
+        let pixels = ((twips * 5.0 + rounding_bias) / 12.0).floor();
         if pixels.is_finite() && pixels >= 1.0 {
             pixels * 0.12
         } else {
@@ -4017,6 +4084,9 @@ mod windows_pdf_paper_tests {
             ((595.1, 841.9), (595.08, 841.92)),
             ((595.3, 841.9), (595.32, 841.92)),
             ((595.5, 841.9), (595.56, 841.92)),
+            ((594.9, 174.9), (594.84, 174.84)),
+            ((596.7, 176.7), (596.64, 176.64)),
+            ((611.7, 842.7), (611.64, 842.64)),
             ((595.3, (16842.0 / 15.0) * 0.75), (595.32, 842.16)),
             ((1584.0, 841.9), (1584.0, 841.92)),
         ] {

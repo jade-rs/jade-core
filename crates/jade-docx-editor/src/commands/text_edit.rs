@@ -97,6 +97,20 @@ fn template_run_for_edit(runs: &[Run], offset: usize) -> Option<Run> {
     previous.or(next).cloned()
 }
 
+/// A neighbour's formatting for a run holding a picture, chart or other
+/// drawing inserted beside it, without what belongs to that run alone: its
+/// phonetic guide (the drawing is not part of that ruby base), its tracked
+/// formatting change (an edit of that run, not of the drawing), and its
+/// fit-text span and combined-characters group.
+pub(crate) fn drawing_run_properties(source: &RunProperties) -> RunProperties {
+    let mut properties = source.clone();
+    properties.ruby = None;
+    properties.change = None;
+    properties.fit_text = None;
+    properties.east_asian_layout = None;
+    properties
+}
+
 pub(crate) fn create_run_from_template(template: Option<&Run>, text: &str) -> Run {
     if let Some(source) = template {
         let mut run = source.clone();

@@ -117,6 +117,9 @@ features = [
 [dev-dependencies]
 proptest = "1.6"
 futures = "0.3"
+# The picture edit properties' package checks, shared with the headless
+# editor's integrity tests.
+roxmltree = "0.20"
 
 [[example]]
 name = "math_font_plan"
