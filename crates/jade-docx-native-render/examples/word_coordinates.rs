@@ -11,7 +11,24 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+#[cfg(windows)]
 fn main() {
+    // Nested text-box layout can exceed the default Windows executable stack.
+    let worker = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(collect_coordinates)
+        .expect("start Windows coordinate renderer");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    collect_coordinates();
+}
+
+fn collect_coordinates() {
     let mut args: Vec<_> = std::env::args().collect();
     let password_file = args
         .iter()
@@ -155,7 +172,8 @@ fn main() {
             doc.export_pdf_with_options(options)
         } else {
             doc.export_pdf_for_word_print_comparison(options)
-        }.unwrap();
+        }
+        .unwrap();
         std::fs::write(pdf_path, pdf).unwrap();
     }
     if !without_page_image {

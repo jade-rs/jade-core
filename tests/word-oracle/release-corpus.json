@@ -4111,6 +4111,198 @@
     "fixture": "word-windows-edge-facing-paragraph-frame-outside-start2-mirror1",
     "docx_sha256": "6c7aa88085a00536d537b7425065a5c04db412c07e8e3668a2bc27e46d8a9c87"
   },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start0-mirror0",
+    "docx_sha256": "67736d76b2345aa45a89feb02b83b5f214f2f25f945c0c0c71f1ac0425a7bf26"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start0-mirror1",
+    "docx_sha256": "74039fdce9167b09fe3a298f1b0266446f5fe9f238387e2d2d9f4f0773713ff0"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start1-mirror0",
+    "docx_sha256": "fbd49f660e371c2c35fa5c10776290760e9b246ea3b0e6a9549f2da287d824c5"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start1-mirror1",
+    "docx_sha256": "8be6c76c34c58b47b7843f25617e0da7bbf99dea4f19832319bf60db46e24347"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start2-mirror0",
+    "docx_sha256": "8cfe9bad6fef2aa21c3c81defd3e933b4adb9a4b3579abdee3834f24a137de82"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-inside-start2-mirror1",
+    "docx_sha256": "41448c77e1a021cfe5a122438498d5b92fea0faad30ea6e615ea18db9d0f0700"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start0-mirror0",
+    "docx_sha256": "cd8317a1f6808bc68d1635188aee3e5baebb1ce58034d3ea3b17e9a60d0cda9a"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start0-mirror1",
+    "docx_sha256": "51ce5efbceb9f7e6142565aaf3be41856d24d7a15f63535f4c62aea9d8bec22a"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start1-mirror0",
+    "docx_sha256": "2838670e6ee417e7cd164cb78e3b2c558f305670c700f7bc363291bef1b1dd4e"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start1-mirror1",
+    "docx_sha256": "5f3555f061bbd12cb40ea24ff78dc64abb4b5bf1f5965a78dd9cf375a9a3e4ed"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start2-mirror0",
+    "docx_sha256": "06e58d9b6e172340be7dc9a692203ca192bf16770e1b0b39bf9600cf867de26b"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-align-outside-start2-mirror1",
+    "docx_sha256": "9486a311a1b25b72a3c1d8d3ca2ee84eb59e5471d8947455220b4c435e405ec4"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start0-mirror0",
+    "docx_sha256": "4a2b81f5763938143f9af354d22c6c3d6568139d660c920c841a7f6c57e0a50d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start0-mirror1",
+    "docx_sha256": "1826a09c19621ac181a88f632804f1282133f3f7b55736d69559d75a826af057"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start1-mirror0",
+    "docx_sha256": "04277f88832b6a5e17b9b17bc6405f54d52d34dc51ed6f846eee967f4a66f043"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start1-mirror1",
+    "docx_sha256": "6e252f2f27e6b0be728ef975588bd34693cab55b301b142c8020ce9c80e20e9d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start2-mirror0",
+    "docx_sha256": "04b6eea8b92ed5c0997479bd29364ac188d79672d075c7ab10eb720f18b635b5"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-inside-start2-mirror1",
+    "docx_sha256": "966e930b820ae10567e9d4f848cb1d65da98f437f6fc92678c6b972d779c5d32"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start0-mirror0",
+    "docx_sha256": "fa4eb048ea6ad84bd29a87116f6ff9ef984f38d82e584e510a1978ca57e03685"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start0-mirror1",
+    "docx_sha256": "40103b992f09c30c7b2c42373e98c51752b8e06fada3f9b8adaa1812195b62ad"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start1-mirror0",
+    "docx_sha256": "fe2b008c40d4f444ab8e78e67d56f52be3485369a5400451a4e9953f769ac696"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start1-mirror1",
+    "docx_sha256": "fc6e7ef2064dd7453200cc9f6b190449ed905fee3870860347978538be40604a"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start2-mirror0",
+    "docx_sha256": "74210859221fbf860bf88a11c2e445eb3609ed85693669d9d484ae54a227db90"
+  },
+  {
+    "fixture": "word-windows-edge-facing-drawing-offset-outside-start2-mirror1",
+    "docx_sha256": "e9df82fb4c918425b85f4ccfe6533bbc416405a5f6b408a40f81a53bc4c46f8d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start0-mirror0",
+    "docx_sha256": "ba18a2d1b519e4a8baf25c1c1c491f16de7116fe4f08856a53ae3e810e2ee658"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start0-mirror1",
+    "docx_sha256": "ae4e65366c3c6b3f3bc7e26ee79a8e31805ebe16a1eb7f05c0cd5ac9358f1f90"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start1-mirror0",
+    "docx_sha256": "e719c0984fd34d9ef95a2c3e072e5339080b8cd0cc0bc0e590ff449f885f1288"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start1-mirror1",
+    "docx_sha256": "e7b6f37369cb9eb4f4110298b4bd7d2270e4ac84dff2e8dfe1f90342d6034818"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start2-mirror0",
+    "docx_sha256": "7cd5541ad23ed5245f78136743bb5f01b9186b82f088af5b27c5be6d18a33044"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-inside-start2-mirror1",
+    "docx_sha256": "6fd40edc64952abe0f8ab3dfdc36a63423ba1f866f2f16d414bb06361c24e168"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start0-mirror0",
+    "docx_sha256": "36664789cf2fec0bd47f07bfe25befce80bcee463cf784311d83a6368b31b427"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start0-mirror1",
+    "docx_sha256": "55883a49d79696deabfd143a66feed41196a0cc1a645aa3953028f47ca885c56"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start1-mirror0",
+    "docx_sha256": "35df3cdbb80300a204deac18ea1629ba079db3e8885e58da53328a94e4caffaa"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start1-mirror1",
+    "docx_sha256": "5d5b00d9d63e89ed0c7451caca6c23357f9c44fd516441337e59a7338ec99161"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start2-mirror0",
+    "docx_sha256": "f5e8418be519ffdbc320a672a1ec54e666a7c1ae9ac2d60d2335a7f0e802c956"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-align-outside-start2-mirror1",
+    "docx_sha256": "f68890546ee2118aed2e778c7aa455f443fd40cfd71ed86145d7d80cadf47e4d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start0-mirror0",
+    "docx_sha256": "f6d3f6234a088489e9875b3c5fe29bcdc4c04ac0d886e67fe2bd26dbdc2c4a5f"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start0-mirror1",
+    "docx_sha256": "3aaecb3fe2ef013edfec1f7b95a0428aeb0af1e0e73bc86ea976039925cfad9d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start1-mirror0",
+    "docx_sha256": "d1bd4e7bcee797702b66d315065493f6019515581d8e295f31b7b5b63c407e1e"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start1-mirror1",
+    "docx_sha256": "7c531a1582836efffa0350f8396404e1959491ea5f0666b27e00f79fbef7098b"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start2-mirror0",
+    "docx_sha256": "95e9bf9e8e82f2d3c97dd7463c1cf321267e14f523f9b1c321fdf90fd796452d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-inside-start2-mirror1",
+    "docx_sha256": "09feda203a7e9cd9850067dac5d2b7a44b4fac70ffec94e78aa980a84cab56ca"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start0-mirror0",
+    "docx_sha256": "6fc45f14c7891b4e2a1b0993adec7b54c96731638dcc2bbe9f1eb63fd44c872c"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start0-mirror1",
+    "docx_sha256": "b476033a4b2727bf672465d6a1b2536daf235816d517ca9055c8a4d0b5040653"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start1-mirror0",
+    "docx_sha256": "6d0cbbc5b02a43bb378d85b6b38b209bd48419abe7f76cd488b7b005749b7db2"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start1-mirror1",
+    "docx_sha256": "8d6fd21fe4afda0a9953aa45eb7e31adad9a3b1abcbb8a3c9ea25325edf09f6d"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start2-mirror0",
+    "docx_sha256": "2f3b7923cd90b79aaa81ecf791fddd85dc6c27415c162136bc21c4a8a7dee3c9"
+  },
+  {
+    "fixture": "word-windows-edge-facing-picture-offset-outside-start2-mirror1",
+    "docx_sha256": "fe165e80a4c57ab30c2f0239a7a47cf7a8028fd9dbc7ad1f3c5850296f417b9d"
+  },
     {
       "fixture": "word-windows-edge-fallback-residual-arial-arial-size12-both-balance0-compat15",
       "docx_sha256": "dd68e71a2809c687f154d3d4c445450231cdfb89218b89c9eb600ae244632941"
