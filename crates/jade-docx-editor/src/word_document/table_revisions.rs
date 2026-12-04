@@ -70,14 +70,26 @@ impl WordDocument {
             .filter(|(_, _, removes)| *removes)
             .map(|(table, row, _)| (*table, *row))
             .collect();
-        (0..)
-            .map_while(|order| self.table_by_order(order).map(|table| (order, table)))
-            .filter(|(order, table)| {
-                !table.rows.is_empty()
-                    && (0..table.rows.len()).all(|row| removed.contains(&(*order, row)))
-            })
-            .filter_map(|(_, table)| table.node_id)
-            .collect()
+        let mut tables = HashSet::new();
+        let Some(last) = removed.iter().map(|(table, _)| *table).max() else {
+            return tables;
+        };
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id {
+                if !table.rows.is_empty()
+                    && (0..table.rows.len()).all(|row| removed.contains(&(order, row)))
+                {
+                    tables.insert(id);
+                }
+            }
+            if order == last {
+                return ControlFlow::Break(());
+            }
+            order += 1;
+            ControlFlow::Continue(())
+        });
+        tables
     }
 
     /// A paragraph mark may cross selected deleted tables, never a surviving
