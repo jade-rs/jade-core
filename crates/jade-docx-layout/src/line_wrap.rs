@@ -6390,9 +6390,9 @@ fn line_available_segments_with_contour_bottom(
     if occupied.is_empty() {
         return (single(), false, false);
     }
-    let minimum_width = if windows_square_drawing {
-        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
-    } else if windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15) {
+    let minimum_width = if windows_square_drawing
+        || (windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15))
+    {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
     } else if windows_contour_drawing {
         WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
@@ -11524,29 +11524,41 @@ fn punctuation_pair_blank(
     if left_font != right_font {
         return (0.0, 0.0);
     }
-    let (glyph, share) = if right_script == ScriptCategory::EastAsia
-        && is_squeeze_neighbour(left_text, left_script, left_glyph, right_glyph)
-    {
+    // A character that contributes a punctuation blank cannot itself qualify
+    // as the neighbour of another such character. Check the punctuation
+    // first, so pairs of ordinary characters skip the neighbour analysis.
+    let leading = if right_script == ScriptCategory::EastAsia {
         if punctuation_blank_before(right_text) {
-            (right_glyph, 0.5)
+            0.5
         } else if matches!(right_text, "・" | "：" | "；") {
-            (right_glyph, 0.25)
+            0.25
         } else {
-            (0.0, 0.0)
-        }
-    } else if left_script == ScriptCategory::EastAsia
-        && is_squeeze_neighbour(right_text, right_script, right_glyph, left_glyph)
-    {
-        if punctuation_blank_after(left_text) {
-            (left_glyph, 0.5)
-        } else if matches!(left_text, "・" | "：" | "；") {
-            (left_glyph, 0.25)
-        } else {
-            (0.0, 0.0)
+            0.0
         }
     } else {
-        (0.0, 0.0)
+        0.0
     };
+    let trailing = if left_script == ScriptCategory::EastAsia {
+        if punctuation_blank_after(left_text) {
+            0.5
+        } else if matches!(left_text, "・" | "：" | "；") {
+            0.25
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let (glyph, share) =
+        if leading > 0.0 && is_squeeze_neighbour(left_text, left_script, left_glyph, right_glyph) {
+            (right_glyph, leading)
+        } else if trailing > 0.0
+            && is_squeeze_neighbour(right_text, right_script, right_glyph, left_glyph)
+        {
+            (left_glyph, trailing)
+        } else {
+            return (0.0, 0.0);
+        };
     let blank = glyph * share;
     if blank.is_finite() && blank > 0.0 {
         (blank.min(right_width.max(0.0)), share * 2.0)
@@ -13156,6 +13168,11 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             snap_to_chars_cell_width_cache,
         )?;
         loop {
+            // Lines that already fit do not need the compression budgets,
+            // which can walk every space and punctuation pair on the line.
+            if width <= effective_available + WRAP_FIT_TOLERANCE_PX {
+                break;
+            }
             let manual_capacity = if paragraph_style.word_platform
                 == crate::line_metrics::WordLayoutPlatform::Windows
             {
@@ -13203,8 +13220,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         - hang
                         <= effective_available + WRAP_FIT_TOLERANCE_PX
                 };
-            if width <= effective_available + WRAP_FIT_TOLERANCE_PX
-                || fits_with_justified_space_shrink
+            if fits_with_justified_space_shrink
                 || fits_with_mac_punctuation_squeeze
                 || lines[line_index].hanging_windows_float_mark_width_px(
                     paragraph_style,
