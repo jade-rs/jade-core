@@ -25399,8 +25399,10 @@ where
                 let effective = self.effective_run_properties(paragraph, mark);
                 let style = self.resolve_applied_run_style_cached(effective.as_ref());
                 paragraph_style.windows_empty_end_line_height_px =
-                    word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
-                        .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                    word_empty_paragraph_line_height_pt(
+                        &style.resolved.font_descriptor_latin_ascii,
+                    )
+                    .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
             }
         }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
@@ -62227,6 +62229,10 @@ mod tests {
     /// Fixed-size and vertical boxes keep their saved heights.
     #[test]
     fn a_text_box_keeps_its_saved_height_unless_it_refits() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+
         let unedited = |saved_height: f64| {
             let mut text_box = fitted_text_box(saved_height, true, TWO_LINES);
             text_box.extras_mut().fit_baseline = jade_docx_reader::TextFitBaseline::Content(
@@ -62240,34 +62246,43 @@ mod tests {
             text_box
         };
         let control = |saved_height: f64| fitted_text_box(saved_height, false, TWO_LINES);
-        for (label, make) in [
-            ("control", &control as &dyn Fn(f64) -> RunTextBox),
-            ("unedited", &unedited),
-            ("vertical", &vertical),
+        let previous = word_layout_platform();
+        for (platform, minimum_height) in [
+            (WordLayoutPlatform::Windows, 0.0_f64),
+            (WordLayoutPlatform::Mac, 14.0_f64),
         ] {
-            for saved_height in [10.0, 300.0] {
-                let (mut renderer, painter) = recording_renderer();
-                let text_box = make(saved_height);
-                renderer
-                    .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
-                    .expect("render the box");
-                let (_, _, _, height) = stroked_frame(&painter);
-                if label == "unedited" && windows_word_text_box_fits_when_opened(&text_box) {
-                    assert!(height > 14.0 && height < 300.0, "{label}: {height}");
-                    assert_eq!(
-                        renderer.fitted_text_box_height(&text_box, None),
-                        Some(height)
-                    );
-                } else {
-                    assert_eq!(height, saved_height.max(14.0), "{label}");
-                    assert_eq!(
-                        renderer.fitted_text_box_height(&text_box, None),
-                        None,
-                        "{label}"
-                    );
+            set_word_layout_platform(platform);
+            for (label, make) in [
+                ("control", &control as &dyn Fn(f64) -> RunTextBox),
+                ("unedited", &unedited),
+                ("vertical", &vertical),
+            ] {
+                for saved_height in [10.0, 300.0] {
+                    let (mut renderer, painter) = recording_renderer();
+                    let text_box = make(saved_height);
+                    renderer
+                        .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                        .expect("render the box");
+                    let (_, _, _, height) = stroked_frame(&painter);
+                    let fitted = renderer.fitted_text_box_height(&text_box, None);
+                    if label == "unedited" && platform == WordLayoutPlatform::Windows {
+                        assert!(
+                            height > 14.0 && height < 300.0,
+                            "{platform:?} {label}: {height}"
+                        );
+                        assert_eq!(fitted, Some(height));
+                    } else {
+                        assert_eq!(
+                            height,
+                            saved_height.max(minimum_height),
+                            "{platform:?} {label}"
+                        );
+                        assert_eq!(fitted, None, "{platform:?} {label}");
+                    }
                 }
             }
         }
+        set_word_layout_platform(previous);
     }
 
     /// The fitted height is solved from the shape's own text rectangle, not
