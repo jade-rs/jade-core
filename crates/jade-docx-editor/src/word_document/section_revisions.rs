@@ -258,17 +258,15 @@ impl WordDocument {
             let XmlNode::Element(change) = sect_pr.children.remove(position) else {
                 continue;
             };
-            if decision == RevisionDecision::Reject {
-                let previous = change
-                    .children
-                    .into_iter()
-                    .find_map(|node| match node {
-                        XmlNode::Element(element) if local(&element.name) == "sectPr" => {
-                            Some(element.children)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+            // A change that records no earlier properties (its `w:sectPr`
+            // is optional) has nothing to give back: only the record goes.
+            let previous = change.children.into_iter().find_map(|node| match node {
+                XmlNode::Element(element) if local(&element.name) == "sectPr" => {
+                    Some(element.children)
+                }
+                _ => None,
+            });
+            if let (RevisionDecision::Reject, Some(previous)) = (decision, previous) {
                 sect_pr.children.retain(|node| {
                     matches!(node, XmlNode::Element(e)
                         if matches!(local(&e.name), "headerReference" | "footerReference"))
