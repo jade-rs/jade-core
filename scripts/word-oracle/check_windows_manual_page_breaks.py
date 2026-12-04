@@ -749,6 +749,7 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
         character_relative_picture_variants,
         line_relative_picture_variants,
         paragraph_relative_picture_variants,
+        wrapped_text_anchor_variants,
     )
     from generate_windows_vertical_picture_cases import (
         vertical_picture_rule_variants,
@@ -756,6 +757,8 @@ def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     )
 
     for group, digest, variants in (
+        ('wrapped-text-anchor-pictures', 'ec355220adb1eb910902e5788eff9cfef76dc5d81b1c6f7dd301e5afb6bf3f56',
+         wrapped_text_anchor_variants),
         ('line-relative-pictures', '178b37f29da56db71a7b75a5d34b8093d25d58db4e471206f2c81329fe3fb13d',
          line_relative_picture_variants),
         ('character-relative-pictures', '6c7848d73ee8a072ff54c2aaa5d08dd0cb806db9924df62f2cb89c9482820e66',
