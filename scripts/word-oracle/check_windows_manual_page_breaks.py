@@ -1253,6 +1253,36 @@ def check_mixed_line_anchors(output_dir, native_executable, system_fonts):
             independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
         )
 
+def check_line_alignment_boundaries(output_dir, native_executable, system_fonts):
+    from functools import partial
+    from generate_windows_mixed_line_cases import (
+        omitted_line_compatibility_variants, shape_line_pitch_variants, single_picture_alignment_variants,
+        small_floating_shape_variants,
+    )
+
+    for group, variants, digest, compare_bounds in (
+        ('shape-line-alignment-pitches', shape_line_pitch_variants,
+         '3720c44072e6aa29c255c10d256daad8b435cbf90cfc93499ae4e80b23f6e9f3',
+         compare_mixed_drawing_bounds),
+        ('single-picture-line-alignment', single_picture_alignment_variants,
+         'dcac4aeddc5addab0f39042b1e161c3032dce8af26324049a460a79b92f8edf7',
+         partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                 allow_transparent_padding=True, grid_edge_tolerance=.06)),
+        ('line-align-unspecified-compatibility', omitted_line_compatibility_variants,
+         '1b3df2081fed7b31b90b970cdb70d71cf3296c092ac40ab964a2e513a05010af',
+         compare_mixed_drawing_bounds),
+        ('small-floating-shapes', small_floating_shape_variants,
+         '2bb291fdccbb24e9c1a63177695f2f294b8eb06ca8918bb021579c3eeb341b1b',
+         compare_mixed_drawing_bounds),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants()}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_bounds,
+        )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1411,6 +1441,7 @@ def check(output_dir, native_executable, system_fonts):
     check_square_drawing_collisions(output_dir, native_executable, system_fonts)
     check_rotated_mixed_drawing_collisions(output_dir, native_executable, system_fonts)
     check_mixed_line_anchors(output_dir, native_executable, system_fonts)
+    check_line_alignment_boundaries(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

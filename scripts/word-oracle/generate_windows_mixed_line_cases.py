@@ -2,10 +2,11 @@
 from itertools import product
 import re
 
-from generate_windows_local_picture_anchor_cases import FIXTURES
+from generate_windows_local_picture_anchor_cases import FIXTURES, LABEL, read_seed
 from generate_windows_mixed_drawing_overlap_cases import mixed_drawing_document
 from generate_windows_picture_stack_cases import set_offset
 from generate_windows_script_cases import write
+from generate_windows_shape_wrap_distance_cases import shape_graphic
 
 
 LINE_CONTROLS = (
@@ -72,14 +73,112 @@ def generate_mixed_line_alignment_cases(output, fixtures=FIXTURES):
         anchors = list(re.finditer(r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor>', document))
         assert len(anchors) == 2
         anchor = anchors[index]
-        positioned, count = re.subn(
-            r'<wp:positionV\b.*?</wp:positionV>',
-            f'<wp:positionV relativeFrom="line"><wp:align>{align}</wp:align></wp:positionV>',
-            anchor[0],
-        )
-        assert count == 1
+        positioned = line_aligned_run(anchor[0], align)
         parts['word/document.xml'] = (
             document[:anchor.start()] + '<w:r><w:br/></w:r>' + positioned + document[anchor.end():]
         ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def line_aligned_run(run, align):
+    positioned, count = re.subn(
+        r'<wp:positionV\b.*?</wp:positionV>',
+        f'<wp:positionV relativeFrom="line"><wp:align>{align}</wp:align></wp:positionV>',
+        run,
+    )
+    assert count == 1
+    return positioned
+
+
+def shape_line_pitch_variants():
+    for height, pitch, align in product((12, 42), (18, 30), ('top', 'center', 'bottom')):
+        name = f'word-windows-edge-mixed-line-factor-text-height{height}-pitch{pitch}-{align}'
+        yield name, height, pitch, align
+
+
+def single_picture_alignment_variants():
+    for height, align in product((12, 42), ('top', 'center', 'bottom')):
+        name = f'word-windows-edge-line-align-context-single-after-text-height{height}-{align}'
+        yield name, height, align
+
+
+def omitted_line_compatibility_variants():
+    for seed, _, index, _, mode in mixed_line_alignment_variants():
+        if index == 0 and mode == 15:
+            yield seed.removesuffix('-compat15') + '-compat-omitted', seed
+
+
+def generate_shape_line_pitch_cases(output, fixtures=FIXTURES):
+    for name, height, pitch, align in shape_line_pitch_variants():
+        variant = (name, 'shape-picture', 'none', 'same', '11', (117, 72, 134, 85), 15, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        document = parts['word/document.xml'].decode().replace('w:line="360"', f'w:line="{pitch * 20}"')
+        runs = list(re.finditer(r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor></w:drawing></w:r>', document))
+        assert len(runs) == 2
+        anchor = runs[0]
+        aligned = line_aligned_run(anchor[0], align).replace('cy="533400"', f'cy="{height * 12700}"')
+        replacement = '<w:r><w:br/></w:r>' + aligned + LABEL.format('After the break')
+        parts['word/document.xml'] = (document[:anchor.start()] + replacement + document[anchor.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_single_picture_alignment_cases(output, fixtures=FIXTURES):
+    for name, height, align in single_picture_alignment_variants():
+        variant = (name, 'picture-shape', 'none', 'same', '11', (117, 72, 134, 85), 15, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        document = parts['word/document.xml'].decode()
+        runs = list(re.finditer(r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor></w:drawing></w:r>', document))
+        assert len(runs) == 2
+        anchor, companion = runs
+        document = document[:companion.start()] + document[companion.end():]
+        aligned = line_aligned_run(anchor[0], align).replace('cy="533400"', f'cy="{height * 12700}"')
+        replacement = '<w:r><w:br/></w:r>' + LABEL.format('After the break') + aligned
+        parts['word/document.xml'] = (document[:anchor.start()] + replacement + document[anchor.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_omitted_line_compatibility_cases(output, fixtures=FIXTURES):
+    for name, seed in omitted_line_compatibility_variants():
+        parts = read_seed(fixtures, seed)
+        settings, count = re.subn(
+            rb'<w:compatSetting\b(?=[^>]*w:name="compatibilityMode")[^>]*/>', b'', parts['word/settings.xml'],
+        )
+        assert count == 1
+        parts['word/settings.xml'] = settings
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def small_floating_shape_variants():
+    for reference, wrap, kind in product(('page', 'paragraph', 'line'), ('none', 'square'), ('shape', 'textbox')):
+        name = f'word-windows-edge-small-floating-{kind}-{reference}-{wrap}'
+        yield name, reference, wrap, kind
+
+
+def generate_small_floating_shape_cases(output, fixtures=FIXTURES):
+    for name, reference, wrap, kind in small_floating_shape_variants():
+        variant = (name, 'shape-picture', wrap, 'same', '11', (117, 94, 134, 85), 15, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        document = parts['word/document.xml'].decode()
+        anchors = list(re.finditer(r'<wp:anchor\b.*?</wp:anchor>', document))
+        assert len(anchors) == 2
+        anchor = anchors[0]
+        drawing = anchor[0].replace('cy="533400"', 'cy="152400"')
+        if reference != 'page':
+            drawing = set_offset('V', reference, 4, drawing)
+        if kind == 'textbox':
+            graphic = (
+                shape_graphic('textbox')
+                .replace('cx="1219200" cy="609600"', 'cx="533400" cy="152400"')
+                .replace('w:val="22"', 'w:val="14"')
+                .replace('lIns="127000" tIns="88900" rIns="127000" bIns="88900"',
+                         'lIns="12700" tIns="12700" rIns="12700" bIns="12700"')
+            )
+            drawing, count = re.subn(r'<a:graphic\b.*?</a:graphic>', graphic, drawing)
+            assert count == 1
+        parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name

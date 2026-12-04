@@ -36466,16 +36466,20 @@ where
         fitted_height: Option<f64>,
         text_anchor: Option<(f64, f64)>,
     ) -> FloatingObjectTransform {
-        // A text box is at least a line tall. A line shape is its own extent:
-        // a perfectly horizontal one (`cy` of a pixel, or none) made a line
-        // tall is drawn as a slope across that height.
+        // A line shape keeps its extent so a horizontal line stays horizontal.
+        // Windows Word also keeps the saved height of a fixed-size floating shape.
         let height = if text_box.shape.is_line() {
             text_box.height_px.unwrap_or(0.0).max(0.0)
         } else {
-            text_box
-                .height_px
-                .unwrap_or(line_height * 2.0)
-                .max(line_height)
+            let height = text_box.height_px.unwrap_or(line_height * 2.0);
+            if height > 0.0
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                height
+            } else {
+                height.max(line_height)
+            }
         };
         let width = if text_box.shape.is_line() {
             text_box.width_px.unwrap_or(0.0).max(0.0)
@@ -47215,8 +47219,7 @@ where
                                 let line_extent = if self
                                     .document_east_asian_rules
                                     .compatibility_mode
-                                    .unwrap_or(15)
-                                    >= 15
+                                    .is_some_and(|mode| mode >= 15)
                                     && jade_docx_layout::line_metrics::word_layout_platform()
                                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                                 {
