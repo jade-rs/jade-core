@@ -411,6 +411,10 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         self.inner.fill_upright_text(text, x, y)
     }
 
+    fn is_vector_output(&self) -> bool {
+        self.inner.is_vector_output()
+    }
+
     fn supports_font_glyphs(&self) -> bool {
         !self.is_capturing() && self.inner.supports_font_glyphs()
     }

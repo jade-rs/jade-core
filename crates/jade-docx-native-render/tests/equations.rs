@@ -156,6 +156,7 @@ fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
 #[test]
 fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font() {
     use jade_docx_editor::canvas_renderer::paint_styled_math;
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
     use jade_docx_layout::math_layout::styled::font::MathFontData;
     use jade_docx_layout::math_layout::styled::{MathTextStyle, MathVariant, StyledMathMeasure};
     use jade_docx_layout::math_layout::MathMetrics;
@@ -175,8 +176,9 @@ fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font()
         }
     }
 
+    set_word_layout_platform(WordLayoutPlatform::Mac);
     let font = MathFontData::from_collection(
-        "Host Math".into(),
+        "Cambria Math".into(),
         include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttc").to_vec(),
         1,
         16,
@@ -192,8 +194,8 @@ fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font()
             NoFallback,
             &math,
             MathTextStyle {
-                family: "Host Math",
-                size_px: 24.,
+                family: "Cambria Math",
+                size_px: 14.,
                 color: "000000",
                 variant: MathVariant::Plain,
             },
@@ -213,7 +215,7 @@ fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font()
             SkiaPainter::new_recording(96., 96.).unwrap()
         };
         painter
-            .register_font_bytes("Host Math", 400, &other)
+            .register_font_bytes("Cambria Math", 400, &other)
             .unwrap();
         if defer {
             let sink = new_sink();
@@ -243,6 +245,16 @@ fn prepared_math_outlines_keep_searchable_text_without_a_matching_painter_font()
             assert!(operators
                 .iter()
                 .any(|op| matches!(op.operator.as_str(), "f" | "f*")));
+            // The 10.5 pt layout size prints as 44 pixels at 300 dpi.
+            // The PDF text matrix converts the 14.08 px em to points.
+            let size = operators
+                .iter()
+                .find(|op| op.operator == "Tf")
+                .expect("searchable outline text")
+                .operands[1]
+                .as_float()
+                .unwrap();
+            assert!((size - 14.08).abs() < 0.001, "defer={defer}, size={size}");
         }
     }
 }
