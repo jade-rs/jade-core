@@ -1876,8 +1876,12 @@ impl DrawingOverlapFrame {
     }
 }
 
-/// The anchor position and paragraph bottom before wrapping around a picture.
-type FixedLinePictureAnchor = ((f64, f64), f64);
+/// Drawing anchor geometry before applying the drawing's effect on text wrap.
+struct NaturalDrawingAnchor {
+    position: (f64, f64),
+    line_height: f64,
+    paragraph_bottom: f64,
+}
 
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
@@ -25530,7 +25534,7 @@ where
                             .iter()
                             .all(|drawing| drawing.layout().wrap == WrapMode::None))
                 {
-                    self.natural_fixed_line_picture_anchor(
+                    self.natural_drawing_anchor(
                         anchor_offset,
                         &layout_text,
                         &run_styles,
@@ -25541,7 +25545,10 @@ where
                         true,
                     )
                     .map(|anchor| {
-                        anchor.map(|((x, y), _)| (x, y - (paragraph_top_y - float_anchor_top)))
+                        anchor.map(|mut anchor| {
+                            anchor.position.1 -= paragraph_top_y - float_anchor_top;
+                            anchor
+                        })
                     })
                 } else {
                     Ok(None)
@@ -25600,22 +25607,27 @@ where
                     text_anchor,
                 )
             };
-            let natural_anchor =
-                if uses_text_anchor && rectangular_wrap && unobstructed_picture_paragraph {
-                    self.natural_fixed_line_picture_anchor(
-                        *anchor_offset,
-                        &layout_text,
-                        &run_styles,
-                        &paragraph_style,
-                        x,
-                        column_right,
-                        line_height,
-                        false,
-                    )?
-                } else {
-                    None
-                };
-            let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
+            let natural_anchor = if uses_text_anchor
+                && rectangular_wrap
+                && unobstructed_picture_paragraph
+                && paragraph_style.exact_line_spacing
+            {
+                self.natural_drawing_anchor(
+                    *anchor_offset,
+                    &layout_text,
+                    &run_styles,
+                    &paragraph_style,
+                    x,
+                    column_right,
+                    line_height,
+                    false,
+                )?
+            } else {
+                None
+            };
+            let resolved = natural_anchor.and_then(|anchor| {
+                let position = anchor.position;
+                let natural_bottom = anchor.paragraph_bottom;
                 let mut bounds = exclusion(Some(position))?;
                 if bounds.square_drawing {
                     // Word still wraps a band that touches the lower edge.
@@ -46872,10 +46884,9 @@ where
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
     }
 
-    /// Resolve an ordinary fixed-pitch line before applying the exclusion of
-    /// its own picture. Word pins that origin while the body wraps around it.
+    /// Measure the anchor against the text before applying its drawing's wrap.
     #[allow(clippy::too_many_arguments)]
-    fn natural_fixed_line_picture_anchor(
+    fn natural_drawing_anchor(
         &self,
         offset: usize,
         text: &str,
@@ -46885,9 +46896,8 @@ where
         column_right: f64,
         line_height: f64,
         allow_hard_breaks: bool,
-    ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
-        if !style.exact_line_spacing
-            || style.bidi
+    ) -> Result<Option<NaturalDrawingAnchor>, JsValue> {
+        if style.bidi
             || style.word_grid_line_sizing.is_some()
             || style.hyphenation.is_some()
             || !matches!(
@@ -46902,7 +46912,6 @@ where
         }
         let lines =
             self.wrap_text_into_lines_cached(text, run_styles, x, style, 0, column_right)?;
-        let natural_bottom = self.current_y + line_height * lines.len() as f64;
         let anchor_line = lines.iter().enumerate().find(|(_, line)| {
             line.clusters.last().is_some_and(|last| offset <= last.end)
                 || (allow_hard_breaks
@@ -46922,8 +46931,23 @@ where
             .map(|cluster| cluster.width)
             .sum::<f64>();
         let left = style.line_base_x(x, index) + style.line_indent(index);
-        let top = self.current_y + line_height * index as f64;
-        Ok(Some(((left + advance, top), natural_bottom)))
+        let height_before_line = |end: usize| {
+            if style.exact_line_spacing {
+                line_height * end as f64
+            } else {
+                WrappedLine::physical_height_px(&lines[..end], style, line_height, None, None, None)
+            }
+        };
+        let preceding_height = height_before_line(index);
+        Ok(Some(NaturalDrawingAnchor {
+            position: (left + advance, self.current_y + preceding_height),
+            line_height: if style.exact_line_spacing {
+                line_height
+            } else {
+                height_before_line(index + 1) - preceding_height
+            },
+            paragraph_bottom: self.current_y + height_before_line(lines.len()),
+        }))
     }
 
     /// Use the actual drawing rectangle for subsequent paragraphs when both
@@ -47045,7 +47069,7 @@ where
         fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
         pin_line_anchors: bool,
-        natural_anchor: impl Fn(usize) -> Result<Option<(f64, f64)>, JsValue>,
+        natural_anchor: impl Fn(usize) -> Result<Option<NaturalDrawingAnchor>, JsValue>,
     ) -> Result<HashMap<usize, FloatingObjectTransform>, JsValue> {
         let mut result = HashMap::new();
         if drawings.is_empty() || self.object_transform_preview.is_some() {
@@ -47085,13 +47109,14 @@ where
                 continue;
             };
             let run_index = drawing.run_index();
-            let text_anchor = if let Some(offset) = Self::windows_drawing_anchor_offset(drawing) {
-                let Some(position) = natural_anchor(offset)? else {
+            let (line_height, text_anchor) =
+                if let Some(offset) = Self::windows_drawing_anchor_offset(drawing) {
+                let Some(anchor) = natural_anchor(offset)? else {
                     continue;
                 };
-                Some(position)
+                (anchor.line_height, Some(anchor.position))
             } else {
-                None
+                (anchors.line_height, None)
             };
             let transform = match drawing {
                 FloatingPaintObject::Image { image, .. } => self.resolve_floating_object_transform(
@@ -47104,7 +47129,7 @@ where
                     image.height_px.unwrap_or(anchors.line_height).max(1.0),
                     &image.layout,
                     anchors.paragraph_top,
-                    anchors.line_height,
+                    line_height,
                     anchors.column,
                     text_anchor,
                 ),
@@ -47116,7 +47141,7 @@ where
                         kind: FloatingObjectKind::TextBox,
                     },
                     anchors.paragraph_top,
-                    anchors.line_height,
+                    line_height,
                     anchors.column,
                     fitted_shape_heights.get(&run_index).copied(),
                     text_anchor,

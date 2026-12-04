@@ -182,3 +182,42 @@ def generate_small_floating_shape_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def natural_spacing_variants():
+    for pair, wrap, rule in product(
+        ('picture-shape', 'shape-picture', 'shape-shape'), ('none', 'square'), ('atLeast', 'auto'),
+    ):
+        name = f'word-windows-edge-mixed-line-spacing-{rule}-{pair}-{wrap}'
+        seed = mixed_line_name(pair, 0, wrap, 1 if wrap == 'none' else 2, '00', 15)
+        yield name, seed, rule
+
+
+def generate_natural_spacing_cases(output, fixtures=FIXTURES):
+    for name, seed, rule in natural_spacing_variants():
+        parts = read_seed(fixtures, seed)
+        old = b'w:line="360" w:lineRule="exact"'
+        assert old in parts['word/document.xml']
+        spacing = f'w:line="360" w:lineRule="{rule}"'.encode()
+        parts['word/document.xml'] = parts['word/document.xml'].replace(old, spacing)
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def short_shape_collision_variants():
+    for pair, gap, mode in product(('shape-picture', 'shape-shape'), (10, 14), (14, 15)):
+        name = f'word-windows-edge-short-collision-{pair}-gap{gap}-compat{mode}'
+        yield name, pair, gap, mode
+
+
+def generate_short_shape_collision_cases(output, fixtures=FIXTURES):
+    for name, pair, gap, mode in short_shape_collision_variants():
+        variant = (name, pair, 'none', 'same', '00', (117, 94, 134, 94 + gap), mode, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        document = parts['word/document.xml'].decode()
+        anchor = re.search(r'<wp:anchor\b.*?</wp:anchor>', document)
+        assert anchor is not None
+        drawing = anchor[0].replace('cy="533400"', 'cy="152400"')
+        parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
