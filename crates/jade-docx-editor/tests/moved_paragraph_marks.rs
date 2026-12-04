@@ -895,3 +895,180 @@ fn selective_named_moves_match_fresh_word_captures() {
         }
     }
 }
+
+/// Review of #1318: what a decision on a move must leave alone.
+mod linked_moves_left_alone {
+    use super::*;
+
+    /// `command` on `body`, live and in a fresh session on the saved
+    /// file: `check` holds on the XML saved, live and reloaded, and undo
+    /// and redo give the XML back byte for byte.
+    fn decide_body(body: &str, command: Value, check: impl Fn(&WordDocument, &str)) {
+        let label = format!("{command}");
+        let original = common::load(&common::package(body, &[]));
+        for fresh in [false, true] {
+            let mut document = if fresh {
+                reload(&original)
+            } else {
+                common::load(&common::package(body, &[]))
+            };
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(&mut document, &mut executor, json!([command.clone()]))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let after = common::document_xml(&document);
+            for document in [&document, &reload(&document)] {
+                let xml = common::document_xml(document);
+                check(document, &xml);
+                assert_revision_ids_distinct(&xml);
+            }
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                before,
+                "undo of {label}"
+            );
+            assert!(executor.redo(&mut ctx).unwrap(), "{label}");
+            assert_eq!(common::document_xml(ctx.document), after, "redo of {label}");
+        }
+    }
+
+    fn texts(document: &WordDocument) -> Vec<String> {
+        (0..document.paragraph_count())
+            .map(|index| text(document, index))
+            .collect()
+    }
+
+    fn decision(accept: bool) -> &'static str {
+        if accept {
+            "accept_revisions"
+        } else {
+            "reject_revisions"
+        }
+    }
+
+    fn plain(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    fn has_id(xml: &str, id: &str) -> bool {
+        xml.contains(&format!(r#"w:id="{id}""#))
+    }
+
+    /// A tracked deletion inside a move's destination is a change of its
+    /// own: accepting it by its id takes the deleted text and leaves the
+    /// move pending, as accepting every deletion does.
+    #[test]
+    fn accepting_a_deletion_inside_a_moves_destination_leaves_the_move() {
+        let body = format!(
+            r#"<w:p><w:r><w:t>Keep</w:t></w:r><w:moveFromRangeStart w:id="10" {CHANGE} w:name="move1"/><w:moveFrom w:id="11" {CHANGE}><w:r><w:t>AaBb</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="10"/></w:p><w:p><w:r><w:t>Middle</w:t></w:r><w:moveToRangeStart w:id="30" {CHANGE} w:name="move1"/><w:moveTo w:id="31" {CHANGE}><w:r><w:t>Aa</w:t></w:r></w:moveTo><w:moveTo w:id="32" {CHANGE}><w:del w:id="50" {CHANGE}><w:r><w:delText>Bb</w:delText></w:r></w:del></w:moveTo><w:moveToRangeEnd w:id="30"/></w:p>"#
+        );
+        for command in [
+            json!({ "type": "accept_revisions", "revision_id": "50" }),
+            json!({ "type": "accept_revisions", "kind": "deleted" }),
+        ] {
+            decide_body(&body, command, |document, xml| {
+                assert_eq!(texts(document), ["KeepAaBb", "MiddleAa"], "{xml}");
+                assert!(!has_id(xml, "50"), "{xml}");
+                assert!(!has_id(xml, "32"), "{xml}");
+                for id in ["10", "11", "30", "31"] {
+                    assert!(has_id(xml, id), "{id}: {xml}");
+                }
+            });
+        }
+    }
+
+    /// Two moves of whole paragraphs one after the other, as Word saves
+    /// them: the first's range ends at the start of the second's first
+    /// paragraph, whose mark belongs to the second move only.
+    #[test]
+    fn deciding_a_move_leaves_the_mark_of_the_move_after_it() {
+        let source = format!(
+            r#"<w:p><w:pPr><w:rPr><w:moveFrom w:id="11" {CHANGE}/></w:rPr></w:pPr><w:moveFromRangeStart w:id="10" {CHANGE} w:name="move1"/><w:moveFrom w:id="12" {CHANGE}><w:r><w:t>One</w:t></w:r></w:moveFrom></w:p><w:p><w:pPr><w:rPr><w:moveFrom w:id="21" {CHANGE}/></w:rPr></w:pPr><w:moveFromRangeEnd w:id="10"/><w:moveFromRangeStart w:id="20" {CHANGE} w:name="move2"/><w:moveFrom w:id="22" {CHANGE}><w:r><w:t>Two</w:t></w:r></w:moveFrom></w:p><w:p><w:moveFromRangeEnd w:id="20"/><w:r><w:t>Middle</w:t></w:r></w:p>"#
+        );
+        let first = format!(
+            r#"<w:p><w:pPr><w:rPr><w:moveTo w:id="31" {CHANGE}/></w:rPr></w:pPr><w:moveToRangeStart w:id="30" {CHANGE} w:name="move1"/><w:moveTo w:id="32" {CHANGE}><w:r><w:t>One</w:t></w:r></w:moveTo></w:p><w:p><w:moveToRangeEnd w:id="30"/><w:r><w:t>Gap</w:t></w:r></w:p>"#
+        );
+        let second = format!(
+            r#"<w:p><w:pPr><w:rPr><w:moveTo w:id="41" {CHANGE}/></w:rPr></w:pPr><w:moveToRangeStart w:id="40" {CHANGE} w:name="move2"/><w:moveTo w:id="42" {CHANGE}><w:r><w:t>Two</w:t></w:r></w:moveTo></w:p><w:p><w:moveToRangeEnd w:id="40"/><w:r><w:t>End</w:t></w:r></w:p>"#
+        );
+        let body = [plain("Keep"), source, first, second].concat();
+        let [move1, move2] = [
+            ["10", "11", "12", "30", "31", "32"],
+            ["20", "21", "22", "40", "41", "42"],
+        ];
+        for (accept, expected) in [
+            (true, ["Keep", "Two", "Middle", "One", "Gap", "Two", "End"]),
+            (false, ["Keep", "One", "Two", "Middle", "Gap", "Two", "End"]),
+        ] {
+            for id in ["12", "32"] {
+                decide_body(
+                    &body,
+                    json!({ "type": decision(accept), "revision_id": id }),
+                    |document, xml| {
+                        assert_eq!(texts(document), expected, "{xml}");
+                        for id in move1 {
+                            assert!(!has_id(xml, id), "{id}: {xml}");
+                        }
+                        for id in move2 {
+                            assert!(has_id(xml, id), "{id}: {xml}");
+                        }
+                        assert!(
+                            xml.contains(&format!(
+                                r#"<w:rPr><w:moveFrom w:id="21" {CHANGE}/></w:rPr>"#
+                            )),
+                            "{xml}"
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    /// A change of another kind that a file gave the id of a move's other
+    /// half: the id names two changes, so it cannot link the halves. The
+    /// decision takes the half it names and leaves the other change, and
+    /// the other half, as they were.
+    #[test]
+    fn a_change_sharing_an_id_with_a_moves_other_half_stays() {
+        let body = format!(
+            r#"<w:p><w:r><w:t>Keep</w:t></w:r><w:moveFromRangeStart w:id="10" {CHANGE} w:name="move1"/><w:moveFrom w:id="11" {CHANGE}><w:r><w:t>Aa</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="10"/></w:p><w:p><w:r><w:t>Middle</w:t></w:r><w:moveToRangeStart w:id="30" {CHANGE} w:name="move1"/><w:moveTo w:id="31" {CHANGE}><w:r><w:t>Aa</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="30"/></w:p><w:p><w:r><w:t>Other</w:t></w:r><w:ins w:id="31" {CHANGE}><w:r><w:t>Inserted</w:t></w:r></w:ins></w:p>"#
+        );
+        for command in [
+            json!({ "type": "reject_revisions", "revision_id": "11" }),
+            json!({ "type": "reject_revisions", "start_paragraph": 0, "end_paragraph": 0 }),
+            json!({ "type": "reject_revisions", "revision_targets": [
+                { "paragraph": 0, "start_offset": 4, "end_offset": 6, "id": "11" }
+            ] }),
+        ] {
+            // Live only: a save gives every change an id of its own, so
+            // the reopened file links the two halves after all.
+            let mut document = common::load(&common::package(&body, &[]));
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(&mut document, &mut executor, json!([command.clone()]))
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+            let xml = common::document_xml(&document);
+            assert_eq!(
+                texts(&document),
+                ["KeepAa", "MiddleAa", "OtherInserted"],
+                "{command}: {xml}"
+            );
+            assert!(xml.contains("Inserted</w:t></w:r></w:ins>"), "{xml}");
+            assert_eq!(move_markup(&xml), (0, 3), "{xml}");
+            assert_revision_ids_distinct(&xml);
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap(), "{command}");
+            assert_eq!(
+                common::document_xml(ctx.document),
+                before,
+                "undo of {command}"
+            );
+            assert!(executor.redo(&mut ctx).unwrap(), "{command}");
+            assert_eq!(common::document_xml(ctx.document), xml, "redo of {command}");
+        }
+    }
+}

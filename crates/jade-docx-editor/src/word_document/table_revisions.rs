@@ -782,4 +782,38 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].mark.author.as_deref(), Some("Cy"));
     }
+
+    /// A decision keeps the paragraphs it walks for undo unless it may take
+    /// one out: a mark with nothing to join only loses its change, but the
+    /// paragraph above a table may then go, emptied. A cell's last
+    /// paragraph never does.
+    #[test]
+    fn a_mark_with_nothing_to_join_keeps_its_paragraph_scope_unless_above_a_table() {
+        const CHANGE: &str = r#"w:author="A" w:date="2026-01-01T00:00:00Z""#;
+        let marked = |text: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:rPr><w:ins w:id="90" {CHANGE}/></w:rPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let plain = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+        let table = |cell: &str| {
+            format!(
+                r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+            )
+        };
+        let load = |body: &str| {
+            executor::block_on(WordDocument::load(
+                &docx_with_body(body),
+                &Options::default(),
+            ))
+            .unwrap()
+        };
+        let scope = |document: &WordDocument, index: usize| {
+            document.revision_decision_scope(false, None, Some(index), Some(index), None, None)
+        };
+        let in_cell = load(&[table(&[plain("A"), marked("B")].concat()), plain("End")].concat());
+        assert_eq!(scope(&in_cell, 1), EditScope::Paragraphs(Some((1, 1))));
+        let above_table = load(&[marked("B"), table(&plain("Cell")), plain("End")].concat());
+        assert_eq!(scope(&above_table, 0), EditScope::Document);
+    }
 }
