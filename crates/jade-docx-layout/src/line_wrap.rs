@@ -6210,20 +6210,6 @@ fn line_available_segment_with_contour_bottom(
                 continue;
             }
         }
-        if wrap_text == WrapTextSide::Largest
-            && excl.polygon.is_some()
-            && word_compatibility.is_some_and(|mode| mode >= 15)
-        {
-            // Modern Word chooses an outside side from the whole contour
-            // and follows that edge as it varies across the line bands.
-            let left = excl.left - content_left;
-            let right = content_right - excl.right;
-            wrap_text = if left >= right - 1.0e-7 {
-                WrapTextSide::Left
-            } else {
-                WrapTextSide::Right
-            };
-        }
         let interval = match wrap_text {
             WrapTextSide::Left => Some((
                 intervals

@@ -4423,6 +4423,46 @@
       "fixture": "word-windows-edge-justify-threshold-yu20-both-width188p5-balance1-compat15",
       "docx_sha256": "13661996f323dbb587902c0da97645fadf15e36d8d7675b3356900e5a6056727"
     },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1170",
+    "docx_sha256": "50abf9384c65aeb85e8118e2962dd0a0d512cd57326138f0223a35732424743b"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1180",
+    "docx_sha256": "7a7fdfe2aae0db433d6d5934901624eafc4e1acce1d4b265f9758eac96cd1346"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1190",
+    "docx_sha256": "3ffe3f1ecfdd503f222b4c6cd9bfa18474987d19d0878fbeb3e5e5c9944d2b21"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1195",
+    "docx_sha256": "25c1f1c9c0b8d5dec194bd3639114f307506db09d81e39a4b84e813222f0cd09"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1200",
+    "docx_sha256": "e4ab43e54b38573e0f0f93a5bb3f7543feea414be56bab92599ac301963a0ddb"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1205",
+    "docx_sha256": "2409d7f4622d0bab2d99933541b754920ca4c556296372c938fe4beb94751a88"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1210",
+    "docx_sha256": "93ff45f8499c26763d41b2a64b538ee23bffe34852f35219cd855eb304888b44"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1220",
+    "docx_sha256": "06eb3734e72049e84e876562a587915aa2a62103f9f4deeaccdf669378034e5c"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1230",
+    "docx_sha256": "932ccffd01ccea908f217c8e1ad8066bb4606fcf660683f7a1d089c1b140c704"
+  },
+  {
+    "fixture": "word-windows-edge-legacy-contour-left1240",
+    "docx_sha256": "6673f5485eb9bce23c712803fe4d437d400db027b87df1ea3bfb1a0de2b3af2d"
+  },
     {
       "fixture": "word-windows-edge-manual-size-yu12-width111p6-balance1-compat15",
       "docx_sha256": "e039bd137141b45c0f9397f8b507e6f85e4b8723977f77eb0bda65134d31c61c"

@@ -30,3 +30,22 @@ def generate_contour_side_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = set_page_offset(xml, 'H', x).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def legacy_contour_edge_variants():
+    for distance in (1170, 1180, 1190, 1195, 1200, 1205, 1210, 1220, 1230, 1240):
+        yield f'word-windows-edge-legacy-contour-left{distance}', distance
+
+
+def generate_legacy_contour_edges(output, fixtures=FIXTURES):
+    seed = 'word-windows-edge-contour-wrap-side-through-left-x96-compat14'
+    for name, left in legacy_contour_edge_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(
+            r'(<wp:anchor[^>]*distL=")[0-9]+', rf'\g<1>{left * 127}', xml,
+        )
+        assert count == 1
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
