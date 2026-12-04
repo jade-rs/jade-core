@@ -8112,16 +8112,24 @@ fn revision_target_run_ids(
 fn revision_groups(
     word_doc: &WordDocument,
 ) -> Vec<(HeadlessRevisionSnapshot, Vec<Option<String>>)> {
+    use std::collections::HashMap;
+
     let mut revisions: Vec<(HeadlessRevisionSnapshot, Vec<Option<String>>)> = Vec::new();
-    let rows = word_doc.table_row_revisions();
+    // A table row inserted or deleted is listed at its first paragraph.
+    let mut rows_by_paragraph: HashMap<_, Vec<_>> = HashMap::new();
+    for row in word_doc.table_row_revisions() {
+        if let Some(&paragraph) = row.paragraphs.first() {
+            rows_by_paragraph.entry(paragraph).or_default().push(row);
+        }
+    }
     for paragraph_index in 0..word_doc.paragraph_count() {
         let Some(paragraph) = word_doc.paragraph(paragraph_index) else {
             continue;
         };
-        // A table row inserted or deleted, listed at its first paragraph.
-        for row in rows
-            .iter()
-            .filter(|row| row.paragraphs.first() == Some(&paragraph_index))
+        for row in rows_by_paragraph
+            .get(&paragraph_index)
+            .into_iter()
+            .flatten()
         {
             let text = row
                 .paragraphs
