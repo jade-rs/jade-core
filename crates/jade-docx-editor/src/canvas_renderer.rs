@@ -30098,6 +30098,13 @@ where
                     .word_proportional_line_sizing
                     .map_or(0.0, |sizing| sizing.minimum_extra_above_px(content_height))
             };
+            let windows_minimum_leading = if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                extra_above
+            } else {
+                0.0
+            };
             // Retain Windows' object-line anchor: a tall picture can establish
             // the baseline even when its authored exact pitch is smaller.
             let exact_line_baseline_share = exact_line_baseline_share.filter(|_| {
@@ -30250,11 +30257,11 @@ where
                     .and_then(|borders| {
                         // Word fits the divider with the last line of a
                         // continuing box. A closing edge also reserves space
-                        // when the Word line has an exact height.
+                        // when an exact or minimum height sets the line spacing.
                         borders.outgoing.and_then(|outgoing| outgoing.separator)
                             .map(|(width, padding)| width + padding)
                             .or_else(|| {
-                                if paragraph_style.exact_line_spacing {
+                                if paragraph_style.exact_line_spacing || windows_minimum_leading > 0.0 {
                                     borders.incoming
                                         .and(borders.bottom.as_ref())
                                         .map(|edge| edge.width_px + edge.space_px)
@@ -30631,12 +30638,19 @@ where
                 } else {
                     borders.incoming.filter(|join| join.flow == flow)
                 };
+                // Word starts the box below the added leading of its first
+                // minimum-height line. The bottom of the band stays in place.
+                let border_top_inset = if windows_box && line_index == 0 && borders.incoming.is_none() {
+                    windows_minimum_leading
+                } else {
+                    0.0
+                };
                 self.paint_paragraph_border_band(
                     borders,
                     border_left,
                     border_right,
-                    top,
-                    line_box_height,
+                    top + border_top_inset,
+                    line_box_height - border_top_inset,
                     line_index == 0 && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
                     windows_box,

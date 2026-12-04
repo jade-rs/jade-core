@@ -7119,6 +7119,54 @@
     "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size8-space4-margin-minus7",
     "docx_sha256": "5e44bfba770bac48a0656449ed6b740d3d95b322f459509eace3c5a67067deae"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space0-minimum240",
+    "docx_sha256": "f9eb1d575e0a91a319bb183f26d5260ea402834a6cb1121b7c111ee83585dc25"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space0-minimum280",
+    "docx_sha256": "41ae9463846d1e355216a0ac530043f1e78bf3ef8f6184d9601bc3a09788b0b0"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space0-minimum350",
+    "docx_sha256": "90726626dfce31f32d08d64d8eca66c6837de0a0c6c9520419c8e97ba7821991"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space4-minimum240",
+    "docx_sha256": "90ec4f84aacbd5cfb53745eb05e6e6d47cfd5c0a4bf6467c24982cace99da04f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space4-minimum280",
+    "docx_sha256": "45787e19367e2c90e9b1cb12cb1fef35a234853b47f7f68ed5f2e1557138f8ee"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size16-bottom-space4-minimum350",
+    "docx_sha256": "ca13fd006d8cb2f4a20632767edb363baaaf6a2387a66478ef358bd344bd858d"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space0-minimum240",
+    "docx_sha256": "dd7f54294171af5935ac4eacdaf3c02765505746501e0aa3b68aae7ff4896e15"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space0-minimum280",
+    "docx_sha256": "e2d6e545baf57b49213ad85fed9ab8f9b4319ebc1c6ffae92d5a6813d7d1047b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space0-minimum350",
+    "docx_sha256": "b189a32eb46770e77a83085eae6402ab791eea85b70f83293cfadec7fcf5929c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space4-minimum240",
+    "docx_sha256": "0f74009de8dc8a497339ddc3843a16432221e352aa429be98af4c4c3511baf38"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space4-minimum280",
+    "docx_sha256": "ed7480f32b271906d3397f4743f979fdf9d015ba62021c220a1ec8bc58d4f5b8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-dashed-box-size8-bottom-space4-minimum350",
+    "docx_sha256": "e34e2f369d2b341e390406b205462e13661f616bf13f0a69a6e1a079b520efe5"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
