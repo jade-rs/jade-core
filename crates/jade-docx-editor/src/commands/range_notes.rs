@@ -19,7 +19,10 @@ pub struct NoteMark {
 }
 
 /// The reference marks that lie wholly inside a rendered range of body
-/// paragraphs, in document order.
+/// paragraphs, in document order. Only the paragraphs of the story the range
+/// starts in count as inside it; another story's paragraphs listed between
+/// its ends (a text box hosted in the range) are not part of the range. The
+/// ordinals still count every mark before.
 pub fn note_marks_in_rendered_range(
     document: &WordDocument,
     range: SelectionRange,
@@ -41,7 +44,8 @@ pub fn note_marks_in_rendered_range(
                 .or_default();
             let occurrence = *count;
             *count += 1;
-            let after_start = paragraph > start.paragraph
+            let after_start = (paragraph > start.paragraph
+                && document.paragraphs_share_a_story(start.paragraph, paragraph))
                 || (paragraph == start.paragraph && mark_start >= start.offset);
             let before_end = paragraph < end.paragraph || mark_end <= end.offset;
             if after_start && before_end {

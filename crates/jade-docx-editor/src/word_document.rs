@@ -13171,7 +13171,12 @@ impl WordDocument {
             }
         }
 
-        let xml = raw_document.to_string()?;
+        // The pieces of a split revision share its id in the model; each
+        // is written with an id of its own, past every id handed out to any
+        // part so far, so a fresh one repeats none of the notes' ids.
+        let (xml, _) = raw_document.to_string_with_revision_ids_above(u64::from(
+            self.next_revision_id.saturating_sub(1),
+        ))?;
         let mut overrides = HashMap::new();
         overrides.insert("word/document.xml".to_string(), xml.into_bytes());
 
@@ -21732,6 +21737,42 @@ impl WordDocument {
                     block_path: right,
                 },
             ) => left_host == right_host && left_run == right_run && same_parent(left, right),
+            _ => false,
+        }
+    }
+
+    /// Whether two paragraphs belong to the same story: the main document
+    /// (its table cells included), one footnote or endnote, or one text box.
+    /// A range of text runs within one story; Word cannot select from the
+    /// body into a note or from one note into another.
+    pub fn paragraphs_share_a_story(&self, first: usize, second: usize) -> bool {
+        #[derive(PartialEq)]
+        enum Story<'a> {
+            Main,
+            Note(NoteKind, &'a str),
+            TextBox(&'a [PathEntry], usize),
+        }
+        fn story(surface: &ParagraphSurface) -> Story<'_> {
+            match surface {
+                ParagraphSurface::Body { .. } => Story::Main,
+                ParagraphSurface::Note { kind, note_id, .. } => Story::Note(*kind, note_id),
+                ParagraphSurface::TextBox {
+                    host_path,
+                    run_index,
+                    ..
+                } => Story::TextBox(host_path, *run_index),
+                ParagraphSurface::Math { text_box, note, .. } => match (text_box, note) {
+                    (Some(location), _) => Story::TextBox(&location.host_path, location.run_index),
+                    (None, Some(location)) => Story::Note(location.kind, &location.note_id),
+                    (None, None) => Story::Main,
+                },
+            }
+        }
+        match (
+            self.paragraph_surfaces.get(first),
+            self.paragraph_surfaces.get(second),
+        ) {
+            (Some(first), Some(second)) => story(first) == story(second),
             _ => false,
         }
     }
@@ -30795,6 +30836,25 @@ impl WordDocument {
             .filter_map(|xml| DocxXmlDocument::parse(&xml).ok())
             .map(|raw| collect_max_revision_id(raw.root()))
             .fold(max_id, u32::max);
+        // Headers and footers hold tracked changes too, under the same ids.
+        let mut header_footer_parts: Vec<String> = self
+            .parts
+            .keys()
+            .chain(self.package.iter().flat_map(|package| package.files.keys()))
+            .filter(|path| {
+                (path.starts_with("word/header") || path.starts_with("word/footer"))
+                    && path.ends_with(".xml")
+            })
+            .cloned()
+            .collect();
+        header_footer_parts.sort();
+        header_footer_parts.dedup();
+        let max_id = header_footer_parts
+            .iter()
+            .filter_map(|part| self.read_xml_part_content(part))
+            .filter_map(|xml| DocxXmlDocument::parse(&xml).ok())
+            .map(|raw| collect_max_revision_id(raw.root()))
+            .fold(max_id, u32::max);
         self.next_revision_id = max_id.saturating_add(1).max(1);
     }
 
@@ -33491,7 +33551,7 @@ impl WordDocument {
                 }
                 xml_doc.rebuild_index_for_subtree(paragraph_id);
             }
-            let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+            let serialized = self.serialize_story_part(&xml_doc)?;
             self.upsert_xml_part_content(part_path, serialized);
             return Ok(());
         }
@@ -33544,7 +33604,7 @@ impl WordDocument {
         }
         xml_doc.rebuild_index_for_subtree(paragraph_id);
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
         Ok(())
     }
@@ -34004,7 +34064,7 @@ impl WordDocument {
             .insert_node(parent_id, insert_at, XmlNode::Element(continuation))
             .map_err(|err| err.to_string())?;
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         let serialized = if split_at_end && self.styles_part.is_some() {
             let (mut parsed, raw) = DocumentParser::new()
                 .parse_document_xml_with_raw_tree(&serialized)
@@ -34122,7 +34182,7 @@ impl WordDocument {
             .remove_node(&current_path)
             .map_err(|err| err.to_string())?;
 
-        let serialized = xml_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&xml_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
         Ok(())
     }
@@ -34868,8 +34928,14 @@ impl WordDocument {
         };
 
         // A field's code is not written anew from the model, which cannot
-        // write it, so it stays out of the revision.
-        for run in middle.iter_mut().filter(|run| !zero_width.keeps(run)) {
+        // write it, so it stays out of the revision. Nor is a note's own
+        // number (`w:footnoteRef` / `w:endnoteRef`) part of text typed next
+        // to it: it takes no text offset, so typing at the start of a note
+        // splits there, and rejecting the typing would have taken the number.
+        for run in middle
+            .iter_mut()
+            .filter(|run| !zero_width.keeps(run) && !is_note_own_number(run))
+        {
             run.revision = Some(revision_mark.clone());
             run.node_id = None;
             run.text_node_id = None;
@@ -40102,10 +40168,26 @@ impl WordDocument {
             paragraph_element.children = new_children;
         }
         notes_doc.rebuild_index_for_subtree(note_element_id);
-        let serialized = notes_doc.to_string().map_err(|err| err.to_string())?;
+        let serialized = self.serialize_story_part(&notes_doc)?;
         self.upsert_xml_part_content(&part_path, serialized);
         Ok(())
     }
+
+    /// A story part other than the main document (a note or header/footer
+    /// part), written now rather than at export. The pieces of a split revision share its id in the model and
+    /// are written with ids of their own; those come from the document's
+    /// allocator, past every id handed out so far, and stay handed out, so no
+    /// later edit or the main document's export gives one out again.
+    fn serialize_story_part(&mut self, raw: &DocxXmlDocument) -> Result<String, String> {
+        let floor = u64::from(self.next_revision_id.saturating_sub(1));
+        let (serialized, next) = raw
+            .to_string_with_revision_ids_above(floor)
+            .map_err(|err| err.to_string())?;
+        let next = u32::try_from(next).unwrap_or(u32::MAX);
+        self.next_revision_id = self.next_revision_id.max(next);
+        Ok(serialized)
+    }
+
     /// Takes the first element named `name` out of `element`'s subtree.
     fn take_descendant(element: &mut XmlElement, name: &str) -> Option<XmlElement> {
         let at = element
@@ -46377,6 +46459,15 @@ fn collect_paragraph_mark_revision_ids(
     }) {
         collect_paragraph_mark_revision_ids(child, decision, kind_filter, id_filter, join, ids);
     }
+}
+
+/// Whether `run` is a note's own number: the `w:footnoteRef` or
+/// `w:endnoteRef` that opens a footnote or endnote, with no text of its own.
+fn is_note_own_number(run: &Run) -> bool {
+    (run.has_footnote_ref || run.has_endnote_ref)
+        && run.text.is_empty()
+        && run.footnote_reference_ids.is_empty()
+        && run.endnote_reference_ids.is_empty()
 }
 
 /// `deletion` laid over a run that carried `previous`: deleted text that is
