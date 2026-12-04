@@ -6511,6 +6511,86 @@
     "fixture": "word-windows-edge-paragraph-hairline-single-between-pad6-same-page",
     "docx_sha256": "a0b18fe76cf0dbef4f98fda963c8a3678c6e6abe469380dc7133a80f7c889239"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-pad0-next-column",
+    "docx_sha256": "642add0ce2af8f45884ffb733f6fadc5139514d37c9be6354a3e7c8442e92b5f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-pad2-next-column",
+    "docx_sha256": "4f8a9a6db8eb231c4b473193e23e31f027255f88eecc8bf615183f08432946dd"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-pad0-next-column",
+    "docx_sha256": "8428c4fcb90e3e047a1c2d33ff92ed7836d84b543761311df00189736b78a758"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-pad2-next-column",
+    "docx_sha256": "fc470179d598720b6967bb9cd92cfd129784267429cbb613e87a7c5b57dede85"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size16-pad0-next-column",
+    "docx_sha256": "8c1756e8124d6e9a9b4e731b4a16f9897f85c48591c4295e21114336dc97269b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size16-pad2-next-column",
+    "docx_sha256": "521fb25ba88c1f53870acfe9b72e7fa586a0622ef7982264d7f99a5bc2ced5b6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size8-pad0-next-column",
+    "docx_sha256": "bd132b6cfa3440e9085d7862041f151784971676cd17c3dd2285c225f61f2e6c"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size8-pad2-next-column",
+    "docx_sha256": "ff16a40249c5642230fd6d70200c9279f8232247a081bfc0da8de6307ecc55c0"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-pad0-explicit-column",
+    "docx_sha256": "710fc087f6062702e6ff12ae1859c6b033df78d20b2dea39ea017a7007cec808"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-pad0-explicit-page",
+    "docx_sha256": "3acd36ad61e3caa313e5106db15b195c810dd97f63f2f8f96eb5fc670e44783e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-pad0-explicit-column",
+    "docx_sha256": "02828bc45392d0148914247dd4d3191acaab9edff0b353ddb50e5c37abbc39c4"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-pad0-explicit-page",
+    "docx_sha256": "8023832eade7d40a531b53ddff9a205a244c6484d41bbe8f4d317cdb04f8dfa5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size16-pad0-explicit-column",
+    "docx_sha256": "824cdb68693f2782fc81a58d154e080bf2a59969327c5c7b86d3ebfa32ccc195"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size16-pad0-explicit-page",
+    "docx_sha256": "bd192a0d0c774fbf7ab7e53cf5cc52926df47c14fa642498fbf58be3b7a0b1c1"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size8-pad0-explicit-column",
+    "docx_sha256": "14b10415332dd8792dbefaedfb14f46e40a49012dd53a1832f7e58cad8124ab5"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-size8-pad0-explicit-page",
+    "docx_sha256": "8a4a7fc7812418e80524165507d66319bcfe6a8162863471d02e9989ccb99a04"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-between-pad-default-next-page",
+    "docx_sha256": "372fb3ce1e8091044df6d35d4bc5d4500b1427aa33c20652239a64e0a4376c41"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-between-pad-default-same-page",
+    "docx_sha256": "11bb1994e9f0ac6adedb4ec90dbd8fb982e9d879203b2b22c142254469c8ac1f"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-between-pad-default-next-page",
+    "docx_sha256": "6d2d2bfc8297c3f35f586c2ffb3e7148a27a59c17883f4bc5a3fee7f4c56d2e7"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-single-between-pad-default-same-page",
+    "docx_sha256": "3bc4a9420bc01974a777597e949b655e816a7faf9f7c952b577d43e7603b2d92"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

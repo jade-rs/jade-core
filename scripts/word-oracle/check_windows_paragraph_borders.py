@@ -16,7 +16,8 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_hairline_pattern_cases import (
-    crossed_flow_pattern_variants, divider_padding_variants, same_flow_pattern_variants,
+    column_padding_variants, crossed_flow_pattern_variants, default_padding_variants,
+    divider_padding_variants, explicit_padding_variants, same_flow_pattern_variants,
 )
 from generate_windows_hairline_keep_cases import (
     hairline_dot_grid_variants,
@@ -126,6 +127,9 @@ HAIRLINE_DOT_GRID_CAPTURE_SHA256 = '1b34a0ed097d78e435786c8506d00df75c4d84bb1a6c
 SAME_FLOW_PATTERNS_CAPTURE_SHA256 = '2aa3a804366dbf381051f68d76e0acff9bc4814e9af2bc325572ff0ac52d7ff5'
 CROSSED_FLOW_PATTERNS_CAPTURE_SHA256 = '0e6131c73b6a14e23a5836ea86b73ebf72e08fa6da7e90e69a1523b790d96f9e'
 DIVIDER_PADDING_CAPTURE_SHA256 = '0bd826d33a2fafbbfc6b30f272a60a1db1926a62e8ef56ea2eb576c2fa2ac9a8'
+COLUMN_PADDING_CAPTURE_SHA256 = 'a58cbcb1bdce815783fff9237cff78a6416a30fb12dc1520ff67546192c86766'
+EXPLICIT_PADDING_CAPTURE_SHA256 = '2fac2e10dd854756ad7133ccfa42cabf5753bc1264ac9b3b8f97f3113950c5af'
+OMITTED_PADDING_CAPTURE_SHA256 = 'a57b44178cd604851b4cedda376422b43122dc614f92d07f8e14a68326291b46'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -612,8 +616,14 @@ if __name__ == '__main__':
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
 
-    check_capture(CAPTURE_ROOT / 'paragraph-divider-padding' / f'word-{WORD_VERSION}.zip',
-                  DIVIDER_PADDING_CAPTURE_SHA256, {name for _, name, _ in divider_padding_variants()},
-                  args.output_directory.resolve(), args.native_executable.resolve(),
-                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
-                  independent_print_layout=True, compare_vector_shapes=compare_hairline_divider_padding)
+    for mode, digest, variants in (
+        ('divider-padding', DIVIDER_PADDING_CAPTURE_SHA256, divider_padding_variants),
+        ('column-padding', COLUMN_PADDING_CAPTURE_SHA256, column_padding_variants),
+        ('explicit-padding', EXPLICIT_PADDING_CAPTURE_SHA256, explicit_padding_variants),
+        ('omitted-padding', OMITTED_PADDING_CAPTURE_SHA256, default_padding_variants),
+    ):
+        check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
+                      digest, {name for _, name, _ in variants()},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=compare_hairline_divider_padding)
