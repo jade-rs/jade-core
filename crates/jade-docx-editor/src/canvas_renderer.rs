@@ -25875,6 +25875,7 @@ where
                     &inline_maths,
                     column_right,
                     line_height,
+                    jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref),
                     options.shown_formatting_marks().paragraph_marks,
                     render_changes,
                     comment_ranges,
@@ -28228,6 +28229,7 @@ where
                         start,
                         length,
                         outer,
+                        is_last_line && borders.outgoing.is_none(),
                         trim_subdot_end,
                         commands_out,
                     ) {
@@ -28424,11 +28426,6 @@ where
         }
     }
 
-    /// Paints one paragraph border rule in its line style. The rule runs
-    /// `length` from `start` along its edge (x for top and bottom, y for
-    /// left and right); its band is `thickness` across, from `outer` — the
-    /// band edge away from the text — inwards.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn paint_word_pdf_close_dash_tiles(
         &mut self,
@@ -28439,6 +28436,7 @@ where
         start: f64,
         length: f64,
         outer: f64,
+        closes_box: bool,
         trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> bool {
@@ -28487,22 +28485,77 @@ where
             let bottom = (mark + run * width).min(full_end);
             self.fill_vector_rect(left, top, width, bottom - top, &edge.color, commands_out);
         }
-        self.paint_paragraph_border_edge(
-            edge,
-            side,
-            full_end,
-            (end - full_end).max(0.0),
-            outer,
-            edge.width_px,
-            None,
-            true,
-            0.0,
-            trim_subdot_end,
-            commands_out,
-        );
+        let tail_height = (end - full_end).max(0.0);
+        // The last clipped tile of a resumed box supplies its own mask.
+        let rows = ((tail_height / dot).round() as usize) / 3;
+        if closes_box && !shared_with_leading_column && rows >= 2 {
+            self.paint_word_pdf_close_dash_mask(
+                left,
+                full_end,
+                width,
+                tail_height,
+                rows,
+                2.0 * dot,
+                &edge.color,
+                commands_out,
+            );
+        } else {
+            self.paint_paragraph_border_edge(
+                edge,
+                side,
+                full_end,
+                tail_height,
+                outer,
+                edge.width_px,
+                None,
+                true,
+                0.0,
+                trim_subdot_end,
+                commands_out,
+            );
+        }
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn paint_word_pdf_close_dash_mask(
+        &self,
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+        rows: usize,
+        shift: f64,
+        color: &Rc<str>,
+        commands_out: &mut Option<&mut Vec<DrawCommand>>,
+    ) {
+        let pixel_height = height / rows as f64;
+        let period = 5.0 * width;
+        let pdf_inset = 0.6 * windows_word_dash_width_px(0.0);
+        let mut ink_start = None;
+        for row in 0..=rows {
+            let y = top + pixel_height * row as f64;
+            let sample = y + pixel_height * 0.5 - shift;
+            if row < rows && sample.rem_euclid(period) < 4.0 * width {
+                ink_start.get_or_insert(y);
+            } else if let Some(start) = ink_start.take() {
+                self.fill_vector_rect(
+                    left,
+                    start + pdf_inset,
+                    width,
+                    y - start,
+                    color,
+                    commands_out,
+                );
+            }
+        }
+    }
+
+    /// Paints one paragraph border rule in its line style. The rule runs
+    /// `length` from `start` along its edge (x for top and bottom, y for
+    /// left and right); its band is `thickness` across, from `outer` — the
+    /// band edge away from the text — inwards.
+    #[allow(clippy::too_many_arguments)]
     fn paint_paragraph_border_edge(
         &self,
         edge: &ResolvedBorderEdge,
@@ -28580,6 +28633,59 @@ where
                 }
             };
             let side_pdf_shift = if clip_to_dot { dash_origin } else { 0.0 };
+            if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_some() {
+                let period = 5.0 * width;
+                let tile_start = clip(start);
+                let tile_end = clip(end);
+                let complete_tiles = ((tile_end - tile_start) / period + 1e-7).floor() as usize;
+                let full_rows = ((period / device_dot).round() as usize) / 3;
+                if complete_tiles > 0 && full_rows >= 2 {
+                    let left = center - width * 0.5;
+                    for tile in 0..complete_tiles {
+                        let top = tile_start + tile as f64 * period;
+                        self.paint_word_pdf_close_dash_mask(
+                            left,
+                            top,
+                            width,
+                            period,
+                            full_rows,
+                            side_pdf_shift,
+                            &edge.color,
+                            commands_out,
+                        );
+                    }
+                    let top = tile_start + complete_tiles as f64 * period;
+                    let height = (tile_end - top).max(0.0);
+                    let rows = ((height / device_dot).round() as usize) / 3;
+                    if rows >= 2 {
+                        self.paint_word_pdf_close_dash_mask(
+                            left,
+                            top,
+                            width,
+                            height,
+                            rows,
+                            side_pdf_shift,
+                            &edge.color,
+                            commands_out,
+                        );
+                    } else {
+                        self.paint_paragraph_border_edge(
+                            edge,
+                            side,
+                            top,
+                            height,
+                            outer,
+                            thickness,
+                            double_join,
+                            windows_pattern,
+                            0.0,
+                            trim_subdot_end,
+                            commands_out,
+                        );
+                    }
+                    return;
+                }
+            }
             for (offset, run) in
                 border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0)
             {
@@ -28734,6 +28840,7 @@ where
         inline_maths: &InlineMaths,
         column_right_edge: f64,
         line_height: f64,
+        auto_line_multiple: Option<f64>,
         show_formatting_marks: bool,
         render_changes: bool,
         comment_ranges: &[CommentRange],
@@ -30475,24 +30582,29 @@ where
                             )
                     })
                     .and_then(|borders| {
-                        // Word fits the divider with the last line of a
-                        // continuing box. A closing edge also reserves space
-                        // when an exact or minimum height sets the line spacing.
+                        // Fit the separator with the last line of a continuing box.
                         borders
                             .outgoing
                             .and_then(|outgoing| outgoing.separator)
                             .map(|(width, padding)| width + padding)
                             .or_else(|| {
-                                if paragraph_style.exact_line_spacing
-                                    || windows_minimum_leading > 0.0
-                                {
-                                    borders
-                                        .incoming
-                                        .and(borders.bottom.as_ref())
-                                        .map(|edge| edge.width_px + edge.space_px)
-                                } else {
-                                    None
-                                }
+                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
+                                    // A closing border fits beside the single-spaced
+                                    // band. Added automatic leading can extend past
+                                    // the body limit once the line has been placed.
+                                    let single_line_fit = auto_line_multiple
+                                        .filter(|&multiple| {
+                                            multiple > 1.0
+                                                && !has_inline_object
+                                                && paragraph_style.word_grid_line_sizing.is_none()
+                                        })
+                                        .map_or(fit_height, |multiple| {
+                                            (line_height / multiple)
+                                                .max(top_leading + content_height)
+                                                .min(fit_height)
+                                        });
+                                    edge.space_px + edge.width_px + single_line_fit - fit_height
+                                })
                             })
                     })
                     .unwrap_or(0.0);
