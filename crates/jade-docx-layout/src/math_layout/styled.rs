@@ -819,19 +819,34 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
     fn line_metrics(&self, ink: MathMetrics) -> MathMetrics {
         #[cfg(feature = "opentype-math")]
         {
-            let windows_fraction = self.word_fraction_line_metrics
-                && crate::line_metrics::word_layout_platform()
-                    == crate::line_metrics::WordLayoutPlatform::Windows;
+            let windows = crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Windows;
+            let windows_fraction = windows && self.word_fraction_line_metrics;
             let mut style = self.style;
-            if windows_fraction {
-                // The MATH leading follows the explicit equation run size,
-                // just as its fraction shifts and inter-atom spacing do.
-                if let Some(glyph) = self.plan.glyphs.iter().find(|glyph| {
-                    glyph.visible
-                        && glyph.baseline == 0.0
-                        && glyph.style.family.eq_ignore_ascii_case("Cambria Math")
-                }) {
-                    style.size_px = glyph.style.size_px;
+            if windows_fraction
+                || (windows
+                    && self.options.display
+                    && style.family.eq_ignore_ascii_case("Cambria Math"))
+            {
+                // Word measures the display line at the equation's baseline run size.
+                // A fraction uses its opening run for leading as well as its shifts.
+                let mut baseline_sizes = self
+                    .plan
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| {
+                        glyph.visible
+                            && glyph.baseline == 0.0
+                            && glyph.style.family.eq_ignore_ascii_case("Cambria Math")
+                    })
+                    .map(|glyph| glyph.style.size_px);
+                let line_size = if windows_fraction {
+                    baseline_sizes.next()
+                } else {
+                    baseline_sizes.reduce(f64::max)
+                };
+                if let Some(size) = line_size {
+                    style.size_px = size;
                 }
             }
             if let Some(font) = self

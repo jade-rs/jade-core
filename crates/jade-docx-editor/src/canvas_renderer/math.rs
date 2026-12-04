@@ -810,25 +810,30 @@ impl DisplayMathStyle<'_> {
         family: &'a str,
     ) -> jade_docx_layout::math_layout::styled::MathTextStyle<'a> {
         let mut style = self.boxed_math_style(family);
-        if let Some(properties) = math.properties.as_deref() {
-            let mark = properties.mark_run_properties.as_ref();
-            // The paragraph mark size is separate from the equation runs.
-            // Inherit the paragraph style/default size; explicit math run
-            // sizes still override it in the layout plan.
-            if let Some(size) = properties
-                .style
-                .as_deref()
-                .and_then(|id| self.styles.and_then(|s| s.resolve_font_size(id)))
-                .filter(|size| size.is_finite() && *size > 0.0)
-            {
-                style.size_px = points_to_px(size);
-            }
-            if let Some(family) = mark
-                .and_then(|p| p.fonts.as_ref())
-                .and_then(|f| f.ascii.as_deref().or(f.h_ansi.as_deref()))
-            {
-                style.family = family;
-            }
+        let properties = math.properties.as_deref();
+        let inherited_size = self.styles.and_then(|styles| {
+            use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+            let explicit_style = properties.and_then(|properties| properties.style.as_deref());
+            let style_id = match explicit_style {
+                Some(style_id) => style_id,
+                None if word_layout_platform() == WordLayoutPlatform::Windows => {
+                    styles.default_paragraph_style_id()?
+                }
+                None => return None,
+            };
+            styles.resolve_font_size(style_id)
+        });
+        // Word inherits from the paragraph style. The paragraph mark has
+        // its own size, and explicit equation runs override the inherited size.
+        if let Some(size) = inherited_size.filter(|size| size.is_finite() && *size > 0.0) {
+            style.size_px = points_to_px(size);
+        }
+        if let Some(family) = properties
+            .and_then(|properties| properties.mark_run_properties.as_ref())
+            .and_then(|mark| mark.fonts.as_ref())
+            .and_then(|fonts| fonts.ascii.as_deref().or(fonts.h_ansi.as_deref()))
+        {
+            style.family = family;
         }
         style
     }

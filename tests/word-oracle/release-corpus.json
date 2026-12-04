@@ -52447,6 +52447,54 @@
       "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-offset-compat12",
       "docx_sha256": "897853c5db1da3cb4988cd8eabbda1f74bbcf18deb6b2ac4caec3fca60749808"
     },
+  {
+    "fixture": "word-windows-edge-math-size-default-paragraph-19",
+    "docx_sha256": "ae882fcef3b6b4e871d300706e02ac12d3da4336423abce918c197ee29a9d6b4"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-default-paragraph-21",
+    "docx_sha256": "d1db29354e90dc6eb1a5f9780d17558c2ab83dd6228a9b03cb57014f5ec37920"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-default-paragraph-24",
+    "docx_sha256": "66a28a5ad9573b4a6916211ce9724f4364babaffa151fe64730534550c0ff44d"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-default-paragraph-28",
+    "docx_sha256": "3c82c4faa7b7871b17ccdda3b96fbfe66aafa89a2e09ef8b70f84722671ea0d8"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-direct-run-19",
+    "docx_sha256": "8e572bc6b173df2229f5525545d19750cc2d6f13f980f2504f9eb7f601fd20b4"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-direct-run-21",
+    "docx_sha256": "415b2165e5765d6626cb01330eb9f5a85b89199d8a6ff9896b1dad56a4c76ea7"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-direct-run-24",
+    "docx_sha256": "c156fe7cb3a51503d323bfd089a001c849230951142430c1c9241b4ae4b39ca7"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-direct-run-28",
+    "docx_sha256": "c21487c9354be8a33b7e85da3ab1a4d69e3362861c379efff406e63d97b4f4da"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-named-paragraph-19",
+    "docx_sha256": "3b35d91d7949e7f836f50d3b28a63d62d3d3d9027b5b3adb5c87737b4c9f74da"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-named-paragraph-21",
+    "docx_sha256": "de248275255b3d0409723785d112f6ffd77fe068f24136180c7a784360f1c06a"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-named-paragraph-24",
+    "docx_sha256": "6da20cf7fb1874417412d484105a06143ba6f82d253b5a5136cd77fcb0d4bd35"
+  },
+  {
+    "fixture": "word-windows-edge-math-size-named-paragraph-28",
+    "docx_sha256": "547aa496ad4b17a0dd0d906bb8472e93c11e14221b937ae7da11284361e969f1"
+  },
     {
       "fixture": "word-windows-edge-metafile-shapes-emf-round-rectangle-equal-compat12",
       "docx_sha256": "b233524b0050eaae384d040e607f105803a4e74b3b92365d0c95e976ac1a5d4d"
