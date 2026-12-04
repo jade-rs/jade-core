@@ -1250,11 +1250,9 @@ pub(crate) fn split_runs_at_preserving_source(
         if offset > run_start && offset < run_end {
             let split_point = offset - run_start;
             let split_point = clamp_to_char_boundary(&runs[index].text, split_point);
-            let mut new_run = runs[index].with_text_range(split_point..len);
-            runs[index].replace_text_range(split_point..len, "");
-            new_run.node_id = None;
-            new_run.text_node_id = None;
-            new_run.revision_node_id = None;
+            // A floating drawing among the text goes with the piece it is
+            // in, the run's XML with it (`Run::split_off_text`).
+            let mut new_run = runs[index].split_off_text(split_point);
             // The right half continues the left half's ruby base; the guide
             // stays with the run that starts it.
             if let Some(ruby) = new_run

@@ -12,6 +12,12 @@ pub struct RunTextControls {
     /// Byte offsets of `\n` breaks with a `w:clear` other than `none`, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub break_clears: Vec<(usize, BreakClear)>,
+    /// Where among the run's text its floating drawing (picture, shape or
+    /// text box) sits, when it shares the run with text: `AB<w:drawing/>CD`
+    /// is 2. Edits keep it in place, and a split gives the drawing to one
+    /// piece, the one it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_offset: Option<usize>,
 }
 
 /// Where the line after a text-wrapping break resumes around floating
@@ -43,7 +49,9 @@ impl BreakClear {
 
 impl RunTextControls {
     fn is_empty(&self) -> bool {
-        self.literal_soft_hyphens.is_empty() && self.break_clears.is_empty()
+        self.literal_soft_hyphens.is_empty()
+            && self.break_clears.is_empty()
+            && self.object_offset.is_none()
     }
 }
 
@@ -59,6 +67,56 @@ impl Run {
                 .push(start + offset);
         }
         self.text.push_str(text);
+    }
+
+    /// Record that the run's floating drawing sits at `offset` in its text.
+    pub(crate) fn set_object_offset(&mut self, offset: usize) {
+        self.text_controls
+            .get_or_insert_with(Default::default)
+            .object_offset = Some(offset);
+    }
+
+    /// Where among the run's text its floating drawing sits, when the
+    /// drawing shares the run with text.
+    pub fn object_offset(&self) -> Option<usize> {
+        self.text_controls
+            .as_ref()
+            .and_then(|controls| controls.object_offset)
+            .filter(|_| self.image.is_some() || self.text_box.is_some())
+    }
+
+    /// Splits off the text from `at` on as a new run, as an edit splitting
+    /// the run does. A floating drawing sharing the run with text goes to
+    /// the piece it is in, and the run's XML identity with it, so the
+    /// drawing keeps its source XML and is saved once; the other piece is
+    /// new. Without one, the new piece is the text after `at`.
+    pub fn split_off_text(&mut self, at: usize) -> Run {
+        let len = self.text.len();
+        let mut right = self.with_text_range(at..len);
+        self.replace_text_range(at..len, "");
+        if right.object_offset().is_some() {
+            self.image = None;
+            self.text_box = None;
+            self.clear_object_offset();
+            right.node_id = self.node_id.take();
+            right.text_node_id = self.text_node_id.take();
+            right.revision_node_id = self.revision_node_id.take();
+        } else {
+            right.node_id = None;
+            right.text_node_id = None;
+            right.revision_node_id = None;
+        }
+        right
+    }
+
+    /// Forgets where the run's drawing sat among its text.
+    pub fn clear_object_offset(&mut self) {
+        if let Some(controls) = self.text_controls.as_mut() {
+            controls.object_offset = None;
+            if controls.is_empty() {
+                self.text_controls = None;
+            }
+        }
     }
 
     /// Record that the `\n` at `offset` clears floating objects.
@@ -143,6 +201,10 @@ impl Run {
             let controls = RunTextControls {
                 literal_soft_hyphens: literals,
                 break_clears,
+                // A case transform keeps the text's characters in place.
+                object_offset: controls
+                    .object_offset
+                    .map(|offset| offset.min(replacement.len())),
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -170,6 +232,13 @@ impl Run {
             controls
                 .break_clears
                 .retain_mut(|(offset, _)| rebase(offset));
+            // The drawing stays where it was among the text: after text put
+            // in front of it, and where the text around it was taken out.
+            if let Some(offset) = controls.object_offset.as_mut() {
+                if !rebase(offset) {
+                    *offset = range.start;
+                }
+            }
             if controls.is_empty() {
                 self.text_controls = None;
             }
@@ -199,9 +268,25 @@ impl Run {
                     .filter(|(offset, _)| range.contains(offset))
                     .map(|(offset, clear)| (offset - range.start, clear))
                     .collect(),
+                // The drawing is in the slice that holds its place: the one
+                // starting at or before it and ending after it, or the
+                // run's last one when it is at the very end.
+                object_offset: controls
+                    .object_offset
+                    .filter(|&offset| {
+                        range.start <= offset
+                            && (offset < range.end
+                                || (offset == range.end && range.end == self.text.len()))
+                    })
+                    .map(|offset| offset - range.start),
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });
+        // A slice without the drawing's place does not hold the drawing.
+        if self.object_offset().is_some() && run.object_offset().is_none() {
+            run.image = None;
+            run.text_box = None;
+        }
         run
     }
 }

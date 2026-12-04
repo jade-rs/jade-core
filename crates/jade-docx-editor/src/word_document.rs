@@ -36304,7 +36304,13 @@ impl WordDocument {
                         XmlNode::Element(Self::clone_element_fresh(raw, properties)),
                     );
                 }
-                if !is_drawing {
+                // The drawing has its own run now, so no piece places it
+                // among text.
+                piece.clear_object_offset();
+                if is_drawing {
+                    piece.image = run.image.clone();
+                    piece.text_box = run.text_box.clone();
+                } else {
                     piece.image = None;
                 }
                 piece.node_id = Some(element.id);
@@ -40253,10 +40259,7 @@ impl WordDocument {
                 while split_point > 0 && !runs[index].text.is_char_boundary(split_point) {
                     split_point = split_point.saturating_sub(1);
                 }
-                let mut new_run = runs[index].with_text_range(split_point..len);
-                runs[index].replace_text_range(split_point..len, "");
-                new_run.node_id = None;
-                new_run.text_node_id = None;
+                let new_run = runs[index].split_off_text(split_point);
 
                 runs.insert(index + 1, new_run);
                 index += 1;
@@ -42352,6 +42355,9 @@ impl WordDocument {
         let mut page_break_templates = Vec::new();
         let mut tab_templates = Vec::new();
         let mut logical_offset = 0usize;
+        // Where the run's floating drawing now sits among its edited text,
+        // when it shares the run with text; its old place otherwise.
+        let object_offset = run.object_offset();
         // A result nested in a field's instruction (an IF's operand) is text
         // the model never reads: it holds the run as empty. Rebuilt from the
         // model, the text would be lost. Only there: elsewhere an empty model
@@ -42477,14 +42483,14 @@ impl WordDocument {
                     if preserve_drawings {
                         preserved_text_box_drawing = true;
                         preserved_inline_children.push(PreservedRunChild {
-                            offset: logical_offset,
+                            offset: object_offset.unwrap_or(logical_offset),
                             node: XmlNode::Element(element),
                             consumed_text: None,
                         });
                     } else if existing_text_box_drawing.is_none() {
                         // A text box's drawing is rebuilt around its existing
                         // graphic (see `create_text_box_drawing_element`).
-                        rebuilt_text_box_offset = logical_offset;
+                        rebuilt_text_box_offset = object_offset.unwrap_or(logical_offset);
                         rebuilt_text_box_child_index = preserved_inline_children.len();
                         existing_text_box_drawing = Some(element);
                     }
@@ -42498,7 +42504,7 @@ impl WordDocument {
                     preserved_text_box_drawing = run.text_box.is_some();
                     preserved_image_drawing = run.image.is_some();
                     preserved_inline_children.push(PreservedRunChild {
-                        offset: logical_offset,
+                        offset: object_offset.unwrap_or(logical_offset),
                         node: XmlNode::Element(element),
                         consumed_text: None,
                     });
@@ -42519,7 +42525,7 @@ impl WordDocument {
                         if let XmlNode::Element(choice) = &mut element.children[choice_index] {
                             if let XmlNode::Element(drawing) = choice.children.remove(drawing_index)
                             {
-                                rebuilt_text_box_offset = logical_offset;
+                                rebuilt_text_box_offset = object_offset.unwrap_or(logical_offset);
                                 rebuilt_text_box_child_index = preserved_inline_children.len();
                                 existing_text_box_drawing = Some(drawing);
                             }
@@ -42532,7 +42538,7 @@ impl WordDocument {
                     if preserve_drawings {
                         preserved_image_drawing = true;
                         preserved_inline_children.push(PreservedRunChild {
-                            offset: logical_offset,
+                            offset: object_offset.unwrap_or(logical_offset),
                             node: XmlNode::Element(element),
                             consumed_text: None,
                         });
@@ -42569,7 +42575,7 @@ impl WordDocument {
                 {
                     preserved_text_box_drawing = true;
                     preserved_inline_children.push(PreservedRunChild {
-                        offset: logical_offset,
+                        offset: object_offset.unwrap_or(logical_offset),
                         node: XmlNode::Element(element),
                         consumed_text: None,
                     });
@@ -42605,7 +42611,7 @@ impl WordDocument {
                 {
                     preserved_image_drawing = true;
                     preserved_inline_children.push(PreservedRunChild {
-                        offset: logical_offset,
+                        offset: object_offset.unwrap_or(logical_offset),
                         node: XmlNode::Element(element),
                         consumed_text: None,
                     });
@@ -47159,6 +47165,7 @@ impl WordDocument {
                 Box::new(crate::document::RunTextControls {
                     literal_soft_hyphens: literal_offsets,
                     break_clears,
+                    object_offset: None,
                 })
             });
         Some((combined, pieces.len()))

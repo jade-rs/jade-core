@@ -400,6 +400,8 @@ impl DocumentParser {
         let mut current_paragraph_is_math_wrapper = false;
         let mut current_run: Option<Run> = None;
         let mut current_run_image: Option<RunImage> = None;
+        // Where the run's drawing came among its text so far.
+        let mut current_run_object_offset: Option<usize> = None;
         let mut current_run_text_box: Option<RunTextBox> = None;
         let mut current_text = String::new();
         let mut in_text = false;
@@ -1215,6 +1217,7 @@ impl DocumentParser {
                             current_run_props = Some(RunProperties::default());
                             current_run_image = None;
                             current_run_text_box = None;
+                            current_run_object_offset = None;
                             let current_field = active_fields
                                 .iter()
                                 .rev()
@@ -1924,6 +1927,10 @@ impl DocumentParser {
                             });
                         }
                         b"w:drawing" => {
+                            if current_run_object_offset.is_none() {
+                                current_run_object_offset =
+                                    current_run.as_ref().map(|run| run.text.len());
+                            }
                             if let Some(drawing) = self.parse_drawing(reader)? {
                                 match drawing {
                                     DrawingObject::Image(mut image) => {
@@ -1959,11 +1966,17 @@ impl DocumentParser {
                             // on reopen.
                             if current_run_text_box.is_some() || current_run_image.is_some() {
                                 Self::consume_element(reader, b"w:pict")?;
-                            } else if let Some(drawing) = self.parse_vml_picture(reader)? {
-                                match drawing {
-                                    DrawingObject::Image(image) => current_run_image = Some(image),
-                                    DrawingObject::TextBox(text_box) => {
-                                        current_run_text_box = Some(text_box)
+                            } else {
+                                current_run_object_offset =
+                                    current_run.as_ref().map(|run| run.text.len());
+                                if let Some(drawing) = self.parse_vml_picture(reader)? {
+                                    match drawing {
+                                        DrawingObject::Image(image) => {
+                                            current_run_image = Some(image)
+                                        }
+                                        DrawingObject::TextBox(text_box) => {
+                                            current_run_text_box = Some(text_box)
+                                        }
                                     }
                                 }
                             }
@@ -3745,6 +3758,23 @@ impl DocumentParser {
                             run.properties = current_run_props.take();
                             run.image = current_run_image.take();
                             run.text_box = current_run_text_box.take();
+                            // A floating drawing among the run's text keeps
+                            // its place there through edits (`object_offset`).
+                            let floating = run
+                                .image
+                                .as_ref()
+                                .map(|image| &image.layout)
+                                .or_else(|| run.text_box.as_ref().map(|shape| &shape.layout))
+                                .is_some_and(|layout| layout.kind == RunImageKind::Floating);
+                            if let Some(offset) = current_run_object_offset.take() {
+                                if floating
+                                    && !run.text.is_empty()
+                                    && current_run_field.is_none()
+                                    && run.text.is_char_boundary(offset)
+                                {
+                                    run.set_object_offset(offset);
+                                }
+                            }
                             if let Some(kind) = current_run_field.take() {
                                 let cached_text = if current_run_field_text.is_empty() {
                                     None
