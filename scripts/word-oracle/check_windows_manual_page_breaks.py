@@ -697,7 +697,31 @@ def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
                   independent_print_layout=True)
 
 
-def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=False):
+def raster_picture_ink_bounds(pdf, page_number, image_index):
+    import numpy
+
+    with pymupdf.open(pdf) as document:
+        page = document[page_number]
+        image = page.get_image_info(xrefs=True)[image_index]
+        mask_ref = next((mask for xref, mask, *_ in page.get_images(full=True)
+                         if xref == image['xref']), 0)
+        left, top, right, bottom = image['bbox']
+        if not mask_ref:
+            return left, top, right, bottom
+        mask = pymupdf.Pixmap(document, mask_ref)
+        pixels = numpy.frombuffer(mask.samples, dtype=numpy.uint8).reshape(mask.height, mask.width)
+        rows, columns = numpy.nonzero(pixels)
+        require(rows.size > 0, f'{pdf}: picture has a fully transparent mask')
+        dx = (right - left) / mask.width
+        dy = (bottom - top) / mask.height
+        return (left + columns.min() * dx, top + rows.min() * dy,
+                left + (columns.max() + 1) * dx, top + (rows.max() + 1) * dy)
+
+
+def compare_facing_picture_bounds(
+    word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False,
+    pictures_per_page=1, allow_transparent_padding=False,
+):
     import math
     import pymupdf
 
@@ -708,16 +732,27 @@ def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=Fa
     word_pages = page_images(word_pdf)
     native_pages = page_images(native_pdf)
     require(len(word_pages) == len(native_pages), f'{label}: picture page count changed')
+    if single_picture:
+        require(sum(map(len, word_pages)) == 1, f'{label}: expected one picture in the Word PDF')
     for page, (word, native) in enumerate(zip(word_pages, native_pages), 1):
-        require(len(word) == len(native) == 1, f'{label} page {page}: expected one picture on both surfaces')
-        expected = word[0]
-        if raster_grid:
-            # A fractional cell origin expands to whole pixels in the native
-            # PDF's 96 dpi image layer.
-            expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
-                             zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
-        require(all(abs(a - b) <= (.03 if raster_grid else .375) for a, b in zip(expected, native[0])),
-                f'{label} page {page}: picture bounds {expected} differ from {native[0]}')
+        require(len(word) == len(native), f'{label} page {page}: picture count differs from Word')
+        if single_picture and not word:
+            continue
+        require(len(word) == pictures_per_page,
+                f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
+        for index, (expected, actual) in enumerate(zip(word, native), 1):
+            if raster_grid:
+                # Fractional origins expand to whole pixels in the native
+                # PDF's 96 dpi image layer.
+                expected = tuple(round_edge(value / .75) * .75 for value, round_edge in
+                                 zip(expected, (math.floor, math.floor, math.ceil, math.ceil)))
+            tolerance = .03 if raster_grid else .375
+            if allow_transparent_padding and any(abs(a - b) > tolerance for a, b in zip(expected, actual)):
+                # A quarter-turn can expand the raster allocation by a
+                # transparent pixel at a grid edge. Compare the painted bounds.
+                actual = raster_picture_ink_bounds(native_pdf, page - 1, index - 1)
+            require(all(abs(a - b) <= tolerance for a, b in zip(expected, actual)),
+                    f'{label} page {page} picture {index}: bounds {expected} differ from {actual}')
 
 
 def check_facing_drawings(output_dir, native_executable, system_fonts):
@@ -736,7 +771,7 @@ def check_facing_drawings(output_dir, native_executable, system_fonts):
                       independent_print_layout=True, compare_vector_shapes=shapes)
 
 
-def compare_picture_text_layer(word_pdf, native_pdf, label):
+def compare_picture_text_layer(word_pdf, native_pdf, label, *, pictures=1):
     import pymupdf
 
     def behind_text(pdf):
@@ -745,16 +780,21 @@ def compare_picture_text_layer(word_pdf, native_pdf, label):
             marks = document[0].get_bboxlog()
         images = [(index, pymupdf.Rect(bounds)) for index, (kind, bounds) in enumerate(marks)
                   if kind == 'fill-image']
-        require(len(images) == 1, f'{label}: expected one layer-control picture')
-        image_index, image_bounds = images[0]
-        overlapping = [index for index, (kind, bounds) in enumerate(marks)
-                       if kind == 'fill-text' and image_bounds.intersects(pymupdf.Rect(bounds))]
-        require(overlapping, f'{label}: expected text overlapping the picture')
-        after = [index > image_index for index in overlapping]
-        require(all(after) or not any(after), f'{label}: overlapping text is split across picture layers')
-        return all(after)
+        require(len(images) == pictures, f'{label}: expected {pictures} layer-control pictures')
+        layers = []
+        for image_index, image_bounds in images:
+            overlapping = [index for index, (kind, bounds) in enumerate(marks)
+                           if kind == 'fill-text' and image_bounds.intersects(pymupdf.Rect(bounds))]
+            require(overlapping, f'{label}: expected text overlapping the picture')
+            after = [index > image_index for index in overlapping]
+            require(all(after) or not any(after), f'{label}: overlapping text is split across picture layers')
+            layers.append(all(after))
+        return layers
 
-    compare_facing_picture_bounds(word_pdf, native_pdf, label, raster_grid=True)
+    # Image bounds in PDF paint order identify each image in the stack.
+    compare_facing_picture_bounds(
+        word_pdf, native_pdf, label, raster_grid=True, pictures_per_page=pictures,
+    )
     require(behind_text(word_pdf) == behind_text(native_pdf),
             f'{label}: picture paint order differs from Word')
 
@@ -768,6 +808,149 @@ def check_picture_layers(output_dir, native_executable, system_fonts):
         {name for name, *_ in picture_layer_variants()},
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         independent_print_layout=True, compare_vector_shapes=compare_picture_text_layer,
+    )
+
+
+def check_picture_stacks(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_stack_cases import picture_stack_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'drawing-picture-stacks' / f'word-{WORD_VERSION}.zip',
+        '5f829bd3284ad17a8ed050343cd3dfeb681a8a479a763ae59f64b24b90c02536',
+        {name for name, *_ in picture_stack_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        independent_print_layout=True,
+        compare_vector_shapes=partial(compare_picture_text_layer, pictures=2),
+    )
+
+
+def check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_behind_picture_cases import behind_text_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'behind-text-anchor-pictures' / f'word-{WORD_VERSION}.zip',
+        '3411a61da55ff237ec7aa07f39ba92a9da84ab5cd6cc7d823548c491608e8916',
+        {name for name, *_ in behind_text_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+def check_text_anchored_picture_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_wrapped_picture_flow_cases import wrapped_flow_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'text-anchored-picture-flow' / f'word-{WORD_VERSION}.zip',
+        '7f04438e3fae7ceb36b3101a9934d25a70c5c125a575061682251b0184a8737e',
+        {name for name, *_ in wrapped_flow_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+
+def check_rotated_picture_frames(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_rotated_picture_cases import rotated_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'rotated-picture-frames' / f'word-{WORD_VERSION}.zip',
+        '410ada55635994a5285ee4865aa60196381467029d9907ec4ba7fd35c0fc761b',
+        {name for name, *_ in rotated_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
+def check_contour_anchored_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_contour_picture_cases import contour_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'contour-anchored-pictures' / f'word-{WORD_VERSION}.zip',
+        '96eddb82c9f4823289b7e51900b847a4419bad729fa3998a8b06b8ed6d2fd93f',
+        {name for name, *_ in contour_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+def check_contour_text_segments(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_concave_picture_cases import concave_picture_variants
+    from generate_windows_contour_side_gap_cases import contour_side_gap_variants
+
+    for group, digest, variants in (
+        ('picture-contour-side-gaps', 'a441bace7a7caed85ff2fa85ee7c28aef617b900350ea5776ca045ae94c7f884',
+         contour_side_gap_variants),
+        ('concave-picture-contours', '5dbd8ed06b0a02f3a0abe91e4c8b08e95925786aeb8b8b42c273994d8c27ab40',
+         concave_picture_variants),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants()},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+        )
+
+
+def check_modern_contour_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_modern_contour_cases import modern_contour_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'modern-picture-contours' / f'word-{WORD_VERSION}.zip',
+        '709a8ca9aed9cb1b3126f59d00007f2020e98afe2187d9298d9ea3d47426bd66',
+        {name for name, *_ in modern_contour_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+def check_page_split_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_page_split_picture_cases import page_split_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'page-split-picture-anchors' / f'word-{WORD_VERSION}.zip',
+        '8c10298149e39950d59f32db6d2badf731e7fa8165ac7c718710d497478376e9',
+        {name for name, *_ in page_split_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True),
+    )
+
+
+def check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_in_paragraph_picture_cases import in_paragraph_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'in-paragraph-picture-wrap' / f'word-{WORD_VERSION}.zip',
+        '97d0cb945319fb8a70a6b497e11edb727d654b0828ee0d3af3268d9a398214c3',
+        {name for name, *_ in in_paragraph_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
     )
 
 
@@ -861,6 +1044,15 @@ def check(output_dir, native_executable, system_fonts):
     check_facing_drawings(output_dir, native_executable, system_fonts)
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
+    check_picture_stacks(output_dir, native_executable, system_fonts)
+    check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
+    check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
+    check_rotated_picture_frames(output_dir, native_executable, system_fonts)
+    check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
+    check_contour_text_segments(output_dir, native_executable, system_fonts)
+    check_modern_contour_pictures(output_dir, native_executable, system_fonts)
+    check_page_split_pictures(output_dir, native_executable, system_fonts)
+    check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 

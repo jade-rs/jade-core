@@ -1,5 +1,5 @@
-//! macOS provides a colour glyph for joined emoji as one OpenType cluster.
-use super::{with_font_mgr, Font, JoinedGlyph, Typeface};
+//! macOS supplies system colour glyphs for emoji sequences and missing scalars.
+use super::{with_font_mgr, ColorGlyph, Font, Typeface};
 use rustybuzz::ttf_parser::{Face, RawFaceTables};
 use skia_safe::{Data, FontStyle};
 
@@ -42,7 +42,7 @@ impl EmojiFont {
         })
     }
 
-    fn shape(&self, text: &str, size: f32) -> Option<(Font, JoinedGlyph)> {
+    fn shape(&self, text: &str, size: f32) -> Option<(Font, ColorGlyph)> {
         let face = Face::from_raw_tables(RawFaceTables {
             head: self.head.as_bytes(),
             hhea: self.hhea.as_bytes(),
@@ -83,7 +83,7 @@ impl EmojiFont {
         let ink = font.measure_text(&[id][..], None).1;
         Some((
             font,
-            JoinedGlyph {
+            ColorGlyph {
                 id,
                 advance,
                 baseline_shift: ink.bottom.max(0.0),
@@ -92,12 +92,22 @@ impl EmojiFont {
     }
 }
 
-pub(super) fn shape(text: &str, size: f32) -> Option<(Font, JoinedGlyph)> {
-    if !(matches!(
-        text.chars().next().map(u32::from),
-        Some(0x1f000..=0x1faff | 0x2600..=0x27bf)
-    ) && text.contains('\u{200d}'))
-    {
+pub(super) fn shape(
+    text: &str,
+    size: f32,
+    has_styled_glyph: impl FnOnce(char) -> bool,
+) -> Option<(Font, ColorGlyph)> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let candidate = matches!(first as u32, 0x1f000..=0x1faff)
+        || text.contains('\u{fe0f}')
+        || (matches!(first as u32, 0x2600..=0x27bf) && text.contains('\u{200d}'));
+    if !candidate || text.contains('\u{fe0e}') {
+        return None;
+    }
+    // Keep an authored or registered face when it can draw a plain scalar.
+    // A sequence needs shaping, even when the face contains its first scalar.
+    if chars.next().is_none() && has_styled_glyph(first) {
         return None;
     }
     thread_local! {

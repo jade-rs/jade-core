@@ -28,17 +28,21 @@ use jade_docx_layout::layout_cache::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
-/// Immutable command text with control presence resolved once, including
+/// Immutable command text with drawing flags resolved at construction, including
 /// when loading the legacy string-only wire representation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommandText {
-    // The final ASCII byte caches control presence; it is never part of the
+    // The final ASCII byte caches drawing flags; it is never part of the
     // logical text or legacy wire representation. Keeping it in the shared
     // allocation preserves the original two-word command payload.
     encoded: Rc<str>,
 }
 
 impl CommandText {
+    const SOFT_HYPHEN: u8 = 1 << 0;
+    const ZERO_WIDTH_CONTROLS: u8 = 1 << 1;
+    const ARABIC: u8 = 1 << 2;
+
     /// U+00AD starts with C2 in UTF-8. Reject ordinary ASCII/CJK spans with
     /// one byte search before checking the complete scalar, so C2-prefixed
     /// characters such as NBSP never become false control markers.
@@ -53,7 +57,7 @@ impl CommandText {
     }
 
     #[inline]
-    fn control_flags(&self) -> u8 {
+    fn flags(&self) -> u8 {
         // SAFETY: from_plan always appends one ASCII flag byte, including for
         // empty text. The private allocation is immutable; cloning and string
         // deserialization preserve that nonempty representation.
@@ -67,24 +71,44 @@ impl CommandText {
 
     #[inline]
     pub(crate) fn has_soft_hyphen(&self) -> bool {
-        self.control_flags() & 1 != 0
+        self.flags() & Self::SOFT_HYPHEN != 0
     }
 
     #[inline]
     pub(crate) fn has_zero_width_controls(&self) -> bool {
-        self.control_flags() & 2 != 0
+        self.flags() & Self::ZERO_WIDTH_CONTROLS != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_arabic(&self) -> bool {
+        self.flags() & Self::ARABIC != 0
     }
 
     pub(crate) fn from_plan(text: &str, has_soft_hyphen: bool) -> Self {
+        Self::from_text(text, Some(has_soft_hyphen))
+    }
+
+    #[inline(always)]
+    fn from_text(text: &str, has_soft_hyphen: Option<bool>) -> Self {
         let length = text.len().checked_add(1).expect("command text too long");
         let mut encoded = Rc::<[u8]>::new_uninit_slice(length);
         let buffer = Rc::get_mut(&mut encoded).expect("new command text must be unique");
         buffer[..text.len()].write_copy_of_slice(text.as_bytes());
-        let flags =
-            u8::from(has_soft_hyphen) | (u8::from(Self::text_has_zero_width_controls(text)) << 1);
+        let start = Self::first_text_flag_candidate(text, has_soft_hyphen.is_none());
+        let flags = if start == text.len() {
+            u8::from(has_soft_hyphen.unwrap_or(false)) * Self::SOFT_HYPHEN
+        } else {
+            // Previous chunks contain no candidate lead, so a character that
+            // straddles this boundary cannot contribute a flag.
+            let suffix = &text[text.ceil_char_boundary(start)..];
+            let soft_hyphen = has_soft_hyphen.unwrap_or_else(|| Self::text_has_soft_hyphen(suffix));
+            (u8::from(soft_hyphen) * Self::SOFT_HYPHEN)
+                | (u8::from(Self::text_has_zero_width_controls(suffix)) * Self::ZERO_WIDTH_CONTROLS)
+                | (u8::from(executor::text_has_arabic(suffix)) * Self::ARABIC)
+        };
         buffer[text.len()].write(flags);
         // SAFETY: every byte was initialized above, including the cached suffix.
-        // The source is valid UTF-8 and the two flag bits are ASCII (0..=3), so the
+        // The source is valid UTF-8 and the three flag bits are ASCII (0..=7), so the
         // complete allocation is also valid UTF-8. Both DSTs have the same
         // byte length/alignment. into_raw transfers this single Rc ownership
         // exactly once to from_raw; no alias is created or allocation copied.
@@ -96,8 +120,36 @@ impl CommandText {
     }
 
     #[inline]
+    fn first_text_flag_candidate(text: &str, check_soft_hyphen: bool) -> usize {
+        if text.is_ascii() {
+            return text.len();
+        }
+        // E2 differs from the Arabic lead E0 by bit 1. Ignoring bit 5
+        // as well includes the optional C2 lead; C0 is invalid UTF-8.
+        let e0_mask = if check_soft_hyphen { 0xdd } else { 0xfd };
+        let e0_mask = u64::from_ne_bytes([e0_mask; 8]);
+        let (words, tail) = text.as_bytes().as_chunks::<8>();
+        words
+            .iter()
+            .position(|word| {
+                executor::word_may_contain_text_flag(u64::from_le_bytes(*word), e0_mask)
+            })
+            .map_or_else(
+                || {
+                    tail.iter()
+                        .position(|&byte| {
+                            matches!(byte, 0xd8..=0xdb | 0xdd | 0xe0 | 0xe2 | 0xef)
+                                || (check_soft_hyphen && byte == 0xc2)
+                        })
+                        .map_or(text.len(), |index| text.len() - tail.len() + index)
+                },
+                |index| index * 8,
+            )
+    }
+
+    #[inline]
     pub(crate) fn requires_windows_control_paint(&self) -> bool {
-        self.control_flags() != 0
+        self.flags() & (Self::SOFT_HYPHEN | Self::ZERO_WIDTH_CONTROLS) != 0
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
     }
@@ -105,13 +157,13 @@ impl CommandText {
 
 impl From<Rc<str>> for CommandText {
     fn from(text: Rc<str>) -> Self {
-        Self::from_plan(&text, Self::text_has_soft_hyphen(&text))
+        Self::from(text.as_ref())
     }
 }
 
 impl From<&str> for CommandText {
     fn from(text: &str) -> Self {
-        Self::from_plan(text, Self::text_has_soft_hyphen(text))
+        Self::from_text(text, None)
     }
 }
 

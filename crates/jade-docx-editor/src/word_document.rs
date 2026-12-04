@@ -60,6 +60,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -909,6 +910,8 @@ mod review_tools;
 pub use protection::{
     hash_password, EditableRange, EditingKind, EditingRestriction, PasswordHash, WriteProtection,
 };
+#[path = "word_document/move_revisions.rs"]
+mod move_revisions;
 #[path = "word_document/ole_objects.rs"]
 pub mod ole_objects;
 #[cfg(test)]
@@ -6876,10 +6879,58 @@ impl WordDocument {
     }
 
     pub fn table_by_order(&self, target: usize) -> Option<&Table> {
-        let mut counter = 0usize;
-        let document = self.document.as_ref()?;
-        let body = document.body.as_ref()?;
-        Self::table_by_order_in_elements(&body.elements, target, &mut counter)
+        let mut remaining = target;
+        self.visit_body_tables(|table| {
+            if remaining == 0 {
+                ControlFlow::Break(table)
+            } else {
+                remaining -= 1;
+                ControlFlow::Continue(())
+            }
+        })
+        .break_value()
+    }
+
+    /// Visit tables in the order used by the public table indices.
+    fn visit_body_tables<'a, B>(
+        &'a self,
+        mut visit: impl FnMut(&'a Table) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let Some(body) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.body.as_ref())
+        else {
+            return ControlFlow::Continue(());
+        };
+        Self::visit_tables_in_elements(&body.elements, &mut visit)
+    }
+
+    fn visit_tables_in_elements<'a, B>(
+        elements: &'a [BodyElement],
+        visit: &mut impl FnMut(&'a Table) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for element in elements {
+            match element {
+                BodyElement::Table(table) => {
+                    visit(table)?;
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        Self::visit_tables_in_elements(&cell.blocks, visit)?;
+                    }
+                }
+                BodyElement::Paragraph(paragraph) => {
+                    for text_box in paragraph
+                        .runs
+                        .iter()
+                        .filter_map(|run| run.text_box.as_ref())
+                    {
+                        Self::visit_tables_in_elements(&text_box.blocks, visit)?;
+                    }
+                }
+                BodyElement::Math(_) => {}
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn table_mut_by_order_in_elements<'a>(
@@ -6913,37 +6964,6 @@ impl WordDocument {
         None
     }
 
-    fn table_by_order_in_elements<'a>(
-        elements: &'a [BodyElement],
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for element in elements {
-            match element {
-                BodyElement::Table(table) => {
-                    if *counter == target {
-                        return Some(table.as_ref());
-                    }
-                    *counter += 1;
-                    if let Some(found) =
-                        Self::table_by_order_in_table(table.as_ref(), target, counter)
-                    {
-                        return Some(found);
-                    }
-                }
-                BodyElement::Paragraph(paragraph) => {
-                    if let Some(found) =
-                        Self::table_by_order_in_paragraph(paragraph.as_ref(), target, counter)
-                    {
-                        return Some(found);
-                    }
-                }
-                BodyElement::Math(_) => {}
-            }
-        }
-        None
-    }
-
     fn table_mut_by_order_in_table<'a>(
         table: &'a mut Table,
         target: usize,
@@ -6961,22 +6981,6 @@ impl WordDocument {
         None
     }
 
-    fn table_by_order_in_table<'a>(
-        table: &'a Table,
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for row in &table.rows {
-            for cell in &row.cells {
-                if let Some(found) = Self::table_by_order_in_elements(&cell.blocks, target, counter)
-                {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
     fn table_mut_by_order_in_paragraph<'a>(
         paragraph: &'a mut Paragraph,
         target: usize,
@@ -6986,23 +6990,6 @@ impl WordDocument {
             if let Some(text_box) = run.text_box.as_mut() {
                 if let Some(found) =
                     Self::table_mut_by_order_in_elements(&mut text_box.blocks, target, counter)
-                {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
-    fn table_by_order_in_paragraph<'a>(
-        paragraph: &'a Paragraph,
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for run in &paragraph.runs {
-            if let Some(text_box) = run.text_box.as_ref() {
-                if let Some(found) =
-                    Self::table_by_order_in_elements(&text_box.blocks, target, counter)
                 {
                     return Some(found);
                 }
@@ -9113,7 +9100,101 @@ impl WordDocument {
                 None
             })
             .or_else(|| convert(bytes))?;
+        let svg = Self::unquote_metafile_font_families(&svg).unwrap_or(svg);
         Some(format!("data:image/svg+xml;base64,{}", BASE64.encode(svg)))
+    }
+
+    /// Skia resolves the simple font names emitted by the metafile converter
+    /// when they are passed without CSS quotes.
+    fn unquote_metafile_font_families(svg: &[u8]) -> Option<Vec<u8>> {
+        use quick_xml::events::Event;
+        use quick_xml::{Reader, Writer, XmlVersion};
+
+        const ATTRIBUTE_PREFIX: &[u8] = b"font-family=\"";
+        if !svg
+            .windows(ATTRIBUTE_PREFIX.len())
+            .any(|bytes| bytes == ATTRIBUTE_PREFIX)
+        {
+            return None;
+        }
+        let mut reader = Reader::from_reader(svg);
+        let mut writer = Writer::new(Vec::with_capacity(svg.len()));
+        let mut changed = false;
+        loop {
+            let (element, wrap) = match reader.read_event().ok()? {
+                Event::Start(element) => (element, Event::Start as fn(_) -> _),
+                Event::Empty(element) => (element, Event::Empty as fn(_) -> _),
+                Event::Eof => break,
+                event => {
+                    writer.write_event(event).ok()?;
+                    continue;
+                }
+            };
+            let Some(family) = element.try_get_attribute("font-family").ok()? else {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            };
+            let value = family
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .ok()?;
+            let Some(quoted) = value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+            else {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            };
+            let families = || quoted.split("','").map(str::trim);
+            if families().any(|family| {
+                family.is_empty()
+                    || family
+                        .split_ascii_whitespace()
+                        .any(|word| !word.starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
+                    || !family
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_'))
+                    || [
+                        "inherit",
+                        "initial",
+                        "unset",
+                        "revert",
+                        "revert-layer",
+                        "serif",
+                        "sans-serif",
+                        "monospace",
+                        "cursive",
+                        "fantasy",
+                        "system-ui",
+                        "ui-serif",
+                        "ui-sans-serif",
+                        "ui-monospace",
+                        "ui-rounded",
+                        "math",
+                        "emoji",
+                        "fangsong",
+                    ]
+                    .iter()
+                    .any(|keyword| family.eq_ignore_ascii_case(keyword))
+            }) {
+                writer.write_event(wrap(element)).ok()?;
+                continue;
+            }
+
+            let unquoted = families().collect::<Vec<_>>().join(", ");
+            let mut rewritten = element.to_owned();
+            rewritten.clear_attributes();
+            for attribute in element.attributes() {
+                let attribute = attribute.ok()?;
+                if attribute.key == family.key {
+                    rewritten.push_attribute(("font-family", unquoted.as_str()));
+                } else {
+                    rewritten.push_attribute(attribute);
+                }
+            }
+            writer.write_event(wrap(rewritten)).ok()?;
+            changed = true;
+        }
+        changed.then(|| writer.into_inner())
     }
 
     fn emf_svg_with_picture_frame(svg: &[u8], data: &[u8]) -> Option<String> {
@@ -13894,14 +13975,14 @@ impl WordDocument {
                         "Paragraph-mark revision cannot safely join its next paragraph".into(),
                     );
                 }
-                unjoined.push(ids[0]);
+                unjoined.push((index, ids[0]));
             }
         }
         if range.is_none()
             && joins
                 .iter()
                 .map(|(_, id)| *id)
-                .chain(unjoined.iter().copied())
+                .chain(unjoined.iter().map(|(_, id)| *id))
                 .collect::<HashSet<_>>()
                 != all_ids.into_iter().collect::<HashSet<_>>()
         {
@@ -14539,7 +14620,7 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(deletions) if deletions.joins.is_empty() => {
+            Ok(deletions) if deletions.joins.is_empty() && deletions.unjoined.is_empty() => {
                 EditScope::Paragraphs(Some((start, end)))
             }
             _ => EditScope::Document,
@@ -14670,6 +14751,10 @@ impl WordDocument {
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
             .collect();
+        let mut unjoined_paragraphs: HashSet<_> = unjoined
+            .iter()
+            .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
+            .collect();
         let story_marks = self.story_paragraph_marks_to_decide(
             decision,
             kind_filter.as_ref(),
@@ -14752,7 +14837,7 @@ impl WordDocument {
             ids
         };
         paragraph_mark_ids.extend(joins.iter().map(|(_, id)| *id));
-        paragraph_mark_ids.extend(unjoined);
+        paragraph_mark_ids.extend(unjoined.into_iter().map(|(_, id)| id));
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
@@ -15046,6 +15131,12 @@ impl WordDocument {
             else {
                 continue;
             };
+            let joins_unjoined = !unjoined_paragraphs.is_empty()
+                && self.joins_next_paragraph(index)
+                && self
+                    .paragraph(index + 1)
+                    .and_then(|paragraph| paragraph.node_id)
+                    .is_some_and(|id| unjoined_paragraphs.contains(&id));
             if let Err(error) = self.join_reviewed_paragraph(index) {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);
@@ -15053,6 +15144,14 @@ impl WordDocument {
                     self.revision_session = session;
                 }
                 return Err(error);
+            }
+            if joins_unjoined {
+                if let Some(id) = self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.node_id)
+                {
+                    unjoined_paragraphs.insert(id);
+                }
             }
         }
         self.revision_session = session;
@@ -15102,6 +15201,7 @@ impl WordDocument {
                 }
                 return Err(error);
             }
+            self.remove_emptied_paragraphs_above_tables(&unjoined_paragraphs);
             self.refresh_revision_counter();
         }
         Ok(changed_runs
@@ -15111,6 +15211,78 @@ impl WordDocument {
             .saturating_add(formatting_count)
             .saturating_add(section_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Remove a paragraph when a decision left its mark with nothing to join
+    /// and no content remains before the following table.
+    fn remove_emptied_paragraphs_above_tables(&mut self, paragraphs: &HashSet<XmlNodeId>) {
+        use self::review_tools::local;
+
+        if paragraphs.is_empty() {
+            return;
+        }
+        let Some(raw) = self.raw_document.as_ref() else {
+            return;
+        };
+        let blank = |node: &XmlNode| matches!(node, XmlNode::Text(text) if text.trim().is_empty());
+        let emptied = |element: &XmlElement| {
+            element.children.iter().all(|node| match node {
+                XmlNode::Element(child) => match local(&child.name) {
+                    "pPr" => !child.children.iter().any(|node| {
+                        matches!(node, XmlNode::Element(property) if local(&property.name) == "sectPr")
+                    }),
+                    "r" => child.children.iter().all(|node| {
+                        blank(node)
+                            || matches!(node, XmlNode::Element(property) if local(&property.name) == "rPr")
+                    }),
+                    _ => false,
+                },
+                node => blank(node),
+            })
+        };
+        let removable = |id: XmlNodeId| {
+            let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
+                return false;
+            };
+            if !matches!(local(&parent.name), "body" | "tc") {
+                return false;
+            }
+            let Some(at) = parent
+                .children
+                .iter()
+                .position(|node| matches!(node, XmlNode::Element(element) if element.id == id))
+            else {
+                return false;
+            };
+            let previous = parent.children[..at]
+                .iter()
+                .rev()
+                .find(|node| matches!(node, XmlNode::Element(_)));
+            let next = parent.children[at + 1..]
+                .iter()
+                .find(|node| matches!(node, XmlNode::Element(_)));
+            raw.element(id).is_some_and(emptied)
+                && matches!(next, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
+                && !matches!(previous, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
+        };
+        let indices: Vec<_> = (0..self.paragraph_count())
+            .filter(|&index| {
+                self.paragraph(index).is_some_and(|paragraph| {
+                    paragraph
+                        .node_id
+                        .is_some_and(|id| paragraphs.contains(&id) && removable(id))
+                        && paragraph
+                            .properties
+                            .as_ref()
+                            .is_none_or(|properties| properties.section.is_none())
+                        && paragraph.comment_ranges.is_empty()
+                        && paragraph.comment_markers.is_empty()
+                })
+            })
+            .collect();
+        for index in indices.into_iter().rev() {
+            self.remove_paragraph_at(index);
+        }
     }
 
     /// Records the move ranges that still contain revisions before the
@@ -47392,7 +47564,7 @@ type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 #[derive(Debug, Default)]
 struct MarkDeletions {
     joins: Vec<(usize, XmlNodeId)>,
-    unjoined: Vec<XmlNodeId>,
+    unjoined: Vec<(usize, XmlNodeId)>,
 }
 
 /// A tracked change on the mark of a note or text box paragraph that a
@@ -54900,6 +55072,10 @@ mod tests {
                 let svg = String::from_utf8(BASE64.decode(encoded).expect("decode SVG"))
                     .expect("SVG UTF-8");
                 assert!(svg.contains("<text"), "metafile equation has no text paint");
+                if cfg!(not(windows)) {
+                    assert!(svg.contains("font-family=\"Times New Roman\""), "{svg}");
+                    assert!(svg.contains("font-family=\"Symbol, Σψμβολ\""), "{svg}");
+                }
             }
         }
         assert_eq!(

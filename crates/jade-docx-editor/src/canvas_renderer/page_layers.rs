@@ -67,7 +67,7 @@ struct HeldHostImage {
 /// A floating object's captured drawing.
 struct HeldObject {
     behind_text: bool,
-    relative_height: u32,
+    stacking_key: (u32, u32),
     sequence: usize,
     ops: Vec<PaintOp>,
 }
@@ -110,9 +110,10 @@ impl PageLayers {
 
 /// An object capture begun by [`CanvasRenderer::begin_float_layer`].
 pub(super) struct FloatLayerToken {
+    sequence: Option<usize>,
     sink: CaptureSink,
     behind_text: bool,
-    relative_height: u32,
+    stacking_key: (u32, u32),
 }
 
 impl<P: Painter> RenderHostSlot<P>
@@ -378,8 +379,7 @@ where
         self.host.layers.behind_text_cache = BehindTextObjectsCache::default();
     }
 
-    /// Whether drawing on the current page may be held back.
-    fn page_layers_available(&self) -> bool {
+    fn page_layers_supported(&self) -> bool {
         !self.pageless_mode
             && !self.rendering_page_furniture
             && !self.measuring_keep_next
@@ -387,7 +387,11 @@ where
             // rest of the page, so there is no page to put back together.
             && self.band_redraw_plan.is_none()
             && self.host.supports_deferred_painting()
-            && self.should_draw_current_page_for_render()
+    }
+
+    /// Whether drawing on the current page may be held back.
+    fn page_layers_available(&self) -> bool {
+        self.page_layers_supported() && self.should_draw_current_page_for_render()
     }
 
     /// Called once the header is on the page: on a page that may get objects
@@ -428,6 +432,14 @@ where
     /// An object behind text is held only while the body is: painted after
     /// the page's text it would cover it.
     pub(super) fn begin_float_layer(&mut self, layout: &RunImageLayout) -> Option<FloatLayerToken> {
+        self.begin_float_layer_in_order(layout, None)
+    }
+
+    pub(super) fn begin_float_layer_in_order(
+        &mut self,
+        layout: &RunImageLayout,
+        sequence: Option<usize>,
+    ) -> Option<FloatLayerToken> {
         if !self.page_layers_available() {
             return None;
         }
@@ -439,12 +451,28 @@ where
         self.host.layers.stack.borrow_mut().push(sink.clone());
         self.invalidate_context_state_tracking();
         Some(FloatLayerToken {
+            sequence,
             sink,
             behind_text,
-            relative_height: layout
-                .relative_height
-                .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT),
+            stacking_key: floating_stacking_key(layout),
         })
+    }
+
+    /// Reserve document order before a paragraph with text-relative anchors
+    /// paints any of its objects. An anchor line can be on a later page.
+    pub(super) fn reserve_float_sequence(&self, layout: &RunImageLayout) -> Option<usize> {
+        (self.page_layers_supported()
+            && (!layout.behind_doc
+                || self.host.layers.holds_body.get()
+                    && (self.host.layers.body_open.get()
+                        || !self.should_draw_current_page_for_render())))
+        .then(|| self.next_float_sequence())
+    }
+
+    fn next_float_sequence(&self) -> usize {
+        let sequence = self.host.layers.next_sequence.get();
+        self.host.layers.next_sequence.set(sequence + 1);
+        sequence
     }
 
     /// Stops holding the object begun with `token`.
@@ -460,11 +488,10 @@ where
         }
         let ops = std::mem::take(&mut *token.sink.borrow_mut());
         if !ops.is_empty() {
-            let sequence = self.host.layers.next_sequence.get();
-            self.host.layers.next_sequence.set(sequence + 1);
+            let sequence = token.sequence.unwrap_or_else(|| self.next_float_sequence());
             self.host.layers.objects.borrow_mut().push(HeldObject {
                 behind_text: token.behind_text,
-                relative_height: token.relative_height,
+                stacking_key: token.stacking_key,
                 sequence,
                 ops,
             });
@@ -483,7 +510,7 @@ where
         }
         layers.stack.borrow_mut().clear();
         let mut objects = std::mem::take(&mut *layers.objects.borrow_mut());
-        objects.sort_by_key(|object| (object.relative_height, object.sequence));
+        objects.sort_by_key(|object| (object.stacking_key, object.sequence));
         let body = layers.body.borrow_mut().take();
         let mut result = Ok(());
         for object in objects.iter().filter(|object| object.behind_text) {

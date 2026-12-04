@@ -240,6 +240,16 @@ impl LineLayout {
         })
     }
 
+    /// A floating picture uses the preceding grapheme's start when it is on
+    /// the same line as its anchor.
+    pub fn floating_character_x(&self, offset: usize, preceding_offset: usize) -> f64 {
+        let x_offset = match self.logical_source_range() {
+            Some((start, _)) if preceding_offset >= start => preceding_offset,
+            _ => offset,
+        };
+        caret_x_for_line(self, x_offset)
+    }
+
     fn horizontal_metrics(&self) -> LineHorizontalMetrics {
         LineHorizontalMetrics {
             start_x: self.start_x,
@@ -2863,11 +2873,7 @@ impl SelectionManager {
         let index = self.find_line_index_for_position(position.paragraph, position.offset)?;
         let line = paragraph.lines.get(index)?;
         let preceding = previous_grapheme_boundary(&paragraph.text, position.offset);
-        let x_offset = match line.logical_source_range() {
-            Some((start, _)) if preceding >= start => preceding,
-            _ => position.offset,
-        };
-        Some((caret_x_for_line(line, x_offset), line))
+        Some((line.floating_character_x(position.offset, preceding), line))
     }
 
     pub fn caret_x_for_position(&self, position: TextPosition) -> Option<f64> {

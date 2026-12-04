@@ -148,11 +148,14 @@ impl<P: Painter> StyledMathMeasure for StyledPainterMeasure<'_, P> {
         }
     }
 }
+/// The fallback requested by the equation painter for missing authored glyphs.
+pub const WORD_MATH_FALLBACK_FAMILY: &str = "STIX Two Math";
+
 fn styled_font(style: MathTextStyle<'_>) -> String {
     // Prefer a math face for missing authored glyphs instead of mixing generic
     // serif operators with a separate Unicode alphabetic fallback.
     format!(
-        "{:.2}px '{}', 'STIX Two Math', math, serif",
+        "{:.2}px '{}', '{WORD_MATH_FALLBACK_FAMILY}', math, serif",
         style.size_px,
         style.family.replace('\'', "\\'")
     )
@@ -368,6 +371,38 @@ pub struct OwnedMathShape {
 }
 
 impl OwnedMathPlan {
+    /// Mac Word's line grid sizes an inline expression with side limits by
+    /// its baseline face. The limits can paint beyond that line box.
+    pub(super) fn inline_grid_font_box(&self) -> Option<(f64, f64)> {
+        use jade_docx_reader::document::MathElementKind::{
+            Base, Delimiter, Math, Nary, Run, SubArgument, SuperArgument, Text,
+        };
+
+        if !self.boxes.iter().any(|item| item.kind == Nary)
+            || self.boxes.iter().any(|item| {
+                !matches!(
+                    item.kind,
+                    Math | Run | Text | Base | SubArgument | SuperArgument | Nary | Delimiter
+                )
+            })
+        {
+            return None;
+        }
+        let size = self
+            .glyphs
+            .iter()
+            .filter(|glyph| {
+                glyph.visible
+                    && glyph.baseline == 0.0
+                    && glyph.family.eq_ignore_ascii_case("Cambria Math")
+            })
+            .map(|glyph| glyph.size_px * 0.75)
+            .reduce(f64::max)?;
+        jade_docx_layout::line_metrics::word_font_vertical_metrics_px(&format!(
+            "{size:.2}pt Cambria Math"
+        ))
+    }
+
     pub fn from_plan(plan: &StyledMathLayout<'_>) -> Self {
         Self {
             alignment: plan.alignment,

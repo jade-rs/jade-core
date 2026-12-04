@@ -7,6 +7,9 @@ use super::recording_host::recording_renderer;
 use super::section_tests::build_docx_with_body;
 use super::*;
 use crate::word_document::WordDocument;
+use jade_docx_layout::line_metrics::{
+    set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+};
 use jade_painter::recording::RecordingPainter;
 
 /// 9525 EMU per CSS pixel.
@@ -20,6 +23,14 @@ const LETTER: &str = r#"<w:pgSz w:w="12240" w:h="15840"/>"#;
 /// Two 288px columns 48px apart in the 624px body: column 2 starts at 432.
 const TWO_COLUMNS: &str = r#"<w:cols w:num="2" w:space="720"/>"#;
 const COLUMN_TWO_X: f64 = 96.0 + 288.0 + 48.0;
+
+struct RestorePlatform(WordLayoutPlatform);
+
+impl Drop for RestorePlatform {
+    fn drop(&mut self) {
+        set_word_layout_platform(self.0);
+    }
+}
 
 /// `wp:posOffset` of `px` pixels.
 fn offset(px: i64) -> String {
@@ -305,10 +316,11 @@ fn inside_and_outside_margin_alignment_is_within_the_margin_area() {
     assert_near(even.1, 96.0 - 40.0, "page 2 right-aligned outsideMargin x");
 }
 
-/// Vertically the inside margin is the top margin area and the outside one
-/// the bottom margin area, for both an offset and an alignment.
 #[test]
-fn vertical_inside_and_outside_margins_are_the_top_and_bottom_areas() {
+fn mac_vertical_inside_and_outside_margins_use_top_and_bottom_areas() {
+    let _platform = RestorePlatform(word_layout_platform());
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+
     let (_, _, y) = single(&anchored_picture("margin", 0, "insideMargin", 10), MARGINS);
     assert_near(y, 10.0, "insideMargin offset y");
     let (_, _, y) = single(&anchored_picture("margin", 0, "outsideMargin", 10), MARGINS);
@@ -323,4 +335,23 @@ fn vertical_inside_and_outside_margins_are_the_top_and_bottom_areas() {
     );
     let (_, _, y) = single(&centred, MARGINS);
     assert_near(y, (96.0 - 20.0) / 2.0, "centred insideMargin y");
+}
+
+#[test]
+fn windows_vertical_facing_margins_follow_page_parity() {
+    let _platform = RestorePlatform(word_layout_platform());
+    set_word_layout_platform(WordLayoutPlatform::Windows);
+
+    // The captured Word cases use the top area on odd pages and the bottom
+    // area on even pages for both names.
+    for area in ["insideMargin", "outsideMargin"] {
+        let picture = anchored_picture("margin", 0, area, 10);
+        let [odd, even] = on_both_pages(&picture, false);
+        assert_near(odd.2, 10.0, &format!("page 1 {area} offset y"));
+        assert_near(
+            even.2,
+            1056.0 - 96.0 + 10.0,
+            &format!("page 2 {area} offset y"),
+        );
+    }
 }

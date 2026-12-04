@@ -58,8 +58,9 @@ use crate::document::{
 };
 use crate::headless_api::{
     apply_headless_commands_with_executor_to_document, apply_headless_text_replacement,
-    next_revision_from, plain_text_paste_commands, rebase_position_after_decision,
-    revision_snapshots, revision_targets_for, select_revisions, RevisionSelector,
+    include_named_move_partners, next_revision_from, plain_text_paste_commands,
+    rebase_position_after_decision, revision_snapshots, revision_targets_for, select_revisions,
+    RevisionSelector,
 };
 use crate::render_host::{BoxedRenderHost, OffscreenRenderHost};
 use crate::styles::{merge_paragraph_properties_override, merge_run_properties_override};
@@ -20823,14 +20824,17 @@ impl OffscreenDocumentView {
                 range: (!scope_all).then_some((model_start, model_end)),
                 ..selector.clone()
             };
-            let selected: Vec<HeadlessRevisionSnapshot> = select_revisions(&snapshots, &selector)
-                .into_iter()
-                .cloned()
-                .collect();
-            let decided: Vec<&HeadlessRevisionSnapshot> = selected.iter().collect();
-            let rebased_start = rebase_position_after_decision(doc, &decided, accept, model_start);
-            let rebased_end = rebase_position_after_decision(doc, &decided, accept, model_end);
-            (selected, rebased_start, rebased_end)
+            let mut selected = select_revisions(&snapshots, &selector);
+            if !scope_all && selector.kinds.is_none() && selector.authors.is_none() {
+                include_named_move_partners(doc, &mut selected, &snapshots);
+            }
+            let rebased_start = rebase_position_after_decision(doc, &selected, accept, model_start);
+            let rebased_end = rebase_position_after_decision(doc, &selected, accept, model_end);
+            (
+                selected.into_iter().cloned().collect::<Vec<_>>(),
+                rebased_start,
+                rebased_end,
+            )
         };
         let decided = selected.len();
 

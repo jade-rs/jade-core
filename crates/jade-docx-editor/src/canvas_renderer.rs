@@ -511,7 +511,9 @@ mod math;
 mod model_decoration_text;
 #[cfg(feature = "opentype-math")]
 pub use math::paint_boxed_math as paint_styled_math;
-pub use math::{MathZone, OwnedMathGlyph, OwnedMathPlan, OwnedMathShape};
+pub use math::{
+    MathZone, OwnedMathGlyph, OwnedMathPlan, OwnedMathShape, WORD_MATH_FALLBACK_FAMILY,
+};
 use model_decoration_text::ModelDecorationText;
 struct RenderHostSlot<P: Painter>
 where
@@ -1754,6 +1756,32 @@ enum FloatingPaintObject<'a> {
     },
 }
 
+struct DeferredTextAnchoredPicture<'a> {
+    run_index: usize,
+    image: &'a RunImage,
+    offset: usize,
+    preceding_offset: usize,
+    sequence: usize,
+    painted: bool,
+}
+
+struct TextRelativePictures<'a> {
+    pictures: Vec<DeferredTextAnchoredPicture<'a>>,
+    paragraph_top: f64,
+    line_height: f64,
+    column: Option<(f64, f64)>,
+}
+
+struct FloatingImageAnchors {
+    paragraph_top: f64,
+    line_height: f64,
+    column: Option<(f64, f64)>,
+    text: Option<(f64, f64)>,
+}
+
+/// The anchor position and paragraph bottom before wrapping around a picture.
+type FixedLinePictureAnchor = ((f64, f64), f64);
+
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
         match self {
@@ -1768,14 +1796,27 @@ impl FloatingPaintObject<'_> {
         }
     }
 
-    fn paint_order_key(&self) -> (u32, usize) {
-        (
-            self.layout()
-                .relative_height
-                .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT),
-            self.run_index(),
-        )
+    fn paint_order_key(&self) -> ((u32, u32), usize) {
+        (floating_stacking_key(self.layout()), self.run_index())
     }
+}
+
+fn floating_stacking_key(layout: &RunImageLayout) -> (u32, u32) {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+    let relative_height = layout
+        .relative_height
+        .unwrap_or(DEFAULT_FLOAT_RELATIVE_HEIGHT);
+    // Windows Word orders drawings with equal saved heights by wp:docPr ID.
+    // Drawings without a saved ID retain their order within the same height.
+    let object_id = if word_layout_platform() == WordLayoutPlatform::Windows
+        && layout.relative_height.is_some()
+    {
+        layout.options().object_id.unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    (relative_height, object_id)
 }
 
 #[derive(Clone, Copy)]
@@ -2351,7 +2392,12 @@ struct NumberingTextContext<'a> {
 struct TextBoxBlockLayout {
     height: f64,
     line_count: usize,
-    math_plans: Vec<math::OwnedMathPlan>,
+    math_plans: Vec<TextBoxMathPlan>,
+}
+
+struct TextBoxMathPlan {
+    plan: math::OwnedMathPlan,
+    line_box: jade_docx_layout::math_layout::MathBlockLineBox,
 }
 
 /// Paragraph-level formatting of one text box paragraph: the style the wrap
@@ -5038,6 +5084,7 @@ where
     /// Where every equation was drawn at the last render, for an equation
     /// editor's caret.
     math_zones: Vec<math::MathZone>,
+    math_zone_indices: FxHashMap<(usize, usize, bool), usize>,
     /// `m:mathPr` from the settings part.
     math_settings: jade_docx_layout::math_layout::styled::MathSettings,
     math_family: Rc<str>,
@@ -11531,6 +11578,7 @@ where
             #[cfg(feature = "opentype-math")]
             math_fonts: Rc::default(),
             math_zones: Vec::new(),
+            math_zone_indices: FxHashMap::default(),
             math_settings: Default::default(),
             math_family: Rc::from("Cambria Math"),
             pageless_mode,
@@ -20858,12 +20906,15 @@ where
     /// Records where an equation was drawn, replacing what an earlier pass
     /// recorded for the same place.
     fn record_math_zone(&mut self, zone: math::MathZone) {
-        if let Some(existing) = self.math_zones.iter_mut().find(|z| {
-            z.paragraph == zone.paragraph && z.offset == zone.offset && z.display == zone.display
-        }) {
-            *existing = zone;
-        } else {
-            self.math_zones.push(zone);
+        use std::collections::hash_map::Entry;
+
+        let key = (zone.paragraph, zone.offset, zone.display);
+        match self.math_zone_indices.entry(key) {
+            Entry::Occupied(entry) => self.math_zones[*entry.get()] = zone,
+            Entry::Vacant(entry) => {
+                entry.insert(self.math_zones.len());
+                self.math_zones.push(zone);
+            }
         }
     }
 
@@ -20884,10 +20935,31 @@ where
         }
     }
 
-    /// Sizes a display-math line by the paragraph's rules (line spacing and
-    /// the document grid), applies its spacing before, and returns the line
-    /// box with the spacing after. Word for Mac gives the `math` fixture's
-    /// equations two 18pt grid lines each.
+    fn display_math_line_box(
+        &self,
+        plan: &jade_docx_layout::math_layout::styled::StyledMathLayout<'_>,
+        style: jade_docx_layout::math_layout::styled::MathTextStyle<'_>,
+        properties: &ParagraphProperties,
+    ) -> jade_docx_layout::math_layout::MathBlockLineBox {
+        let grid = self.current_doc_grid.as_ref();
+        let metrics = math::display_math_line_metrics(
+            plan,
+            style,
+            properties,
+            grid,
+            self.document_snap_to_grid_default,
+        );
+        jade_docx_layout::math_layout::math_block_line_box(
+            metrics,
+            (style.size_px * 72.0 / 96.0) as f32,
+            Some(properties),
+            grid,
+            self.document_snap_to_grid_default,
+            Some(((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0) as f32),
+        )
+    }
+
+    /// Places a display-math line and its paragraph spacing in the body story.
     fn place_math_block(
         &mut self,
         math: &MathParagraph,
@@ -20896,22 +20968,7 @@ where
     ) -> Result<Option<(jade_docx_layout::math_layout::MathBlockLineBox, f64)>, JsValue> {
         let properties =
             math::DisplayMathStyle::line_properties(self.display_math_style().styles, math);
-        let grid = self.current_doc_grid.as_ref();
-        let metrics = math::display_math_line_metrics(
-            plan,
-            style,
-            &properties,
-            grid,
-            self.document_snap_to_grid_default,
-        );
-        let line_box = jade_docx_layout::math_layout::math_block_line_box(
-            metrics,
-            (style.size_px * 72.0 / 96.0) as f32,
-            Some(&properties),
-            grid,
-            self.document_snap_to_grid_default,
-            Some(((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0) as f32),
-        );
+        let line_box = self.display_math_line_box(plan, style, &properties);
         let spacing = properties.spacing.as_ref();
         let before = spacing
             .and_then(jade_docx_layout::text_extract::paragraph_spacing_before)
@@ -24541,6 +24598,7 @@ where
         let mut floating_images: Vec<(usize, &RunImage, usize)> = Vec::new();
         let mut inline_images: HashMap<usize, (usize, &RunImage)> = HashMap::new();
         let mut inline_maths: InlineMaths = HashMap::new();
+        let mut math_is_alone = None;
         let mut inline_text_boxes: HashMap<usize, (usize, RunTextBox)> = HashMap::new();
         let mut segment = String::new();
         let mut note_marker_text = String::new();
@@ -24759,18 +24817,20 @@ where
                 }
                 // An equation alone in its paragraph is in display mode, as
                 // Word shows one on its own line.
-                let alone = paragraph
-                    .runs
-                    .iter()
-                    .filter(|r| {
-                        !r.text.is_empty()
-                            || r.image.is_some()
-                            || r.text_box.is_some()
-                            || r.math.is_some()
-                            || r.field.is_some()
-                    })
-                    .count()
-                    == 1;
+                let alone = *math_is_alone.get_or_insert_with(|| {
+                    paragraph
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            !r.text.is_empty()
+                                || r.image.is_some()
+                                || r.text_box.is_some()
+                                || r.math.is_some()
+                                || r.field.is_some()
+                        })
+                        .nth(1)
+                        .is_none()
+                });
                 let plan = self.inline_math_plan(
                     &math.elements,
                     resolved_run_properties.as_deref(),
@@ -24780,6 +24840,16 @@ where
                         .and_then(|properties| properties.style.as_deref()),
                     alone,
                 )?;
+                let (ascent, descent) = if !alone
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.word_grid_line_sizing.is_some()
+                {
+                    plan.inline_grid_font_box()
+                        .unwrap_or((plan.metrics.ascent, plan.metrics.descent))
+                } else {
+                    (plan.metrics.ascent, plan.metrics.descent)
+                };
                 layout_text.push('\u{fffc}');
                 current_pos = layout_text.len();
                 run_styles.push(RunStyle {
@@ -24790,8 +24860,8 @@ where
                     hyperlink: run.hyperlink.clone(),
                     inline_object: Some(InlineObject {
                         width: plan.metrics.width.max(1.0),
-                        height: plan.metrics.ascent.max(1.0),
-                        descent: plan.metrics.descent.max(0.0),
+                        height: ascent.max(1.0),
+                        descent: descent.max(0.0),
                     }),
                 });
                 inline_maths.insert(start_pos, (run_index, Rc::new(plan)));
@@ -25281,22 +25351,89 @@ where
         // anchor is in: the one this paragraph starts in, even when its lines
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
+        let float_anchor_page = self.current_page_number;
         let mut paragraph_float_exclusions = Vec::new();
-        for (run_index, image, _) in &floating_images {
+        let mut text_anchored_picture_exclusions = HashMap::new();
+        let mut early_picture_anchor = None;
+        let unobstructed_picture_paragraph = floating_images.len() == 1
+            && floating_text_boxes.is_empty()
+            && self.active_float_exclusions.is_empty()
+            && !wraps_future_table
+            && !self.pageless_mode
+            && self.column_layout.count() == 1
+            && facing_indent.is_none()
+            && pending_numbering.is_none()
+            && paragraph_style.drop_cap.is_none()
+            && paragraph_box_borders.is_none()
+            && self.paragraph_frame_column.is_none()
+            && self.unplaced_footnote_refs.is_empty()
+            && !keep_lines_enabled
+            && !keep_next_enabled
+            && current_direction.is_none();
+        for (run_index, image, anchor_offset) in &floating_images {
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
                 kind: FloatingObjectKind::Image,
             };
-            if let Some(bounds) = self.floating_object_wrap_exclusion_in_column(
-                target,
-                image.width_px.unwrap_or(line_height).max(1.0),
-                image.height_px.unwrap_or(line_height).max(1.0),
-                &image.layout,
-                float_anchor_top,
-                line_height,
-                float_anchor_column,
-            ) {
+            let width = image.width_px.unwrap_or(line_height).max(1.0);
+            let height = image.height_px.unwrap_or(line_height).max(1.0);
+            let rectangular_wrap =
+                matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
+            let contour_wrap = matches!(image.layout.wrap, WrapMode::Tight | WrapMode::Through);
+            let uses_text_anchor = !image.layout.behind_doc
+                && (rectangular_wrap || contour_wrap)
+                && Self::windows_picture_uses_text_anchor(&image.layout);
+            let exclusion = |text_anchor| {
+                self.floating_object_wrap_exclusion_in_column(
+                    target,
+                    width,
+                    height,
+                    &image.layout,
+                    float_anchor_top,
+                    line_height,
+                    float_anchor_column,
+                    text_anchor,
+                )
+            };
+            let natural_anchor =
+                if uses_text_anchor && rectangular_wrap && unobstructed_picture_paragraph {
+                    self.natural_fixed_line_picture_anchor(
+                        *anchor_offset,
+                        &layout_text,
+                        &run_styles,
+                        &paragraph_style,
+                        x,
+                        column_right,
+                        line_height,
+                    )?
+                } else {
+                    None
+                };
+            let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
+                let mut bounds = exclusion(Some(position))?;
+                if bounds.square_drawing {
+                    // Word still wraps a band that touches the lower edge.
+                    // Keep the contact tolerance out of the painted rectangle.
+                    bounds.bottom += points_to_px(0.05);
+                }
+                // Leave enough space to restart all the text after the picture
+                // on the same page, even if no line fits beside it.
+                let last_line_bottom =
+                    bounds.bottom.max(self.current_y) + (natural_bottom - self.current_y);
+                (bounds.top < natural_bottom && last_line_bottom < self.effective_body_bottom())
+                    .then_some((position, bounds))
+            });
+            let bounds = if let Some((position, bounds)) = resolved {
+                early_picture_anchor = Some(position);
+                Some(bounds)
+            } else {
+                exclusion(None)
+            };
+            if let Some(bounds) = bounds {
+                if uses_text_anchor && early_picture_anchor.is_none() {
+                    text_anchored_picture_exclusions.insert(*run_index, bounds.clone());
+                }
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&image.layout)));
             }
         }
@@ -25325,6 +25462,7 @@ where
                 float_anchor_top,
                 line_height,
                 float_anchor_column,
+                None,
             ) {
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&text_box.layout)));
             }
@@ -25638,11 +25776,15 @@ where
                 .cloned()
                 .collect();
             let legacy_shape_pitch = if legacy && !square_shapes.is_empty() {
-                Some(
+                Some(if early_picture_anchor.is_some() {
+                    // Clear a square picture using the authored fixed pitch
+                    // when the picture's anchor was laid out at that pitch.
+                    line_height
+                } else {
                     self.paragraph_word_font_lines_pt(paragraph)?
                         .1
-                        .map_or(line_height, points_to_px),
-                )
+                        .map_or(line_height, points_to_px)
+                })
             } else {
                 None
             };
@@ -25658,12 +25800,36 @@ where
                     paragraph_offset,
                     column_right,
                 )?;
-                let Some(split_line) = floating_table_wrap::first_word_between_float_edges(
+                let full_width = content_right - x;
+                let split_line = floating_table_wrap::first_word_between_float_edges(
                     &layout_text,
                     &lines,
                     &paragraph_style,
-                    content_right - x,
-                ) else {
+                    full_width,
+                )
+                .or_else(|| {
+                    if !legacy || early_picture_anchor.is_none() {
+                        return None;
+                    }
+                    // A final word can remain intact but extend past a narrow
+                    // segment, where its last letters would be clipped. It
+                    // needs the same clearance as a word split across bands.
+                    let index = lines.len().checked_sub(1)?;
+                    let line = &lines[index];
+                    let text = layout_text.get(line.first_source_offset()?..)?.trim_end();
+                    let available = paragraph_style.line_base_width(full_width, index);
+                    let advance = line
+                        .clusters
+                        .iter()
+                        .map(|cluster| cluster.width)
+                        .sum::<f64>();
+                    (!text.is_empty()
+                        && !text.contains(' ')
+                        && available < full_width
+                        && advance > available + 0.01)
+                        .then_some(index)
+                });
+                let Some(split_line) = split_line else {
                     break;
                 };
                 let mut band = split_line;
@@ -25706,9 +25872,22 @@ where
                     }
                     // Text earlier on this band keeps its place. The long
                     // word then starts at the first clear band below it.
+                    let split_word_start = early_picture_anchor.and_then(|_| {
+                        let last = lines[split_line].clusters.last()?;
+                        let prefix = layout_text.get(..last.end)?;
+                        Some(
+                            prefix
+                                .trim_end_matches(|ch: char| !ch.is_ascii_whitespace())
+                                .len(),
+                        )
+                    });
                     let has_text_before_word = lines[band..split_line]
                         .iter()
-                        .any(|line| line.clusters.iter().any(|cluster| !cluster.is_whitespace));
+                        .flat_map(|line| &line.clusters)
+                        .any(|cluster| {
+                            !cluster.is_whitespace
+                                && split_word_start.is_none_or(|start| cluster.start < start)
+                        });
                     let top = if has_text_before_word {
                         band_top(next_band, split_line)
                     } else {
@@ -25842,9 +26021,8 @@ where
                     }),
             );
 
-        // Word stacks every floating drawing in one relativeHeight order,
-        // regardless of whether the DrawingML payload is a picture or a
-        // WordprocessingShape. Stable run-index ordering preserves document
+        // Pictures and WordprocessingShapes share the same floating layer.
+        // Stable run-index ordering preserves document
         // order when producers reuse the same layer value.
         let mut floating_paint_objects = floating_images
             .into_iter()
@@ -25880,15 +26058,60 @@ where
             self.draw_control_mark(&context, "\u{2693}", x, baseline, &style)?;
         }
 
-        // `wp:anchor behindDoc="1"` participates in the same positioning and
-        // hit-testing model as every other floating object, but it must be
-        // painted before the paragraph glyphs. This applies to text boxes and
-        // shapes as well as pictures.
-        for object in floating_paint_objects
+        // No-wrap pictures can get their coordinates from the laid-out
+        // anchor line and still paint on that line's page. Reserve sequence
+        // numbers before capture so equal relativeHeight draws keep run order.
+        let mut text_anchored_pictures = TextRelativePictures {
+            pictures: Vec::new(),
+            paragraph_top: float_anchor_top,
+            line_height,
+            column: float_anchor_column,
+        };
+        let mut immediate_objects = Vec::with_capacity(floating_paint_objects.len());
+        let defer_text_anchors = !layout_text.is_empty()
+            && self.unplaced_footnote_refs.is_empty()
+            && floating_paint_objects.iter().any(|object| {
+                matches!(object, FloatingPaintObject::Image { image, .. }
+                         if Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
+            });
+        for object in floating_paint_objects {
+            let sequence = defer_text_anchors
+                .then(|| self.reserve_float_sequence(object.layout()))
+                .flatten();
+            if let FloatingPaintObject::Image {
+                run_index,
+                image,
+                anchor_offset: offset,
+            } = object
+            {
+                if let Some(sequence) = sequence
+                    .filter(|_| Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
+                {
+                    let preceding_offset = layout_text
+                        .get(..offset)
+                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
+                        .map_or(offset, |(preceding, _)| preceding);
+                    text_anchored_pictures
+                        .pictures
+                        .push(DeferredTextAnchoredPicture {
+                            run_index,
+                            image,
+                            offset,
+                            preceding_offset,
+                            sequence,
+                            painted: false,
+                        });
+                    continue;
+                }
+            }
+            immediate_objects.push((object, sequence));
+        }
+
+        for (object, sequence) in immediate_objects
             .iter()
-            .filter(|object| object.layout().behind_doc)
+            .filter(|(object, _)| object.layout().behind_doc)
         {
-            let layer = self.begin_float_layer(object.layout());
+            let layer = self.begin_float_layer_in_order(object.layout(), *sequence);
             match object {
                 FloatingPaintObject::Image {
                     run_index, image, ..
@@ -25897,11 +26120,13 @@ where
                         image,
                         paragraph_index,
                         *run_index,
-                        float_anchor_top,
-                        line_height,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: None,
+                        },
                         Some(&mut cache_hyperlink_regions),
-                        float_anchor_column,
-                        None,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -26035,6 +26260,8 @@ where
                 } else {
                     paragraph_offset
                 };
+                let capture_hyperlinks =
+                    cache_eligible || !text_anchored_pictures.pictures.is_empty();
                 let continue_at = self.render_text_line(
                     paragraph_index,
                     if resuming {
@@ -26054,6 +26281,7 @@ where
                     &inline_images,
                     &inline_text_boxes,
                     &inline_maths,
+                    &mut text_anchored_pictures,
                     column_right,
                     line_height,
                     jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref),
@@ -26115,7 +26343,7 @@ where
                     } else {
                         None
                     },
-                    if cache_eligible {
+                    if capture_hyperlinks {
                         Some(&mut cache_hyperlink_regions)
                     } else {
                         None
@@ -26457,31 +26685,59 @@ where
             }
         }
 
-        for object in floating_paint_objects
+        // If a source offset has no matching visual line, retain the
+        // paragraph-relative fallback used for other floating objects.
+        self.render_text_anchored_pictures(
+            paragraph_index,
+            &mut text_anchored_pictures,
+            None,
+            Some(&mut cache_hyperlink_regions),
+        )?;
+
+        for (object, sequence) in immediate_objects
             .into_iter()
-            .filter(|object| !object.layout().behind_doc)
+            .filter(|(object, _)| !object.layout().behind_doc)
         {
-            let layer = self.begin_float_layer(object.layout());
+            let layer = self.begin_float_layer_in_order(object.layout(), sequence);
             match object {
                 FloatingPaintObject::Image {
                     run_index,
                     image,
                     anchor_offset,
                 } => {
-                    let text_anchor = self.floating_picture_text_anchor(
-                        paragraph_index,
-                        anchor_offset,
-                        &image.layout,
-                    );
+                    let mut text_anchor = early_picture_anchor.or_else(|| {
+                        self.floating_picture_text_anchor(
+                            paragraph_index,
+                            anchor_offset,
+                            &image.layout,
+                        )
+                    });
+                    if self.current_page_number == float_anchor_page {
+                        if let Some(provisional) = text_anchored_picture_exclusions.get(&run_index)
+                        {
+                            text_anchor = self.resolve_trailing_picture_anchor(
+                                paragraph_index,
+                                run_index,
+                                anchor_offset,
+                                image,
+                                float_anchor_top,
+                                line_height,
+                                float_anchor_column,
+                                provisional,
+                            );
+                        }
+                    }
                     let _ = self.render_floating_image(
                         image,
                         paragraph_index,
                         run_index,
-                        float_anchor_top,
-                        line_height,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: text_anchor,
+                        },
                         Some(&mut cache_hyperlink_regions),
-                        float_anchor_column,
-                        text_anchor,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -29085,6 +29341,7 @@ where
         inline_images: &HashMap<usize, (usize, &RunImage)>,
         inline_text_boxes: &HashMap<usize, (usize, RunTextBox)>,
         inline_maths: &InlineMaths,
+        text_anchored_pictures: &mut TextRelativePictures<'_>,
         column_right_edge: f64,
         line_height: f64,
         auto_line_multiple: Option<f64>,
@@ -31551,6 +31808,12 @@ where
                 }
 
                 line_layout.cursor_end_x = line_end_x.min(current_column_right);
+                self.render_text_anchored_pictures(
+                    paragraph_index,
+                    text_anchored_pictures,
+                    Some(&line_layout),
+                    hyperlink_regions_out.as_deref_mut(),
+                )?;
                 if let Some(out) = selection_lines_out.as_deref_mut() {
                     out.push(line_layout.clone());
                 }
@@ -32881,6 +33144,12 @@ where
             // cursor left selection and layout-debug geometry inconsistent.
             line_layout.cursor_end_x = cursor_x;
             line_layout.break_range = wrapped_line.break_range;
+            self.render_text_anchored_pictures(
+                paragraph_index,
+                text_anchored_pictures,
+                Some(&line_layout),
+                hyperlink_regions_out.as_deref_mut(),
+            )?;
             if let Some(out) = selection_lines_out.as_deref_mut() {
                 out.push(line_layout.clone());
             }
@@ -32967,16 +33236,66 @@ where
     /// position relative to margins, page, paragraph, or line as specified in
     /// the DOCX. Unlike inline images it does not advance the text cursor.
     #[allow(clippy::too_many_arguments)]
+    fn render_text_anchored_pictures(
+        &mut self,
+        paragraph_index: usize,
+        anchors: &mut TextRelativePictures<'_>,
+        line: Option<&SelectionLineLayout>,
+        mut hyperlinks: Option<&mut Vec<CachedHyperlinkRegion>>,
+    ) -> Result<(), JsValue> {
+        let source_range = line.and_then(SelectionLineLayout::logical_source_range);
+        for picture in anchors
+            .pictures
+            .iter_mut()
+            .filter(|picture| !picture.painted)
+        {
+            let text_anchor = if let Some(line) = line {
+                let on_break = line
+                    .break_range
+                    .is_some_and(|(start, end)| (start..end).contains(&picture.offset));
+                let on_text = !line.fragments.is_empty()
+                    && source_range.is_some_and(|(_, end)| picture.offset <= end);
+                if !on_break && !on_text {
+                    continue;
+                }
+                Some((
+                    line.floating_character_x(picture.offset, picture.preceding_offset),
+                    line.top,
+                ))
+            } else {
+                self.floating_text_anchor_on_current_page(paragraph_index, picture.offset)
+            };
+            let layer =
+                self.begin_float_layer_in_order(&picture.image.layout, Some(picture.sequence));
+            if layer.is_none() && self.should_draw_current_page_for_render() && line.is_some() {
+                continue;
+            }
+            let rendered = self.render_floating_image(
+                picture.image,
+                paragraph_index,
+                picture.run_index,
+                FloatingImageAnchors {
+                    paragraph_top: anchors.paragraph_top,
+                    line_height: anchors.line_height,
+                    column: anchors.column,
+                    text: text_anchor,
+                },
+                hyperlinks.as_deref_mut(),
+            );
+            self.end_float_layer(layer);
+            rendered?;
+            picture.painted = true;
+        }
+        Ok(())
+    }
+
     fn render_floating_image(
         &mut self,
         image: &RunImage,
         paragraph_index: usize,
         run_index: usize,
-        paragraph_start_y: f64,
-        line_height: f64,
+        anchors: FloatingImageAnchors,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
-        anchor_column: Option<(f64, f64)>,
-        text_anchor: Option<(f64, f64)>,
     ) -> Result<Option<f64>, JsValue> {
         if !matches!(image.layout.kind, RunImageKind::Floating) {
             return Ok(None);
@@ -32989,13 +33308,13 @@ where
         };
         let transform = self.resolve_floating_object_transform(
             target,
-            image.width_px.unwrap_or(line_height).max(1.0),
-            image.height_px.unwrap_or(line_height).max(1.0),
+            image.width_px.unwrap_or(anchors.line_height).max(1.0),
+            image.height_px.unwrap_or(anchors.line_height).max(1.0),
             &image.layout,
-            paragraph_start_y,
-            line_height,
-            anchor_column,
-            text_anchor,
+            anchors.paragraph_top,
+            anchors.line_height,
+            anchors.column,
+            anchors.text,
         );
 
         // Always record the object region for hit-testing and selection
@@ -37033,15 +37352,17 @@ where
                         ),
                         ..Default::default()
                     };
-                    let plan = self.math_plan(
-                        &math.elements,
-                        self.display_math_style()
-                            .body_math_style(math, &math_family),
-                        &options,
-                    )?;
-                    height += plan.metrics.ascent + plan.metrics.descent;
+                    let style = self
+                        .display_math_style()
+                        .body_math_style(math, &math_family);
+                    let plan = self.math_plan(&math.elements, style, &options)?;
+                    let line_box = self.text_box_math_line_box(math, &plan, style);
+                    height += line_box.height;
                     line_count += 1;
-                    math_plans.push(math::OwnedMathPlan::from_plan(&plan));
+                    math_plans.push(TextBoxMathPlan {
+                        plan: math::OwnedMathPlan::from_plan(&plan),
+                        line_box,
+                    });
                 }
             }
         }
@@ -37299,7 +37620,7 @@ where
         numbering_counter: &mut NumberingCounter,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
-        math_plans: &mut std::slice::Iter<'_, math::OwnedMathPlan>,
+        math_plans: &mut std::slice::Iter<'_, TextBoxMathPlan>,
     ) -> Result<bool, JsValue> {
         let mut rendered = false;
         let mut preceding_after = 0.0;
@@ -37397,10 +37718,39 @@ where
         self.math_settings.display_content_box(left, width)
     }
 
+    fn text_box_math_line_box(
+        &self,
+        math: &MathParagraph,
+        plan: &jade_docx_layout::math_layout::styled::StyledMathLayout<'_>,
+        style: jade_docx_layout::math_layout::styled::MathTextStyle<'_>,
+    ) -> jade_docx_layout::math_layout::MathBlockLineBox {
+        use jade_docx_layout::line_metrics::{
+            doc_grid_has_active_line_grid, resolve_effective_snap_to_grid, word_layout_platform,
+            WordLayoutPlatform,
+        };
+        let grid = self.current_doc_grid.as_ref();
+        if word_layout_platform() == WordLayoutPlatform::Mac && doc_grid_has_active_line_grid(grid)
+        {
+            let properties =
+                math::DisplayMathStyle::line_properties(self.display_math_style().styles, math);
+            if resolve_effective_snap_to_grid(
+                properties.snap_to_grid,
+                self.document_snap_to_grid_default,
+                grid,
+            ) {
+                return self.display_math_line_box(plan, style, &properties);
+            }
+        }
+        jade_docx_layout::math_layout::MathBlockLineBox {
+            height: plan.metrics.ascent + plan.metrics.descent,
+            baseline: plan.metrics.ascent,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_boxed_math(
         &mut self,
-        plan: &math::OwnedMathPlan,
+        math: &TextBoxMathPlan,
         content_left: f64,
         content_right: f64,
         cursor_y: &mut f64,
@@ -37409,8 +37759,9 @@ where
         remaining_line_gaps: &mut usize,
     ) -> Result<(), JsValue> {
         let painter = self.host.painter();
-        let height = plan.metrics.ascent + plan.metrics.descent;
-        let baseline = *cursor_y + plan.metrics.ascent;
+        let plan = &math.plan;
+        let height = math.line_box.height;
+        let baseline = *cursor_y + math.line_box.baseline;
         let paragraph_index = self.paragraph_counter;
         self.paragraph_counter += 1;
         self.selection.reset_paragraph_registration(paragraph_index);
@@ -37447,9 +37798,9 @@ where
                 start_x: x,
                 cursor_end_x: x + plan.metrics.width,
                 allowed_trailing_overflow_width: 0.0,
-                content_top: *cursor_y,
-                absolute_content_top: self.page_offset_y + *cursor_y,
-                content_height: height,
+                content_top: baseline - plan.metrics.ascent,
+                absolute_content_top: self.page_offset_y + baseline - plan.metrics.ascent,
+                content_height: plan.metrics.ascent + plan.metrics.descent,
                 fragments: fragments.into(),
                 break_range: None,
                 tab_leaders: Rc::from([]),
@@ -41555,26 +41906,28 @@ where
     ) {
         let (segment_text, has_soft_hyphen) = segment;
         let mut fonts: Vec<Rc<str>> = Vec::with_capacity(glyph_steps.len().min(4));
-        let mut glyphs = Vec::with_capacity(glyph_steps.len());
         let mut font_index_by_slot = [u16::MAX; 4];
-        for step in glyph_steps {
-            let slot_index = Self::font_slot_index(step.font_slot);
-            let font_index = if font_index_by_slot[slot_index] != u16::MAX {
-                font_index_by_slot[slot_index]
-            } else {
-                let font_descriptor =
-                    Self::command_font_descriptor_for_slot(text_style, step.font_slot);
-                let font_index = Self::text_run_font_index(&mut fonts, font_descriptor);
-                font_index_by_slot[slot_index] = font_index;
-                font_index
-            };
-            glyphs.push(GlyphRunStep {
-                text_start: step.text_start,
-                text_end: step.text_end,
-                font_index,
-                x_offset: step.x_offset,
-            });
-        }
+        let glyphs = glyph_steps
+            .iter()
+            .map(|step| {
+                let slot_index = Self::font_slot_index(step.font_slot);
+                let font_index = if font_index_by_slot[slot_index] != u16::MAX {
+                    font_index_by_slot[slot_index]
+                } else {
+                    let font_descriptor =
+                        Self::command_font_descriptor_for_slot(text_style, step.font_slot);
+                    let font_index = Self::text_run_font_index(&mut fonts, font_descriptor);
+                    font_index_by_slot[slot_index] = font_index;
+                    font_index
+                };
+                GlyphRunStep {
+                    text_start: step.text_start,
+                    text_end: step.text_end,
+                    font_index,
+                    x_offset: step.x_offset,
+                }
+            })
+            .collect::<Vec<_>>();
         buf.push(DrawCommand::TextRun {
             text: crate::draw_command::CommandText::from_plan(segment_text, has_soft_hyphen),
             x,
@@ -41720,33 +42073,62 @@ where
             .first()
             .map_or(0, |step| step.text_start as usize);
         let mut text_end = text_start;
-        let mut copied_text = false;
+        let mut suffix_start = glyph_steps.len();
+        for (index, step) in glyph_steps.iter().enumerate() {
+            if step.text_start as usize != text_end {
+                suffix_start = index;
+                break;
+            }
+            let end = step.text_end as usize;
+            if !crate::draw_command::executor::is_single_bmp_glyph_range(
+                segment_text,
+                text_end,
+                end,
+            ) {
+                // Preserve the range assertion for malformed plans.
+                let _ = step.text(segment_text);
+                return Ok(false);
+            }
+            text_end = end;
+            scratch.observe_font_slot(resolved_style, step.font_slot);
+            #[cfg(target_arch = "wasm32")]
+            scratch.x_positions.push(x + step.x_offset);
+        }
 
-        for step in glyph_steps {
-            let glyph_text = step.text(segment_text);
-            if copied_text {
+        let suffix = &glyph_steps[suffix_start..];
+        let copied_text = !suffix.is_empty();
+        if let Some((first, rest)) = suffix.split_first() {
+            let first_text = first.text(segment_text);
+            if !crate::draw_command::executor::is_single_bmp_glyph(first_text) {
+                return Ok(false);
+            }
+            let capacity = segment_text
+                .len()
+                .clamp(glyph_steps.len(), glyph_steps.len().saturating_mul(3));
+            scratch.text.reserve(capacity);
+            scratch.text.push_str(&segment_text[text_start..text_end]);
+            scratch.text.push_str(first_text);
+            scratch.observe_font_slot(resolved_style, first.font_slot);
+            #[cfg(target_arch = "wasm32")]
+            scratch.x_positions.push(x + first.x_offset);
+            for step in rest {
                 if !crate::draw_command::executor::try_append_bmp_glyph(
                     &mut scratch.text,
-                    glyph_text,
+                    step.text(segment_text),
                 ) {
                     return Ok(false);
                 }
-            } else if !crate::draw_command::executor::is_single_bmp_glyph(glyph_text) {
-                return Ok(false);
-            } else if step.text_start as usize == text_end {
-                text_end = step.text_end as usize;
-            } else {
-                let capacity = segment_text
-                    .len()
-                    .clamp(glyph_steps.len(), glyph_steps.len().saturating_mul(3));
-                scratch.text.reserve(capacity);
-                scratch.text.push_str(&segment_text[text_start..text_end]);
-                scratch.text.push_str(glyph_text);
-                copied_text = true;
+                scratch.observe_font_slot(resolved_style, step.font_slot);
+                #[cfg(target_arch = "wasm32")]
+                scratch.x_positions.push(x + step.x_offset);
             }
-            scratch.observe_font_slot(resolved_style, step.font_slot);
-            scratch.x_positions.push(x + step.x_offset);
         }
+
+        // Native builds fill the reserved vector in one exact-size extension.
+        #[cfg(not(target_arch = "wasm32"))]
+        scratch
+            .x_positions
+            .extend(glyph_steps.iter().map(|step| x + step.x_offset));
 
         if scratch.single_font_run {
             let Some(font_slot) = scratch.first_font_slot else {
@@ -46159,25 +46541,41 @@ where
         self.selection.clamp_position(position)
     }
 
+    fn windows_no_wrap_picture_uses_text_anchor(layout: &RunImageLayout) -> bool {
+        layout.wrap == WrapMode::None && Self::windows_picture_uses_text_anchor(layout)
+    }
+
+    fn windows_picture_uses_text_anchor(layout: &RunImageLayout) -> bool {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+        word_layout_platform() == WordLayoutPlatform::Windows
+            && layout.simple_position.is_none()
+            && (layout.position_h.as_ref().is_some_and(|position| {
+                position.relative_from.as_deref() == Some("character")
+                    && position.offset_px.is_some()
+            }) || layout
+                .position_v
+                .as_ref()
+                .is_some_and(|position| position.relative_from.as_deref() == Some("line")))
+    }
+
     fn floating_picture_text_anchor(
         &self,
         paragraph_index: usize,
         offset: usize,
         layout: &RunImageLayout,
     ) -> Option<(f64, f64)> {
-        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-        if word_layout_platform() != WordLayoutPlatform::Windows
-            || layout.wrap != WrapMode::None
-            || !layout.position_h.as_ref().is_some_and(|position| {
-                position.relative_from.as_deref() == Some("character")
-                    && position.offset_px.is_some()
-            }) && !layout
-                .position_v
-                .as_ref()
-                .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
-        {
+        if !Self::windows_no_wrap_picture_uses_text_anchor(layout) {
             return None;
         }
+        self.floating_text_anchor_on_current_page(paragraph_index, offset)
+    }
+
+    fn floating_text_anchor_on_current_page(
+        &self,
+        paragraph_index: usize,
+        offset: usize,
+    ) -> Option<(f64, f64)> {
         let (x, line) = self.selection.floating_anchor_at_position(TextPosition {
             paragraph: paragraph_index,
             offset,
@@ -46185,6 +46583,105 @@ where
         // A paragraph may finish on another page. Its earlier lines cannot
         // be painted into the current page as if they were local coordinates.
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
+    }
+
+    /// Resolve an ordinary fixed-pitch line before applying the exclusion of
+    /// its own picture. Word pins that origin while the body wraps around it.
+    #[allow(clippy::too_many_arguments)]
+    fn natural_fixed_line_picture_anchor(
+        &self,
+        offset: usize,
+        text: &str,
+        run_styles: &[RunStyle],
+        style: &ParagraphStyle,
+        x: f64,
+        column_right: f64,
+        line_height: f64,
+    ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
+        if !style.exact_line_spacing
+            || style.bidi
+            || style.word_grid_line_sizing.is_some()
+            || style.hyphenation.is_some()
+            || !matches!(
+                resolve_physical_paragraph_alignment(&style.alignment, style.bidi),
+                PhysicalParagraphAlignment::Left
+            )
+            || !text
+                .bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            return Ok(None);
+        }
+        let lines =
+            self.wrap_text_into_lines_cached(text, run_styles, x, style, 0, column_right)?;
+        let natural_bottom = self.current_y + line_height * lines.len() as f64;
+        let anchor_line = lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.clusters.last().is_some_and(|last| offset <= last.end));
+        let Some((index, line)) = anchor_line else {
+            return Ok(None);
+        };
+        let preceding = offset.saturating_sub(1);
+        let advance = line
+            .clusters
+            .iter()
+            .take_while(|cluster| cluster.start < preceding)
+            .map(|cluster| cluster.width)
+            .sum::<f64>();
+        let left = style.line_base_x(x, index) + style.line_indent(index);
+        let top = self.current_y + line_height * index as f64;
+        Ok(Some(((left + advance, top), natural_bottom)))
+    }
+
+    /// Use the actual drawing rectangle for subsequent paragraphs when both
+    /// the provisional and resolved exclusions begin after the anchor text.
+    /// Floats that can change their own anchor line still use paragraph wrapping.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_trailing_picture_anchor(
+        &mut self,
+        paragraph_index: usize,
+        run_index: usize,
+        offset: usize,
+        image: &RunImage,
+        paragraph_start_y: f64,
+        line_height: f64,
+        anchor_column: Option<(f64, f64)>,
+        provisional: &FloatExclusion,
+    ) -> Option<(f64, f64)> {
+        if provisional.top < self.current_y {
+            return None;
+        }
+        let text_anchor = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let bounds = self.floating_object_wrap_exclusion_in_column(
+            FloatingObjectTarget {
+                paragraph_index,
+                run_index,
+                kind: FloatingObjectKind::Image,
+            },
+            image.width_px.unwrap_or(line_height),
+            image.height_px.unwrap_or(line_height),
+            &image.layout,
+            paragraph_start_y,
+            line_height,
+            anchor_column,
+            Some(text_anchor),
+        )?;
+        if bounds.top < self.current_y {
+            return None;
+        }
+        // This paragraph's exclusions were appended after earlier drawings.
+        let entry = self
+            .active_float_exclusions
+            .iter_mut()
+            .rev()
+            .find(|entry| {
+                !entry.is_table
+                    && entry.page_number == self.current_page_number
+                    && entry.bounds == *provisional
+            })?;
+        entry.bounds = bounds;
+        Some(text_anchor)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -46277,6 +46774,7 @@ where
             paragraph_start_y,
             line_height,
             None,
+            None,
         )
     }
 
@@ -46292,6 +46790,7 @@ where
         paragraph_start_y: f64,
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
+        text_anchor: Option<(f64, f64)>,
     ) -> Option<FloatExclusion> {
         if !matches!(
             layout.wrap,
@@ -46307,35 +46806,49 @@ where
             paragraph_start_y,
             line_height,
             anchor_column,
-            None,
+            text_anchor,
         );
         let radians = transform.rotation_deg.to_radians();
-        let rotated_width =
-            transform.width * radians.cos().abs() + transform.height * radians.sin().abs();
-        let rotated_height =
-            transform.width * radians.sin().abs() + transform.height * radians.cos().abs();
         let center_x = transform.x + transform.width / 2.0;
         let center_y = transform.y + transform.height / 2.0;
-        // A picture's effects (`wp:effectExtent`) keep text clear as its
-        // rotated bounds do. Word likely writes a rotation's growth into the
-        // extent too, so each edge reaches the farther of the two, not their
-        // sum (unverified against Word).
+        let windows_picture = target.kind == FloatingObjectKind::Image
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_rectangular_wrap =
+            windows_picture && matches!(layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
+        let (wrap_width, wrap_height) = if windows_rectangular_wrap {
+            // Word for Windows sizes the wrap box using the nearest quarter
+            // turn, then adds the authored effect extents to that box.
+            if (45.0..135.0).contains(&transform.rotation_deg.rem_euclid(180.0)) {
+                (transform.height, transform.width)
+            } else {
+                (transform.width, transform.height)
+            }
+        } else {
+            let sin = radians.sin().abs();
+            let cos = radians.cos().abs();
+            (
+                transform.width * cos + transform.height * sin,
+                transform.width * sin + transform.height * cos,
+            )
+        };
         let (left, top, right, bottom) = effect_extent(layout)
             .filter(|_| target.kind == FloatingObjectKind::Image)
             .map_or((0.0, 0.0, 0.0, 0.0), |extent| {
                 (extent.left, extent.top, extent.right, extent.bottom)
             });
-        // On an axis the rotation widens, the extent is measured from the
-        // unrotated box; on one it narrows, it is added to the rotated
-        // bounds. No extent leaves the rotated bounds exactly.
-        let reach = |extent: f64, half: f64, rotated_half: f64| {
-            rotated_half.max(half.min(rotated_half) + extent)
+        let reach = |extent: f64, unrotated_half: f64, wrap_half: f64| {
+            if windows_rectangular_wrap {
+                wrap_half + extent
+            } else {
+                wrap_half.max(unrotated_half.min(wrap_half) + extent)
+            }
         };
         let (half_width, half_height) = (transform.width / 2.0, transform.height / 2.0);
-        let box_left = center_x - reach(left, half_width, rotated_width / 2.0);
-        let box_top = center_y - reach(top, half_height, rotated_height / 2.0);
-        let box_right = center_x + reach(right, half_width, rotated_width / 2.0);
-        let box_bottom = center_y + reach(bottom, half_height, rotated_height / 2.0);
+        let box_left = center_x - reach(left, half_width, wrap_width / 2.0);
+        let box_top = center_y - reach(top, half_height, wrap_height / 2.0);
+        let box_right = center_x + reach(right, half_width, wrap_width / 2.0);
+        let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
         if layout.wrap == WrapMode::TopAndBottom {
             return Some(FloatExclusion {
                 top: box_top - layout.dist_top.unwrap_or(0.0),
@@ -46347,6 +46860,12 @@ where
                 polygon: None,
             });
         }
+        let legacy_contour = windows_picture
+            && self
+                .document_east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15)
+                < 15;
         let polygon = if matches!(layout.wrap, WrapMode::Tight | WrapMode::Through) {
             layout.wrap_polygon.as_ref().and_then(|polygon| {
                 (polygon.points.len() >= 3).then(|| {
@@ -46373,10 +46892,24 @@ where
                         })
                         .collect::<Vec<_>>()
                         .into();
+                    // Legacy Word ignores vertical distances on picture
+                    // contours. Mode 15 applies both and keeps a line that
+                    // touches the padded lower edge in the wrap band.
+                    let (distance_top, distance_bottom) = if legacy_contour {
+                        (0.0, 0.0)
+                    } else {
+                        let bottom = layout.dist_bottom.unwrap_or(0.0);
+                        let contact = if windows_picture && bottom > 0.0 {
+                            points_to_px(0.05)
+                        } else {
+                            0.0
+                        };
+                        (layout.dist_top.unwrap_or(0.0), bottom + contact)
+                    };
                     FloatWrapPolygon {
                         points,
-                        distance_top: layout.dist_top.unwrap_or(0.0),
-                        distance_bottom: layout.dist_bottom.unwrap_or(0.0),
+                        distance_top,
+                        distance_bottom,
                         distance_left: layout.dist_left.unwrap_or(0.0),
                         distance_right: layout.dist_right.unwrap_or(0.0),
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
@@ -46411,9 +46944,16 @@ where
         });
         let (object_left, object_right, object_top, object_bottom) =
             polygon_bounds.unwrap_or((box_left, box_right, box_top, box_bottom));
+        let (distance_top, distance_bottom) = polygon.as_ref().map_or(
+            (
+                layout.dist_top.unwrap_or(0.0),
+                layout.dist_bottom.unwrap_or(0.0),
+            ),
+            |polygon| (polygon.distance_top, polygon.distance_bottom),
+        );
         Some(FloatExclusion {
-            top: object_top - layout.dist_top.unwrap_or(0.0),
-            bottom: object_bottom + layout.dist_bottom.unwrap_or(0.0),
+            top: object_top - distance_top,
+            bottom: object_bottom + distance_bottom,
             left: object_left - layout.dist_left.unwrap_or(0.0),
             right: object_right + layout.dist_right.unwrap_or(0.0),
             wrap_text: layout.wrap_text,
@@ -46544,7 +47084,7 @@ where
             / safe_line_height)
             .ceil() as usize
             + 2;
-        jade_docx_layout::line_wrap::plan_usable_line_segments_with_contour_font_box(
+        jade_docx_layout::line_wrap::plan_usable_line_segments_for_word(
             first_line_top,
             safe_line_height,
             contour_font_box,
@@ -46553,6 +47093,9 @@ where
             content_right,
             &exclusions,
             exact_clearance,
+            self.document_east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15),
         )
     }
 
@@ -59339,7 +59882,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(measured.math_plans.len(), 1);
-            check(&measured.math_plans[0]);
+            check(&measured.math_plans[0].plan);
         }
     }
 
@@ -59400,8 +59943,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(measured.math_plans.len(), 2);
-            check(&measured.math_plans[0], expected);
-            check(&measured.math_plans[1], "Cambria");
+            check(&measured.math_plans[0].plan, expected);
+            check(&measured.math_plans[1].plan, "Cambria");
         }
     }
 
@@ -59433,6 +59976,7 @@ mod tests {
             .unwrap();
         assert_eq!(measured.math_plans.len(), 1);
         assert!(measured.math_plans[0]
+            .plan
             .glyphs
             .iter()
             .all(|g| g.family == "Host Math"));
@@ -59474,7 +60018,7 @@ mod tests {
         let measured = renderer
             .measure_text_box_blocks(&blocks, 0.0, 400.0, &mut NumberingCounter::new())
             .unwrap();
-        let glyphs = &measured.math_plans[0].glyphs;
+        let glyphs = &measured.math_plans[0].plan.glyphs;
         assert_eq!(glyphs.len(), 2);
         assert_eq!(glyphs[0].family, "Host Math");
         assert!((glyphs[0].size_px - 20.0).abs() < 1e-9);
@@ -59518,8 +60062,8 @@ mod tests {
         let narrow = renderer
             .measure_text_box_blocks(&blocks, 10.0, 410.0, &mut NumberingCounter::new())
             .unwrap();
-        assert_eq!(wide.math_plans[0].lines.len(), 1);
-        assert!(narrow.math_plans[0].lines.len() > 1);
+        assert_eq!(wide.math_plans[0].plan.lines.len(), 1);
+        assert!(narrow.math_plans[0].plan.lines.len() > 1);
         assert!(narrow.height > wide.height);
         painter.clear();
         let mut y = 100.0;
@@ -59672,7 +60216,7 @@ mod tests {
                         .measure_text_box_blocks(blocks, 10.0, 210.0, &mut NumberingCounter::new())
                         .unwrap();
                     assert_eq!(
-                        measured.math_plans[0].alignment, expected,
+                        measured.math_plans[0].plan.alignment, expected,
                         "{platform:?}/{paragraph_alignment}/bidi={bidi}/{math_alignment:?}"
                     );
                     renderer.current_y = 100.0;
@@ -59740,7 +60284,7 @@ mod tests {
             let measured = renderer
                 .measure_text_box_blocks(&blocks, 10.0, 210.0, &mut NumberingCounter::new())
                 .unwrap();
-            assert_eq!(measured.math_plans[0].alignment, expected);
+            assert_eq!(measured.math_plans[0].plan.alignment, expected);
         }
     }
 
@@ -59763,7 +60307,7 @@ mod tests {
         let measured = renderer
             .measure_text_box_blocks(&blocks, 10.0, 74.0, &mut NumberingCounter::new())
             .unwrap();
-        let lines = &measured.math_plans[0].lines;
+        let lines = &measured.math_plans[0].plan.lines;
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.x.abs() < 1e-9));
         assert!(lines.iter().all(|line| line.width <= 64.0));
