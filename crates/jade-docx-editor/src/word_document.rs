@@ -12798,20 +12798,28 @@ impl WordDocument {
         })
     }
 
-    /// Finds the default section's `<w:sectPr>` (the body's own, else the
-    /// last paragraph's), creating it at the end of the body if absent.
-    /// Never the earlier properties a `w:sectPrChange` records, which come
-    /// after their section's own children in document order. Returns `None` when
-    /// there is no raw document to edit (e.g. a synthetic test document).
+    /// Finds the default section's `<w:sectPr>`, the body's own, creating it
+    /// at the end of the body if absent. Never another `w:sectPr`: a
+    /// paragraph's ends an earlier section, and the one a `w:sectPrChange`
+    /// records (last in document order) holds earlier properties. Returns
+    /// `None` when there is no raw document to edit (e.g. a synthetic test
+    /// document).
     ///
-    /// A created one states Word's default section, which a document without
-    /// section properties is laid out with
-    /// ([`SectionProperties::word_default`]): written empty, the page setup
-    /// edit that created it saved its own change but dropped the page size
-    /// and line grid, and the reopened document laid out differently.
+    /// A created one states the page the last section is laid out with, so
+    /// the reopened document lays out the same: written empty, the page
+    /// setup edit that created it saved its own change but dropped the page
+    /// size and line grid. In a document without section properties that is
+    /// Word's default section ([`SectionProperties::word_default`]); when
+    /// only paragraphs end sections, the last one has no properties of its
+    /// own and takes the document's page settings.
     ///
     /// [`SectionProperties::word_default`]: jade_docx_reader::SectionProperties::word_default
     fn ensure_default_sect_pr_id(&mut self) -> Result<Option<XmlNodeId>, String> {
+        let inherited_page = self
+            .document
+            .as_deref()
+            .filter(|document| document.default_section.is_none())
+            .and_then(|document| document.page_settings.clone());
         let Some(raw) = self.raw_document.as_mut() else {
             return Ok(None);
         };
@@ -12824,22 +12832,6 @@ impl WordDocument {
                 })
             })
         {
-            return Ok(Some(id));
-        }
-        fn last_section_properties(element: &XmlElement, found: &mut Option<XmlNodeId>) {
-            for child in &element.children {
-                if let XmlNode::Element(child) = child {
-                    match child.name.as_str() {
-                        "w:sectPr" => *found = Some(child.id),
-                        "w:sectPrChange" => {}
-                        _ => last_section_properties(child, found),
-                    }
-                }
-            }
-        }
-        let mut last = None;
-        last_section_properties(raw.root(), &mut last);
-        if let Some(id) = last {
             return Ok(Some(id));
         }
         let mut body_ids = Vec::new();
@@ -12857,30 +12849,65 @@ impl WordDocument {
                 })
                 .collect::<Vec<_>>()
         };
-        let children = [
-            ("w:pgSz", attributes(&[("w:w", "11906"), ("w:h", "16838")])),
-            (
-                "w:pgMar",
-                attributes(&[
-                    ("w:top", "1985"),
-                    ("w:right", "1701"),
-                    ("w:bottom", "1701"),
-                    ("w:left", "1701"),
-                    ("w:header", "851"),
-                    ("w:footer", "992"),
-                    ("w:gutter", "0"),
-                ]),
-            ),
-            (
-                "w:docGrid",
-                attributes(&[("w:type", "lines"), ("w:linePitch", "360")]),
-            ),
-        ]
-        .into_iter()
-        .map(|(name, attributes)| {
-            XmlNode::Element(raw.create_element(name, attributes, Vec::new()))
-        })
-        .collect();
+        let children: Vec<(&str, Vec<XmlAttribute>)> = if let Some(page) = inherited_page {
+            let twips = |name: &str, points: Option<f32>| {
+                points.map(|points| XmlAttribute {
+                    name: name.to_string(),
+                    value: ((points * 20.0).round() as i64).to_string(),
+                })
+            };
+            let landscape = page
+                .orientation
+                .as_deref()
+                .is_some_and(|orientation| orientation.eq_ignore_ascii_case("landscape"));
+            let size = [twips("w:w", page.width), twips("w:h", page.height)]
+                .into_iter()
+                .flatten()
+                .chain(landscape.then(|| XmlAttribute {
+                    name: "w:orient".to_string(),
+                    value: "landscape".to_string(),
+                }))
+                .collect();
+            let margins = [
+                twips("w:top", page.margin_top),
+                twips("w:right", page.margin_right),
+                twips("w:bottom", page.margin_bottom),
+                twips("w:left", page.margin_left),
+                twips("w:header", page.header_distance),
+                twips("w:footer", page.footer_distance),
+                twips("w:gutter", page.gutter),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            vec![("w:pgSz", size), ("w:pgMar", margins)]
+        } else {
+            vec![
+                ("w:pgSz", attributes(&[("w:w", "11906"), ("w:h", "16838")])),
+                (
+                    "w:pgMar",
+                    attributes(&[
+                        ("w:top", "1985"),
+                        ("w:right", "1701"),
+                        ("w:bottom", "1701"),
+                        ("w:left", "1701"),
+                        ("w:header", "851"),
+                        ("w:footer", "992"),
+                        ("w:gutter", "0"),
+                    ]),
+                ),
+                (
+                    "w:docGrid",
+                    attributes(&[("w:type", "lines"), ("w:linePitch", "360")]),
+                ),
+            ]
+        };
+        let children = children
+            .into_iter()
+            .map(|(name, attributes)| {
+                XmlNode::Element(raw.create_element(name, attributes, Vec::new()))
+            })
+            .collect();
         let sect_pr = raw.create_element("w:sectPr", Vec::new(), children);
         let id = raw
             .insert_node(

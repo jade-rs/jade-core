@@ -404,8 +404,17 @@ fn last_section_properties_start(body: &str) -> Option<usize> {
     let mut end = body.len();
     while let Some(start) = body[..end].rfind("<w:sectPr") {
         let before = &body[..start];
-        let recorded =
-            before.matches("<w:sectPrChange").count() > before.matches("</w:sectPrChange>").count();
+        // Opened `w:sectPrChange`s, less those closed: by an end tag, or
+        // by `/>` on one that records nothing.
+        let opened = before
+            .match_indices("<w:sectPrChange")
+            .filter(|(at, _)| {
+                !before[*at..]
+                    .find('>')
+                    .is_some_and(|end| before[*at..*at + end].ends_with('/'))
+            })
+            .count();
+        let recorded = opened > before.matches("</w:sectPrChange>").count();
         if opens(start) && !recorded {
             return Some(start);
         }
@@ -530,5 +539,10 @@ mod tests {
         let start = last_section_properties_start(body).unwrap();
         assert!(body[start..].starts_with(r#"<w:sectPr><w:pgSz w:w="11906""#));
         assert_eq!(last_section_properties_start("<w:p/>"), None);
+        // One that records nothing closes itself.
+        let paragraph =
+            r#"<w:p><w:pPr><w:sectPr><w:sectPrChange w:id="1"/></w:sectPr></w:pPr></w:p>"#;
+        let body = format!(r#"{paragraph}<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#);
+        assert_eq!(last_section_properties_start(&body), Some(paragraph.len()));
     }
 }
