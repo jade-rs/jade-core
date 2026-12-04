@@ -132,15 +132,19 @@ def generate_close_box_minimum(output, fixtures=FIXTURES):
         yield name
 
 
-def close_side_footer_threshold_variants():
-    for width, padding, offset in product((8, 16), (0, 4), (-104, -72, 52)):
+def close_side_footer_threshold_variants(offsets=(-104, -72, 52)):
+    for width, padding, offset in product((8, 16), (0, 4), offsets):
         seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line350'
         direction = 'plus' if offset > 0 else 'minus'
         yield seed, f'{seed}-bottom-margin-{direction}{abs(offset)}', offset
 
 
-def generate_close_side_footer_thresholds(output, fixtures=FIXTURES):
-    for seed, name, offset in close_side_footer_threshold_variants():
+def close_side_footer_boundary_variants():
+    return close_side_footer_threshold_variants((-87, -82, -77, -67, -62))
+
+
+def generate_close_side_footer_thresholds(output, fixtures=FIXTURES, variants=close_side_footer_threshold_variants):
+    for seed, name, offset in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -194,6 +198,8 @@ if __name__ == '__main__':
     for fixture in generate_close_box_minimum(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_footer_thresholds(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_footer_thresholds(FIXTURES, variants=close_side_footer_boundary_variants):
         print(fixture)
     for fixture in generate_close_side_compounds(FIXTURES):
         print(fixture)
