@@ -28295,12 +28295,21 @@ where
                     && (patterned || outgoing.separator.is_some() || outgoing.extends_open_bottom)
             }) {
                 let line_bottom = top + line_box_height;
-                // Space after stops at the body foot. The side still crosses
-                // the separator's leading padding before the flow advances.
                 let body_space = (self.effective_body_bottom() - line_bottom).max(0.0);
                 let page_space = (self.page_height - line_bottom).max(0.0);
                 let separator_space = outgoing.separator.map_or(0.0, |(_, space)| space);
-                bottom_gap = (outgoing.spacing.min(body_space) + separator_space).min(page_space);
+                // Solid open sides paint through the authored space after,
+                // even when paragraph layout advances at the body foot.
+                let spacing_limit = if outgoing.extends_open_bottom
+                    && outgoing.separator.is_none()
+                    && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
+                {
+                    page_space
+                } else {
+                    body_space
+                };
+                bottom_gap =
+                    (outgoing.spacing.min(spacing_limit) + separator_space).min(page_space);
             }
             let start = top - top_gap;
             let length = line_box_height + top_gap + bottom_gap;
