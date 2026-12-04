@@ -697,6 +697,37 @@ def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
                   independent_print_layout=True)
 
 
+def check_facing_drawings(output_dir, native_executable, system_fonts):
+    import pymupdf
+
+    from generate_windows_facing_picture_cases import facing_picture_variants
+    from generate_windows_facing_textbox_cases import facing_textbox_variants
+
+    def page_images(path):
+        with pymupdf.open(path) as pdf:
+            return [[image['bbox'] for image in page.get_image_info()] for page in pdf]
+
+    def compare_pictures(word_pdf, native_pdf, label):
+        word_pages = page_images(word_pdf)
+        native_pages = page_images(native_pdf)
+        require(len(word_pages) == len(native_pages), f'{label}: picture page count changed')
+        for page, (word, native) in enumerate(zip(word_pages, native_pages), 1):
+            require(len(word) == len(native) == 1, f'{label} page {page}: expected one picture on both surfaces')
+            require(all(abs(a - b) <= .375 for a, b in zip(word[0], native[0])),
+                    f'{label} page {page}: picture bounds {word[0]} differ from {native[0]}')
+
+    for group, digest, variants, shapes in (
+        ('facing-pictures', 'dd759aebd2e131747c856a6dcafd389ac56aca8b91748444a3e9cd02c8b5039e',
+         facing_picture_variants, compare_pictures),
+        ('facing-textboxes', '98c57c9096abf06ffe67bd3f1e022e9136b1e940625dbcc113e657ed7cd9bab8',
+         facing_textbox_variants, None),
+    ):
+        capture = CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip'
+        check_capture(capture, digest, {name for name, *_ in variants()}, output_dir, native_executable,
+                      system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=shapes)
+
+
 def check(output_dir, native_executable, system_fonts):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
@@ -712,6 +743,7 @@ def check(output_dir, native_executable, system_fonts):
     check_floating_facing_anchors(output_dir, native_executable, system_fonts)
     check_floating_facing_flow(output_dir, native_executable, system_fonts)
     check_facing_paragraph_frames(output_dir, native_executable, system_fonts)
+    check_facing_drawings(output_dir, native_executable, system_fonts)
 
 
 if __name__ == '__main__':

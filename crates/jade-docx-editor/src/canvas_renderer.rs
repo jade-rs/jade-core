@@ -46496,7 +46496,7 @@ where
                 pos.align.as_deref(),
                 box_extent,
                 width,
-                self.current_page_number,
+                self.facing_layout_page_number(),
             )
     }
 
@@ -46538,23 +46538,16 @@ where
     ) -> (f64, f64) {
         let left_margin_area = (0.0, self.margin_left);
         let right_margin_area = (self.page_width - self.margin_right, self.margin_right);
-        let odd_page = !self.current_page_number.is_multiple_of(2);
         match relative {
             Some("page") => (0.0, self.page_width),
             Some("leftMargin") => left_margin_area,
             Some("rightMargin") => right_margin_area,
-            Some("insideMargin") => {
-                if odd_page {
+            Some(side @ ("insideMargin" | "outsideMargin")) => {
+                let odd_page = !self.facing_layout_page_number().is_multiple_of(2);
+                if (side == "insideMargin") == odd_page {
                     left_margin_area
                 } else {
                     right_margin_area
-                }
-            }
-            Some("outsideMargin") => {
-                if odd_page {
-                    right_margin_area
-                } else {
-                    left_margin_area
                 }
             }
             Some("column") => {
