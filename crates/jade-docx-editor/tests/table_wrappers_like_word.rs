@@ -532,3 +532,94 @@ fn splitting_at_wrapped_rows_saves_both_tables_with_their_rows() {
         assert_eq!(document.export_docx().unwrap(), saved);
     }
 }
+
+#[test]
+fn an_inserted_row_copies_the_templates_horizontal_cell_spans() {
+    let merged = r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>merged</w:t></w:r></w:p></w:tc>"#;
+    let body = format!(
+        "<w:tbl><w:tblGrid>{}</w:tblGrid><w:tr>{merged}{}</w:tr>{}</w:tbl><w:p/>",
+        r#"<w:gridCol w:w="2000"/>"#.repeat(3),
+        cell("right"),
+        row(&["left", "middle", "right"]),
+    );
+    let mut document = common::load(&common::package(&body, &[]));
+    let request = serde_json::from_value(json!({
+        "commands": [{
+            "type": "insert_table_row", "table_order_index": 0, "row_index": 1, "template_row": 0
+        }]
+    }))
+    .unwrap();
+    let mut history = CommandExecutor::new();
+    let before = document.export_docx().unwrap();
+    let mut selection = apply_headless_commands_with_executor_to_document(
+        &mut document,
+        &mut history,
+        None,
+        &request,
+    )
+    .unwrap();
+    let saved = document.export_docx().unwrap();
+    let reopened = common::load(&saved);
+    let row = &reopened.table_by_order(0).unwrap().rows[1];
+    assert_eq!(
+        row.cells.iter().map(|cell| cell.span).collect::<Vec<_>>(),
+        [Some(2), None]
+    );
+    assert!(row.cells.iter().all(|cell| cell
+        .blocks
+        .iter()
+        .filter_map(|block| block.as_paragraph())
+        .all(|p| p.runs.iter().all(|run| run.text.is_empty()))));
+    history
+        .undo(&mut CommandContext::new(&mut document, &mut selection))
+        .unwrap();
+    assert_eq!(document.export_docx().unwrap(), before);
+    history
+        .redo(&mut CommandContext::new(&mut document, &mut selection))
+        .unwrap();
+    assert_eq!(document.export_docx().unwrap(), saved);
+}
+
+#[test]
+fn a_continued_vertical_merge_keeps_its_columns_inside_a_template_span() {
+    let horizontal = r#"<w:tc><w:tcPr><w:gridSpan w:val="3"/></w:tcPr><w:p/></w:tc>"#;
+    let vertical = |kind: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="{kind}"/></w:tcPr><w:p/></w:tc>"#
+        )
+    };
+    let body = format!(
+        "<w:tbl><w:tblGrid>{}</w:tblGrid><w:tr>{horizontal}{}</w:tr><w:tr>{}{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl><w:p/>",
+        r#"<w:gridCol w:w="2000"/>"#.repeat(4),
+        cell("template"),
+        cell("left"),
+        vertical("restart"),
+        cell("right"),
+        cell("left"),
+        vertical("continue"),
+        cell("right"),
+    );
+    let mut document = common::load(&common::package(&body, &[]));
+    let request = serde_json::from_value(json!({
+        "commands": [{
+            "type": "insert_table_row", "table_order_index": 0, "row_index": 2, "template_row": 0
+        }]
+    }))
+    .unwrap();
+    apply_headless_commands_with_executor_to_document(
+        &mut document,
+        &mut CommandExecutor::new(),
+        None,
+        &request,
+    )
+    .unwrap();
+    let saved = common::load(&document.export_docx().unwrap());
+    let row = &saved.table_by_order(0).unwrap().rows[2];
+    assert_eq!(
+        row.cells
+            .iter()
+            .map(|cell| (cell.span, cell.vertical_merge.as_deref()))
+            .collect::<Vec<_>>(),
+        [(None, None), (Some(2), Some("continue")), (None, None)]
+    );
+}
