@@ -164,6 +164,7 @@ fn layout(bytes: &[u8]) -> Vec<String> {
             (Some(W), "tab") => out.push_str("\\t"),
             (Some(W), "br") => out.push_str("\\n"),
             (Some(W), "pict") => out.push_str("{V}"),
+            (Some(W), "object") => out.push_str("{O}"),
             (Some(WP), "docPr") => {
                 out.push('|');
                 out.push_str(node.attribute("id").unwrap_or("?"));
@@ -677,4 +678,88 @@ fn rejecting_tracked_deletion_restores_mixed_drawing_and_vml() {
             tracked(&[edited], &[accepted], &["AB|1CD{V}GHEF"]),
         );
     }
+}
+
+fn check_tracked_object_source(seed: &str, end: usize, restored: String) {
+    let mut session = common::Session::new(load(seed));
+    apply(
+        &mut session,
+        json!([{ "type": "start_change_tracking", "author": "Me" }]),
+    );
+    apply(&mut session, replace(0, end, ""));
+    let saved = export(&session.document);
+    assert_eq!(decided(&saved, false), [restored]);
+    assert_eq!(decided(&saved, true), ["EF"]);
+}
+
+fn object_preview() -> String {
+    r#"<w:object w:dxaOrig="1440" w:dyaOrig="720"><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="_x0000_i1025" style="width:72pt;height:36pt"><v:imagedata r:id="rId10"/></v:shape></w:object>"#.to_string()
+}
+
+#[test]
+fn tracked_deletion_restores_a_word_object_preview_in_a_mixed_run() {
+    let seed = body(&[t("AB"), object_preview(), t("CD")]);
+    check_tracked_object_source(
+        &seed,
+        load(&seed).rendered_paragraph_len(0) - 2,
+        "AB{O}CDEF".into(),
+    );
+}
+
+#[test]
+fn tracked_deletion_restores_a_word_object_preview_in_its_own_run() {
+    check_tracked_object_source(&body(&[object_preview()]), 3, "{O}EF".into());
+}
+
+#[test]
+fn tracked_deletion_restores_both_alternate_drawing_branches() {
+    let drawing = format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(1),
+        floating(2),
+    );
+    check_tracked_object_source(
+        &body(&[t("AB"), drawing, t("CD")]),
+        4,
+        "AB|1<F>|2CDEF".into(),
+    );
+}
+
+#[test]
+fn changing_case_keeps_an_inline_picture_at_its_source_offset() {
+    let seed = body(&[t("ab"), inline(1), t("cd")]);
+    let end = load(&seed).rendered_paragraph_len(0) - 2;
+    check(
+        "inline picture while changing case",
+        &seed,
+        upper(0, end),
+        gives(&["AB|1CDEF"]),
+    );
+}
+
+#[test]
+fn tracked_typing_keeps_an_inline_picture_at_its_source_offset() {
+    let seed = body(&[t("ab"), inline(1), t("cd")]);
+    check(
+        "inline picture during tracked typing",
+        &seed,
+        typing(1),
+        tracked(&["a+(x)b|1cdEF"], &["axb|1cdEF"], &["ab|1cdEF"]),
+    );
+}
+
+#[test]
+fn deferred_inline_picture_load_keeps_the_text_with_its_xml_runs() {
+    let seed = body(&[t("ab"), inline(1), t("cd")]);
+    let bytes = common::package(&seed, &[("a.png", common::png())]);
+    let mut document = futures::executor::block_on(WordDocument::load_for_initial_render(
+        &bytes,
+        &Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(document.rendered_paragraph_text(0), "ab\u{fffc}cdEF");
+    assert!(document.ensure_roundtrip_xml().unwrap());
+    let mut session = common::Session::new(document);
+    apply(&mut session, typing(1));
+    assert_eq!(layout(&export(&session.document)), ["axb|1cdEF"]);
 }
