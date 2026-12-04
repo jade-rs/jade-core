@@ -37642,64 +37642,67 @@ impl WordDocument {
     /// their authored references but do not contribute visible markers.
     fn note_reference_marker(&self, kind: NoteKind, note_id: &str) -> Option<String> {
         let document = self.document.as_ref()?;
-        let properties_for_section = |section_index: usize| {
-            document.resolved_note_numbering(Some(section_index), kind == NoteKind::Footnote)
+        let footnote = kind == NoteKind::Footnote;
+        let custom_marks = if footnote {
+            &document.custom_mark_footnotes
+        } else {
+            &document.custom_mark_endnotes
         };
 
         let mut seen = HashSet::new();
         let mut ordinal = 0usize;
         let mut previous_section = None;
-        for surface_index in 0..self.paragraph_surfaces.len() {
-            if !matches!(
-                self.paragraph_surfaces.get(surface_index),
-                Some(ParagraphSurface::Body { .. })
-            ) {
-                continue;
-            }
-            let section_index = self.section_index_for_paragraph(surface_index).unwrap_or(0);
-            let properties = properties_for_section(section_index);
-            let restart_each_section = properties
-                .number_restart
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("eachSect"));
+        for &surface_index in &self.body_surface_indices {
             let Some(paragraph) = self.paragraph(surface_index) else {
                 continue;
             };
+            let mut numbering = None;
             for run in &paragraph.runs {
-                let ids = match kind {
-                    NoteKind::Footnote => &run.footnote_reference_ids,
-                    NoteKind::Endnote => &run.endnote_reference_ids,
-                };
-                let custom_marks = match kind {
-                    NoteKind::Footnote => &document.custom_mark_footnotes,
-                    NoteKind::Endnote => &document.custom_mark_endnotes,
+                let ids = if footnote {
+                    &run.footnote_reference_ids
+                } else {
+                    &run.endnote_reference_ids
                 };
                 for id in ids {
                     if !seen.insert(id.as_str()) {
                         continue;
                     }
-                    // A custom mark is the text after the reference: no
-                    // number, and none of the sequence taken.
+                    // A custom mark takes no number from the sequence.
                     if custom_marks.contains(id) {
                         if id == note_id {
                             return Some(String::new());
                         }
                         continue;
                     }
+
+                    // Resolve section properties only for paragraphs that
+                    // actually contribute a numbered note.
+                    let (section_index, properties, restart_each_section) = numbering
+                        .get_or_insert_with(|| {
+                            let section =
+                                self.section_index_for_paragraph(surface_index).unwrap_or(0);
+                            let properties =
+                                document.resolved_note_numbering(Some(section), footnote);
+                            let restart = properties
+                                .number_restart
+                                .as_deref()
+                                .is_some_and(|value| value.eq_ignore_ascii_case("eachSect"));
+                            (section, properties, restart)
+                        });
                     if ordinal > 0
-                        && restart_each_section
-                        && previous_section != Some(section_index)
+                        && *restart_each_section
+                        && previous_section != Some(*section_index)
                     {
                         ordinal = 0;
                     }
                     ordinal += 1;
-                    previous_section = Some(section_index);
+                    previous_section = Some(*section_index);
                     if id == note_id {
                         return Some(format_note_marker(
                             ordinal,
                             properties.number_format.as_deref(),
                             properties.number_start,
-                            kind == NoteKind::Footnote,
+                            footnote,
                         ));
                     }
                 }
