@@ -6367,6 +6367,38 @@
     "fixture": "word-windows-edge-paragraph-hairline-double-size16-same-flow-keep-next-shift-p6",
     "docx_sha256": "81ec87802785af954a0d2930453529b1cfdc225dd05c11c9bb36b76885696f11"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-same-flow-keep-lines-dotdash",
+    "docx_sha256": "91eea90ac6964cfd44ef07895e3f67e30a6b9df5d0d4b170ce0bfe05445d8125"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-same-flow-keep-lines-dotted",
+    "docx_sha256": "94523124dbe9c7bfb9d2bc9559100383ddb20fb416aa65061817ed3c7665c669"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-same-flow-keep-next-dotdash",
+    "docx_sha256": "d8a8e58199c2e8005ea1f7c913e1e77ee73c618d91e6c9adfb4ac9d4fcedca20"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size16-same-flow-keep-next-dotted",
+    "docx_sha256": "fe7ae205b0495b12c55576371d3d51a71977ca8dbea3307cb905a90e9e8836e7"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-same-flow-keep-lines-dotdash",
+    "docx_sha256": "fb23970d99d3510fb347f307c26628f9a33235413f52422b0b5f8377ab94e819"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-same-flow-keep-lines-dotted",
+    "docx_sha256": "5fd9ce8a98bd1566fe847a8c01009f228153c8e237ed4f0568d67175d1d7ed70"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-same-flow-keep-next-dotdash",
+    "docx_sha256": "d19d881ab31a7a969ac4db7ad3add8d8ca9bab85cd1d23c8486a77131b61eff6"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-double-size8-same-flow-keep-next-dotted",
+    "docx_sha256": "3dbd19c38b0fb2a8f8a19c1b1b9299b19283759f1589a0e711bc7b8a8e2485ce"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"

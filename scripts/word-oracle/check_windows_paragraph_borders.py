@@ -15,6 +15,7 @@ from generate_windows_paragraph_border_boundary_cases import (
     changed_box_variants, invisible_bar_flow_variants, invisible_outer_variants,
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
+from generate_windows_hairline_pattern_cases import same_flow_pattern_variants
 from generate_windows_hairline_keep_cases import (
     hairline_dot_grid_variants,
     same_flow_keep_variants,
@@ -120,6 +121,7 @@ KEEP_LINES_WIDTH_CAPTURE_SHA256 = '6528d648fd7968cf8c6dd244f857e25446a645a9bf91c
 WRAPPING_WIDTH_CAPTURE_SHA256 = '0d4918a887e1070a148ab6daa0e6bfd5c57b5dda47f53738598edf2509448b5c'
 SAME_FLOW_KEEP_CAPTURE_SHA256 = '39ec66410b0ecc4f7b856765769e43472f778162ed998ec9d671cb14cca2b60f'
 HAIRLINE_DOT_GRID_CAPTURE_SHA256 = '1b34a0ed097d78e435786c8506d00df75c4d84bb1a6cd1554a368b08d6fdc4dd'
+SAME_FLOW_PATTERNS_CAPTURE_SHA256 = '2aa3a804366dbf381051f68d76e0acff9bc4814e9af2bc325572ff0ac52d7ff5'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -561,6 +563,7 @@ if __name__ == '__main__':
         ('hairline-dot-grid', HAIRLINE_DOT_GRID_CAPTURE_SHA256, hairline_dot_grid_variants),
         ('same-flow-keep', SAME_FLOW_KEEP_CAPTURE_SHA256, same_flow_keep_variants),
         ('wrapping-width', WRAPPING_WIDTH_CAPTURE_SHA256, wrapping_hairline_variants),
+        ('same-flow-patterns', SAME_FLOW_PATTERNS_CAPTURE_SHA256, same_flow_pattern_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
                       digest, {name for _, name, _ in variants()},
