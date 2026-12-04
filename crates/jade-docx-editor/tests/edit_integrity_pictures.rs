@@ -761,12 +761,18 @@ mod layout {
         // What reaches the page: measurements and settings that repeat the
         // one in force are left out, so painting the same text in one call
         // or two compares equal.
-        let mut drawn = Vec::new();
+        let mut drawn: Vec<String> = Vec::new();
         let mut settings: Vec<String> = Vec::new();
         for op in painter.ops().iter() {
             let text = round_numbers(&format!("{op:?}"));
             match op {
                 Op::MeasureText(_) => continue,
+                // An empty state scope leaves the painter exactly as it was.
+                Op::Restore if drawn.last().is_some_and(|op| op == "Save") => {
+                    drawn.pop();
+                    settings.clear();
+                    continue;
+                }
                 Op::Save | Op::Restore => settings.clear(),
                 Op::SetFont(_) | Op::SetTextBaseline(_) | Op::SetFillStyle(_) => {
                     let kind = &text[..text.find('(').unwrap_or(text.len())];
@@ -1357,6 +1363,35 @@ fn step(
 
 fn run_edits(edits: &[Edit]) {
     run_edits_on(&seed(), edits);
+}
+
+#[test]
+fn inserted_shape_and_square_picture_have_the_same_paint_after_save() {
+    run_edits_on(
+        &seed_with(false),
+        &[
+            Edit::InsertShape {
+                paragraph: 0,
+                at_end: false,
+                shape: 0,
+                width: 12,
+                height: 12,
+            },
+            Edit::Body(PictureEdit::Format(0, Format::Layout(1))),
+        ],
+    );
+}
+
+#[test]
+fn overlapping_shapes_keep_their_paint_order_after_save() {
+    let rectangle = |paragraph| Edit::InsertShape {
+        paragraph,
+        at_end: false,
+        shape: 0,
+        width: 12,
+        height: 12,
+    };
+    run_edits_on(&seed_with(false), &[rectangle(3), rectangle(0)]);
 }
 
 fn run_edits_on(seed: &[u8], edits: &[Edit]) {
