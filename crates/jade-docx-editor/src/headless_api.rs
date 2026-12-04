@@ -4072,6 +4072,15 @@ fn apply_headless_command(
                     revision_id.as_deref(),
                     revision_ids.as_deref(),
                 );
+                let ids = if kind.is_none()
+                    && start_paragraph.is_none()
+                    && end_paragraph.is_none()
+                    && revision_targets.is_none()
+                {
+                    ids.with_named_moves(word_doc, groups)
+                } else {
+                    ids
+                };
                 let targets = revision_targets.as_ref().map(|targets| {
                     let mut set = RevisionTargets::default();
                     for target in targets {
@@ -7757,6 +7766,35 @@ impl RevisionIdSelection {
         Self::Set(expanded)
     }
 
+    fn with_named_moves(
+        self,
+        doc: &WordDocument,
+        groups: &[(HeadlessRevisionSnapshot, Vec<Option<String>>)],
+    ) -> Self {
+        let selected = match &self {
+            Self::Any => return self,
+            Self::One(id) => HashSet::from([id.as_str()]),
+            Self::Set(ids) => ids.iter().map(String::as_str).collect(),
+        };
+        let selected_moves = groups
+            .iter()
+            .filter(|(revision, _)| is_move_revision(revision))
+            .flat_map(|(_, ids)| ids.iter().flatten().map(String::as_str))
+            .filter(|id| selected.contains(id))
+            .collect();
+        let moves = doc.named_move_groups(&selected_moves);
+        if moves.is_empty() {
+            return self;
+        }
+        Self::Set(
+            selected
+                .into_iter()
+                .chain(moves.into_iter().flatten())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
     fn is_empty(&self) -> bool {
         matches!(self, Self::Set(ids) if ids.is_empty())
     }
@@ -8093,6 +8131,50 @@ pub(crate) fn revision_snapshots(word_doc: &WordDocument) -> Vec<HeadlessRevisio
         .into_iter()
         .map(|(snapshot, _)| snapshot)
         .collect()
+}
+
+pub(crate) fn is_move_revision(revision: &HeadlessRevisionSnapshot) -> bool {
+    matches!(revision.kind.as_str(), "movedFrom" | "movedTo")
+}
+
+/// Extend a review selection by a named move only if all its members have
+/// positions the editor can target. A filtered selection may stay exact.
+pub(crate) fn include_named_move_partners<'a>(
+    doc: &WordDocument,
+    selected: &mut Vec<&'a HeadlessRevisionSnapshot>,
+    snapshots: &'a [HeadlessRevisionSnapshot],
+) {
+    let selected_ids = selected
+        .iter()
+        .filter(|revision| is_move_revision(revision))
+        .filter_map(|revision| revision.id.as_deref())
+        .collect();
+    let groups = doc.named_move_groups(&selected_ids);
+    if groups.is_empty() {
+        return;
+    }
+    let visible: HashSet<_> = snapshots
+        .iter()
+        .filter(|revision| is_move_revision(revision))
+        .filter_map(|revision| revision.id.as_deref())
+        .collect();
+    let partner_ids: HashSet<_> = groups
+        .into_iter()
+        .filter(|ids| ids.iter().all(|id| visible.contains(id)))
+        .flatten()
+        .collect();
+    let partners = snapshots.iter().filter(|revision| {
+        is_move_revision(revision)
+            && revision
+                .id
+                .as_deref()
+                .is_some_and(|id| partner_ids.contains(id))
+    });
+    for partner in partners {
+        if !selected.contains(&partner) {
+            selected.push(partner);
+        }
+    }
 }
 
 /// The `w:id`s a run target decides inside its span: its own, and every
@@ -8473,6 +8555,8 @@ fn paragraph_mark_revision_snapshots(
                 let kind = match mark.name.rsplit(':').next() {
                     Some("ins") => "inserted",
                     Some("del") => "deleted",
+                    Some("moveFrom") => "movedFrom",
+                    Some("moveTo") => "movedTo",
                     _ => continue,
                 };
                 let attr = |name: &str| {
@@ -24037,6 +24121,45 @@ mod tests {
         assert_eq!(rebase(&both, false, 6, 0), (5, 10));
     }
 
+    #[test]
+    fn reviewing_either_half_selects_both_positions_of_the_named_move() {
+        for (selected_id, accept, remaining) in [("3", true, 2), ("4", false, 1)] {
+            let mut word_doc = review_kinds_document();
+            let snapshots = revision_snapshots(&word_doc);
+            let revision = snapshots
+                .iter()
+                .find(|revision| revision.id.as_deref() == Some(selected_id))
+                .unwrap();
+            let selector = range_selector(
+                (revision.paragraph, revision.start_offset),
+                (revision.paragraph, revision.end_offset),
+            );
+            let mut selected = select_revisions(&snapshots, &selector);
+            assert_eq!(selected, [revision]);
+            include_named_move_partners(&word_doc, &mut selected, &snapshots);
+            assert_eq!(selected.len(), 2);
+            assert_eq!(
+                selected
+                    .iter()
+                    .filter_map(|revision| revision.id.as_deref())
+                    .collect::<HashSet<_>>(),
+                HashSet::from(["3", "4"]),
+            );
+            apply_headless_commands_to_document(
+                &mut word_doc,
+                &HeadlessEditRequest {
+                    commands: vec![decide_targets(accept, revision_targets_for(&selected))],
+                },
+            )
+            .unwrap();
+            assert!(revision_snapshots(&word_doc)
+                .iter()
+                .all(|revision| !is_move_revision(revision)));
+            assert!(paragraph_text(&word_doc, remaining).contains("moved words"));
+            assert!(!paragraph_text(&word_doc, 3 - remaining).contains("moved words"));
+        }
+    }
+
     fn review_duplicate_ids_document() -> WordDocument {
         let bytes = include_bytes!("../tests/fixtures/review-duplicate-ids.docx");
         executor::block_on(WordDocument::load(bytes, &Options::default()))
@@ -24276,13 +24399,14 @@ mod tests {
             },
         )
         .expect("accept by id set");
-        assert_eq!(revision_ids(&word_doc), ["2", "4", "5", "6"]);
+        assert_eq!(revision_ids(&word_doc), ["2", "5", "6"]);
         assert_eq!(
             paragraph_text(&word_doc, 0),
             "Base inserted-A mid deleted-B end"
         );
-        // Accepting a move source removes the moved words from there.
+        // The source is removed and the destination becomes ordinary text.
         assert_eq!(paragraph_text(&word_doc, 1), " stays");
+        assert_eq!(paragraph_text(&word_doc, 2), "Target moved words");
         // Accepting an inserted paragraph mark keeps both paragraphs.
         assert_eq!(word_doc.paragraph_count(), 7);
         assert_eq!(executor.undo_depth(), 1);
@@ -24295,7 +24419,7 @@ mod tests {
 
         let mut context = CommandContext::new(&mut word_doc, &mut selection);
         assert!(executor.redo(&mut context).expect("redo succeeds"));
-        assert_eq!(revision_ids(&word_doc), ["2", "4", "5", "6"]);
+        assert_eq!(revision_ids(&word_doc), ["2", "5", "6"]);
         assert_eq!(paragraph_text(&word_doc, 1), " stays");
     }
 

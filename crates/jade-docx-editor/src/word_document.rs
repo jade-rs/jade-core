@@ -916,6 +916,8 @@ pub mod ole_objects;
 mod revision_dates;
 #[path = "word_document/section_revisions.rs"]
 mod section_revisions;
+#[path = "word_document/move_revisions.rs"]
+mod move_revisions;
 #[path = "word_document/signature_lines.rs"]
 mod signature_lines;
 #[path = "word_document/table_revisions.rs"]

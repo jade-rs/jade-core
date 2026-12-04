@@ -4,9 +4,9 @@
 //! as it decides the moved text: accepting a move takes its source out,
 //! text and marks, joining as for a deletion, and keeps the destination as
 //! plain text; rejecting does the opposite. The range markers go with the
-//! half they bracket. A decision by id, range or targets takes the half it
-//! names, and one by the kind "inserted" or "deleted" leaves a move alone,
-//! as it does the moved text.
+//! half they bracket. A decision by an unscoped ID takes both halves of a
+//! complete named move. Paragraph ranges and positional targets keep their
+//! scope, and the kinds "inserted" and "deleted" leave moves alone.
 
 use jade_docx_editor::commands::{CommandContext, CommandExecutor};
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
@@ -291,30 +291,122 @@ fn rejecting_every_change_takes_a_moved_paragraphs_destination_out() {
     }
 }
 
-/// The ids of one half decide that half alone: the other is left as it
-/// was, range markers and all.
 #[test]
-fn a_decision_by_the_ids_of_one_half_decides_that_half() {
+fn a_decision_by_the_ids_of_one_half_decides_the_complete_move() {
     let (source, destination) = halves(BASE);
     for story in Story::ALL {
-        for (accept, ids, expected, left) in [
-            (true, &source, &MOVED[..], Left::Destination),
-            (false, &source, &BOTH[..], Left::Destination),
-            (true, &destination, &BOTH[..], Left::Source),
-            (false, &destination, &UNMOVED[..], Left::Source),
+        for (decision, expected) in [
+            ("accept_revisions", &MOVED[..]),
+            ("reject_revisions", &UNMOVED[..]),
         ] {
-            let decision = if accept {
-                "accept_revisions"
-            } else {
-                "reject_revisions"
-            };
-            decide(
-                story,
-                json!({ "type": decision, "revision_ids": ids }),
-                expected,
-                left,
-            );
+            for ids in [&source, &destination] {
+                decide(
+                    story,
+                    json!({ "type": decision, "revision_ids": ids }),
+                    expected,
+                    Left::Nothing,
+                );
+                decide(
+                    story,
+                    json!({ "type": decision, "revision_id": ids[0] }),
+                    expected,
+                    Left::Nothing,
+                );
+            }
         }
+    }
+}
+
+/// Both moves share text, reviewer and date. Each spans adjacent runs
+/// and each source is linked to its destination by range name.
+fn adjacent_moves(beta_name: &str, beta_id: u32) -> String {
+    let start = |kind: &str, range: u32, name: &str| {
+        format!(r#"<w:{kind}RangeStart w:id="{range}" {CHANGE} w:name="{name}"/>"#)
+    };
+    let end = |kind: &str, range: u32| format!(r#"<w:{kind}RangeEnd w:id="{range}"/>"#);
+    let run = |kind: &str, id: u32| {
+        let text = if kind == "moveFrom" { "delText" } else { "t" };
+        format!(r#"<w:{kind} w:id="{id}" {CHANGE}><w:r><w:{text}>A</w:{text}></w:r></w:{kind}>"#)
+    };
+    let from = "moveFrom";
+    let to = "moveTo";
+    [
+        // Adjacent moves in one paragraph, with alpha split across runs.
+        "<w:p>".to_string(),
+        start(from, 90, "alpha"),
+        run(from, 91),
+        run(from, 92),
+        end(from, 90),
+        start(from, 100, beta_name),
+        run(from, beta_id),
+        end(from, 100),
+        "</w:p><w:p>".to_string(),
+        start(to, 93, "alpha"),
+        run(to, 94),
+        run(to, 95),
+        end(to, 93),
+        start(to, 102, beta_name),
+        run(to, 103),
+        end(to, 102),
+        "</w:p>".to_string(),
+    ]
+    .concat()
+}
+
+#[test]
+fn deciding_one_named_move_keeps_an_adjacent_identical_move() {
+    for (decision, id, paragraphs) in [
+        ("accept_revisions", "91", ["A", "AAA"]),
+        ("accept_revisions", "95", ["A", "AAA"]),
+        ("reject_revisions", "92", ["AAA", "A"]),
+        ("reject_revisions", "94", ["AAA", "A"]),
+    ] {
+        let original = common::load(&common::package(&adjacent_moves("beta", 101), &[]));
+        for mut document in [original.clone(), reload(&original)] {
+            let mut executor = CommandExecutor::new();
+            let before = common::document_xml(&document);
+            try_apply(
+                &mut document,
+                &mut executor,
+                json!([{ "type": decision, "revision_id": id }]),
+            )
+            .unwrap();
+            let after = common::document_xml(&document);
+            for document in [&document, &reload(&document)] {
+                assert_eq!(
+                    [text(document, 0), text(document, 1)],
+                    paragraphs,
+                    "{decision} {id}"
+                );
+                let xml = common::document_xml(document);
+                assert_eq!(move_markup(&xml), (3, 3), "{xml}");
+                assert!(!xml.contains(r#"w:name="alpha""#), "{xml}");
+                assert_eq!(xml.matches(r#"w:name="beta""#).count(), 2, "{xml}");
+            }
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut ctx).unwrap());
+            assert_eq!(common::document_xml(ctx.document), before);
+            assert!(executor.redo(&mut ctx).unwrap());
+            assert_eq!(common::document_xml(ctx.document), after);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_move_links_do_not_expand_a_decision() {
+    // A reused name and a reused ID each prevent grouping the two halves.
+    for (name, id) in [("alpha", 101), ("beta", 91)] {
+        let mut document = common::load(&common::package(&adjacent_moves(name, id), &[]));
+        try_apply(
+            &mut document,
+            &mut CommandExecutor::new(),
+            json!([{ "type": "accept_revisions", "revision_id": "92" }]),
+        )
+        .unwrap();
+        assert_eq!([text(&document, 0), text(&document, 1)], ["AA", "AAA"]);
+        let xml = common::document_xml(&document);
+        assert_eq!(move_markup(&xml), (6, 7), "{xml}");
     }
 }
 
@@ -322,7 +414,7 @@ fn a_decision_by_the_ids_of_one_half_decides_that_half() {
 /// joins its paragraph with the next, as rejecting an inserted mark does,
 /// and leaves the rest of the move.
 #[test]
-fn a_decision_by_one_moved_marks_id_decides_that_mark() {
+fn a_decision_by_one_moved_marks_id_in_one_paragraph_decides_that_mark() {
     let (source, destination) = halves(BASE);
     for story in [Story::Body, Story::Cell, Story::TextBox] {
         for (decision, id, expected) in [
@@ -345,10 +437,15 @@ fn a_decision_by_one_moved_marks_id_decides_that_mark() {
                 }
                 let mut executor = CommandExecutor::new();
                 let before = common::document_xml(&document);
+                let paragraph =
+                    story.paragraphs(&document)[if id == &destination[0] { 4 } else { 2 }];
                 try_apply(
                     &mut document,
                     &mut executor,
-                    json!([{ "type": decision, "revision_id": id }]),
+                    json!([{
+                        "type": decision, "revision_id": id,
+                        "start_paragraph": paragraph, "end_paragraph": paragraph,
+                    }]),
                 )
                 .unwrap_or_else(|error| panic!("{label}: {error}"));
                 let after = common::document_xml(&document);
@@ -480,11 +577,11 @@ fn deciding_a_moved_texts_takes_its_range_markers() {
         (json!({ "type": "reject_revisions" }), (0, 0)),
         (
             json!({ "type": "accept_revisions", "revision_id": "3" }),
-            (0, 3),
+            (0, 0),
         ),
         (
             json!({ "type": "reject_revisions", "revision_id": "4" }),
-            (3, 0),
+            (0, 0),
         ),
     ] {
         for fresh in [false, true] {

@@ -3,10 +3,12 @@
 //! and off, walked one by one, accepted or rejected one at a time or all at
 //! once.
 
-use crate::headless_api::revision_targets_for;
+use crate::headless_api::{
+    include_named_move_partners, is_move_revision, revision_snapshots, revision_targets_for,
+};
 use jade_docx_headless_api::{
     HeadlessCommand, HeadlessCommentThreadSnapshot, HeadlessQuery, HeadlessQueryResult,
-    HeadlessRevisionSnapshot, HeadlessRevisionTarget,
+    HeadlessRevisionSnapshot,
 };
 
 use super::reviewer::Reviewer;
@@ -95,6 +97,7 @@ impl Revision {
     fn continued_by(&self, next: &Revision) -> bool {
         next.paragraph == self.paragraph
             && next.kind == self.kind
+            && !matches!(self.kind.as_str(), "movedFrom" | "movedTo")
             && next.author == self.author
             && !next.paragraph_mark
             && !self.paragraph_mark
@@ -358,47 +361,21 @@ pub trait WordReview: WordSession {
         }
     }
 
-    /// The engine's targets for a change: its listed revisions, each of
-    /// which the engine decides with every keystroke typed into it.
-    fn targets_of(&self, change: &Revision) -> Vec<HeadlessRevisionTarget> {
-        revision_targets_for(&change.parts.iter().collect::<Vec<_>>())
-    }
-
     /// 承諾 or 元に戻す for these changes, as one undo step.
     fn decide_revisions(&mut self, revisions: &[Revision], accept: bool) -> Result<(), String> {
         if revisions.is_empty() {
             return Ok(());
         }
-        // A move is decided whole, as Word does: its other half with it —
-        // the same text moved by the same reviewer at the same time.
-        let mut revisions = revisions.to_vec();
-        let partner = |kind: &str| match kind {
-            "movedFrom" => Some("movedTo"),
-            "movedTo" => Some("movedFrom"),
-            _ => None,
-        };
-        if revisions
+        let mut parts: Vec<_> = revisions
             .iter()
-            .any(|revision| partner(&revision.kind).is_some())
-        {
-            for other in self.revisions() {
-                let pairs = revisions.iter().any(|revision| {
-                    partner(&revision.kind) == Some(other.kind.as_str())
-                        && revision.author == other.author
-                        && revision.date == other.date
-                        && revision.text.trim() == other.text.trim()
-                });
-                if pairs && !revisions.contains(&other) {
-                    revisions.push(other);
-                }
-            }
+            .flat_map(|revision| &revision.parts)
+            .collect();
+        let snapshots;
+        if parts.iter().any(|revision| is_move_revision(revision)) {
+            snapshots = revision_snapshots(self.word_document());
+            include_named_move_partners(self.word_document(), &mut parts, &snapshots);
         }
-        let revision_targets = Some(
-            revisions
-                .iter()
-                .flat_map(|revision| self.targets_of(revision))
-                .collect(),
-        );
+        let revision_targets = Some(revision_targets_for(&parts));
         let command = if accept {
             HeadlessCommand::AcceptRevisions {
                 kind: None,
