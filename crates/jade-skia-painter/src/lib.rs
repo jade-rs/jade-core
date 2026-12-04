@@ -1130,10 +1130,24 @@ impl SkiaPainter {
                     .0
                     .round_out();
                 drop(style);
-                if let Some(mut sampled) =
-                    surfaces::raster_n32_premul((bounds.width(), bounds.height()))
-                {
+                // Keep color glyphs sharper in print without enlarging their
+                // PDF bounds. Cap the extra sampling at the size of a large
+                // system emoji strike to bound the per-glyph bitmap.
+                let sample_scale = if color_glyph.is_some() {
+                    (160 / bounds.width().max(bounds.height()).max(1)).clamp(1, 4)
+                } else {
+                    1
+                };
+                let sampled_size = bounds
+                    .width()
+                    .checked_mul(sample_scale)
+                    .zip(bounds.height().checked_mul(sample_scale));
+                if let Some(mut sampled) = sampled_size.and_then(surfaces::raster_n32_premul) {
                     sampled.canvas().clear(Color::TRANSPARENT);
+                    if sample_scale > 1 {
+                        let factor = sample_scale as f32;
+                        sampled.canvas().scale((factor, factor));
+                    }
                     sampled
                         .canvas()
                         .translate((-bounds.left as f32, -bounds.top as f32));
@@ -1153,7 +1167,11 @@ impl SkiaPainter {
                     let image = sampled.image_snapshot();
                     canvas.save();
                     canvas.reset_matrix();
-                    canvas.draw_image(&image, (bounds.left as f32, bounds.top as f32), None);
+                    if sample_scale == 1 {
+                        canvas.draw_image(&image, (bounds.left as f32, bounds.top as f32), None);
+                    } else {
+                        canvas.draw_image_rect(&image, None, Rect::from(bounds), &Paint::default());
+                    }
                     canvas.restore();
                     return;
                 }
@@ -3138,6 +3156,29 @@ mod print_target_tests {
             alpha > 200 && red.max(green).max(blue) - red.min(green).min(blue) > 30
         });
         assert!(contains_color, "the system emoji glyph was not painted");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vector_pdf_retains_more_pixels_for_color_emoji() {
+        let painter = SkiaPainter::new_recording(80.0, 80.0).unwrap();
+        let font = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        painter
+            .register_font_bytes("Math Fixture", 400, font)
+            .unwrap();
+        painter.set_font("32px 'Math Fixture'");
+        painter.fill_text("😇", 16.0, 56.0).unwrap();
+
+        let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let page = *pdf.get_pages().values().next().unwrap();
+        let images = pdf.get_page_images(page).unwrap();
+        assert!(
+            images
+                .iter()
+                .any(|image| image.width > 64 && image.height > 64),
+            "the embedded emoji should retain print-resolution pixels"
+        );
     }
 
     #[cfg(target_os = "windows")]
