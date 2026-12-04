@@ -391,8 +391,8 @@ def compare_close_box_foot(word_pdf, native_pdf, fixture):
     )
 
 
-def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture):
-    compare_close_resumed_pdf(word_pdf, native_pdf, fixture)
+def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture, *, first_page=1):
+    compare_close_resumed_pdf(word_pdf, native_pdf, fixture, first_page=first_page)
     compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture)
 
 
@@ -966,7 +966,7 @@ if __name__ == '__main__':
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=mode not in ('pdf-paper-tie', 'auto-unbordered-fit', 'kept-auto-border-fit'), compare_vector_shapes=comparator)
 
-    # Check the repeated and terminal PDF masks on resumed pages.
+    # Check repeated PDF masks and terminal tiles. The page-height cases also cover the leading column.
     for mode, digest, variants in (
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
@@ -978,7 +978,8 @@ if __name__ == '__main__':
                       args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
                       page_size_tolerance=.05, independent_print_layout=True,
-                      compare_vector_shapes=compare_narrow_resumed_pdf)
+                      compare_vector_shapes=partial(
+                          compare_narrow_resumed_pdf, first_page=0 if mode == 'close-narrow-column-page' else 1))
 
     for mode, digest, variants in (
         ('legacy-bar-flow', LEGACY_BAR_FLOW_CAPTURE_SHA256, legacy_bar_flow_variants),

@@ -122,13 +122,15 @@ def compare_close_dash_sides(capture_path, _word_pdf, native_pdf, fixture):
                     f'{fixture}: page {page} close-dash side differs: missing {missing[:2]}, extra {extra[:2]}')
 
 
-def _pdf_side_tiles(document, page, *, clipped=False):
+def _pdf_side_tiles(page, *, clipped=False):
     """Read Word side tiles with their binary soft-mask runs."""
     result = {colour: [] for colour in SIDE_INKS}
-    masks = {entry[0]: entry[1] for entry in page.get_images(full=True)}
-    sources = {}
-    for record in page.get_image_info(xrefs=True):
-        x0, y0, x1, y1 = rect(record['bbox'])
+    # Images may share the same RGB pixels and use different soft masks.
+    # Read each occurrence with its own mask instead of matching RGB hashes.
+    for block in page.get_text('dict', flags=pymupdf.TEXT_PRESERVE_IMAGES)['blocks']:
+        if block['type'] != 1:
+            continue
+        x0, y0, x1, y1 = rect(block['bbox'])
         height = y1 - y0
         period = 5 * (x1 - x0)
         complete = abs(height - period) <= .07
@@ -136,30 +138,26 @@ def _pdf_side_tiles(document, page, *, clipped=False):
             continue
         if clipped is True and (complete or not 2 * TOLERANCE_PT <= height < period):
             continue
-        xref = record['xref']
-        if xref not in sources:
-            require(masks.get(xref), 'Expected a Word side tile with a soft mask')
-            image = pymupdf.Pixmap(document, xref)
-            mask = pymupdf.Pixmap(document, masks[xref])
-            colour = bytes(image.pixel(0, 0))
-            if clipped is not False and colour not in result:
-                continue
-            require(colour in result and image.n == 3 and mask.n == 1
-                    and image.width == mask.width and image.height == mask.height,
-                    'Unsupported Word side tile')
-            alpha = mask.samples
-            rows = []
-            for line in range(mask.height):
-                row = alpha[line * mask.stride:line * mask.stride + mask.width]
-                require(row in (b'\x00' * mask.width, b'\xff' * mask.width), 'Nonuniform Word side mask row')
-                if row[0]:
-                    require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
-                            'Unexpected colour in Word side tile')
-                rows.append(bool(row[0]))
-            require(clipped is not False or any(rows), 'Word side tile contains no ink')
-            sources[xref] = colour, rows
-        colour, rows = sources[xref]
-        require(record['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
+        image = pymupdf.Pixmap(block['image'])
+        colour = bytes(image.pixel(0, 0))
+        if clipped is not False and colour not in result:
+            continue
+        require(block.get('mask'), 'Expected a Word side tile with a soft mask')
+        mask = pymupdf.Pixmap(block['mask'])
+        require(colour in result and image.n == 3 and mask.n == 1
+                and image.width == mask.width and image.height == mask.height,
+                'Unsupported Word side tile')
+        alpha = mask.samples
+        rows = []
+        for line in range(mask.height):
+            row = alpha[line * mask.stride:line * mask.stride + mask.width]
+            require(row in (b'\x00' * mask.width, b'\xff' * mask.width), 'Nonuniform Word side mask row')
+            if row[0]:
+                require(all(bytes(image.pixel(x, line)) == colour for x in range(mask.width)),
+                        'Unexpected colour in Word side tile')
+            rows.append(bool(row[0]))
+        require(clipped is not False or any(rows), 'Word side tile contains no ink')
+        require(block['transform'][1:3] == (0.0, 0.0), 'Word side tile is rotated')
         pixel_height = (y1 - y0) / len(rows)
         start = 0
         marks = []
@@ -175,7 +173,7 @@ def _pdf_side_tiles(document, page, *, clipped=False):
 def compare_close_leading_pdf(capture_path, word_pdf, native_pdf, fixture):
     compare_close_dash_sides(capture_path, word_pdf, native_pdf, fixture)
     with pymupdf.open(word_pdf) as document:
-        tiles_by_colour = _pdf_side_tiles(document, document[0])
+        tiles_by_colour = _pdf_side_tiles(document[0])
     for colour, tiles in tiles_by_colour.items():
         expected = []
         for _, marks in sorted(tiles, key=lambda tile: tile[0][1]):
@@ -212,7 +210,7 @@ def _compare_close_pdf_tiles(word_pdf, native_pdf, fixture, first_page, page_lim
         last_page = len(document) if page_limit is None else min(len(document), page_limit)
         for page_index in range(first_page, last_page):
             mode = None if last_tile else clipped
-            for colour, tiles in _pdf_side_tiles(document, document[page_index], clipped=mode).items():
+            for colour, tiles in _pdf_side_tiles(document[page_index], clipped=mode).items():
                 if last_tile and tiles:
                     tail = max(tiles, key=lambda entry: entry[0][1])
                     left, top, right, bottom = tail[0]
@@ -256,7 +254,7 @@ def compare_close_leading_tail_pdf(word_pdf, native_pdf, fixture):
 def compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture):
     with pymupdf.open(word_pdf) as document:
         for page in reversed(range(1, len(document))):
-            if any(_pdf_side_tiles(document, document[page], clipped=None).values()):
+            if any(_pdf_side_tiles(document[page], clipped=None).values()):
                 break
         else:
             require(False, f'{fixture}: no resumed PDF side tiles')
