@@ -4868,6 +4868,16 @@ fn mac_inline_picture_swaps_extents(image: &RunImage) -> bool {
             .is_some_and(|angle| angle.rem_euclid(180.0) == 90.0)
 }
 
+/// Word for Windows sizes the floating picture frame using the nearest
+/// quarter turn. This frame is used for alignment and rectangular wrapping.
+fn windows_floating_picture_frame_size(width: f64, height: f64, rotation_deg: f64) -> (f64, f64) {
+    if (45.0..135.0).contains(&rotation_deg.rem_euclid(180.0)) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 /// The `wp:effectExtent` of a drawing: the space DrawingML reserves beyond
 /// `wp:extent` for its effects (shadow, glow, outline), as insets that are
 /// never negative. Rotation is modelled from the drawing's own transform,
@@ -46702,28 +46712,62 @@ where
             }
         }
 
+        let rotation_deg = layout.rotation_deg.unwrap_or(0.0);
+
         // ECMA-376 §20.4.2.3: when `wp:anchor@simplePos` is true, the
         // `wp:simplePos` coordinates are relative to the page's top-left and
         // override the otherwise mandatory positionH/positionV children.
         let (x, y) = if let Some(position) = layout.simple_position {
             (position.x_px, position.y_px)
         } else {
+            let position_h = layout.position_h.as_ref();
+            let position_v = layout.position_v.as_ref();
+            let uses_alignment = |position: Option<&ImagePosition>| {
+                position.is_some_and(|pos| pos.offset_px.is_none() && pos.align.is_some())
+            };
+            let align_h = uses_alignment(position_h);
+            let align_v = uses_alignment(position_v);
+            let (mut position_width, mut position_height) = (width, height);
+            let (mut inset_x, mut inset_y) = (0.0, 0.0);
+            if (align_h || align_v)
+                && target.kind == FloatingObjectKind::Image
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                let (frame_width, frame_height) =
+                    windows_floating_picture_frame_size(width, height, rotation_deg);
+                let effects = effect_extent(layout).unwrap_or_default();
+                // With an aligned axis, the authored origin includes the
+                // effect insets on both axes. The aligned dimension also
+                // uses the quarter-turn frame when placing the picture.
+                inset_x = effects.left;
+                inset_y = effects.top;
+                if align_h {
+                    position_width = frame_width + effects.left + effects.right;
+                    inset_x += (frame_width - width) / 2.0;
+                }
+                let paragraph_center_or_bottom = position_v.is_some_and(|pos| {
+                    pos.relative_from.as_deref() == Some("paragraph")
+                        && matches!(pos.align.as_deref(), Some("center" | "bottom"))
+                });
+                if align_v && !paragraph_center_or_bottom {
+                    position_height = frame_height + effects.top + effects.bottom;
+                    inset_y += (frame_height - height) / 2.0;
+                }
+            }
             (
-                layout
-                    .position_h
-                    .as_ref()
+                position_h
                     .map(|pos| {
                         if let (Some((x, _)), Some(offset)) = (text_anchor, pos.offset_px) {
                             if pos.relative_from.as_deref() == Some("character") {
                                 return x + offset;
                             }
                         }
-                        self.resolve_horizontal_position(pos, width, anchor_column)
+                        self.resolve_horizontal_position(pos, position_width, anchor_column)
                     })
-                    .unwrap_or(self.margin_left),
-                layout
-                    .position_v
-                    .as_ref()
+                    .unwrap_or(self.margin_left)
+                    + inset_x,
+                position_v
                     .map(|pos| {
                         if let Some((_, top)) = text_anchor {
                             if pos.relative_from.as_deref() == Some("line") {
@@ -46732,15 +46776,21 @@ where
                                 }
                                 match pos.align.as_deref() {
                                     Some("top") => return top,
-                                    Some("center") => return top - height * 0.5,
-                                    Some("bottom") => return top - height,
+                                    Some("center") => return top - position_height * 0.5,
+                                    Some("bottom") => return top - position_height,
                                     _ => {}
                                 }
                             }
                         }
-                        self.resolve_vertical_position(pos, paragraph_start_y, line_height, height)
+                        self.resolve_vertical_position(
+                            pos,
+                            paragraph_start_y,
+                            line_height,
+                            position_height,
+                        )
                     })
-                    .unwrap_or(paragraph_start_y),
+                    .unwrap_or(paragraph_start_y)
+                    + inset_y,
             )
         };
 
@@ -46749,7 +46799,7 @@ where
             y,
             width,
             height,
-            rotation_deg: layout.rotation_deg.unwrap_or(0.0),
+            rotation_deg,
         }
     }
 
@@ -46817,13 +46867,11 @@ where
         let windows_rectangular_wrap =
             windows_picture && matches!(layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
         let (wrap_width, wrap_height) = if windows_rectangular_wrap {
-            // Word for Windows sizes the wrap box using the nearest quarter
-            // turn, then adds the authored effect extents to that box.
-            if (45.0..135.0).contains(&transform.rotation_deg.rem_euclid(180.0)) {
-                (transform.height, transform.width)
-            } else {
-                (transform.width, transform.height)
-            }
+            windows_floating_picture_frame_size(
+                transform.width,
+                transform.height,
+                transform.rotation_deg,
+            )
         } else {
             let sin = radians.sin().abs();
             let cos = radians.cos().abs();
