@@ -37939,10 +37939,23 @@ impl WordDocument {
         };
         let mut marks = self.reference_marker_spans(index).into_iter().peekable();
         let mut out = self.rendered_note_marker_text(index);
+        // Capture this paragraph's fields together before resolving its note marks.
         let shown_fields = self
             .rendered_field_lengths
             .lock()
-            .map(|shown| shown.clone())
+            .map(|shown| {
+                if shown.is_empty() {
+                    return HashMap::new();
+                }
+                paragraph
+                    .runs
+                    .iter()
+                    .filter_map(|run| {
+                        let id = run.field.as_ref().and(run.node_id)?;
+                        Some((id, shown.get(&id)?.clone()))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
             .unwrap_or_default();
         let mut model_offset = 0usize;
         for run in &paragraph.runs {
