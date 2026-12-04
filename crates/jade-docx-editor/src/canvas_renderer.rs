@@ -1754,7 +1754,7 @@ enum FloatingPaintObject<'a> {
     },
 }
 
-struct DeferredBehindPicture<'a> {
+struct DeferredTextAnchoredPicture<'a> {
     run_index: usize,
     image: &'a RunImage,
     offset: usize,
@@ -1763,8 +1763,8 @@ struct DeferredBehindPicture<'a> {
     painted: bool,
 }
 
-struct BehindPictureAnchors<'a> {
-    pictures: Vec<DeferredBehindPicture<'a>>,
+struct TextRelativePictures<'a> {
+    pictures: Vec<DeferredTextAnchoredPicture<'a>>,
     paragraph_top: f64,
     line_height: f64,
     column: Option<(f64, f64)>,
@@ -25906,49 +25906,60 @@ where
             self.draw_control_mark(&context, "\u{2693}", x, baseline, &style)?;
         }
 
-        // `wp:anchor behindDoc="1"` participates in the same positioning and
-        // hit-testing model as every other floating object, but it must be
-        // composited before the paragraph glyphs. Text-relative pictures wait
-        // until their anchor line is laid out while the page holds its body.
-        let mut behind_pictures = BehindPictureAnchors {
+        // No-wrap pictures can get their coordinates from the laid-out
+        // anchor line and still paint on that line's page. Reserve sequence
+        // numbers before capture so equal relativeHeight draws keep run order.
+        let mut text_anchored_pictures = TextRelativePictures {
             pictures: Vec::new(),
             paragraph_top: float_anchor_top,
             line_height,
             column: float_anchor_column,
         };
-        for object in floating_paint_objects
-            .iter()
-            .filter(|object| object.layout().behind_doc)
-        {
+        let mut immediate_objects = Vec::with_capacity(floating_paint_objects.len());
+        let defer_text_anchors = !layout_text.is_empty()
+            && self.unplaced_footnote_refs.is_empty()
+            && floating_paint_objects.iter().any(|object| {
+                matches!(object, FloatingPaintObject::Image { image, .. }
+                         if Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
+            });
+        for object in floating_paint_objects {
+            let sequence = defer_text_anchors
+                .then(|| self.reserve_float_sequence(object.layout()))
+                .flatten();
             if let FloatingPaintObject::Image {
                 run_index,
                 image,
-                anchor_offset,
+                anchor_offset: offset,
             } = object
             {
-                let offset = *anchor_offset;
-                if !layout_text.is_empty()
-                    && self.unplaced_footnote_refs.is_empty()
-                    && Self::windows_no_wrap_picture_uses_text_anchor(&image.layout)
+                if let Some(sequence) = sequence
+                    .filter(|_| Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
                 {
-                    if let Some(sequence) = self.reserve_behind_picture_sequence() {
-                        let preceding_offset = layout_text
-                            .get(..offset)
-                            .and_then(|prefix| prefix.grapheme_indices(true).next_back())
-                            .map_or(offset, |(preceding, _)| preceding);
-                        behind_pictures.pictures.push(DeferredBehindPicture {
-                            run_index: *run_index,
+                    let preceding_offset = layout_text
+                        .get(..offset)
+                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
+                        .map_or(offset, |(preceding, _)| preceding);
+                    text_anchored_pictures
+                        .pictures
+                        .push(DeferredTextAnchoredPicture {
+                            run_index,
                             image,
                             offset,
                             preceding_offset,
                             sequence,
                             painted: false,
                         });
-                        continue;
-                    }
+                    continue;
                 }
             }
-            let layer = self.begin_float_layer(object.layout());
+            immediate_objects.push((object, sequence));
+        }
+
+        for (object, sequence) in immediate_objects
+            .iter()
+            .filter(|(object, _)| object.layout().behind_doc)
+        {
+            let layer = self.begin_float_layer_in_order(object.layout(), *sequence);
             match object {
                 FloatingPaintObject::Image {
                     run_index, image, ..
@@ -26095,7 +26106,8 @@ where
                 } else {
                     paragraph_offset
                 };
-                let capture_hyperlinks = cache_eligible || !behind_pictures.pictures.is_empty();
+                let capture_hyperlinks =
+                    cache_eligible || !text_anchored_pictures.pictures.is_empty();
                 let continue_at = self.render_text_line(
                     paragraph_index,
                     if resuming {
@@ -26115,7 +26127,7 @@ where
                     &inline_images,
                     &inline_text_boxes,
                     &inline_maths,
-                    &mut behind_pictures,
+                    &mut text_anchored_pictures,
                     column_right,
                     line_height,
                     jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref),
@@ -26521,18 +26533,18 @@ where
 
         // If a source offset has no matching visual line, retain the
         // paragraph-relative fallback used for other floating objects.
-        self.render_deferred_behind_pictures(
+        self.render_text_anchored_pictures(
             paragraph_index,
-            &mut behind_pictures,
+            &mut text_anchored_pictures,
             None,
             Some(&mut cache_hyperlink_regions),
         )?;
 
-        for object in floating_paint_objects
+        for (object, sequence) in immediate_objects
             .into_iter()
-            .filter(|object| !object.layout().behind_doc)
+            .filter(|(object, _)| !object.layout().behind_doc)
         {
-            let layer = self.begin_float_layer(object.layout());
+            let layer = self.begin_float_layer_in_order(object.layout(), sequence);
             match object {
                 FloatingPaintObject::Image {
                     run_index,
@@ -29171,7 +29183,7 @@ where
         inline_images: &HashMap<usize, (usize, &RunImage)>,
         inline_text_boxes: &HashMap<usize, (usize, RunTextBox)>,
         inline_maths: &InlineMaths,
-        behind_pictures: &mut BehindPictureAnchors<'_>,
+        text_anchored_pictures: &mut TextRelativePictures<'_>,
         column_right_edge: f64,
         line_height: f64,
         auto_line_multiple: Option<f64>,
@@ -31638,9 +31650,9 @@ where
                 }
 
                 line_layout.cursor_end_x = line_end_x.min(current_column_right);
-                self.render_deferred_behind_pictures(
+                self.render_text_anchored_pictures(
                     paragraph_index,
-                    behind_pictures,
+                    text_anchored_pictures,
                     Some(&line_layout),
                     hyperlink_regions_out.as_deref_mut(),
                 )?;
@@ -32974,9 +32986,9 @@ where
             // cursor left selection and layout-debug geometry inconsistent.
             line_layout.cursor_end_x = cursor_x;
             line_layout.break_range = wrapped_line.break_range;
-            self.render_deferred_behind_pictures(
+            self.render_text_anchored_pictures(
                 paragraph_index,
-                behind_pictures,
+                text_anchored_pictures,
                 Some(&line_layout),
                 hyperlink_regions_out.as_deref_mut(),
             )?;
@@ -33066,10 +33078,10 @@ where
     /// position relative to margins, page, paragraph, or line as specified in
     /// the DOCX. Unlike inline images it does not advance the text cursor.
     #[allow(clippy::too_many_arguments)]
-    fn render_deferred_behind_pictures(
+    fn render_text_anchored_pictures(
         &mut self,
         paragraph_index: usize,
-        anchors: &mut BehindPictureAnchors<'_>,
+        anchors: &mut TextRelativePictures<'_>,
         line: Option<&SelectionLineLayout>,
         mut hyperlinks: Option<&mut Vec<CachedHyperlinkRegion>>,
     ) -> Result<(), JsValue> {
@@ -33093,10 +33105,10 @@ where
                     line.top,
                 ))
             } else {
-                None
+                self.floating_text_anchor_on_current_page(paragraph_index, picture.offset)
             };
             let layer =
-                self.begin_deferred_behind_picture_layer(&picture.image.layout, picture.sequence);
+                self.begin_float_layer_in_order(&picture.image.layout, Some(picture.sequence));
             if layer.is_none() && self.should_draw_current_page_for_render() && line.is_some() {
                 continue;
             }

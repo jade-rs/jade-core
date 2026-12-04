@@ -379,8 +379,7 @@ where
         self.host.layers.behind_text_cache = BehindTextObjectsCache::default();
     }
 
-    /// Whether drawing on the current page may be held back.
-    fn page_layers_available(&self) -> bool {
+    fn page_layers_supported(&self) -> bool {
         !self.pageless_mode
             && !self.rendering_page_furniture
             && !self.measuring_keep_next
@@ -388,7 +387,11 @@ where
             // rest of the page, so there is no page to put back together.
             && self.band_redraw_plan.is_none()
             && self.host.supports_deferred_painting()
-            && self.should_draw_current_page_for_render()
+    }
+
+    /// Whether drawing on the current page may be held back.
+    fn page_layers_available(&self) -> bool {
+        self.page_layers_supported() && self.should_draw_current_page_for_render()
     }
 
     /// Called once the header is on the page: on a page that may get objects
@@ -429,6 +432,14 @@ where
     /// An object behind text is held only while the body is: painted after
     /// the page's text it would cover it.
     pub(super) fn begin_float_layer(&mut self, layout: &RunImageLayout) -> Option<FloatLayerToken> {
+        self.begin_float_layer_in_order(layout, None)
+    }
+
+    pub(super) fn begin_float_layer_in_order(
+        &mut self,
+        layout: &RunImageLayout,
+        sequence: Option<usize>,
+    ) -> Option<FloatLayerToken> {
         if !self.page_layers_available() {
             return None;
         }
@@ -440,7 +451,7 @@ where
         self.host.layers.stack.borrow_mut().push(sink.clone());
         self.invalidate_context_state_tracking();
         Some(FloatLayerToken {
-            sequence: None,
+            sequence,
             sink,
             behind_text,
             relative_height: layout
@@ -449,22 +460,15 @@ where
         })
     }
 
-    /// Retain document order for a picture whose coordinates come from its
-    /// laid-out anchor line, even when another object is captured first.
-    pub(super) fn reserve_behind_picture_sequence(&self) -> Option<usize> {
-        (self.page_layers_available() && self.host.layers.body_open.get())
-            .then(|| self.next_float_sequence())
-    }
-
-    pub(super) fn begin_deferred_behind_picture_layer(
-        &mut self,
-        layout: &RunImageLayout,
-        sequence: usize,
-    ) -> Option<FloatLayerToken> {
-        self.begin_float_layer(layout).map(|mut token| {
-            token.sequence = Some(sequence);
-            token
-        })
+    /// Reserve document order before a paragraph with text-relative anchors
+    /// paints any of its objects. An anchor line can be on a later page.
+    pub(super) fn reserve_float_sequence(&self, layout: &RunImageLayout) -> Option<usize> {
+        (self.page_layers_supported()
+            && (!layout.behind_doc
+                || self.host.layers.holds_body.get()
+                    && (self.host.layers.body_open.get()
+                        || !self.should_draw_current_page_for_render())))
+        .then(|| self.next_float_sequence())
     }
 
     fn next_float_sequence(&self) -> usize {
