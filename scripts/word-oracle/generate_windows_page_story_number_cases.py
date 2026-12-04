@@ -82,6 +82,33 @@ def generate_page_story_numbers(output, fixtures=FIXTURES):
         yield name
 
 
+def zero_page_story_variants():
+    for even_odd, title in product((0, 1), repeat=2):
+        suffix = f'evenodd{even_odd}-title{title}'
+        yield (f'{PREFIX}numbered-page-stories-zero-start0-{suffix}',
+               f'{PREFIX}numbered-page-stories-start2-{suffix}', False)
+    for start, title in product((1, 2), (0, 1)):
+        suffix = f'start{start}-restart0-title{title}'
+        yield f'{PREFIX}section-page-zero-{suffix}', f'{PREFIX}section-page-stories-{suffix}', True
+
+
+def generate_zero_page_stories(output, fixtures=FIXTURES):
+    for name, seed, section_restart in zero_page_story_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        if section_restart:
+            start = xml.rindex('<w:cols')
+            xml = xml[:start] + '<w:pgNumType w:start="0"/>' + xml[start:]
+        else:
+            xml = xml.replace('<w:pgNumType w:start="2"/>', '<w:pgNumType w:start="0"/>')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_page_story_numbers(FIXTURES):
+        print(fixture)
+    for fixture in generate_zero_page_stories(FIXTURES):
         print(fixture)
