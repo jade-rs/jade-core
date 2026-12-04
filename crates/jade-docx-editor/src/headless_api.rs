@@ -8139,6 +8139,8 @@ pub(crate) fn is_move_revision(revision: &HeadlessRevisionSnapshot) -> bool {
 
 /// Extend a review selection by a named move only if all its members have
 /// positions the editor can target. A filtered selection may stay exact.
+// This file is shared with document-core, which has no visual review selection.
+#[allow(dead_code)]
 pub(crate) fn include_named_move_partners<'a>(
     doc: &WordDocument,
     selected: &mut Vec<&'a HeadlessRevisionSnapshot>,
