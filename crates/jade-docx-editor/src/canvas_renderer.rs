@@ -28663,7 +28663,17 @@ where
             _ => outer + (edge.width_px - width) * 0.5,
         };
         // Word restarts the raster tile at each side segment, including
-        // segments after a divider in the same column.
+        // segments after a divider in the same column. At the start of a
+        // period, a three-dot sample begins exactly at the clipped edge.
+        let period_dots = (period / dot).round() as usize;
+        let starts_at_period = ((tile_start / dot).round() as i64)
+            .rem_euclid(period_dots as i64)
+            == 0;
+        let shift = if starts_at_period && period_dots.is_multiple_of(3) {
+            1.5 * dot
+        } else {
+            2.0 * dot
+        };
         for tile in 0..tiles {
             self.paint_word_pdf_close_dash_mask(
                 left,
@@ -28671,8 +28681,8 @@ where
                 width,
                 period,
                 rows,
-                2.0 * dot,
-                false,
+                shift,
+                true,
                 &edge.color,
                 commands_out,
             );
@@ -28739,7 +28749,7 @@ where
                 let period_dots = (period / dot).round();
                 start_dots.rem_euclid(period_dots) < (4.0 * width / dot).round()
             } else {
-                sample.rem_euclid(period) < 4.0 * width
+                (sample + 1e-7).rem_euclid(period) < 4.0 * width
             };
             if row < rows && ink {
                 ink_start.get_or_insert(y);
