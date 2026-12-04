@@ -1,0 +1,313 @@
+//! What a structural table edit must carry over besides the rows and cells
+//! the model holds: content controls and custom XML around rows
+//! (`w:tbl/w:sdt/w:sdtContent/w:tr`, `w:tbl/w:customXml/w:tr`, ECMA-376
+//! Part 1 §17.5.2.30, §17.5.1.5) and around cells (`w:tr/w:sdt/…/w:tc`), and
+//! the markers between them (a row bookmark's `w:bookmarkStart`, a comment
+//! range, a `w:proofErr`). The model lists rows and cells flat, so the
+//! rewrite builds them flat; [`weave_units`] puts each one back in the
+//! wrapper it came from and each marker back beside the unit it preceded.
+//!
+//! A deleted row or cell takes its content with it, but not one end of a
+//! bookmark whose other end stays: as in Word, the bookmark then starts or
+//! ends where the row or cell was, rather than leaving its other end orphaned.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::docx_xml::{XmlElement, XmlNode, XmlNodeId};
+
+/// A wrapper's element with its content taken out, and where the content
+/// goes back: inside its `w:sdtContent` child, or directly inside it.
+struct Shell {
+    element: XmlElement,
+    content_child: Option<usize>,
+}
+
+enum Entry<'a> {
+    Unit(&'a XmlElement),
+    Other(XmlNode),
+}
+
+/// `(true, id)` for a `w:bookmarkStart`, `(false, id)` for a
+/// `w:bookmarkEnd`.
+pub(super) fn bookmark_key(element: &XmlElement) -> Option<(bool, String)> {
+    let start = match element.name.as_str() {
+        "w:bookmarkStart" => true,
+        "w:bookmarkEnd" => false,
+        _ => return None,
+    };
+    let id = element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "w:id")?;
+    Some((start, id.value.clone()))
+}
+
+/// Every bookmark end under `node`, in document order.
+pub(super) fn bookmark_markers<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlElement>) {
+    if let XmlNode::Element(element) = node {
+        if bookmark_key(element).is_some() {
+            out.push(element);
+        }
+        for child in &element.children {
+            bookmark_markers(child, out);
+        }
+    }
+}
+
+/// Whether `node` holds a `unit` element, directly or through wrappers.
+fn holds_unit(node: &XmlNode, unit: &str) -> bool {
+    match node {
+        XmlNode::Element(element) if element.name == unit => true,
+        XmlNode::Element(element) if is_wrapper(&element.name) => {
+            element.children.iter().any(|child| holds_unit(child, unit))
+        }
+        _ => false,
+    }
+}
+
+fn is_wrapper(name: &str) -> bool {
+    matches!(name, "w:sdt" | "w:sdtContent" | "w:customXml")
+}
+
+/// `element` without what it holds: its properties, and for a content
+/// control an empty `w:sdtContent` where the content goes back.
+fn open_wrapper(element: &XmlElement) -> Option<(Shell, &[XmlNode])> {
+    let named = |child: &XmlNode, name: &str| matches!(child, XmlNode::Element(child) if child.name == name);
+    let mut shell = XmlElement {
+        id: element.id,
+        name: element.name.clone(),
+        attributes: element.attributes.clone(),
+        children: Vec::new(),
+    };
+    match element.name.as_str() {
+        "w:sdt" => {
+            let content_child = element
+                .children
+                .iter()
+                .position(|child| named(child, "w:sdtContent"))?;
+            let XmlNode::Element(content) = &element.children[content_child] else {
+                return None;
+            };
+            shell.children = element
+                .children
+                .iter()
+                .enumerate()
+                .map(|(index, child)| match child {
+                    XmlNode::Element(child) if index == content_child => {
+                        XmlNode::Element(XmlElement {
+                            id: child.id,
+                            name: child.name.clone(),
+                            attributes: child.attributes.clone(),
+                            children: Vec::new(),
+                        })
+                    }
+                    _ => child.clone(),
+                })
+                .collect();
+            Some((
+                Shell {
+                    element: shell,
+                    content_child: Some(content_child),
+                },
+                &content.children,
+            ))
+        }
+        // `w:customXmlPr` comes first (ECMA-376 Part 1 §17.5.1.6).
+        "w:customXml" => {
+            let properties = element
+                .children
+                .iter()
+                .take_while(|child| named(child, "w:customXmlPr"))
+                .count();
+            shell.children = element.children[..properties].to_vec();
+            Some((
+                Shell {
+                    element: shell,
+                    content_child: None,
+                },
+                &element.children[properties..],
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn flatten<'a>(
+    children: &'a [XmlNode],
+    skip: &[&str],
+    unit: &str,
+    chain: &[usize],
+    shells: &mut Vec<Shell>,
+    entries: &mut Vec<(Vec<usize>, Entry<'a>)>,
+) {
+    for child in children {
+        match child {
+            XmlNode::Element(element) if skip.contains(&element.name.as_str()) => {}
+            XmlNode::Element(element) if element.name == unit => {
+                entries.push((chain.to_vec(), Entry::Unit(element)));
+            }
+            XmlNode::Element(element) if holds_unit(child, unit) => {
+                match open_wrapper(element) {
+                    Some((shell, content)) => {
+                        shells.push(shell);
+                        let mut inner = chain.to_vec();
+                        inner.push(shells.len() - 1);
+                        flatten(content, &[], unit, &inner, shells, entries);
+                    }
+                    // A wrapper this rewrite cannot open loses its shell but
+                    // keeps what it held.
+                    None => flatten(&element.children, &[], unit, chain, shells, entries),
+                }
+            }
+            _ => entries.push((chain.to_vec(), Entry::Other(child.clone()))),
+        }
+    }
+}
+
+fn common_prefix(a: &[usize], b: &[usize]) -> Vec<usize> {
+    a.iter()
+        .zip(b)
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| *a)
+        .collect()
+}
+
+fn group(
+    entries: &mut std::iter::Peekable<std::vec::IntoIter<(Vec<usize>, XmlNode)>>,
+    depth: usize,
+    prefix: &[usize],
+    shells: &mut [Option<Shell>],
+) -> Vec<XmlNode> {
+    let mut out = Vec::new();
+    while let Some((chain, _)) = entries.peek() {
+        if chain.len() < depth || chain[..depth] != *prefix {
+            break;
+        }
+        if chain.len() == depth {
+            out.push(entries.next().expect("peeked").1);
+            continue;
+        }
+        let shell_index = chain[depth];
+        let mut inner_prefix = prefix.to_vec();
+        inner_prefix.push(shell_index);
+        let content = group(entries, depth + 1, &inner_prefix, shells);
+        // Rows a sort took apart leave the wrapper on the first group only:
+        // two copies would give the document one id twice.
+        match shells[shell_index].take() {
+            Some(Shell {
+                mut element,
+                content_child,
+            }) => {
+                match content_child {
+                    Some(index) => {
+                        if let XmlNode::Element(content_element) = &mut element.children[index] {
+                            content_element.children = content;
+                        }
+                    }
+                    None => element.children.extend(content),
+                }
+                out.push(XmlNode::Element(element));
+            }
+            None => out.extend(content),
+        }
+    }
+    out
+}
+
+/// The children that replace `old_children`' units (`w:tr` or `w:tc`),
+/// leaving out the container's own `skip` properties: each
+/// of `units` (the old unit's id, if it had one, and its rebuilt element) in
+/// order, inside the wrappers its old unit sat in, with the old markers in
+/// place. A new unit goes into a wrapper only when the units on both sides
+/// of it are in that wrapper. A wrapper whose units are all gone goes too, as
+/// Word removes a repeating section with its last row; the markers it held
+/// stay. `rescue` gives the markers a deleted unit leaves behind.
+pub(super) fn weave_units(
+    old_children: &[XmlNode],
+    skip: &[&str],
+    unit: &str,
+    units: Vec<(Option<XmlNodeId>, XmlNode)>,
+    rescue: &mut dyn FnMut(&XmlElement) -> Vec<XmlNode>,
+) -> Vec<XmlNode> {
+    let mut shells = Vec::new();
+    let mut entries = Vec::new();
+    flatten(old_children, skip, unit, &[], &mut shells, &mut entries);
+
+    let mut seen = HashSet::new();
+    let units: Vec<(Option<XmlNodeId>, XmlNode)> = units
+        .into_iter()
+        .map(|(id, node)| (id.filter(|id| seen.insert(*id)), node))
+        .collect();
+    let surviving: HashSet<XmlNodeId> = units.iter().filter_map(|(id, _)| *id).collect();
+
+    // Markers travel with the next unit that is still there.
+    let mut chains: HashMap<XmlNodeId, Vec<usize>> = HashMap::new();
+    let mut before: HashMap<XmlNodeId, Vec<(Vec<usize>, XmlNode)>> = HashMap::new();
+    let mut pending = Vec::new();
+    for (chain, entry) in entries {
+        match entry {
+            Entry::Other(node) => pending.push((chain, node)),
+            Entry::Unit(element) if surviving.contains(&element.id) => {
+                chains.insert(element.id, chain);
+                before.insert(element.id, std::mem::take(&mut pending));
+            }
+            Entry::Unit(element) => pending.extend(
+                rescue(element)
+                    .into_iter()
+                    .map(|marker| (chain.clone(), marker)),
+            ),
+        }
+    }
+
+    let anchored: Vec<Option<Vec<usize>>> = units
+        .iter()
+        .map(|(id, _)| id.and_then(|id| chains.get(&id).cloned()))
+        .collect();
+    let mut sequence = Vec::new();
+    for (index, (id, node)) in units.into_iter().enumerate() {
+        let chain = match &anchored[index] {
+            Some(chain) => chain.clone(),
+            None => {
+                let previous = anchored[..index].iter().rev().flatten().next();
+                let next = anchored[index + 1..].iter().flatten().next();
+                match (previous, next) {
+                    (Some(previous), Some(next)) => common_prefix(previous, next),
+                    _ => Vec::new(),
+                }
+            }
+        };
+        if let Some(markers) = id.and_then(|id| before.remove(&id)) {
+            sequence.extend(markers);
+        }
+        sequence.push((chain, node));
+    }
+    sequence.extend(pending);
+
+    // A wrapper none of whose units remain is dropped from every chain.
+    let alive: HashSet<usize> = sequence
+        .iter()
+        .filter(|(_, node)| matches!(node, XmlNode::Element(element) if element.name == unit))
+        .flat_map(|(chain, _)| chain.iter().copied())
+        .collect();
+    for (chain, _) in &mut sequence {
+        chain.retain(|shell| alive.contains(shell));
+    }
+
+    let mut shells: Vec<Option<Shell>> = shells.into_iter().map(Some).collect();
+    group(&mut sequence.into_iter().peekable(), 0, &[], &mut shells)
+}
+
+/// The element with `id` among `children`, looking through wrappers.
+pub(super) fn find_unit<'a>(
+    children: &'a [XmlNode],
+    unit: &str,
+    id: XmlNodeId,
+) -> Option<&'a XmlElement> {
+    children.iter().find_map(|child| match child {
+        XmlNode::Element(element) if element.name == unit && element.id == id => Some(element),
+        XmlNode::Element(element) if is_wrapper(&element.name) => {
+            find_unit(&element.children, unit, id)
+        }
+        _ => None,
+    })
+}
