@@ -410,6 +410,12 @@ impl Command for PackageSnapshotCommand {
         self.run(ctx, true)
     }
 
+    fn should_record_history(&self) -> bool {
+        !self.inner_undo_is_exact
+            || self.inner.should_record_history()
+            || matches!(self.undo, Some(PackageUndo::Comments(Some(_))))
+    }
+
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         match self
             .undo
