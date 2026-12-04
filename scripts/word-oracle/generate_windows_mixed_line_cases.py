@@ -221,3 +221,29 @@ def generate_short_shape_collision_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def auto_terminal_mark_variants():
+    for font, size, drawings in product(('Arial', 'Calibri'), (16, 22, 28), (False, True)):
+        name = f'word-windows-edge-auto-terminal-mark-{font.lower()}-halfpt{size}-objects{int(drawings)}'
+        yield name, font, size, drawings
+
+
+def generate_auto_terminal_mark_cases(output, fixtures=FIXTURES):
+    for name, font, size, drawings in auto_terminal_mark_variants():
+        parts = read_seed(fixtures, 'word-windows-edge-mixed-line-spacing-auto-shape-shape-square')
+        document = parts['word/document.xml'].decode()
+        ends = list(re.finditer(r'</w:pPr>', document))
+        assert len(ends) == 4
+        offset = ends[1].start()
+        mark = (
+            f'<w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+            f'<w:sz w:val="{size}"/></w:rPr>'
+        )
+        document = document[:offset] + mark + document[offset:]
+        if not drawings:
+            document, count = re.subn(r'<w:r><w:drawing>.*?</w:drawing></w:r>', '', document)
+            assert count == 2
+        parts['word/document.xml'] = document.encode()
+        write(output / f'{name}.docx', parts)
+        yield name

@@ -1929,7 +1929,12 @@ fn snapshot_cell_replacement(
     else {
         return Ok(None);
     };
-    let Some(rectangle) = document.table_cell_rectangle(start.paragraph, end.paragraph) else {
+    let Some(rectangle) = document.table_cell_rectangle(range_from_bounds(
+        start.paragraph,
+        start.offset,
+        end.paragraph,
+        end.offset,
+    )) else {
         return Ok(None);
     };
     let mut may_remove_surfaces = false;
@@ -2205,8 +2210,9 @@ fn try_apply_headless_text_command(
             if (start_paragraph, start_offset) != (end_paragraph, end_offset) {
                 validate_text_offset(word_doc, index, *end_paragraph, *end_offset)?;
             }
-            if let Some(rectangle) = word_doc.table_cell_rectangle(*start_paragraph, *end_paragraph)
-            {
+            let range =
+                range_from_bounds(*start_paragraph, *start_offset, *end_paragraph, *end_offset);
+            if let Some(rectangle) = word_doc.table_cell_rectangle(range) {
                 use crate::commands::table_range::ReplaceTableCellContentsCommand;
 
                 for cell in 0..rectangle.len() {
@@ -2224,12 +2230,7 @@ fn try_apply_headless_text_command(
                     }
                 }
                 if selection.is_none() {
-                    *selection = Some(range_from_bounds(
-                        *start_paragraph,
-                        *start_offset,
-                        *end_paragraph,
-                        *end_offset,
-                    ));
+                    *selection = Some(range);
                 }
                 let command = ReplaceTableCellContentsCommand::new(rectangle, text.clone());
                 command_executor

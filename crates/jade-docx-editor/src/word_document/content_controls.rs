@@ -434,8 +434,11 @@ impl WordDocument {
                 end_offset,
                 text,
             } => {
-                if let Some(rectangle) = self.table_cell_rectangle(*start_paragraph, *end_paragraph)
-                {
+                let selection = SelectionRange::new(
+                    TextPosition::new(*start_paragraph, *start_offset),
+                    TextPosition::new(*end_paragraph, *end_offset),
+                );
+                if let Some(rectangle) = self.table_cell_rectangle(selection) {
                     let forms = self.settings_mention_forms_protection();
                     return (0..rectangle.len()).find_map(|cell| {
                         let range = rectangle.cell_range(self, cell)?;

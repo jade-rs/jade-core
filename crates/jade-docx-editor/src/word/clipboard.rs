@@ -332,24 +332,27 @@ pub trait WordClipboard: WordSession {
             .selection_range()
             .filter(|range| !range.is_collapsed())?;
         let (start, end) = range.normalized();
+        let document = self.word_document();
+        let rectangle = document.table_cell_rectangle(range);
+        let selected = match &rectangle {
+            Some(rectangle) => rectangle.paragraphs(document).collect(),
+            None => (start.paragraph..=end.paragraph).collect::<Vec<_>>(),
+        };
         let mut paragraphs = Vec::new();
-        for index in start.paragraph..=end.paragraph {
+        for index in selected {
             let Some(HeadlessQueryResult::Paragraph {
                 value: Some(snapshot),
                 ..
-            }) = query(
-                self.word_document(),
-                HeadlessQuery::Paragraph { paragraph: index },
-            )
+            }) = query(document, HeadlessQuery::Paragraph { paragraph: index })
             else {
                 continue;
             };
-            let from = if index == start.paragraph {
+            let from = if rectangle.is_none() && index == start.paragraph {
                 start.offset
             } else {
                 0
             };
-            let to = if index == end.paragraph {
+            let to = if rectangle.is_none() && index == end.paragraph {
                 end.offset
             } else {
                 snapshot.text.len()
@@ -384,6 +387,9 @@ pub trait WordClipboard: WordSession {
                 alignment: snapshot.alignment.clone(),
                 runs,
             });
+        }
+        if rectangle.is_some_and(|rectangle| rectangle.includes_trailing_break()) {
+            paragraphs.push(ClipParagraph::default());
         }
         Some(RichClip { paragraphs })
     }

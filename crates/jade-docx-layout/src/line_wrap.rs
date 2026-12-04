@@ -280,6 +280,8 @@ pub struct ParagraphStyle {
     /// band. Exact-spaced paragraphs leave this unset.
     pub numbering_border_box: Option<(f64, f64)>,
     pub word_proportional_line_sizing: Option<crate::line_metrics::WordProportionalLineSizing>,
+    /// Windows Word sizes the empty line after a trailing hard break from the paragraph mark.
+    pub windows_empty_end_line_height_px: Option<f64>,
     /// Prepared first-letter drop-cap geometry. Its occupied width is consumed
     /// by this shared wrapper for every affected line; renderers must not
     /// independently recalculate wrap boundaries.
@@ -447,6 +449,7 @@ impl Default for ParagraphStyle {
             word_grid_line_sizing: None,
             numbering_border_box: None,
             word_proportional_line_sizing: None,
+            windows_empty_end_line_height_px: None,
             drop_cap: None,
             float_line_segments: Vec::new(),
             hyphenation: None,
@@ -5356,6 +5359,11 @@ impl WrappedLine {
         if let Some(grid) = style.word_grid_line_sizing {
             return grid.line_height_px(self.line_box_px(true).map(|(a, d)| a + d), fallback_px);
         }
+        if self.break_kind == LineBreakKind::ParagraphEnd && self.clusters.is_empty() {
+            if let Some(height) = style.windows_empty_end_line_height_px {
+                return height;
+            }
+        }
         style
             .word_proportional_line_sizing
             .map_or(fallback_px, |sizing| {
@@ -5396,7 +5404,11 @@ impl WrappedLine {
                     .collect(),
             );
         }
-        style.word_proportional_line_sizing?;
+        if style.word_proportional_line_sizing.is_none()
+            && style.windows_empty_end_line_height_px.is_none()
+        {
+            return None;
+        }
         let mut heights: Option<Vec<f64>> = None;
         for (index, line) in lines.iter().enumerate() {
             let height = line.line_height_px(style, fallback_px);
