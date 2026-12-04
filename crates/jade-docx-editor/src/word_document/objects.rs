@@ -105,6 +105,21 @@ impl WordDocument {
             })
     }
 
+    pub(crate) fn front_relative_height_if_inline(
+        &self,
+        target: FloatingObjectTarget,
+    ) -> Option<u32> {
+        let run = self
+            .paragraph(target.paragraph_index)?
+            .runs
+            .get(target.run_index)?;
+        let layout = match target.kind {
+            FloatingObjectKind::Image => &run.image.as_ref()?.layout,
+            FloatingObjectKind::TextBox => &run.text_box.as_ref()?.layout,
+        };
+        (layout.kind == RunImageKind::Inline).then(|| self.front_relative_height())
+    }
+
     /// Copies only the selected drawing, including legacy VML and alternate
     /// fallbacks, rather than the ordinary text sharing its anchor run.
     pub fn copy_object(&self, target: FloatingObjectTarget) -> Result<ObjectClip, String> {
@@ -291,11 +306,11 @@ impl WordDocument {
         let mut drawing = clip.drawing.clone();
         // Word pastes a floating object in front of every other one, its
         // original included.
-        fn bring_to_front(element: &mut XmlElement, height: &str) {
+        fn bring_to_front(element: &mut XmlElement, height: &mut impl FnMut() -> String) {
             if element.name == "wp:anchor" {
                 for attr in &mut element.attributes {
                     if attr.name == "relativeHeight" {
-                        attr.value = height.to_string();
+                        attr.value = height();
                     }
                 }
             }
@@ -305,7 +320,12 @@ impl WordDocument {
                 }
             }
         }
-        bring_to_front(&mut drawing, &self.front_relative_height().to_string());
+        let mut front = None;
+        bring_to_front(&mut drawing, &mut || {
+            front
+                .get_or_insert_with(|| self.front_relative_height().to_string())
+                .clone()
+        });
         let mut paths = HashMap::new();
         let mut next = 1u32;
         for old in clip.parts.keys() {
