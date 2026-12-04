@@ -14115,26 +14115,35 @@ mod tests {
         }
         let mut word_doc =
             executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
+        let original_count = table_count(&word_doc);
+        let caret = apply_headless_commands_with_selection_to_document(
+            &mut word_doc,
+            None,
+            &HeadlessEditRequest {
+                commands: vec![HeadlessCommand::ReplaceRange {
+                    start_paragraph: 5,
+                    start_offset: 15,
+                    end_paragraph: 7,
+                    end_offset: 8,
+                    text: "x".to_string(),
+                }],
+            },
+        )
+        .expect("edit table cells")
+        .expect("replacement caret")
+        .focus;
         apply_headless_commands_to_document(
             &mut word_doc,
             &HeadlessEditRequest {
-                commands: vec![
-                    HeadlessCommand::ReplaceRange {
-                        start_paragraph: 5,
-                        start_offset: 15,
-                        end_paragraph: 7,
-                        end_offset: 8,
-                        text: "x".to_string(),
-                    },
-                    HeadlessCommand::InsertSectionBreak {
-                        paragraph: 5,
-                        offset: 15,
-                        break_type: jade_docx_headless_api::HeadlessSectionBreakType::Continuous,
-                    },
-                ],
+                commands: vec![HeadlessCommand::InsertSectionBreak {
+                    paragraph: caret.paragraph,
+                    offset: caret.offset,
+                    break_type: jade_docx_headless_api::HeadlessSectionBreakType::Continuous,
+                }],
             },
         )
         .expect("section break");
+        assert_eq!(table_count(&word_doc), original_count + 1);
         let raw = word_doc.raw_document.as_ref().expect("document xml");
         assert_eq!(duplicate(raw.root(), &mut HashSet::new()), None);
     }
