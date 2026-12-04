@@ -46908,6 +46908,7 @@ where
 
     /// The number whose parity selects the default or even story.
     pub(crate) fn header_footer_selection_number(&self, page: usize) -> usize {
+        let page = page.max(1);
         if self.even_and_odd_headers
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -50966,7 +50967,7 @@ fn compute_cell_spacing_suppression(
 /// Section-aware twin of [`select_header_footer_variant`]: the first-page
 /// story applies to the first page of the owning section.
 fn select_header_footer_variant_for_page<'a, T: ?Sized>(
-    page: usize,
+    story_number: usize,
     first_page_of_section: bool,
     title_page: bool,
     even_and_odd_headers: bool,
@@ -50980,7 +50981,7 @@ fn select_header_footer_variant_for_page<'a, T: ?Sized>(
     if title_page && first_page_of_section {
         return first_lines;
     }
-    if even_and_odd_headers && page.max(1).is_multiple_of(2) {
+    if even_and_odd_headers && story_number.is_multiple_of(2) {
         return even_lines;
     }
     default_lines
@@ -86039,7 +86040,7 @@ mod tests {
                         for section_first in [false, true] {
                             let expected = match (
                                 title && section_first,
-                                separate_even && page.max(1).is_multiple_of(2),
+                                separate_even && page.is_multiple_of(2),
                             ) {
                                 (true, _) => first,
                                 (false, true) => even,
@@ -86063,7 +86064,7 @@ mod tests {
                                 even,
                             ),
                             select_header_footer_variant_for_page(
-                                page,
+                                page.max(1),
                                 page.max(1) == 1,
                                 title,
                                 separate_even,
