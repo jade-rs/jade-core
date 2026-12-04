@@ -6744,7 +6744,8 @@ fn trimmed_replacement<'a>(
     )
 }
 
-fn paragraph_text(word_doc: &WordDocument, index: usize) -> Option<String> {
+/// Plain paragraph text in model offsets, without list labels or layout.
+pub fn paragraph_text(word_doc: &WordDocument, index: usize) -> Option<String> {
     let paragraph = word_doc.paragraph(index)?;
     let mut text = String::new();
     for run in &paragraph.runs {
