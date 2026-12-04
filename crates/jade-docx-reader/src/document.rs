@@ -4144,6 +4144,29 @@ impl RevisionMark {
             Some(self)
         }
     }
+
+    /// The change a paragraph mark carries once this one is read after
+    /// `previous` in its `w:pPr/w:rPr`: one author's deletion of a mark
+    /// another inserted is saved as `<w:ins/><w:del/>`, and the deletion
+    /// keeps that insertion as its layer, as deleted text does. Otherwise
+    /// the later change stands.
+    pub fn stacked_on(mut self, previous: Option<RevisionMark>) -> RevisionMark {
+        match previous {
+            Some(previous) if self.is_deletion() && !previous.is_deletion() => {
+                self.insertion = Some(Box::new(previous));
+                self
+            }
+            Some(mut previous)
+                if previous.is_deletion()
+                    && !self.is_deletion()
+                    && previous.insertion.is_none() =>
+            {
+                previous.insertion = Some(Box::new(self));
+                previous
+            }
+            _ => self,
+        }
+    }
 }
 
 /// Enumerates the supported revision kinds emitted by Word.

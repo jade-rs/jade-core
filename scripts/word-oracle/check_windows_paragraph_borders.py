@@ -21,13 +21,18 @@ from generate_windows_hairline_pattern_cases import (
     divider_padding_variants, explicit_padding_variants, same_flow_pattern_variants,
 )
 from compare_windows_close_dash_print import (
-    compare_close_dash_sides, compare_close_leading_pdf, compare_close_resumed_pdf,
+    compare_close_closing_tail_pdf, compare_close_dash_sides, compare_close_leading_pdf,
+    compare_close_leading_tail_pdf, compare_close_resumed_pdf,
 )
 from generate_windows_close_dash_flow_cases import (
+    close_auto_column_fit_variants, close_narrow_column_origin_variants, close_narrow_column_variants,
+    close_narrow_terminal_phase_variants,
+    close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
-    close_side_column_variants, close_side_dashed_divider_variants,
-    close_leading_pdf_variants, close_side_compound_variants, close_side_exact_line_variants,
+    close_side_column_variants, close_side_dashed_divider_variants, close_side_divider_padding_variants,
+    close_tail_width_variants, close_interior_tile_origin_variants, close_leading_width_variants,
+    close_closing_tail_variants, close_leading_pdf_variants, close_leading_tail_variants, close_side_compound_variants, close_side_exact_line_variants,
     close_side_footer_boundary_variants, close_side_footer_threshold_variants, close_side_origin_variants,
 )
 from generate_windows_close_dash_join_cases import (
@@ -155,12 +160,24 @@ CLOSE_DASH_SIDES_CAPTURE_SHA256 = 'bf2f6b6c779d6e5c52d471e062a378007363025673497
 CLOSE_SIDE_SPACING_CAPTURE_SHA256 = '0d69bda4d13c6a0a08f82bde0cc12c9a15e1806c8c1b44bdc68e0cd18e8eb280'
 CLOSE_DIVIDER_SPACE_CAPTURE_SHA256 = '59327f1bd7a96e6f609d2404c6b5c9653d498bf1a6482b786e7f3b36702b712d'
 CLOSE_SIDE_COLUMN_CAPTURE_SHA256 = '5b6b9c1a20ca00ab5e9c7867b155951b1792ce4e2e312627aad1d8b1a84f7bda'
+CLOSE_INTERIOR_TILE_ORIGIN_CAPTURE_SHA256 = '479366ec740ba6fe79ef69083326ac6bac0f3d1ddbb74d73839baf34f44bb3f2'
+CLOSE_SIDE_DIVIDER_PADDING_CAPTURE_SHA256 = '2b670fe526423c20542055f3328bbd790740be7abc9787f293f6d3490f0bb92f'
 CLOSE_DASHED_DIVIDER_CAPTURE_SHA256 = '361231ebb44940e436aa1c114c251f925dbc604c9ca2dd1f5bf4520a0aeaa5f7'
 CLOSE_COLUMN_PAGES_CAPTURE_SHA256 = '85a5d0213de59f9d67d1a58f1a15b614c4f64a3c83059d9b09dccdc84cddf289'
 CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256 = '7461a9a488976f19c1bd3aca574d9c6effadc904ebcb3edfbb4ff56ba0f7f3e1'
 CLOSE_SIDE_ORIGINS_CAPTURE_SHA256 = 'e5ec74a94f6764edefc92baba47cc4633b70148427f7a8598894f26ed912f9b1'
 CLOSE_SIDE_EXACT_CAPTURE_SHA256 = '1cf7bf9e8b53a2688ea367149735944a57fc65f27009d9986156883f1bca8e61'
 CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b5a714a7f936e1bd46'
+CLOSE_TAIL_WIDTH_CAPTURE_SHA256 = 'ab579f6a9d9768e4fa8738b6bfc499e28dbf80244ae258c36220b79f260d29c3'
+CLOSE_CLOSING_TAIL_CAPTURE_SHA256 = '37d618d1443d1813404c9751d18b684b7f2c6921a7f233489a2172e215c85eae'
+CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda180210fd02868ae5b10875'
+CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256 = '81996f6c0319ff7172b92c0a9bc27c5b07e5a3d9f6d3a91c556ad85506c6b85d'
+CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256 = 'b4e0a38381c66c24bc679fa7b58525065600e2dce05c99c96fb05393c8c2477e'
+CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256 = 'db7647298cb83b78d50fb543a92e08f21c187e9b85be1de82dad7ef12bdc4ef6'
+CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256 = 'e45a299616073ba5f378e4620270fb550b5706b26004fd2725db05f2ae240bee'
+CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256 = '4605365fe2f4f917c2a7d3cc6d0d31f9239c4dac18657839774a4a9a2944e5f4'
+CLOSE_NARROW_COLUMN_CAPTURE_SHA256 = '0cf4355848b71ce6947eabbf995ac4ef9b32e96cdaa5e20a08a385ecf5f6b29d'
+CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
 CLOSE_BOX_MINIMUM_CAPTURE_SHA256 = '862b9a6ef6c58fedb90be40c900dac8b2cb7de1f8fcd0fa0e8eb3ff914efd666'
 CLOSE_SIDE_FOOTER_THRESHOLD_CAPTURE_SHA256 = '9a1e50f24657272c2af41720ad1c013f63a9a8968a76f77778db00aa1cc66eb7'
@@ -283,6 +300,11 @@ def compare_close_box_foot(word_pdf, native_pdf, fixture):
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles,
         between=True, paged=True, absent=('bottom',) if '-bottom-none-' in fixture else (),
     )
+
+
+def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture):
+    compare_close_resumed_pdf(word_pdf, native_pdf, fixture)
+    compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture)
 
 
 def compare_close_dash_dividers(word_pdf, native_pdf, fixture):
@@ -782,6 +804,8 @@ if __name__ == '__main__':
         ('close-side-column-margin', CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256, close_side_column_origin_variants, 0),
         ('close-side-column-page', CLOSE_COLUMN_PAGES_CAPTURE_SHA256, close_side_column_page_variants, 0),
         ('close-side-dashed-divider', CLOSE_DASHED_DIVIDER_CAPTURE_SHA256, close_side_dashed_divider_variants, 1),
+        ('close-side-divider-padding', CLOSE_SIDE_DIVIDER_PADDING_CAPTURE_SHA256, close_side_divider_padding_variants, 1),
+        ('close-interior-tile-origin', CLOSE_INTERIOR_TILE_ORIGIN_CAPTURE_SHA256, close_interior_tile_origin_variants, 1),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         for options, comparator, output in (
@@ -793,3 +817,70 @@ if __name__ == '__main__':
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
+
+    capture = CAPTURE_ROOT / 'paragraph-close-leading-tail' / f'word-{WORD_VERSION}.zip'
+    for options, comparator, output in (
+        (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+        (('--without-page-image', '--word-pdf-patterns'),
+         compare_close_leading_tail_pdf, args.output_directory / 'word-pdf'),
+    ):
+        check_capture(capture, CLOSE_LEADING_TAIL_CAPTURE_SHA256,
+                      {case[1] for case in close_leading_tail_variants()},
+                      output.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, options, page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=comparator)
+
+    for mode, digest, variants in (
+        ('close-closing-tail', CLOSE_CLOSING_TAIL_CAPTURE_SHA256, close_closing_tail_variants),
+        ('close-tail-width-controls', CLOSE_TAIL_WIDTH_CAPTURE_SHA256, close_tail_width_variants),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        for options, comparator, output in (
+            (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+            (('--without-page-image', '--word-pdf-patterns'),
+             compare_close_closing_tail_pdf, args.output_directory / 'word-pdf'),
+        ):
+            check_capture(capture, digest, {case[1] for case in variants()},
+                          output.resolve(), args.native_executable.resolve(),
+                          args.system_fonts, options, page_size_tolerance=.05,
+                          independent_print_layout=True, compare_vector_shapes=comparator)
+
+    capture = CAPTURE_ROOT / 'paragraph-close-leading-width-controls' / f'word-{WORD_VERSION}.zip'
+    for options, comparator, output in (
+        (('--without-page-image',), partial(compare_close_dash_sides, capture), args.output_directory),
+        (('--without-page-image', '--word-pdf-patterns'),
+         compare_close_leading_tail_pdf, args.output_directory / 'word-pdf'),
+    ):
+        check_capture(capture, CLOSE_LEADING_WIDTH_CAPTURE_SHA256,
+                      {case[1] for case in close_leading_width_variants()},
+                      output.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, options, page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=comparator)
+
+    for mode, digest, variants, compare_sides in (
+        ('close-auto-column-fit', CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256, close_auto_column_fit_variants, False),
+        ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants, True),
+        ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants, True),
+        ('close-narrow-terminal-phase', CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256, close_narrow_terminal_phase_variants, True),
+        ('close-auto-stroke-fit', CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256, close_auto_stroke_fit_variants, False),
+        ('close-auto-leading-fit', CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256, close_auto_leading_fit_variants, False),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        comparator = partial(compare_close_dash_sides, capture) if compare_sides else None
+        check_capture(capture, digest, {case[1] for case in variants()},
+                      args.output_directory.resolve(), args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                      independent_print_layout=True, compare_vector_shapes=comparator)
+
+    # Check the repeated and terminal PDF masks on resumed pages.
+    for mode, digest, variants in (
+        ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
+        ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
+        ('close-narrow-terminal-phase', CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256, close_narrow_terminal_phase_variants),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        check_capture(capture, digest, {case[1] for case in variants()},
+                      args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
+                      page_size_tolerance=.05, independent_print_layout=True,
+                      compare_vector_shapes=compare_narrow_resumed_pdf)

@@ -282,17 +282,31 @@ impl DocxXmlDocument {
 
     /// XML 宣言 (`<?xml ...?>`) を含んだ文字列として書き出す。
     pub fn to_string(&self) -> Result<String, DocxXmlError> {
+        self.to_string_with_revision_ids_above(0)
+            .map(|(written, _)| written)
+    }
+
+    /// [`Self::to_string`], giving a revision element that repeats an earlier
+    /// one's `w:id` a fresh id above `floor` as well as above every `w:id` in
+    /// the tree. Revision ids are unique across a document's parts; a caller
+    /// that hands them out passes the largest it has handed out. Also returns
+    /// the smallest id above `floor` and every fresh id, for the caller's next
+    /// one.
+    pub fn to_string_with_revision_ids_above(
+        &self,
+        floor: u64,
+    ) -> Result<(String, u64), DocxXmlError> {
         let mut buffer = String::with_capacity(self.source_len + self.source_len / 8);
         buffer.push_str(&self.declaration.to_string());
         buffer.push_str("\r\n");
-        let plan = schema::write_plan(&self.root);
+        let plan = schema::write_plan(&self.root, floor);
         self.root.write_with(
             &mut buffer,
             plan.namespaces.as_ref(),
             &plan.renumbered,
             None,
         )?;
-        Ok(buffer)
+        Ok((buffer, plan.next_id))
     }
 
     /// Whether [`Self::to_string`] would write the tree as it is: children in
@@ -306,7 +320,7 @@ impl DocxXmlDocument {
                     _ => true,
                 })
         }
-        schema::write_plan(&self.root).is_empty() && ordered(&self.root, None)
+        schema::write_plan(&self.root, 0).is_empty() && ordered(&self.root, None)
     }
 
     /// ルート要素 (`<w:document>`) を返す。
