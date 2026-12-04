@@ -25,12 +25,12 @@ fn table_layout(table: &XmlElement) -> Vec<&XmlElement> {
 }
 
 /// Whether a child of the break paragraph can go with it: its properties,
-/// a run the decision emptied, or a bookmark, which moves on to the table
-/// after it.
+/// a run the decision emptied, a proofing mark, or a bookmark, which moves
+/// on to the table after it.
 fn leaves_with_the_break(node: &XmlNode) -> bool {
     match node {
         XmlNode::Element(element) => match local(&element.name) {
-            "pPr" => true,
+            "pPr" | "proofErr" => true,
             "r" => element.children.iter().all(
                 |child| matches!(child, XmlNode::Element(child) if local(&child.name) == "rPr"),
             ),
@@ -45,17 +45,53 @@ fn is_bookmark(node: &XmlNode) -> bool {
         if matches!(local(&element.name), "bookmarkStart" | "bookmarkEnd"))
 }
 
-/// The first paragraph of the first cell of raw `w:tbl` `table`.
-fn first_cell_paragraph(table: &XmlElement) -> Option<XmlNodeId> {
-    let first = |element: &XmlElement, name: &str| {
-        element.children.iter().find_map(|node| match node {
-            XmlNode::Element(child) if local(&child.name) == name => Some(child.clone()),
+/// Content controls and custom XML, which can wrap rows, cells and blocks.
+fn is_wrapper(element: &XmlElement) -> bool {
+    matches!(local(&element.name), "sdt" | "sdtContent" | "customXml")
+}
+
+/// The first child of `element` named `name`, looking inside wrappers.
+fn first_wrapped<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+    element.children.iter().find_map(|node| match node {
+        XmlNode::Element(child) if local(&child.name) == name => Some(child),
+        XmlNode::Element(child) if is_wrapper(child) => first_wrapped(child, name),
+        _ => None,
+    })
+}
+
+/// The first paragraph or table in `element`, looking inside wrappers, with
+/// the element holding it and its place there.
+fn first_block(element: &XmlElement) -> Option<(&XmlElement, usize, &XmlElement)> {
+    element
+        .children
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| match node {
+            XmlNode::Element(child) if matches!(local(&child.name), "p" | "tbl") => {
+                Some((element, index, child))
+            }
+            XmlNode::Element(child) if is_wrapper(child) => first_block(child),
             _ => None,
         })
-    };
-    let row = first(table, "tr")?;
-    let cell = first(&row, "tc")?;
-    first(&cell, "p").map(|paragraph| paragraph.id)
+}
+
+/// Where bookmarks go at the start of raw `w:tbl` `table`: in its first
+/// cell's first paragraph after its properties, or in front of a table
+/// that opens the cell. `None` when the first cell holds neither.
+fn bookmark_place(table: &XmlElement) -> Option<(XmlNodeId, usize)> {
+    let cell = first_wrapped(first_wrapped(table, "tr")?, "tc")?;
+    let (parent, index, block) = first_block(cell)?;
+    if local(&block.name) == "tbl" {
+        return Some((parent.id, index));
+    }
+    let properties = block
+        .children
+        .iter()
+        .take_while(
+            |node| matches!(node, XmlNode::Element(element) if local(&element.name) == "pPr"),
+        )
+        .count();
+    Some((block.id, properties))
 }
 
 impl WordDocument {
@@ -123,7 +159,8 @@ impl WordDocument {
     /// rows, then the second's, each keeping its properties. Its bookmarks
     /// move to the start of the table after it, as Word moves them.
     ///
-    /// A paragraph still holding text or other content stays with its
+    /// A paragraph still holding text or other content, or bookmarks with
+    /// no paragraph or table opening the next table's first cell, stays with its
     /// section, as a mark that cannot join what follows it does: only the
     /// mark's change goes, which the caller has already taken out.
     ///
@@ -163,10 +200,11 @@ impl WordDocument {
                 .and_then(|id| raw.element(id))
                 .ok_or("table XML is unavailable")?;
             if paragraph.children.iter().any(is_bookmark) {
-                bookmarks_to = Some(
-                    first_cell_paragraph(second)
-                        .ok_or("the table has no paragraph to hold the bookmarks")?,
-                );
+                // With nowhere to put them, the paragraph stays.
+                let Some(place) = bookmark_place(second) else {
+                    return Ok(());
+                };
+                bookmarks_to = Some(place);
             }
             if join && first_id.and_then(|id| raw.element(id)).is_none() {
                 return Err("the tables to join have no XML".into());
@@ -184,18 +222,9 @@ impl WordDocument {
             else {
                 return Err("section break paragraph is not an element".into());
             };
-            if let Some(to) = bookmarks_to {
+            if let Some((to, at)) = bookmarks_to {
                 let bookmarks: Vec<XmlNode> =
                     paragraph.children.into_iter().filter(is_bookmark).collect();
-                let at = raw.element(to).map_or(0, |target| {
-                    target
-                        .children
-                        .iter()
-                        .take_while(|node| {
-                            matches!(node, XmlNode::Element(element) if local(&element.name) == "pPr")
-                        })
-                        .count()
-                });
                 raw.insert_nodes_preserving_ids(to, at, bookmarks)
                     .map_err(|error| error.to_string())?;
             }

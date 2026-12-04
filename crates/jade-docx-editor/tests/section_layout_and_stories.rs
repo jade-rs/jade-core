@@ -966,6 +966,86 @@ fn a_bookmark_in_a_rejected_table_break_moves_into_the_table() {
     }
 }
 
+const GO_BACK: &str = r#"<w:bookmarkStart w:id="99" w:name="_GoBack"/><w:bookmarkEnd w:id="99"/>"#;
+
+/// A tracked break in row 1 with `content` in its paragraph and the first
+/// paragraph of the second half's first cell replaced by `cell`.
+fn table_break_holding(content: &str, cell: &str) -> (Vec<u8>, String) {
+    let (document, _, with_table) = table_with_tracked_break(1, HeadlessSectionBreakType::NextPage);
+    let bytes = with_document_xml(&document.export_docx().unwrap(), |xml| {
+        let at = xml.find("<w:p><w:pPr><w:rPr><w:ins ").unwrap();
+        let end = at + xml[at..].find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        let xml = format!("{}{content}{}", &xml[..end], &xml[end..]);
+        let table = xml.match_indices("<w:tbl>").nth(1).unwrap().0;
+        let paragraph = table + xml[table..].find("<w:p/>").unwrap();
+        format!(
+            "{}{cell}{}",
+            &xml[..paragraph],
+            &xml[paragraph + "<w:p/>".len()..]
+        )
+    });
+    (bytes, with_table)
+}
+
+/// Reject All on `bytes`, as saved and reloaded.
+fn rejected_xml(bytes: &[u8]) -> (usize, String) {
+    let mut rejected = load_bytes(bytes);
+    apply(&mut rejected, None, vec![all_revisions(false)]);
+    let reloaded = load_bytes(&rejected.export_docx().unwrap());
+    let xml = document_xml(&reloaded);
+    assert_eq!(xml, document_xml(&rejected), "reload equals the session");
+    (reloaded.section_count(), xml)
+}
+
+#[test]
+fn a_bookmark_in_a_rejected_table_break_finds_the_cell_through_wrappers() {
+    // The cell's paragraph in a content control: the bookmark goes into it.
+    let sdt = "<w:sdt><w:sdtPr/><w:sdtContent><w:p/></w:sdtContent></w:sdt>";
+    let (bytes, _) = table_break_holding(GO_BACK, sdt);
+    let (sections, xml) = rejected_xml(&bytes);
+    assert_eq!(sections, 2, "{xml}");
+    assert_eq!(xml.matches("<w:tbl>").count(), 1, "{xml}");
+    assert!(
+        xml.contains(&format!(
+            "<w:sdtContent><w:p>{GO_BACK}</w:p></w:sdtContent>"
+        )),
+        "{xml}"
+    );
+
+    // A nested table opening the cell: the bookmark goes in front of it.
+    let nested = r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="2000"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    let (bytes, _) = table_break_holding(GO_BACK, nested);
+    let (sections, xml) = rejected_xml(&bytes);
+    assert_eq!(sections, 2, "{xml}");
+    assert_eq!(
+        xml.matches("<w:tbl>").count(),
+        2,
+        "one joined, one nested: {xml}"
+    );
+    assert!(xml.contains(&format!("</w:tcPr>{GO_BACK}<w:tbl>")), "{xml}");
+}
+
+#[test]
+fn a_bookmark_with_nowhere_to_go_keeps_the_table_break() {
+    // A first cell with no paragraph or table to take it: the paragraph
+    // stays with its section, as one holding text does, and only its mark
+    // loses the change. Reject All failed for the whole document.
+    let (bytes, _) = table_break_holding(GO_BACK, "");
+    let (sections, xml) = rejected_xml(&bytes);
+    assert_eq!(sections, 3, "{xml}");
+    assert_eq!(xml.matches("<w:tbl>").count(), 2, "{xml}");
+    assert!(xml.contains("_GoBack"), "{xml}");
+    assert!(!xml.contains("<w:ins "), "{xml}");
+}
+
+#[test]
+fn a_proofing_mark_goes_with_a_rejected_table_break() {
+    let (bytes, with_table) = table_break_holding(r#"<w:proofErr w:type="spellStart"/>"#, "<w:p/>");
+    let (sections, xml) = rejected_xml(&bytes);
+    assert_eq!(sections, 2);
+    assert_eq!(xml, with_table);
+}
+
 #[test]
 fn accepting_a_tracked_deletion_of_a_table_break_joins_the_table_again() {
     // A deleted mark goes on Accept as an inserted one does on Reject.
