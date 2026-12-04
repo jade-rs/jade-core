@@ -22329,6 +22329,7 @@ fn cell_floating_origin(
     width: f64,
     height: f64,
     page_number: usize,
+    facing_page_number: usize,
 ) -> ((f64, f64), (f64, f64)) {
     if let Some(simple) = layout.simple_position.as_ref() {
         let origin = (frame.cell_left, frame.cell_top);
@@ -22348,7 +22349,7 @@ fn cell_floating_origin(
     };
     (
         (
-            cell_anchor_place(horizontal, x_start, x_extent, width, page_number),
+            cell_anchor_place(horizontal, x_start, x_extent, width, facing_page_number),
             cell_anchor_place(vertical, y_start, y_extent, height, page_number),
         ),
         (x_start, y_start),
@@ -22486,6 +22487,7 @@ where
         let paragraph_index = *paragraph_index;
         let layout = object.layout();
         let page_number = self.current_page_number;
+        let facing_page_number = self.facing_layout_page_number();
         match &object.kind {
             CellFloatingKind::Picture(image) if !in_cell => {
                 self.render_floating_image(
@@ -22506,8 +22508,14 @@ where
                 };
                 let width = image.width_px.unwrap_or(frame.line_height).max(1.0);
                 let height = image.height_px.unwrap_or(frame.line_height).max(1.0);
-                let ((x, y), (origin_x, origin_y)) =
-                    cell_floating_origin(layout, frame, width, height, page_number);
+                let ((x, y), (origin_x, origin_y)) = cell_floating_origin(
+                    layout,
+                    frame,
+                    width,
+                    height,
+                    page_number,
+                    facing_page_number,
+                );
                 let transform = self
                     .object_transform_preview
                     .filter(|preview| register && preview.target == target)
@@ -22603,8 +22611,14 @@ where
                     let height = self
                         .fitted_text_box_height(text_box, object.run_id)
                         .unwrap_or(height);
-                    let ((x, y), (origin_x, origin_y)) =
-                        cell_floating_origin(layout, frame, width, height, page_number);
+                    let ((x, y), (origin_x, origin_y)) = cell_floating_origin(
+                        layout,
+                        frame,
+                        width,
+                        height,
+                        page_number,
+                        facing_page_number,
+                    );
                     let transform = self
                         .object_transform_preview
                         .filter(|preview| preview.target == target)
