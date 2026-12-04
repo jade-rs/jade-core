@@ -869,6 +869,23 @@ def check_text_anchored_picture_flow(output_dir, native_executable, system_fonts
 
 
 
+
+def check_square_picture_wrap_sides(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_square_side_cases import square_side_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'square-picture-wrap-sides' / f'word-{WORD_VERSION}.zip',
+        '2818a58a6bf7925ae645b7f8360f4c5f84e8b27d79643270c273ee35c19fffb5',
+        {name for name, *_ in square_side_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_rotated_picture_frames(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1110,6 +1127,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_stacks(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
+    check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
     check_rotated_picture_frames(output_dir, native_executable, system_fonts)
     check_rotated_picture_alignment(output_dir, native_executable, system_fonts)
     check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
