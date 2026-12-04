@@ -194,6 +194,13 @@ pub(super) fn delete_range_with_tables(
     if start.paragraph == end.paragraph && start.offset == end.offset {
         return Ok(None);
     }
+    // A top-level body paragraph cannot belong to a table. This also
+    // excludes text box paragraphs, which can belong to nested tables.
+    if (start.paragraph..=end.paragraph)
+        .all(|index| ctx.document.is_top_level_body_paragraph_surface(index))
+    {
+        return Ok(None);
+    }
     let mut tables = Vec::new();
     let mut covered = HashSet::new();
     ctx.document.visit_table_paragraphs(|id, paragraphs| {
