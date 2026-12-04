@@ -352,7 +352,7 @@ impl WordDocument {
             let data_uri = format!("data:image/png;base64,{}", BASE64.encode(&png));
             // Reuse the next height after the first drawing finds the front.
             let relative_height =
-                next_relative_height.unwrap_or_else(|| self.front_relative_height());
+                next_relative_height.unwrap_or_else(|| self.front_relative_height(false));
             next_relative_height =
                 Some(relative_height.saturating_add(super::objects::RELATIVE_HEIGHT_STEP));
             let run = Run {

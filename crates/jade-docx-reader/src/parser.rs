@@ -42,6 +42,9 @@ struct ParsedVmlStyle {
     /// `z-index`, as the `relativeHeight` DrawingML gives the same stacking
     /// ([`vml_relative_height`]).
     relative_height: Option<u32>,
+    /// A negative `z-index`: Word puts the shape behind the text, as
+    /// DrawingML's `behindDoc` does.
+    behind_doc: bool,
 }
 
 /// The `relativeHeight` of a VML shape at `z-index`, as Word maps one to
@@ -7448,6 +7451,7 @@ impl DocumentParser {
         let mut dist_left = None;
         let mut dist_right = None;
         let mut relative_height = None;
+        let mut behind_doc = false;
         // Children of a `v:group` size and place themselves in the group's
         // coordinate space (`coordsize` / `coordorigin`), not CSS px.
         let mut group_depth = 0usize;
@@ -7535,7 +7539,10 @@ impl DocumentParser {
                                 dist_bottom = parsed.dist_bottom.or(dist_bottom);
                                 dist_left = parsed.dist_left.or(dist_left);
                                 dist_right = parsed.dist_right.or(dist_right);
-                                relative_height = relative_height.or(parsed.relative_height);
+                                if relative_height.is_none() {
+                                    relative_height = parsed.relative_height;
+                                    behind_doc = parsed.behind_doc;
+                                }
                             }
                         }
                         b"w10:wrap" => {
@@ -7712,7 +7719,10 @@ impl DocumentParser {
                                 dist_bottom = parsed.dist_bottom.or(dist_bottom);
                                 dist_left = parsed.dist_left.or(dist_left);
                                 dist_right = parsed.dist_right.or(dist_right);
-                                relative_height = relative_height.or(parsed.relative_height);
+                                if relative_height.is_none() {
+                                    relative_height = parsed.relative_height;
+                                    behind_doc = parsed.behind_doc;
+                                }
                             }
                         }
                         b"w10:wrap" => {
@@ -7832,6 +7842,7 @@ impl DocumentParser {
                 dist_left,
                 dist_right,
                 relative_height: relative_height.filter(|_| is_absolute),
+                behind_doc: behind_doc && is_absolute,
                 ..RunImageLayout::default()
             };
             return Ok(Some(DrawingObject::Image(image)));
@@ -7863,6 +7874,7 @@ impl DocumentParser {
             dist_left,
             dist_right,
             relative_height: relative_height.filter(|_| is_absolute),
+            behind_doc: behind_doc && is_absolute,
             ..RunImageLayout::default()
         };
 
@@ -8030,6 +8042,7 @@ impl DocumentParser {
             }
             if image.layout.relative_height.is_none() && parsed.is_absolute {
                 image.layout.relative_height = parsed.relative_height;
+                image.layout.behind_doc |= parsed.behind_doc;
             }
         }
     }
@@ -8109,6 +8122,7 @@ impl DocumentParser {
         let mut dist_left = None;
         let mut dist_right = None;
         let mut relative_height = None;
+        let mut behind_doc = false;
 
         for part in style.split(';') {
             let part = part.trim();
@@ -8150,11 +8164,9 @@ impl DocumentParser {
             } else if let Some(rest) = part.strip_prefix("mso-wrap-distance-right:") {
                 dist_right = Self::points_str_to_px(rest.trim());
             } else if let Some(rest) = part.strip_prefix("z-index:") {
-                relative_height = rest
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(vml_relative_height);
+                let z_index = rest.trim().parse::<i64>().ok();
+                relative_height = z_index.and_then(vml_relative_height);
+                behind_doc = z_index.is_some_and(|z_index| z_index < 0);
             }
         }
 
@@ -8185,6 +8197,7 @@ impl DocumentParser {
             dist_right,
             // A group's child stacks within the group, not on the page.
             relative_height: relative_height.filter(|_| !in_group),
+            behind_doc: behind_doc && !in_group,
         }
     }
 

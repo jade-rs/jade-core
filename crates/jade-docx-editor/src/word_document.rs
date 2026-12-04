@@ -17022,7 +17022,7 @@ impl WordDocument {
             .map(f64::from)
             .unwrap_or(72.0);
         // Word stacks a new shape in front of every other object.
-        let relative_height = Some(self.front_relative_height());
+        let relative_height = Some(self.front_relative_height(false));
 
         let text_box = RunTextBox {
             width_px: Some(spec.width_px),
@@ -21998,8 +21998,10 @@ impl WordDocument {
         for (annotation, bytes, data_uri) in validated {
             let relationship =
                 self.add_image_media_part(&bytes, InlineImageMime::Png, "aidocsink")?;
+            // Word puts new ink in front of the objects in front of the
+            // text; after the first, each steps on from the one before.
             let relative_height =
-                next_relative_height.unwrap_or_else(|| self.front_relative_height());
+                next_relative_height.unwrap_or_else(|| self.front_relative_height(false));
             next_relative_height =
                 Some(relative_height.saturating_add(objects::RELATIVE_HEIGHT_STEP));
             let run = Run {
