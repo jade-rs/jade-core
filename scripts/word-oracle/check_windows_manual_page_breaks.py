@@ -1234,16 +1234,24 @@ def check_rotated_mixed_drawing_collisions(output_dir, native_executable, system
 
 
 def check_mixed_line_anchors(output_dir, native_executable, system_fonts):
-    from generate_windows_mixed_line_cases import mixed_line_control_variants
-
-    check_capture(
-        CAPTURE_ROOT / 'mixed-line-anchor-controls' / f'word-{WORD_VERSION}.zip',
-        '12e030ceb25b83863a25165078e1a9da1b6d31841e571b008f08bbeb3b06c6c6',
-        {name for name, *_ in mixed_line_control_variants()}, output_dir, native_executable,
-        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
-        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    from generate_windows_mixed_line_cases import (
+        mixed_line_alignment_variants, mixed_line_collision_variants, mixed_line_control_variants,
     )
 
+    for group, variants, digest in (
+        ('mixed-line-anchor-controls', mixed_line_control_variants,
+         '12e030ceb25b83863a25165078e1a9da1b6d31841e571b008f08bbeb3b06c6c6'),
+        ('mixed-line-anchor-collisions', mixed_line_collision_variants,
+         'a95f25f0a358c24a24522a0f168b8dda06429619f2971fb5252b154dec278a81'),
+        ('mixed-line-anchor-alignment', mixed_line_alignment_variants,
+         '95f4dd64874f81b39036da2c943f190865dc7560aed50f8effdb9b7193260ee0'),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants()}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
 
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
