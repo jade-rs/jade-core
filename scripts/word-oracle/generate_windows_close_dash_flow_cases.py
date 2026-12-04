@@ -53,14 +53,18 @@ def generate_close_side_origins(output, fixtures=FIXTURES):
         yield name
 
 
-def close_side_exact_line_variants():
-    for width, padding, line in product((8, 16), (0, 4), (280, 315, 350)):
+def close_side_exact_line_variants(heights=(280, 315, 350)):
+    for width, padding, line in product((8, 16), (0, 4), heights):
         seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}'
         yield seed, f'{seed}-line{line}', line
 
 
-def generate_close_side_exact_lines(output, fixtures=FIXTURES):
-    for seed, name, line in close_side_exact_line_variants():
+def close_resumed_pdf_variants():
+    return close_side_exact_line_variants((290, 330, 360))
+
+
+def generate_close_side_exact_lines(output, fixtures=FIXTURES, variants=close_side_exact_line_variants):
+    for seed, name, line in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -190,6 +194,8 @@ if __name__ == '__main__':
     for fixture in generate_close_side_origins(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_exact_lines(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_exact_lines(FIXTURES, variants=close_resumed_pdf_variants):
         print(fixture)
     for fixture in generate_close_box_foot(FIXTURES):
         print(fixture)

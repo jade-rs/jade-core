@@ -2,7 +2,7 @@
 //! Usage: word_coordinates document.docx output.json [mac|windows] [vector.pdf]
 //! [--unclipped-tables | --painted-table-headers] [--password-file file]
 //! [--fonts-directory directory] [--line-details] [--without-formatting-marks]
-//! [--final-view] [--without-page-image]
+//! [--final-view] [--without-page-image] [--word-pdf-patterns]
 use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_native_render::{
     system_fonts, FontFace, NativeDocument, PdfExportOptions, PdfRenderingMode,
@@ -38,6 +38,8 @@ fn main() {
     args.retain(|arg| arg != "--without-formatting-marks");
     let final_view = args.iter().any(|arg| arg == "--final-view");
     args.retain(|arg| arg != "--final-view");
+    let word_pdf_patterns = args.iter().any(|arg| arg == "--word-pdf-patterns");
+    args.retain(|arg| arg != "--word-pdf-patterns");
     let without_page_image = args.iter().any(|arg| arg == "--without-page-image");
     args.retain(|arg| arg != "--without-page-image");
     let unclipped_tables = args.iter().any(|arg| arg == "--unclipped-tables");
@@ -145,12 +147,15 @@ fn main() {
     }
     std::fs::write(&args[2], serde_json::to_vec_pretty(&result).unwrap()).unwrap();
     if let Some(pdf_path) = args.get(4) {
-        let pdf = doc
-            .export_pdf_with_options(PdfExportOptions {
-                rendering: PdfRenderingMode::Vector,
-                ..Default::default()
-            })
-            .unwrap();
+        let options = PdfExportOptions {
+            rendering: PdfRenderingMode::Vector,
+            ..Default::default()
+        };
+        let pdf = if word_pdf_patterns {
+            doc.export_pdf_with_options(options)
+        } else {
+            doc.export_pdf_for_word_print_comparison(options)
+        }.unwrap();
         std::fs::write(pdf_path, pdf).unwrap();
     }
     if !without_page_image {
