@@ -7711,6 +7711,38 @@
     "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size16-space4-line360-shiftplus72",
     "docx_sha256": "0997d4a3ed2855a5be371f5384b423c5034841bc9b5446e6d6bfd19609e0bb85"
   },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size12-space0-line330-leading-after153",
+    "docx_sha256": "83885e2993f688e21fa200d269b83998e40ffc413ed5ba14f4e97ff000a7f029"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size12-space0-line330-leading-after227",
+    "docx_sha256": "3b8a622ffb25e3bf690bff85f0c133b1c3174b45946113bddde90b93ca4c60a8"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size12-space4-line330-leading-after153",
+    "docx_sha256": "acd3b4af8571ab917635222d7fa46f0017803c64f7fa705efe1f58f909c55b40"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size12-space4-line330-leading-after227",
+    "docx_sha256": "780466b5cdcd4006549df608a55b60e16af743adfed9497324bc655273dc0c36"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size6-space0-line330-leading-after153",
+    "docx_sha256": "ccf1c57c60385052e4264ec722a4c80392a81d5f9061d5fa0514c4ab08f67f0e"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size6-space0-line330-leading-after227",
+    "docx_sha256": "6b37ec2657ad9431a50d83982b5c07d8b7e7929bba3360cd550f533b58fa9668"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size6-space4-line330-leading-after153",
+    "docx_sha256": "9aa5d037940bdea630422898d2a8501e405dbc1ff7bfb23681c74b59155b847b"
+  },
+  {
+    "fixture": "word-windows-edge-paragraph-hairline-join-close-side-double-size6-space4-line330-leading-after227",
+    "docx_sha256": "f43c60e26e8b8be6e6a8817d1dd8226c672e0eac102bd30a1dbc7e2176a0f795"
+  },
     {
       "fixture": "word-windows-edge-plain-space-face-arial-bold-nextB-size24-balance0-compat15",
       "docx_sha256": "c3b77218e69052d0900a253a7766b1e45060eec44ac1c71898afb6923af8c1fe"
