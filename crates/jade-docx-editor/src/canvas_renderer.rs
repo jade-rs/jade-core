@@ -25384,7 +25384,7 @@ where
             }
         }
         let run_layout_end = layout_text.len();
-        if layout_text.ends_with('\n')
+        if layout_text.contains('\n')
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -25392,17 +25392,18 @@ where
             if let Some(multiple) =
                 jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
             {
-                let mark = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|properties| properties.mark_run_properties.as_ref());
-                let effective = self.effective_run_properties(paragraph, mark);
-                let style = self.resolve_applied_run_style_cached(effective.as_ref());
-                paragraph_style.windows_empty_end_line_height_px =
-                    word_empty_paragraph_line_height_pt(
-                        &style.resolved.font_descriptor_latin_ascii,
-                    )
-                    .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                paragraph_style.windows_empty_break_line_multiple = Some(multiple);
+                if layout_text.ends_with('\n') {
+                    let mark = paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| properties.mark_run_properties.as_ref());
+                    let effective = self.effective_run_properties(paragraph, mark);
+                    let style = self.resolve_applied_run_style_cached(effective.as_ref());
+                    paragraph_style.windows_empty_end_line_height_px =
+                        word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                            .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                }
             }
         }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
