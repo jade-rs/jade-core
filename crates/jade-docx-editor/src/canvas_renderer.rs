@@ -13238,6 +13238,7 @@ where
             segment.exact_clearance_height.to_bits().hash(&mut hasher);
             segment.shares_band_with_previous.hash(&mut hasher);
             segment.windows_square_drawing.hash(&mut hasher);
+            segment.windows_one_sided_contour.hash(&mut hasher);
         }
         ((paragraph_style.default_tab_width * 100.0) as i64).hash(&mut hasher);
         ((paragraph_style.tab_origin_offset * 100.0) as i64).hash(&mut hasher);
@@ -46964,7 +46965,14 @@ where
                         points,
                         distance_top,
                         distance_bottom,
-                        distance_left: layout.dist_left.unwrap_or(0.0),
+                        // Legacy Word leaves two twips at the requested left
+                        // edge before committing the next word.
+                        distance_left: layout.dist_left.unwrap_or(0.0)
+                            + if legacy_contour && layout.wrap_text == WrapTextSide::Left {
+                                points_to_px(0.10)
+                            } else {
+                                0.0
+                            },
                         distance_right: layout.dist_right.unwrap_or(0.0),
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
                     }
@@ -47005,12 +47013,33 @@ where
             ),
             |polygon| (polygon.distance_top, polygon.distance_bottom),
         );
+        let left = object_left - layout.dist_left.unwrap_or(0.0);
+        let right = object_right + layout.dist_right.unwrap_or(0.0);
+        let wrap_text = if windows_picture
+            && !legacy_contour
+            && polygon.is_some()
+            && layout.wrap_text == WrapTextSide::Largest
+        {
+            // Word chooses the contour side in the anchor column. Paragraph
+            // indents can restrict that side as text follows the contour.
+            let (column_left, column_width) = anchor_column
+                .unwrap_or_else(|| (self.current_column_x(), self.current_column_width()));
+            let left_lane = left - column_left;
+            let right_lane = column_left + column_width - right;
+            if left_lane >= right_lane - 1.0e-7 {
+                WrapTextSide::Left
+            } else {
+                WrapTextSide::Right
+            }
+        } else {
+            layout.wrap_text
+        };
         Some(FloatExclusion {
             top: object_top - distance_top,
             bottom: object_bottom + distance_bottom,
-            left: object_left - layout.dist_left.unwrap_or(0.0),
-            right: object_right + layout.dist_right.unwrap_or(0.0),
-            wrap_text: layout.wrap_text,
+            left,
+            right,
+            wrap_text,
             square_drawing: layout.wrap == WrapMode::Square,
             polygon,
         })
