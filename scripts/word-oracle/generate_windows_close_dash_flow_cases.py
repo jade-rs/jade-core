@@ -112,6 +112,26 @@ def generate_close_leading_pdf(output, fixtures=FIXTURES):
         yield name
 
 
+def close_box_minimum_variants():
+    for width, padding, line in product((8, 16), (0, 4), (240, 280, 350)):
+        base = f'{PREFIX}hairline-join-dashed-box-size{width}-bottom-space{padding}'
+        yield f'{base}-line350', f'{base}-minimum{line}', line
+
+
+def generate_close_box_minimum(output, fixtures=FIXTURES):
+    for seed, name, line in close_box_minimum_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = 'w:line="350" w:lineRule="exact"'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected three exact-height lines in {seed}')
+        xml = xml.replace(spacing, f'w:line="{line}" w:lineRule="atLeast"')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -124,4 +144,6 @@ if __name__ == '__main__':
     for fixture in generate_close_box_foot(FIXTURES):
         print(fixture)
     for fixture in generate_close_leading_pdf(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_box_minimum(FIXTURES):
         print(fixture)

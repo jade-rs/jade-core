@@ -22,7 +22,8 @@ from generate_windows_hairline_pattern_cases import (
 )
 from compare_windows_close_dash_print import compare_close_dash_sides, compare_close_leading_pdf
 from generate_windows_close_dash_flow_cases import (
-    close_box_foot_variants, close_divider_spacing_variants, close_side_column_variants,
+    close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
+    close_side_column_variants,
     close_leading_pdf_variants, close_side_exact_line_variants, close_side_origin_variants,
 )
 from generate_windows_close_dash_join_cases import (
@@ -154,6 +155,7 @@ CLOSE_SIDE_ORIGINS_CAPTURE_SHA256 = 'e5ec74a94f6764edefc92baba47cc4633b70148427f
 CLOSE_SIDE_EXACT_CAPTURE_SHA256 = '1cf7bf9e8b53a2688ea367149735944a57fc65f27009d9986156883f1bca8e61'
 CLOSE_BOX_FOOT_CAPTURE_SHA256 = 'ed66428b6daad1b6b3a99570fe97cbca17db5c2a17dca8b5a714a7f936e1bd46'
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
+CLOSE_BOX_MINIMUM_CAPTURE_SHA256 = '862b9a6ef6c58fedb90be40c900dac8b2cb7de1f8fcd0fa0e8eb3ff914efd666'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -746,3 +748,9 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True,
                   compare_vector_shapes=partial(compare_close_leading_pdf, capture))
+
+    check_capture(CAPTURE_ROOT / 'paragraph-close-box-minimum' / f'word-{WORD_VERSION}.zip',
+                  CLOSE_BOX_MINIMUM_CAPTURE_SHA256, {name for _, name, _ in close_box_minimum_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_close_box_foot)
