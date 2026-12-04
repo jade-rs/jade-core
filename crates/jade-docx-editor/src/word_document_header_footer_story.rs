@@ -187,6 +187,40 @@ fn remap_relationship_ids(element: &mut XmlElement, ids: &HashMap<String, String
     }
 }
 
+/// What Word refuses in a header or footer — note references, comments and
+/// section breaks — but a story edited as a document of its own can hold.
+/// Their notes, comments and sections stay in the story's package, so in the
+/// header part they would point at nothing.
+const BODY_ONLY_STORY_MARKUP: [&str; 6] = [
+    "w:footnoteReference",
+    "w:endnoteReference",
+    "w:commentRangeStart",
+    "w:commentRangeEnd",
+    "w:commentReference",
+    "w:sectPr",
+];
+
+/// Drops [`BODY_ONLY_STORY_MARKUP`] under `element`, and the runs that held
+/// nothing else.
+fn drop_body_only_markup(element: &mut XmlElement) {
+    element.children.retain_mut(|child| {
+        let XmlNode::Element(child) = child else {
+            return true;
+        };
+        if BODY_ONLY_STORY_MARKUP.contains(&child.name.as_str()) {
+            return false;
+        }
+        let before = child.children.len();
+        drop_body_only_markup(child);
+        let emptied = child.children.len() < before
+            && child
+                .children
+                .iter()
+                .all(|node| matches!(node, XmlNode::Element(rpr) if rpr.name == "w:rPr"));
+        !(child.name == "w:r" && emptied)
+    });
+}
+
 /// Every `wp:docPr` under `element`, depth first.
 fn doc_pr_elements_mut<'a>(element: &'a mut XmlElement, found: &mut Vec<&'a mut XmlElement>) {
     if element.name == "wp:docPr" {
@@ -229,7 +263,10 @@ fn read_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)
             .map_err(|err| err.to_string())?;
-        files.insert(file.name().map_err(|err| err.to_string())?.into_owned(), contents);
+        files.insert(
+            file.name().map_err(|err| err.to_string())?.into_owned(),
+            contents,
+        );
     }
     Ok(files)
 }
@@ -253,7 +290,8 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
 impl WordDocument {
     /// The header, footer, note and comment parts the main part relates.
     fn story_part_paths(&self) -> Vec<String> {
-        const STORY_TYPES: [&str; 5] = ["/header", "/footer", "/footnotes", "/endnotes", "/comments"];
+        const STORY_TYPES: [&str; 5] =
+            ["/header", "/footer", "/footnotes", "/endnotes", "/comments"];
         let Some(part) = self.document_part.as_ref() else {
             return Vec::new();
         };
@@ -923,7 +961,8 @@ impl WordDocument {
     ) -> Result<bool, String> {
         // The story's reference is written into the tree; without it the
         // export would save the document as it was loaded.
-        self.ensure_roundtrip_xml().map_err(|error| error.to_string())?;
+        self.ensure_roundtrip_xml()
+            .map_err(|error| error.to_string())?;
         self.validate_story_section_index(section)?;
         let role = parse_role(role)?;
         let variant = parse_variant(variant)?;
@@ -986,6 +1025,7 @@ impl WordDocument {
         for block in &mut blocks {
             if let XmlNode::Element(element) = block {
                 remap_relationship_ids(element, &renamed);
+                drop_body_only_markup(element);
             }
         }
         root.name = role.part_root_name().to_string();
@@ -998,10 +1038,7 @@ impl WordDocument {
             &story_relationships,
         )?;
         let destination = self.story_part_path(section, role, variant);
-        self.number_new_story_drawings(
-            story.element_mut(root_id).unwrap(),
-            destination.as_deref(),
-        );
+        self.number_new_story_drawings(story.element_mut(root_id).unwrap(), destination.as_deref());
         let content = story.to_string().map_err(|err| err.to_string())?;
 
         let previous_edit_section = self.hf_edit_section;

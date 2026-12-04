@@ -6,15 +6,17 @@
 use std::io::Read;
 use std::path::PathBuf;
 
+use jade_docx_editor::commands::{CommandContext, CommandExecutor};
 use jade_docx_editor::headless_api::{
+    apply_headless_commands_with_executor_to_document,
     apply_headless_commands_with_selection_to_document, execute_headless_queries_on_document,
 };
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_headless_api::{
     HeadlessCommand, HeadlessDocGrid, HeadlessEditRequest, HeadlessLineNumbering,
     HeadlessPageNumbering, HeadlessQuery, HeadlessQueryRequest, HeadlessQueryResult,
-    HeadlessSectionColumn, HeadlessSectionColumns, HeadlessSectionLayoutPatch,
-    HeadlessSectionScope,
+    HeadlessSectionBreakType, HeadlessSectionColumn, HeadlessSectionColumns,
+    HeadlessSectionLayoutPatch, HeadlessSectionScope,
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -385,5 +387,194 @@ fn paragraphs_leave_and_rejoin_the_grid() {
             .snap_to_grid,
         Some(true),
         "enabling the grid survives saving and reopening"
+    );
+}
+
+#[test]
+fn a_story_keeps_out_what_word_keeps_out_of_headers() {
+    // Word greys out footnotes, endnotes, comments and section breaks in a
+    // header. A story edited as a document of its own can hold them; carried
+    // into the header part they pointed at notes and comments the package
+    // does not have, and Word found the saved file unreadable.
+    let mut document = load("header.docx");
+    let story = document.story_docx(0, "header", "default", 1).unwrap();
+    let mut edited = load_bytes(&story);
+    let at = |offset| Some(SelectionRange::collapsed(TextPosition::new(0, offset)));
+    for (selection, command) in [
+        (
+            at(0),
+            HeadlessCommand::InsertFootnote {
+                paragraph: 0,
+                offset: 0,
+                text: "note".to_string(),
+            },
+        ),
+        (
+            at(0),
+            HeadlessCommand::InsertEndnote {
+                paragraph: 0,
+                offset: 0,
+                text: "note".to_string(),
+            },
+        ),
+        (
+            at(0),
+            HeadlessCommand::AddComment {
+                start_paragraph: 0,
+                start_offset: Some(0),
+                end_paragraph: 0,
+                end_offset: Some(2),
+                text: "comment".to_string(),
+                author: Some("reviewer".to_string()),
+                initials: None,
+                date: None,
+            },
+        ),
+        (
+            at(0),
+            HeadlessCommand::InsertSectionBreak {
+                paragraph: 0,
+                offset: 0,
+                break_type: HeadlessSectionBreakType::NextPage,
+            },
+        ),
+    ] {
+        apply(&mut edited, selection, vec![command]);
+    }
+    let edited = edited.export_docx().unwrap();
+    assert!(document
+        .replace_story_from_docx(0, "header", "default", &edited)
+        .unwrap());
+
+    let bytes = document.export_docx().unwrap();
+    let header = part(&bytes, "word/header1.xml").unwrap();
+    for construct in [
+        "w:footnoteReference",
+        "w:endnoteReference",
+        "w:commentRangeStart",
+        "w:commentRangeEnd",
+        "w:commentReference",
+        "w:sectPr",
+    ] {
+        assert!(!header.contains(construct), "{construct} in {header}");
+    }
+    let text: String = header
+        .split('<')
+        .filter_map(|tag| tag.split_once('>'))
+        .filter(|(tag, _)| *tag == "w:t" || tag.starts_with("w:t "))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(text, "Hello", "the header's text stays: {header}");
+    assert!(header.contains(" PAGE "), "and its page number: {header}");
+    let reopened = load_bytes(&bytes);
+    assert_eq!(reopened.section_count(), 1);
+    assert_eq!(
+        reopened.section_header_footers()[0].header,
+        document.section_header_footers()[0].header
+    );
+}
+
+#[test]
+fn a_tracked_section_break_is_an_inserted_paragraph_mark() {
+    // Word records a section break typed with Track Changes on as an
+    // inserted paragraph mark, the one that carries the new w:sectPr, so
+    // rejecting it takes the break back out. The break went in untracked and
+    // survived Reject All.
+    let bytes = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/header-footer-sections.docx"),
+    )
+    .unwrap();
+    let mut document = load_bytes(&bytes);
+    let original = document.export_docx().unwrap();
+    let mut executor = CommandExecutor::new();
+    apply_headless_commands_with_executor_to_document(
+        &mut document,
+        &mut executor,
+        None,
+        &HeadlessEditRequest {
+            commands: vec![
+                HeadlessCommand::StartChangeTracking {
+                    author: Some("reviewer".to_string()),
+                    initials: None,
+                    date: Some("2026-12-04T00:00:00Z".to_string()),
+                    date_utc: None,
+                },
+                HeadlessCommand::InsertSectionBreak {
+                    paragraph: 0,
+                    offset: 8,
+                    break_type: HeadlessSectionBreakType::NextPage,
+                },
+            ],
+        },
+    )
+    .expect("the break applies");
+    assert_eq!(document.section_count(), 3);
+    let tracked = document.export_docx().unwrap();
+    let xml = part(&tracked, "word/document.xml").unwrap();
+    assert!(
+        xml.contains(
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="1" w:author="reviewer" w:date="2026-12-04T00:00:00Z"/></w:rPr><w:sectPr>"#
+        ),
+        "the new section's mark is an insertion: {xml}"
+    );
+    assert_eq!(load_bytes(&tracked).section_count(), 3);
+
+    let decide = |command| {
+        let mut decided = load_bytes(&tracked);
+        apply(&mut decided, None, vec![command]);
+        decided
+    };
+    let rejected = decide(HeadlessCommand::RejectRevisions {
+        kind: None,
+        start_paragraph: None,
+        end_paragraph: None,
+        revision_id: None,
+        revision_ids: None,
+        revision_targets: None,
+    });
+    assert_eq!(
+        rejected.section_count(),
+        2,
+        "Reject All takes the break out"
+    );
+    assert_eq!(
+        rejected
+            .paragraph(0)
+            .unwrap()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<String>(),
+        "Section one paragraph 1"
+    );
+    let accepted = decide(HeadlessCommand::AcceptRevisions {
+        kind: None,
+        start_paragraph: None,
+        end_paragraph: None,
+        revision_id: None,
+        revision_ids: None,
+        revision_targets: None,
+    });
+    assert_eq!(accepted.section_count(), 3, "Accept All keeps it");
+    let accepted_xml = part(&accepted.export_docx().unwrap(), "word/document.xml").unwrap();
+    assert!(!accepted_xml.contains("<w:ins "), "{accepted_xml}");
+
+    // One undo step puts the file back as it was; redo brings the tracked
+    // break back byte for byte.
+    let mut selection = None;
+    executor
+        .undo(&mut CommandContext::new(&mut document, &mut selection))
+        .unwrap();
+    assert_eq!(
+        part(&document.export_docx().unwrap(), "word/document.xml"),
+        part(&original, "word/document.xml")
+    );
+    executor
+        .redo(&mut CommandContext::new(&mut document, &mut selection))
+        .unwrap();
+    assert_eq!(
+        part(&document.export_docx().unwrap(), "word/document.xml"),
+        Some(xml)
     );
 }

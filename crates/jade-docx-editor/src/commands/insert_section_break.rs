@@ -97,6 +97,20 @@ impl Command for InsertSectionBreakCommand {
                 return Err(CommandError::Custom(error));
             }
         };
+        // Word records a section break typed with Track Changes on as an
+        // inserted paragraph mark: the mark that ends the new section, the
+        // one carrying its `w:sectPr`. Rejecting it joins the paragraphs and
+        // takes the section with it.
+        if ctx.document.revision_session().is_some() {
+            if let Err(error) = ctx
+                .document
+                .mark_inserted_paragraph_break(following.saturating_sub(1))
+            {
+                ctx.document.restore_snapshot(snapshot);
+                *ctx.selection = previous_selection;
+                return Err(CommandError::Custom(error));
+            }
+        }
 
         self.snapshot = Some(snapshot);
         self.previous_selection = previous_selection;
