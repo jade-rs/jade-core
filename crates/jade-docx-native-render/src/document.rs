@@ -21,7 +21,7 @@ use jade_docx_editor::fields::{field_code_display, FieldCodeView};
 use jade_docx_editor::headless_api::{
     apply_headless_commands_with_executor_to_document,
     apply_headless_commands_with_resize_measurement, execute_headless_queries_on_document,
-    ResizeMeasurement,
+    paragraph_text as model_paragraph_text, ResizeMeasurement,
 };
 use jade_docx_editor::word_document::{
     FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform, WordDocument,
@@ -3076,6 +3076,16 @@ impl NativeDocument {
     /// paste back into the document turns into paragraph breaks.
     pub fn selected_text(&self) -> Option<String> {
         let range = self.selection.filter(|range| !range.is_collapsed())?;
+        if let Some(rectangle) = self.word_document.table_cell_rectangle(range) {
+            let mut parts: Vec<_> = rectangle
+                .paragraphs(&self.word_document)
+                .map(|paragraph| self.paragraph_text(paragraph).unwrap_or_default())
+                .collect();
+            if rectangle.includes_trailing_break() {
+                parts.push(String::new());
+            }
+            return Some(parts.join("\n"));
+        }
         let (start, end) = range.normalized();
         if start.paragraph == end.paragraph {
             let text = self.paragraph_text(start.paragraph)?;
@@ -3427,26 +3437,7 @@ impl NativeDocument {
     /// the natural unit: it is what an edit command addresses, and a
     /// composition does not span one.
     pub fn paragraph_text(&self, paragraph: usize) -> Option<String> {
-        let response = execute_headless_queries_on_document(
-            &self.word_document,
-            &HeadlessQueryRequest {
-                queries: vec![HeadlessQuery::ParagraphSlice {
-                    start_paragraph: paragraph,
-                    max_paragraphs: 1,
-                }],
-            },
-        )
-        .ok()?;
-        response
-            .results
-            .into_iter()
-            .find_map(|result| match result {
-                HeadlessQueryResult::ParagraphSlice { paragraphs, .. } => paragraphs
-                    .into_iter()
-                    .find(|entry| entry.paragraph == paragraph)
-                    .map(|entry| entry.text),
-                _ => None,
-            })
+        model_paragraph_text(&self.word_document, paragraph)
     }
 
     /// One paragraph's text in the caret's offsets: an inline picture, text
