@@ -20,6 +20,8 @@ from generate_windows_hairline_pattern_cases import (
     divider_padding_variants, explicit_padding_variants, same_flow_pattern_variants,
 )
 from generate_windows_hairline_join_cases import (
+    hairline_shared_side_variants, hairline_solid_side_variants, nominal_mixed_join_variants,
+)
     hairline_solid_side_variants, nominal_mixed_join_variants,
 )
 from generate_windows_hairline_keep_cases import (
@@ -135,6 +137,7 @@ EXPLICIT_PADDING_CAPTURE_SHA256 = '2fac2e10dd854756ad7133ccfa42cabf5753bc1264ac9
 OMITTED_PADDING_CAPTURE_SHA256 = 'a57b44178cd604851b4cedda376422b43122dc614f92d07f8e14a68326291b46'
 SOLID_MIXED_JOIN_CAPTURE_SHA256 = '8dfca9be4abb526205693ca9c7f64e4b5c947126a83872dce371fb0a95599f2b'
 HAIRLINE_SOLID_SIDE_CAPTURE_SHA256 = '5d76087f089d5e0b4e76c85ac533739d64873498caadef6d03ac6eb763b4edfc'
+HAIRLINE_SHARED_SIDE_CAPTURE_SHA256 = '1744ea8649539b4a84162cd667e24b09780dc2d4d651aa30809f93483aad1bd9'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -244,6 +247,11 @@ def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles,
         between='unmarked' not in fixture.split('-'), paged=True,
     )
+
+
+def compare_hairline_shared_side(word_pdf, native_pdf, fixture):
+    # The separator uses the same ink as one side of the border box.
+    compare_coloured_borders(word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles)
 
 
 def compare_hairline_divider_padding(word_pdf, native_pdf, fixture):
@@ -644,3 +652,9 @@ if __name__ == '__main__':
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-hairline-shared-side' / f'word-{WORD_VERSION}.zip',
+                  HAIRLINE_SHARED_SIDE_CAPTURE_SHA256, {name for _, name, _ in hairline_shared_side_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_hairline_shared_side)

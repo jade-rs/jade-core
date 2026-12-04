@@ -21,6 +21,13 @@ def hairline_solid_side_variants():
         yield seed, name, (divider, side, COLOURS['between'])
 
 
+def hairline_shared_side_variants():
+    for side, width, spacing in product(('left', 'right'), (8, 16), (0, 4)):
+        seed = f'{PREFIX}colour-group-size{width}-space{spacing}'
+        name = f'{PREFIX}hairline-join-match-{side}-size{width}-space{spacing}'
+        yield seed, name, ('double', 'double', COLOURS[side])
+
+
 def generate_nominal_mixed_joins(output, fixtures=FIXTURES):
     def change(box, index, side):
         return update_edge(box, side, lambda edge: edge.replace('w:val="double"', 'w:val="single"'))
@@ -42,8 +49,14 @@ def generate_hairline_solid_joins(output, fixtures=FIXTURES, *, variants=hairlin
     yield from generate_variants(output, fixtures, variants, change)
 
 
+def generate_hairline_shared_joins(output, fixtures=FIXTURES):
+    yield from generate_hairline_solid_joins(output, fixtures, variants=hairline_shared_side_variants)
+
+
 if __name__ == '__main__':
     for fixture in generate_nominal_mixed_joins(FIXTURES):
         print(fixture)
     for fixture in generate_hairline_solid_joins(FIXTURES):
+        print(fixture)
+    for fixture in generate_hairline_shared_joins(FIXTURES):
         print(fixture)
