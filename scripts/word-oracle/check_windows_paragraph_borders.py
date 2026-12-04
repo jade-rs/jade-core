@@ -16,7 +16,7 @@ from generate_windows_paragraph_border_boundary_cases import (
     invisible_rule_variants, omitted_space_variants, outer_sentinel_variants,
 )
 from generate_windows_hairline_pattern_cases import (
-    crossed_flow_pattern_variants, same_flow_pattern_variants,
+    crossed_flow_pattern_variants, divider_padding_variants, same_flow_pattern_variants,
 )
 from generate_windows_hairline_keep_cases import (
     hairline_dot_grid_variants,
@@ -125,6 +125,7 @@ SAME_FLOW_KEEP_CAPTURE_SHA256 = '39ec66410b0ecc4f7b856765769e43472f778162ed998ec
 HAIRLINE_DOT_GRID_CAPTURE_SHA256 = '1b34a0ed097d78e435786c8506d00df75c4d84bb1a6cd1554a368b08d6fdc4dd'
 SAME_FLOW_PATTERNS_CAPTURE_SHA256 = '2aa3a804366dbf381051f68d76e0acff9bc4814e9af2bc325572ff0ac52d7ff5'
 CROSSED_FLOW_PATTERNS_CAPTURE_SHA256 = '0e6131c73b6a14e23a5836ea86b73ebf72e08fa6da7e90e69a1523b790d96f9e'
+DIVIDER_PADDING_CAPTURE_SHA256 = '0bd826d33a2fafbbfc6b30f272a60a1db1926a62e8ef56ea2eb576c2fa2ac9a8'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -234,6 +235,42 @@ def compare_patterned_border_flow(word_pdf, native_pdf, fixture):
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles,
         between='unmarked' not in fixture.split('-'), paged=True,
     )
+
+
+def compare_hairline_divider_padding(word_pdf, native_pdf, fixture):
+    compare_patterned_border_flow(word_pdf, native_pdf, fixture)
+
+    def offsets(pdf):
+        def edge_rectangles(side):
+            ink = tuple(value / 255 for value in bytes.fromhex(COLOURS[side]))
+            return rectangles(pdf, ink=ink, visible_ink_only=True,
+                              dash_rectangles=axis_aligned_dash_rectangles)
+
+        result = []
+        for dividers, left, right in zip(*(edge_rectangles(side) for side in ('between', 'left', 'right'))):
+            strokes = {}
+            for x0, y0, x1, y1 in dividers:
+                if x1 - x0 > 100:
+                    strokes.setdefault((round(x0, 2), round(x1, 2)), []).append((y0, y1))
+            for (left_x, right_x), rows in sorted(strokes.items()):
+                rows.sort()
+                for index, (_, bottom) in enumerate(rows):
+                    if index + 1 < len(rows) and rows[index + 1][0] - bottom <= .25:
+                        continue
+                    for side_x, marks in ((left_x, left), (right_x, right)):
+                        # Sample the first dash below the full separator band.
+                        candidates = [y0 - bottom for x0, y0, x1, y1 in marks
+                                      if x1 - x0 > .5 and min(abs(x0 - side_x), abs(x1 - side_x)) < 3
+                                      and y0 <= bottom + .4 and y1 >= bottom + .5]
+                        require(len(candidates) == 1,
+                                f'{fixture}: expected one terminal side restart at {side_x:.2f}, {bottom:.2f}')
+                        result.extend(candidates)
+        return result
+
+    word = offsets(word_pdf)
+    native = offsets(native_pdf)
+    require(word and len(word) == len(native) and all(abs(a - b) <= .06 for a, b in zip(word, native)),
+            f'{fixture}: side starts relative to the divider differ: Word {word}, native {native}')
 
 
 def compare_small_gap_borders(word_pdf, native_pdf, fixture):
@@ -574,3 +611,9 @@ if __name__ == '__main__':
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-divider-padding' / f'word-{WORD_VERSION}.zip',
+                  DIVIDER_PADDING_CAPTURE_SHA256, {name for _, name, _ in divider_padding_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_hairline_divider_padding)
