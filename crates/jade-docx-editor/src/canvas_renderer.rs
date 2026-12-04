@@ -24805,6 +24805,16 @@ where
                         .and_then(|properties| properties.style.as_deref()),
                     alone,
                 )?;
+                let (ascent, descent) = if !alone
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.word_grid_line_sizing.is_some()
+                {
+                    plan.inline_grid_font_box()
+                        .unwrap_or((plan.metrics.ascent, plan.metrics.descent))
+                } else {
+                    (plan.metrics.ascent, plan.metrics.descent)
+                };
                 layout_text.push('\u{fffc}');
                 current_pos = layout_text.len();
                 run_styles.push(RunStyle {
@@ -24815,8 +24825,8 @@ where
                     hyperlink: run.hyperlink.clone(),
                     inline_object: Some(InlineObject {
                         width: plan.metrics.width.max(1.0),
-                        height: plan.metrics.ascent.max(1.0),
-                        descent: plan.metrics.descent.max(0.0),
+                        height: ascent.max(1.0),
+                        descent: descent.max(0.0),
                     }),
                 });
                 inline_maths.insert(start_pos, (run_index, Rc::new(plan)));

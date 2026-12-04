@@ -725,6 +725,58 @@ fn rows_of_every_story(document: &mut NativeDocument) -> (usize, Vec<(usize, f64
     (snapshot.page_count, rows)
 }
 
+#[test]
+fn mac_inline_integral_preserves_the_following_grid_line() {
+    let bytes = std::fs::read(repo_path("public/fixtures/math.docx")).unwrap();
+    let reference: Value = serde_json::from_slice(
+        &std::fs::read(repo_path(
+            "tests/word-oracle/mac-glyph-corpus-20261019/math.json",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_word_source_hash("math", &reference["docx_sha256"], &sha256(&bytes));
+    let heading = "＜特徴＞";
+    let expected: Vec<_> = reference["pages"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let text: String = row["characters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|glyph| glyph["text"].as_str())
+                .collect();
+            (text == heading).then(|| row["baseline_pt"].as_f64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        expected.len(),
+        2,
+        "headings after legacy and inline equations"
+    );
+
+    let mut document = open_with_bundled_faces(&bytes);
+    document
+        .set_revision_display(false, false, Default::default())
+        .unwrap();
+    document.set_formatting_marks(false).unwrap();
+    let (pages, rows) = rows_of_every_story(&mut document);
+    assert_eq!(pages, 1);
+    let actual: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(_, baseline, text)| (text == heading).then_some(baseline))
+        .collect();
+    assert_eq!(actual.len(), expected.len(), "heading count");
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!(
+            (actual - expected).abs() <= 0.375,
+            "Word baseline {expected:.3} pt, Jade baseline {actual:.3} pt"
+        );
+    }
+}
+
 /// A 265-page statute in bold 12pt Arial Unicode MS on an 18pt line grid: its
 /// page count, what starts each page and every row must stay Word's. The
 /// expected values are the Word for Mac PDF's, in the reference's provenance
