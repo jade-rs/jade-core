@@ -13878,14 +13878,14 @@ impl WordDocument {
                         "Paragraph-mark revision cannot safely join its next paragraph".into(),
                     );
                 }
-                unjoined.push(ids[0]);
+                unjoined.push((index, ids[0]));
             }
         }
         if range.is_none()
             && joins
                 .iter()
                 .map(|(_, id)| *id)
-                .chain(unjoined.iter().copied())
+                .chain(unjoined.iter().map(|(_, id)| *id))
                 .collect::<HashSet<_>>()
                 != all_ids.into_iter().collect::<HashSet<_>>()
         {
@@ -14523,7 +14523,7 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(deletions) if deletions.joins.is_empty() => {
+            Ok(deletions) if deletions.joins.is_empty() && deletions.unjoined.is_empty() => {
                 EditScope::Paragraphs(Some((start, end)))
             }
             _ => EditScope::Document,
@@ -14654,6 +14654,10 @@ impl WordDocument {
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
             .collect();
+        let mut unjoined_paragraphs: HashSet<_> = unjoined
+            .iter()
+            .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
+            .collect();
         let story_marks = self.story_paragraph_marks_to_decide(
             decision,
             kind_filter.as_ref(),
@@ -14736,7 +14740,7 @@ impl WordDocument {
             ids
         };
         paragraph_mark_ids.extend(joins.iter().map(|(_, id)| *id));
-        paragraph_mark_ids.extend(unjoined);
+        paragraph_mark_ids.extend(unjoined.into_iter().map(|(_, id)| id));
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
@@ -15030,6 +15034,12 @@ impl WordDocument {
             else {
                 continue;
             };
+            let joins_unjoined = !unjoined_paragraphs.is_empty()
+                && self.joins_next_paragraph(index)
+                && self
+                    .paragraph(index + 1)
+                    .and_then(|paragraph| paragraph.node_id)
+                    .is_some_and(|id| unjoined_paragraphs.contains(&id));
             if let Err(error) = self.join_reviewed_paragraph(index) {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);
@@ -15037,6 +15047,14 @@ impl WordDocument {
                     self.revision_session = session;
                 }
                 return Err(error);
+            }
+            if joins_unjoined {
+                if let Some(id) = self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.node_id)
+                {
+                    unjoined_paragraphs.insert(id);
+                }
             }
         }
         self.revision_session = session;
@@ -15086,6 +15104,7 @@ impl WordDocument {
                 }
                 return Err(error);
             }
+            self.remove_emptied_paragraphs_above_tables(&unjoined_paragraphs);
             self.refresh_revision_counter();
         }
         Ok(changed_runs
@@ -15095,6 +15114,78 @@ impl WordDocument {
             .saturating_add(formatting_count)
             .saturating_add(section_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Remove a paragraph when a decision left its mark with nothing to join
+    /// and no content remains before the following table.
+    fn remove_emptied_paragraphs_above_tables(&mut self, paragraphs: &HashSet<XmlNodeId>) {
+        use self::review_tools::local;
+
+        if paragraphs.is_empty() {
+            return;
+        }
+        let Some(raw) = self.raw_document.as_ref() else {
+            return;
+        };
+        let blank = |node: &XmlNode| matches!(node, XmlNode::Text(text) if text.trim().is_empty());
+        let emptied = |element: &XmlElement| {
+            element.children.iter().all(|node| match node {
+                XmlNode::Element(child) => match local(&child.name) {
+                    "pPr" => !child.children.iter().any(|node| {
+                        matches!(node, XmlNode::Element(property) if local(&property.name) == "sectPr")
+                    }),
+                    "r" => child.children.iter().all(|node| {
+                        blank(node)
+                            || matches!(node, XmlNode::Element(property) if local(&property.name) == "rPr")
+                    }),
+                    _ => false,
+                },
+                node => blank(node),
+            })
+        };
+        let removable = |id: XmlNodeId| {
+            let Some(parent) = raw.parent_id(id).and_then(|parent| raw.element(parent)) else {
+                return false;
+            };
+            if !matches!(local(&parent.name), "body" | "tc") {
+                return false;
+            }
+            let Some(at) = parent
+                .children
+                .iter()
+                .position(|node| matches!(node, XmlNode::Element(element) if element.id == id))
+            else {
+                return false;
+            };
+            let previous = parent.children[..at]
+                .iter()
+                .rev()
+                .find(|node| matches!(node, XmlNode::Element(_)));
+            let next = parent.children[at + 1..]
+                .iter()
+                .find(|node| matches!(node, XmlNode::Element(_)));
+            raw.element(id).is_some_and(emptied)
+                && matches!(next, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
+                && !matches!(previous, Some(XmlNode::Element(element)) if local(&element.name) == "tbl")
+        };
+        let indices: Vec<_> = (0..self.paragraph_count())
+            .filter(|&index| {
+                self.paragraph(index).is_some_and(|paragraph| {
+                    paragraph
+                        .node_id
+                        .is_some_and(|id| paragraphs.contains(&id) && removable(id))
+                        && paragraph
+                            .properties
+                            .as_ref()
+                            .is_none_or(|properties| properties.section.is_none())
+                        && paragraph.comment_ranges.is_empty()
+                        && paragraph.comment_markers.is_empty()
+                })
+            })
+            .collect();
+        for index in indices.into_iter().rev() {
+            self.remove_paragraph_at(index);
+        }
     }
 
     /// Records the move ranges that still contain revisions before the
@@ -47371,7 +47462,7 @@ type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 #[derive(Debug, Default)]
 struct MarkDeletions {
     joins: Vec<(usize, XmlNodeId)>,
-    unjoined: Vec<XmlNodeId>,
+    unjoined: Vec<(usize, XmlNodeId)>,
 }
 
 /// A tracked change on the mark of a note or text box paragraph that a
