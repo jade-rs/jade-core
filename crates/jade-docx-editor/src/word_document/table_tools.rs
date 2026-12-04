@@ -2779,17 +2779,16 @@ mod tests {
         assert_eq!(texts(&document), expected);
     }
 
-    /// The whole-document walks a tracked conversion makes do not grow with
-    /// the table. Moving the paragraphs out of it reindexed all of
-    /// document.xml once per cell, so 200 rows made four times the walks 50
-    /// did. Untracked, each join still rebuilds every paragraph surface
-    /// through the editor's delete (#1114), so that case is not counted here.
+    /// Neither moving paragraphs out of a table nor joining ordinary body
+    /// paragraphs should rebuild the index or all surfaces for every cell.
     #[test]
     fn converting_a_table_to_text_walks_the_document_a_fixed_number_of_times() {
-        let walks = |rows: usize| {
+        let walks = |rows: usize, tracked: bool| {
             let tail: Vec<String> = (0..20).map(|index| format!("tail {index}")).collect();
             let mut document = load(&long_table_package(&long_table_cells(rows), &tail));
-            track_changes(&mut document);
+            if tracked {
+                track_changes(&mut document);
+            }
             let index_before = DocxXmlDocument::full_index_rebuilds();
             let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
             apply(&mut document, convert_first_table_with_tabs());
@@ -2798,7 +2797,9 @@ mod tests {
                 crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
             )
         };
-        assert_eq!(walks(50), walks(200));
+        for tracked in [false, true] {
+            assert_eq!(walks(50, tracked), walks(200, tracked));
+        }
     }
 
     // No timing thresholds in CI: run this ignored probe with an optimized
