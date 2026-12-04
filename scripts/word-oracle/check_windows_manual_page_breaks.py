@@ -821,6 +821,21 @@ def check_page_split_pictures(output_dir, native_executable, system_fonts):
     )
 
 
+def check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_in_paragraph_picture_cases import in_paragraph_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'in-paragraph-picture-wrap' / f'word-{WORD_VERSION}.zip',
+        '97d0cb945319fb8a70a6b497e11edb727d654b0828ee0d3af3268d9a398214c3',
+        {name for name, *_ in in_paragraph_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -914,6 +929,7 @@ def check(output_dir, native_executable, system_fonts):
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
+    check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
