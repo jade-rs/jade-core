@@ -19,7 +19,9 @@ from generate_windows_hairline_pattern_cases import (
     column_padding_variants, crossed_flow_pattern_variants, default_padding_variants,
     divider_padding_variants, explicit_padding_variants, same_flow_pattern_variants,
 )
-from generate_windows_hairline_join_cases import nominal_mixed_join_variants
+from generate_windows_hairline_join_cases import (
+    hairline_solid_side_variants, nominal_mixed_join_variants,
+)
 from generate_windows_hairline_keep_cases import (
     hairline_dot_grid_variants,
     same_flow_keep_variants,
@@ -132,6 +134,7 @@ COLUMN_PADDING_CAPTURE_SHA256 = 'a58cbcb1bdce815783fff9237cff78a6416a30fb12dc152
 EXPLICIT_PADDING_CAPTURE_SHA256 = '2fac2e10dd854756ad7133ccfa42cabf5753bc1264ac9b3b8f97f3113950c5af'
 OMITTED_PADDING_CAPTURE_SHA256 = 'a57b44178cd604851b4cedda376422b43122dc614f92d07f8e14a68326291b46'
 SOLID_MIXED_JOIN_CAPTURE_SHA256 = '8dfca9be4abb526205693ca9c7f64e4b5c947126a83872dce371fb0a95599f2b'
+HAIRLINE_SOLID_SIDE_CAPTURE_SHA256 = '5d76087f089d5e0b4e76c85ac533739d64873498caadef6d03ac6eb763b4edfc'
 RELATED_KEEP_FLOW_CAPTURE_SHA256 = '27335a08425e868decaf161ae0d0327697a8f81bb272dd242b1fb454a3eeb9b8'
 
 
@@ -632,6 +635,12 @@ if __name__ == '__main__':
 
     check_capture(CAPTURE_ROOT / 'paragraph-solid-mixed-join' / f'word-{WORD_VERSION}.zip',
                   SOLID_MIXED_JOIN_CAPTURE_SHA256, {name for _, name, _ in nominal_mixed_join_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
+
+    check_capture(CAPTURE_ROOT / 'paragraph-hairline-solid-side' / f'word-{WORD_VERSION}.zip',
+                  HAIRLINE_SOLID_SIDE_CAPTURE_SHA256, {name for _, name, _ in hairline_solid_side_variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
