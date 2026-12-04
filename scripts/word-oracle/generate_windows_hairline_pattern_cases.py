@@ -95,4 +95,3 @@ if __name__ == '__main__':
         print(fixture)
     for fixture in generate_default_padding(FIXTURES):
         print(fixture)
-
