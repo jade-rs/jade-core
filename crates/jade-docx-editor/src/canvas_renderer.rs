@@ -3327,6 +3327,16 @@ struct DoubleParagraphBorderJoin {
     inner_gap: Option<[f64; 2]>,
 }
 
+/// Printer-grid anchors of the last full side tile on each page of a continued box.
+#[derive(Default)]
+pub struct WordPdfCloseDashAnchors(FxHashMap<(usize, usize, bool), f64>);
+
+struct WordPdfCloseDashPass {
+    anchors: WordPdfCloseDashAnchors,
+    replay: bool,
+    group: Option<(usize, (usize, usize))>,
+}
+
 /// Renderer-ready paragraph borders, including the incoming edge of a group.
 #[derive(Clone, Debug, PartialEq, Default)]
 struct ResolvedParagraphBorders {
@@ -5934,6 +5944,7 @@ where
     pub(crate) spelling_cache: RefCell<crate::plugins::spelling::SpellingCache>,
     spelling_export_mode: bool,
     page_export_mode: bool,
+    word_pdf_close_dashes: Option<WordPdfCloseDashPass>,
     page_start_seek_cache: RefCell<BTreeMap<usize, PageStartSeekSnapshot>>,
     /// The page-start, page and column seek keys this layout pass recorded,
     /// so a complete pass can drop what earlier layouts left behind.
@@ -11828,6 +11839,7 @@ where
             spelling_cache: RefCell::new(crate::plugins::spelling::SpellingCache::default()),
             spelling_export_mode: false,
             page_export_mode: false,
+            word_pdf_close_dashes: None,
             page_start_seek_cache: RefCell::new(BTreeMap::new()),
             seek_pass_record: RefCell::new(SeekPassRecord::default()),
             page_sections_before_pass: Vec::new(),
@@ -25863,6 +25875,7 @@ where
                     &inline_maths,
                     column_right,
                     line_height,
+                    jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref),
                     options.shown_formatting_marks().paragraph_marks,
                     render_changes,
                     comment_ranges,
@@ -28041,7 +28054,8 @@ where
     /// composes into a continuous outline that also survives page breaks.
     #[allow(clippy::too_many_arguments)]
     fn paint_paragraph_border_band(
-        &self,
+        &mut self,
+        paragraph_index: usize,
         borders: &ResolvedParagraphBorders,
         base_x: f64,
         right_limit: f64,
@@ -28087,6 +28101,41 @@ where
         let double_separator = incoming
             .zip(top_edge)
             .filter(|(_, edge)| edge.kind == BorderKind::Double);
+        // Word's PDF places the first box-side dash tile two printer dots
+        // ahead of the page-grid phase used by the printed close dashes.
+        let side_pdf_dash_origin = if self.page_export_mode
+            && is_first_line
+            && borders.incoming.is_none()
+            && borders
+                .outgoing
+                .is_some_and(|outgoing| outgoing.separator.is_some())
+        {
+            2.0 * windows_word_dash_width_px(0.0)
+        } else {
+            0.0
+        };
+        let word_pdf_group = if let Some(pass) = self.word_pdf_close_dashes.as_mut().filter(|_| {
+            windows_box
+                && !self.measuring_keep_next
+                && !self.rendering_header_footer_story
+                && !self.rendering_note_story
+        }) {
+            let flow = (self.current_page_number, self.column_index);
+            if is_first_line && borders.incoming.is_none() {
+                pass.group = borders
+                    .outgoing
+                    .and_then(|outgoing| outgoing.separator)
+                    .map(|_| (paragraph_index, flow));
+            }
+            // A column break shares the page's mask with the part of the
+            // same box in the preceding column. Record after the flow break,
+            // then apply the page's anchor to both columns on the replay.
+            pass.group
+                .filter(|&(_, first_flow)| pass.replay || flow != first_flow)
+                .map(|(group, first_flow)| (group, flow.0 == first_flow.0))
+        } else {
+            None
+        };
         let separator_gap = double_separator.map(|(join, edge)| {
             let inner = join.separator_text_top - edge.space_px;
             [
@@ -28168,11 +28217,31 @@ where
                 let separator_space = outgoing.separator.map_or(0.0, |(_, space)| space);
                 bottom_gap = (outgoing.spacing.min(body_space) + separator_space).min(page_space);
             }
+            let start = top - top_gap;
+            let length = line_box_height + top_gap + bottom_gap;
+            if edge.kind == BorderKind::DashSmallGap {
+                if let Some((group, shared_with_leading_column)) = word_pdf_group {
+                    if self.paint_word_pdf_close_dash_tiles(
+                        group,
+                        shared_with_leading_column,
+                        edge,
+                        side,
+                        start,
+                        length,
+                        outer,
+                        is_last_line && borders.outgoing.is_none(),
+                        trim_subdot_end,
+                        commands_out,
+                    ) {
+                        continue;
+                    }
+                }
+            }
             self.paint_paragraph_border_edge(
                 edge,
                 side,
-                top - top_gap,
-                line_box_height + top_gap + bottom_gap,
+                start,
+                length,
                 outer,
                 edge.width_px,
                 double.then_some(DoubleParagraphBorderJoin {
@@ -28182,7 +28251,7 @@ where
                     }),
                 }),
                 windows_box,
-                0.0,
+                side_pdf_dash_origin,
                 trim_subdot_end,
                 commands_out,
             );
@@ -28357,6 +28426,131 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn paint_word_pdf_close_dash_tiles(
+        &mut self,
+        group: usize,
+        shared_with_leading_column: bool,
+        edge: &ResolvedBorderEdge,
+        side: border_styles::BorderSide,
+        start: f64,
+        length: f64,
+        outer: f64,
+        closes_box: bool,
+        trim_subdot_end: bool,
+        commands_out: &mut Option<&mut Vec<DrawCommand>>,
+    ) -> bool {
+        use border_styles::BorderSide;
+        let width = windows_paragraph_dash_width_px(edge.width_px);
+        let dot = windows_word_dash_width_px(0.0);
+        let snap = |position: f64| ((position / dot * 100.0).round() / 100.0).round() * dot;
+        let tile_start = snap(start);
+        let end = snap(start + length);
+        let Some(pattern) = windows_paragraph_dash_pattern(edge.kind) else {
+            return false;
+        };
+        let period = width * pattern.iter().sum::<f64>();
+        let tiles = ((end - tile_start) / period + 1e-7).floor();
+        if tiles < 1.0 {
+            return false;
+        }
+
+        // Word reuses the last full mask on this page of the resumed box.
+        // Keep the terminal clipped tile on the print grid.
+        let key = (group, self.current_page_number, side == BorderSide::Right);
+        let pass = self.word_pdf_close_dashes.as_mut().expect("PDF tile pass");
+        if !pass.replay {
+            pass.anchors.0.insert(key, tile_start);
+            return false;
+        }
+        let Some(&anchor) = pass.anchors.0.get(&key) else {
+            return false;
+        };
+        let full_end = tile_start + tiles * period;
+        // The shared mask in the box's first page is one printer dot
+        // later when a second column supplies the repeat phase.
+        let phase_dots = if shared_with_leading_column { 3.0 } else { 2.0 };
+        let phase = (phase_dots * dot - anchor).rem_euclid(period);
+        let left = match side {
+            BorderSide::Right => outer - (edge.width_px + width) * 0.5,
+            _ => outer + (edge.width_px - width) * 0.5,
+        };
+        for (offset, run) in border_styles::pattern_runs(
+            border_styles::Pattern::Dash(pattern),
+            (full_end - tile_start - phase + period) / width,
+            1.0,
+        ) {
+            let mark = tile_start + phase - period + offset * width;
+            let top = mark.max(tile_start);
+            let bottom = (mark + run * width).min(full_end);
+            self.fill_vector_rect(left, top, width, bottom - top, &edge.color, commands_out);
+        }
+        let tail_height = (end - full_end).max(0.0);
+        // The last clipped tile of a resumed box supplies its own mask.
+        let rows = ((tail_height / dot).round() as usize) / 3;
+        if closes_box && !shared_with_leading_column && rows >= 2 {
+            self.paint_word_pdf_close_dash_mask(
+                left,
+                full_end,
+                width,
+                tail_height,
+                rows,
+                2.0 * dot,
+                &edge.color,
+                commands_out,
+            );
+        } else {
+            self.paint_paragraph_border_edge(
+                edge,
+                side,
+                full_end,
+                tail_height,
+                outer,
+                edge.width_px,
+                None,
+                true,
+                0.0,
+                trim_subdot_end,
+                commands_out,
+            );
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_word_pdf_close_dash_mask(
+        &self,
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+        rows: usize,
+        shift: f64,
+        color: &Rc<str>,
+        commands_out: &mut Option<&mut Vec<DrawCommand>>,
+    ) {
+        let pixel_height = height / rows as f64;
+        let period = 5.0 * width;
+        let pdf_inset = 0.6 * windows_word_dash_width_px(0.0);
+        let mut ink_start = None;
+        for row in 0..=rows {
+            let y = top + pixel_height * row as f64;
+            let sample = y + pixel_height * 0.5 - shift;
+            if row < rows && sample.rem_euclid(period) < 4.0 * width {
+                ink_start.get_or_insert(y);
+            } else if let Some(start) = ink_start.take() {
+                self.fill_vector_rect(
+                    left,
+                    start + pdf_inset,
+                    width,
+                    y - start,
+                    color,
+                    commands_out,
+                );
+            }
+        }
+    }
+
     /// Paints one paragraph border rule in its line style. The rule runs
     /// `length` from `start` along its edge (x for top and bottom, y for
     /// left and right); its band is `thickness` across, from `outer` — the
@@ -28410,7 +28604,8 @@ where
             // clips the tiles to the paragraph rule's span.
             let pattern_start = if edge.kind == BorderKind::DashSmallGap {
                 let period = width * pattern.iter().sum::<f64>();
-                dash_origin + ((start - dash_origin) / period).floor() * period
+                let origin = if horizontal { dash_origin } else { 0.0 };
+                origin + ((start - origin) / period).floor() * period
             } else {
                 start
             };
@@ -28437,12 +28632,74 @@ where
                     position
                 }
             };
+            let side_pdf_shift = if clip_to_dot { dash_origin } else { 0.0 };
+            if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_some() {
+                let period = 5.0 * width;
+                let tile_start = clip(start);
+                let tile_end = clip(end);
+                let complete_tiles = ((tile_end - tile_start) / period + 1e-7).floor() as usize;
+                let full_rows = ((period / device_dot).round() as usize) / 3;
+                if complete_tiles > 0 && full_rows >= 2 {
+                    let left = center - width * 0.5;
+                    for tile in 0..complete_tiles {
+                        let top = tile_start + tile as f64 * period;
+                        self.paint_word_pdf_close_dash_mask(
+                            left,
+                            top,
+                            width,
+                            period,
+                            full_rows,
+                            side_pdf_shift,
+                            &edge.color,
+                            commands_out,
+                        );
+                    }
+                    let top = tile_start + complete_tiles as f64 * period;
+                    let height = (tile_end - top).max(0.0);
+                    let rows = ((height / device_dot).round() as usize) / 3;
+                    if rows >= 2 {
+                        self.paint_word_pdf_close_dash_mask(
+                            left,
+                            top,
+                            width,
+                            height,
+                            rows,
+                            side_pdf_shift,
+                            &edge.color,
+                            commands_out,
+                        );
+                    } else {
+                        self.paint_paragraph_border_edge(
+                            edge,
+                            side,
+                            top,
+                            height,
+                            outer,
+                            thickness,
+                            double_join,
+                            windows_pattern,
+                            0.0,
+                            trim_subdot_end,
+                            commands_out,
+                        );
+                    }
+                    return;
+                }
+            }
             for (offset, run) in
                 border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0)
             {
                 let mark = pattern_start + offset * width;
-                let visible_start = clip(start.max(mark));
-                let visible_end = clip((mark + run * width).min(end));
+                let mark_end = mark + run * width;
+                // Advance complete PDF side dashes and keep clipped dashes
+                // on the printer grid.
+                let shift = if mark >= start && mark_end + side_pdf_shift <= end {
+                    side_pdf_shift
+                } else {
+                    0.0
+                };
+                let visible_start = clip(start.max(mark + shift));
+                let visible_end = clip((mark_end + shift).min(end));
                 let span = visible_end - visible_start;
                 if span <= 0.0 {
                     continue;
@@ -28583,6 +28840,7 @@ where
         inline_maths: &InlineMaths,
         column_right_edge: f64,
         line_height: f64,
+        auto_line_multiple: Option<f64>,
         show_formatting_marks: bool,
         render_changes: bool,
         comment_ranges: &[CommentRange],
@@ -30161,6 +30419,13 @@ where
                     .word_proportional_line_sizing
                     .map_or(0.0, |sizing| sizing.minimum_extra_above_px(content_height))
             };
+            let windows_minimum_leading = if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                extra_above
+            } else {
+                0.0
+            };
             // Retain Windows' object-line anchor: a tall picture can establish
             // the baseline even when its authored exact pitch is smaller.
             let exact_line_baseline_share = exact_line_baseline_share.filter(|_| {
@@ -30317,22 +30582,29 @@ where
                             )
                     })
                     .and_then(|borders| {
-                        // Word fits the divider with the last line of a
-                        // continuing box. A closing edge also reserves space
-                        // when the Word line has an exact height.
+                        // Fit the separator with the last line of a continuing box.
                         borders
                             .outgoing
                             .and_then(|outgoing| outgoing.separator)
                             .map(|(width, padding)| width + padding)
                             .or_else(|| {
-                                if paragraph_style.exact_line_spacing {
-                                    borders
-                                        .incoming
-                                        .and(borders.bottom.as_ref())
-                                        .map(|edge| edge.width_px + edge.space_px)
-                                } else {
-                                    None
-                                }
+                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
+                                    // A closing border fits beside the single-spaced
+                                    // band. Added automatic leading can extend past
+                                    // the body limit once the line has been placed.
+                                    let single_line_fit = auto_line_multiple
+                                        .filter(|&multiple| {
+                                            multiple > 1.0
+                                                && !has_inline_object
+                                                && paragraph_style.word_grid_line_sizing.is_none()
+                                        })
+                                        .map_or(fit_height, |multiple| {
+                                            (line_height / multiple)
+                                                .max(top_leading + content_height)
+                                                .min(fit_height)
+                                        });
+                                    edge.space_px + edge.width_px + single_line_fit - fit_height
+                                })
                             })
                     })
                     .unwrap_or(0.0);
@@ -30715,12 +30987,21 @@ where
                 } else {
                     borders.incoming.filter(|join| join.flow == flow)
                 };
+                // Word starts the box below the added leading of its first
+                // minimum-height line. The bottom of the band stays in place.
+                let border_top_inset =
+                    if windows_box && line_index == 0 && borders.incoming.is_none() {
+                        windows_minimum_leading
+                    } else {
+                        0.0
+                    };
                 self.paint_paragraph_border_band(
+                    paragraph_index,
                     borders,
                     border_left,
                     border_right,
-                    top,
-                    line_box_height,
+                    top + border_top_inset,
+                    line_box_height - border_top_inset,
                     line_index == 0 && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
                     windows_box,
@@ -44663,6 +44944,23 @@ where
     }
 
     /// Selects a clean page-export surface without nonprinting decorations.
+    /// Records the Windows PDF side masks, or reuses the measured anchors.
+    pub fn setup_word_pdf_close_dashes(&mut self, anchors: Option<WordPdfCloseDashAnchors>) {
+        let replay = anchors.is_some();
+        self.word_pdf_close_dashes = Some(WordPdfCloseDashPass {
+            anchors: anchors.unwrap_or_default(),
+            replay,
+            group: None,
+        });
+    }
+
+    pub fn take_word_pdf_close_dash_anchors(&mut self) -> Option<WordPdfCloseDashAnchors> {
+        self.word_pdf_close_dashes
+            .take()
+            .map(|pass| pass.anchors)
+            .filter(|anchors| !anchors.0.is_empty())
+    }
+
     pub fn set_page_export_mode(&mut self, enabled: bool) {
         if self.page_export_mode != enabled || self.spelling_export_mode != enabled {
             self.page_export_mode = enabled;

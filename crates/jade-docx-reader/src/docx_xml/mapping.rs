@@ -757,7 +757,7 @@ pub fn normalized_legacy_horizontal_merge_cell(
     );
     root.attributes = root_attributes.to_vec();
     let mut xml = String::new();
-    let plan = super::schema::write_plan(&root);
+    let plan = super::schema::write_plan(&root, 0);
     root.write_with(&mut xml, plan.namespaces.as_ref(), &plan.renumbered, None)
         .map_err(|error| error.to_string())?;
     let parsed = DocumentParser::new()

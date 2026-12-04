@@ -380,8 +380,11 @@ pub(super) struct WritePlan {
     /// by node. Splitting a paragraph or run copies the revision wrapping it;
     /// the editor treats the pieces as one revision, but Word wants each
     /// element to carry its own id, as it writes them itself. Fresh ids count
-    /// up from the largest `w:id` in the part, so they collide with nothing.
+    /// up from past the largest `w:id` in the part and the caller's floor
+    /// ([`write_plan`]), so they collide with nothing.
     pub renumbered: HashMap<XmlNodeId, String>,
+    /// The smallest id above the floor and every id in `renumbered`.
+    pub next_id: u64,
 }
 
 impl WritePlan {
@@ -413,16 +416,25 @@ const REVISION_ELEMENTS: &[&str] = &[
 ];
 
 /// Plans the write of the tree under `root` in one walk, so export pays for a
-/// single extra pass over the part.
-pub(super) fn write_plan(root: &XmlElement) -> WritePlan {
+/// single extra pass over the part. Fresh revision ids count up from past
+/// both the part's largest `w:id` and `floor`: revision ids are unique across
+/// the whole document, so a caller that hands out ids for every part passes
+/// the largest it has handed out, and a fresh id here repeats none of them.
+pub(super) fn write_plan(root: &XmlElement, floor: u64) -> WritePlan {
     let mut walk = Walk::default();
     walk.visit(root);
+    let first = walk.maximum.max(floor) + 1;
     WritePlan {
         namespaces: namespace_fix(root, &walk.missing),
+        next_id: if walk.duplicates.is_empty() {
+            floor + 1
+        } else {
+            first + walk.duplicates.len() as u64
+        },
         renumbered: walk
             .duplicates
             .into_iter()
-            .zip(walk.maximum + 1..)
+            .zip(first..)
             .map(|(node, id)| (node, id.to_string()))
             .collect(),
     }
@@ -845,5 +857,26 @@ mod tests {
             body,
             r#"<w:p><w:ins w:id="4" w:author="a"><w:r><w:t>a</w:t></w:r></w:ins><w:bookmarkStart w:id="9" w:name="b"/><w:ins w:id="10" w:author="a"><w:r><w:t>b</w:t></w:r></w:ins><w:bookmarkEnd w:id="9"/></w:p>"#,
         );
+    }
+
+    #[test]
+    fn repeated_revision_ids_are_renumbered_past_a_floor() {
+        let xml = format!(
+            r#"<w:document {W}><w:body><w:p><w:ins w:id="4" w:author="a"><w:r><w:t>a</w:t></w:r></w:ins><w:ins w:id="4" w:author="a"><w:r><w:t>b</w:t></w:r></w:ins></w:p></w:body></w:document>"#
+        );
+        let document = DocxXmlDocument::parse(&xml).expect("parse");
+        let (written, next) = document
+            .to_string_with_revision_ids_above(20)
+            .expect("write");
+        assert!(written.contains(r#"<w:ins w:id="21" w:author="a"><w:r><w:t>b</w:t>"#));
+        assert_eq!(next, 22);
+        let (_, next) = document
+            .to_string_with_revision_ids_above(2)
+            .expect("write");
+        assert_eq!(next, 6);
+        let unique =
+            DocxXmlDocument::parse(&xml.replacen(r#"w:id="4""#, r#"w:id="9""#, 1)).expect("parse");
+        let (_, next) = unique.to_string_with_revision_ids_above(2).expect("write");
+        assert_eq!(next, 3);
     }
 }
