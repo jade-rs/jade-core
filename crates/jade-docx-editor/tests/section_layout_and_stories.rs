@@ -1251,3 +1251,206 @@ fn a_section_properties_change_is_listed_and_decided_on_its_own() {
         assert_eq!(document.section_layout(Some(1)).start, "nextPage");
     }
 }
+
+fn fixture_bytes(fixture: &str) -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures")
+            .join(fixture),
+    )
+    .unwrap()
+}
+
+/// `bytes` with its `word/document.xml` passed through `edit`.
+fn with_document_xml(bytes: &[u8], edit: impl Fn(&str) -> String) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        for index in 0..archive.len() {
+            let mut file = archive.by_index(index).unwrap();
+            let name = file.name().unwrap().into_owned();
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+            if name == "word/document.xml" {
+                contents = edit(std::str::from_utf8(&contents).unwrap()).into_bytes();
+            }
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&contents).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// The body's own `w:sectPr` with `change` added last.
+fn with_body_section_change(change: &str) -> Vec<u8> {
+    with_document_xml(&fixture_bytes("header-footer-sections.docx"), |xml| {
+        let at = xml.rfind("</w:sectPr></w:body>").expect("body sectPr");
+        format!("{}{change}{}", &xml[..at], &xml[at..])
+    })
+}
+
+#[test]
+fn two_tracked_breaks_in_the_last_section_reject_back_to_the_original() {
+    // The second break used to take the last section's properties from the
+    // earlier ones the first break recorded in w:sectPrChange (the last
+    // w:sectPr in document order), wrote its own start type and a second
+    // change inside that record, and Reject All left section two without
+    // its header.
+    let bytes = fixture_bytes("header-footer-sections.docx");
+    let original = load_bytes(&bytes);
+    let original_sections = section_properties(&document_xml(&original));
+    let original_texts: Vec<_> = (0..original.paragraph_count())
+        .map(|index| paragraph_text(&original, index))
+        .collect();
+    let original_stories = stories_per_paragraph(&original);
+    for second in [
+        HeadlessSectionBreakType::EvenPage,
+        HeadlessSectionBreakType::Continuous,
+    ] {
+        let mut document = load_bytes(&bytes);
+        let mut executor = CommandExecutor::new();
+        run(
+            &mut document,
+            &mut executor,
+            vec![
+                HeadlessCommand::StartChangeTracking {
+                    author: Some("reviewer".to_string()),
+                    initials: None,
+                    date: Some("2026-12-04T00:00:00Z".to_string()),
+                    date_utc: None,
+                },
+                HeadlessCommand::InsertSectionBreak {
+                    paragraph: 5,
+                    offset: 3,
+                    break_type: HeadlessSectionBreakType::Continuous,
+                },
+                HeadlessCommand::InsertSectionBreak {
+                    paragraph: 7,
+                    offset: 3,
+                    break_type: second,
+                },
+            ],
+        );
+        assert_eq!(document.section_count(), 4, "{second:?}");
+        let xml = document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        // One record, on the body's own w:sectPr, of the section as loaded.
+        let changes: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.tag_name().name() == "sectPrChange")
+            .collect();
+        assert_eq!(changes.len(), 1, "{second:?}: {xml}");
+        assert_eq!(
+            changes[0]
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .tag_name()
+                .name(),
+            "body",
+            "{xml}"
+        );
+        let sections = section_properties(&xml);
+        assert!(
+            sections[2].contains(&"<typeval=continuous>".to_string()),
+            "the middle section starts as the last one did: {xml}"
+        );
+        assert!(
+            sections[3].contains(&format!(
+                "<typeval={}>",
+                if matches!(second, HeadlessSectionBreakType::EvenPage) {
+                    "evenPage"
+                } else {
+                    "continuous"
+                }
+            )),
+            "{xml}"
+        );
+
+        let tracked = document.export_docx().unwrap();
+        let mut rejected = load_bytes(&tracked);
+        apply(&mut rejected, None, vec![all_revisions(false)]);
+        for (label, decided) in [
+            ("in the session", rejected.export_docx().unwrap()),
+            (
+                "reopened",
+                load_bytes(&rejected.export_docx().unwrap())
+                    .export_docx()
+                    .unwrap(),
+            ),
+        ] {
+            let decided = load_bytes(&decided);
+            let decided_xml = document_xml(&decided);
+            assert_eq!(
+                section_properties(&decided_xml),
+                original_sections,
+                "{second:?} {label}: {decided_xml}"
+            );
+            let texts: Vec<_> = (0..decided.paragraph_count())
+                .map(|index| paragraph_text(&decided, index))
+                .collect();
+            assert_eq!(texts, original_texts, "{second:?} {label}");
+            assert_eq!(stories_per_paragraph(&decided), original_stories);
+        }
+        assert_eq!(stories_per_paragraph(&rejected), original_stories);
+        assert_eq!(rejected.section_layout(Some(1)).start, "nextPage");
+    }
+}
+
+#[test]
+fn page_setup_of_the_last_section_edits_its_own_properties_not_their_record() {
+    let recorded = r#"<w:sectPrChange w:id="9" w:author="A"><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:sectPrChange>"#;
+    let mut document = load_bytes(&with_body_section_change(recorded));
+    let caret = caret_in_section(&document, 1);
+    apply(
+        &mut document,
+        Some(caret),
+        vec![HeadlessCommand::SetSectionLayout {
+            scope: HeadlessSectionScope::Caret,
+            patch: Box::new(HeadlessSectionLayoutPatch {
+                margin_left: Some(90.0),
+                ..Default::default()
+            }),
+        }],
+    );
+    assert_eq!(document.section_layout(Some(1)).margin_left, 90.0);
+    let xml = document_xml(&document);
+    assert!(xml.contains(recorded), "the record is untouched: {xml}");
+    let sections = section_properties(&xml);
+    assert!(
+        sections[1]
+            .iter()
+            .any(|child| child.starts_with("<pgMar") && child.contains("left=1800")),
+        "{xml}"
+    );
+    let reopened = load_bytes(&document.export_docx().unwrap());
+    assert_eq!(reopened.section_layout(Some(1)).margin_left, 90.0);
+}
+
+#[test]
+fn rejecting_a_change_that_records_nothing_only_drops_it() {
+    // w:sectPrChange's w:sectPr is optional: with none there is nothing to
+    // give back, and Reject used to empty the section down to its
+    // references.
+    let original_sections = section_properties(&document_xml(&load("header-footer-sections.docx")));
+    for accept in [false, true] {
+        let mut document = load_bytes(&with_body_section_change(
+            r#"<w:sectPrChange w:id="9" w:author="A"/>"#,
+        ));
+        apply(&mut document, None, vec![all_revisions(accept)]);
+        let xml = document_xml(&document);
+        assert!(!xml.contains("sectPrChange"), "{xml}");
+        assert_eq!(
+            section_properties(&xml),
+            original_sections,
+            "accept={accept}"
+        );
+        assert_eq!(document.section_layout(Some(1)).start, "nextPage");
+    }
+}

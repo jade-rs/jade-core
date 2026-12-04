@@ -12465,6 +12465,13 @@ impl WordDocument {
             (head_id, following_terminator_id)
         };
 
+        // The earlier half's `w:sectPr` is new, so a change the section
+        // records stays with the half that keeps that `w:sectPr` (and its
+        // `w:id` stays unique).
+        let mut active_sect_pr = active_sect_pr;
+        active_sect_pr.children.retain(
+            |child| !matches!(child, XmlNode::Element(element) if element.name == "w:sectPrChange"),
+        );
         self.replace_paragraph_section_properties_raw(head_id, active_sect_pr)?;
         let following_sect_pr_id = if let Some(paragraph_id) = following_terminator_id {
             let raw = self
@@ -12608,8 +12615,10 @@ impl WordDocument {
         })
     }
 
-    /// Finds the default section's `<w:sectPr>` (the last one under the body),
-    /// creating it at the end of the body if absent. Returns `None` when
+    /// Finds the default section's `<w:sectPr>` (the body's own, else the
+    /// last paragraph's), creating it at the end of the body if absent.
+    /// Never the earlier properties a `w:sectPrChange` records, which come
+    /// after their section's own children in document order. Returns `None` when
     /// there is no raw document to edit (e.g. a synthetic test document).
     ///
     /// A created one states Word's default section, which a document without
@@ -12623,9 +12632,31 @@ impl WordDocument {
         let Some(raw) = self.raw_document.as_mut() else {
             return Ok(None);
         };
-        let mut sect_pr_ids = Vec::new();
-        Self::collect_element_ids_by_name(raw.root(), "w:sectPr", &mut sect_pr_ids);
-        if let Some(id) = sect_pr_ids.last().copied() {
+        if let Some(id) = Self::find_body_element_id(raw)
+            .and_then(|body| raw.element(body))
+            .and_then(|body| {
+                body.children.iter().rev().find_map(|child| match child {
+                    XmlNode::Element(element) if element.name == "w:sectPr" => Some(element.id),
+                    _ => None,
+                })
+            })
+        {
+            return Ok(Some(id));
+        }
+        fn last_section_properties(element: &XmlElement, found: &mut Option<XmlNodeId>) {
+            for child in &element.children {
+                if let XmlNode::Element(child) = child {
+                    match child.name.as_str() {
+                        "w:sectPr" => *found = Some(child.id),
+                        "w:sectPrChange" => {}
+                        _ => last_section_properties(child, found),
+                    }
+                }
+            }
+        }
+        let mut last = None;
+        last_section_properties(raw.root(), &mut last);
+        if let Some(id) = last {
             return Ok(Some(id));
         }
         let mut body_ids = Vec::new();
