@@ -697,7 +697,7 @@ def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
                   independent_print_layout=True)
 
 
-def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=False):
+def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False):
     import math
     import pymupdf
 
@@ -708,8 +708,13 @@ def compare_facing_picture_bounds(word_pdf, native_pdf, label, *, raster_grid=Fa
     word_pages = page_images(word_pdf)
     native_pages = page_images(native_pdf)
     require(len(word_pages) == len(native_pages), f'{label}: picture page count changed')
+    if single_picture:
+        require(sum(map(len, word_pages)) == 1, f'{label}: expected one picture in the Word PDF')
     for page, (word, native) in enumerate(zip(word_pages, native_pages), 1):
-        require(len(word) == len(native) == 1, f'{label} page {page}: expected one picture on both surfaces')
+        require(len(word) == len(native), f'{label} page {page}: picture count differs from Word')
+        if single_picture and not word:
+            continue
+        require(len(word) == 1, f'{label} page {page}: expected one picture on both surfaces')
         expected = word[0]
         if raster_grid:
             # A fractional cell origin expands to whole pixels in the native
@@ -798,6 +803,21 @@ def check_text_anchored_picture_flow(output_dir, native_executable, system_fonts
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         page_size_tolerance=.05, independent_print_layout=True,
         compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
+def check_page_split_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_page_split_picture_cases import page_split_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'page-split-picture-anchors' / f'word-{WORD_VERSION}.zip',
+        '8c10298149e39950d59f32db6d2badf731e7fa8165ac7c718710d497478376e9',
+        {name for name, *_ in page_split_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True),
     )
 
 
@@ -893,6 +913,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
+    check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
