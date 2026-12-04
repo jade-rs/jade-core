@@ -38041,6 +38041,16 @@ impl WordDocument {
         references_before: bool,
         objects_before: usize,
     ) -> bool {
+        let Some(paragraph) = self.paragraph(index) else {
+            return false;
+        };
+        // Use the same character boundary for the model, its comment ranges,
+        // and the XML markers. Splitting only the run at a UTF-8 boundary left
+        // comment offsets rebased by a different number of bytes.
+        let mut offset = offset.min(paragraph_text_len(paragraph));
+        while offset > 0 && !paragraph_text_is_char_boundary(paragraph, offset) {
+            offset -= 1;
+        }
         let surface = match self.paragraph_surfaces.get(index).cloned() {
             Some(surface) => surface,
             None => return false,

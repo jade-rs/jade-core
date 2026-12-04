@@ -301,6 +301,38 @@ proptest! {
 }
 
 #[test]
+fn breaking_multibyte_text_before_a_comment_keeps_its_range_order() {
+    let bytes = apply_headless_commands(
+        &seed(),
+        &HeadlessEditRequest {
+            commands: vec![
+                HeadlessCommand::InsertText {
+                    paragraph: 0,
+                    offset: 0,
+                    text: "日😀e\u{301}".into(),
+                },
+                comment(0, 10, 11),
+            ],
+        },
+    )
+    .unwrap();
+    for offset in 0..=14 {
+        let output = apply_headless_commands(
+            &bytes,
+            &HeadlessEditRequest {
+                commands: vec![enter(0, offset)],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(&output).concat(),
+            "日😀e\u{301}seed",
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
 fn word_hyphen_elements_preserve_model_text() {
     let bytes = apply_headless_commands(
         &seed(),
