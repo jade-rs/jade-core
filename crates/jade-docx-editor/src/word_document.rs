@@ -60,6 +60,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -6866,10 +6867,58 @@ impl WordDocument {
     }
 
     pub fn table_by_order(&self, target: usize) -> Option<&Table> {
-        let mut counter = 0usize;
-        let document = self.document.as_ref()?;
-        let body = document.body.as_ref()?;
-        Self::table_by_order_in_elements(&body.elements, target, &mut counter)
+        let mut remaining = target;
+        self.visit_body_tables(|table| {
+            if remaining == 0 {
+                ControlFlow::Break(table)
+            } else {
+                remaining -= 1;
+                ControlFlow::Continue(())
+            }
+        })
+        .break_value()
+    }
+
+    /// Visit tables in the order used by the public table indices.
+    fn visit_body_tables<'a, B>(
+        &'a self,
+        mut visit: impl FnMut(&'a Table) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let Some(body) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.body.as_ref())
+        else {
+            return ControlFlow::Continue(());
+        };
+        Self::visit_tables_in_elements(&body.elements, &mut visit)
+    }
+
+    fn visit_tables_in_elements<'a, B>(
+        elements: &'a [BodyElement],
+        visit: &mut impl FnMut(&'a Table) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for element in elements {
+            match element {
+                BodyElement::Table(table) => {
+                    visit(table)?;
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        Self::visit_tables_in_elements(&cell.blocks, visit)?;
+                    }
+                }
+                BodyElement::Paragraph(paragraph) => {
+                    for text_box in paragraph
+                        .runs
+                        .iter()
+                        .filter_map(|run| run.text_box.as_ref())
+                    {
+                        Self::visit_tables_in_elements(&text_box.blocks, visit)?;
+                    }
+                }
+                BodyElement::Math(_) => {}
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn table_mut_by_order_in_elements<'a>(
@@ -6903,37 +6952,6 @@ impl WordDocument {
         None
     }
 
-    fn table_by_order_in_elements<'a>(
-        elements: &'a [BodyElement],
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for element in elements {
-            match element {
-                BodyElement::Table(table) => {
-                    if *counter == target {
-                        return Some(table.as_ref());
-                    }
-                    *counter += 1;
-                    if let Some(found) =
-                        Self::table_by_order_in_table(table.as_ref(), target, counter)
-                    {
-                        return Some(found);
-                    }
-                }
-                BodyElement::Paragraph(paragraph) => {
-                    if let Some(found) =
-                        Self::table_by_order_in_paragraph(paragraph.as_ref(), target, counter)
-                    {
-                        return Some(found);
-                    }
-                }
-                BodyElement::Math(_) => {}
-            }
-        }
-        None
-    }
-
     fn table_mut_by_order_in_table<'a>(
         table: &'a mut Table,
         target: usize,
@@ -6951,22 +6969,6 @@ impl WordDocument {
         None
     }
 
-    fn table_by_order_in_table<'a>(
-        table: &'a Table,
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for row in &table.rows {
-            for cell in &row.cells {
-                if let Some(found) = Self::table_by_order_in_elements(&cell.blocks, target, counter)
-                {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
     fn table_mut_by_order_in_paragraph<'a>(
         paragraph: &'a mut Paragraph,
         target: usize,
@@ -6976,23 +6978,6 @@ impl WordDocument {
             if let Some(text_box) = run.text_box.as_mut() {
                 if let Some(found) =
                     Self::table_mut_by_order_in_elements(&mut text_box.blocks, target, counter)
-                {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
-    fn table_by_order_in_paragraph<'a>(
-        paragraph: &'a Paragraph,
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a Table> {
-        for run in &paragraph.runs {
-            if let Some(text_box) = run.text_box.as_ref() {
-                if let Some(found) =
-                    Self::table_by_order_in_elements(&text_box.blocks, target, counter)
                 {
                     return Some(found);
                 }
