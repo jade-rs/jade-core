@@ -28459,6 +28459,24 @@ where
                 if clip_to_dot { pixel(position) * device_dot } else { position }
             };
             let side_pdf_shift = if clip_to_dot { dash_origin } else { 0.0 };
+            // The leading box side has its own clipped tail bitmap. Word
+            // samples it at one PDF pixel per three printer dots.
+            let leading_tail = if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_some() {
+                let period = 5.0 * width;
+                let tile_start = clip(start);
+                let tile_end = clip(end);
+                let complete_tiles = ((tile_end - tile_start) / period + 1e-7).floor();
+                let tail_start = tile_start + complete_tiles * period;
+                let tail_height = (tile_end - tail_start).max(0.0);
+                let rows = ((tail_height / device_dot).round() as usize) / 3;
+                (complete_tiles >= 1.0 && rows >= 2).then_some((tail_start, tail_height, rows, period))
+            } else {
+                None
+            };
+            // Word places the sampled tail slightly below its printer-grid
+            // origin in the PDF. Apply that inset to the shared seam as well.
+            let pdf_inset = 0.6 * device_dot;
+            let vector_end = leading_tail.map_or(clip(end), |(top, ..)| top + pdf_inset);
             for (offset, run) in border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0) {
                 let mark = pattern_start + offset * width;
                 let mark_end = mark + run * width;
@@ -28470,7 +28488,7 @@ where
                     0.0
                 };
                 let visible_start = clip(start.max(mark + shift));
-                let visible_end = clip((mark_end + shift).min(end));
+                let visible_end = clip((mark_end + shift).min(end)).min(vector_end);
                 let span = visible_end - visible_start;
                 if span <= 0.0 {
                     continue;
@@ -28487,6 +28505,20 @@ where
                     (band, visible_start, width, span)
                 };
                 fill(self, x, y, w, h, &edge.color, commands_out);
+            }
+            if let Some((top, height, rows, period)) = leading_tail {
+                let pixel_height = height / rows as f64;
+                let mut ink_start = None;
+                for row in 0..=rows {
+                    let y = top + pixel_height * row as f64;
+                    let sample = y + pixel_height * 0.5 - side_pdf_shift;
+                    if row < rows && sample.rem_euclid(period) < 4.0 * width {
+                        ink_start.get_or_insert(y);
+                    } else if let Some(start) = ink_start.take() {
+                        fill(self, center - width * 0.5, start + pdf_inset, width, y - start,
+                             &edge.color, commands_out);
+                    }
+                }
             }
             return;
         }

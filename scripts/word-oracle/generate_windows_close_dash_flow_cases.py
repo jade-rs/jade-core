@@ -257,6 +257,25 @@ def generate_close_side_divider_paddings(output, fixtures=FIXTURES):
         yield name
 
 
+def close_leading_tail_variants():
+    for width, padding, after in product((8, 16), (0, 4), (153, 174, 205, 227)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space{padding}-line330'
+        yield seed, f'{seed}-leading-after{after}', after
+
+
+def generate_close_leading_tails(output, fixtures=FIXTURES):
+    for seed, name, after in close_leading_tail_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        spacing = 'w:after="200" w:line="330"'
+        if xml.count(spacing) != 3:
+            raise ValueError(f'Expected one line height in the three bordered paragraphs in {seed}')
+        parts['word/document.xml'] = xml.replace(spacing, f'w:after="{after}" w:line="330"', 1).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -287,4 +306,6 @@ if __name__ == '__main__':
     for fixture in generate_close_side_dashed_dividers(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_divider_paddings(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_leading_tails(FIXTURES):
         print(fixture)
