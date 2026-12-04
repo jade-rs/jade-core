@@ -14,7 +14,7 @@ use crate::chart::{
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
     rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    FieldChars, ZeroWidthRuns,
+    FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -81,6 +81,8 @@ mod header_footer_story {
 }
 #[path = "word_document/objects.rs"]
 pub mod objects;
+#[path = "word_document/unsurfaced_text_boxes.rs"]
+mod unsurfaced_text_boxes;
 
 /// Page setup for the section addressed by a ribbon command. Units are points.
 #[derive(Debug, Clone, Serialize)]
@@ -912,6 +914,8 @@ pub mod ole_objects;
 #[cfg(test)]
 #[path = "word_document/revision_dates.rs"]
 mod revision_dates;
+#[path = "word_document/section_revisions.rs"]
+mod section_revisions;
 #[path = "word_document/signature_lines.rs"]
 mod signature_lines;
 #[path = "word_document/table_revisions.rs"]
@@ -2340,6 +2344,47 @@ impl RevisionDecision {
             Self::Reject
         }
     }
+
+    /// Whether this decision on a change of `kind` takes away what the
+    /// change marks: an accepted deletion or move away, a rejected
+    /// insertion or move here. On a paragraph mark that deletes the mark,
+    /// joining its paragraph with the next one.
+    fn removes(self, kind: &RevisionKind) -> bool {
+        matches!(
+            (self, kind),
+            (
+                RevisionDecision::Accept,
+                RevisionKind::Deleted | RevisionKind::MovedFrom
+            ) | (
+                RevisionDecision::Reject,
+                RevisionKind::Inserted | RevisionKind::MovedTo
+            )
+        )
+    }
+}
+
+/// The tracked change a child of a paragraph mark's `w:rPr` (or any
+/// element) named `name` records, by its local name: Word records a move
+/// of a whole paragraph on its mark as it records an insertion or a
+/// deletion of it.
+fn tracked_change_kind(name: &str) -> Option<RevisionKind> {
+    match name.rsplit(':').next()? {
+        "ins" => Some(RevisionKind::Inserted),
+        "del" => Some(RevisionKind::Deleted),
+        "moveFrom" => Some(RevisionKind::MovedFrom),
+        "moveTo" => Some(RevisionKind::MovedTo),
+        _ => None,
+    }
+}
+
+/// The element name of a tracked change of `kind`, as Word writes it.
+fn tracked_change_name(kind: &RevisionKind) -> &'static str {
+    match kind {
+        RevisionKind::Inserted => "ins",
+        RevisionKind::Deleted => "del",
+        RevisionKind::MovedFrom => "moveFrom",
+        RevisionKind::MovedTo => "moveTo",
+    }
 }
 
 #[cfg(test)]
@@ -2356,6 +2401,29 @@ enum FieldEvent {
     Separate,
     End,
 }
+
+/// A paragraph's XML in one copy of a text box, as
+/// [`WordDocument::paragraph_xml_copies`] gives it.
+pub(crate) struct ParagraphXmlCopy {
+    /// The paragraph's children but its `w:pPr`.
+    pub(crate) inline: Vec<XmlNode>,
+    /// The copy's `w:r` for each `w:r` of the box's first copy, which the
+    /// model's runs are bound to; `None` in the first copy itself.
+    pub(crate) runs: Option<HashMap<XmlNodeId, XmlNodeId>>,
+}
+
+impl ParagraphXmlCopy {
+    /// This copy's run for `id`, a run of the first copy.
+    pub(crate) fn run(&self, id: XmlNodeId) -> Option<XmlNodeId> {
+        match &self.runs {
+            Some(runs) => runs.get(&id).copied(),
+            None => Some(id),
+        }
+    }
+}
+
+/// A run's `w:r` and its `w:t`, as a model run is bound to them.
+type RunBinding = (Option<XmlNodeId>, Option<XmlNodeId>);
 
 /// What [`WordDocument::split_paragraph_element`] copied into the new
 /// paragraph: each moved XML element mapped to its copy.
@@ -6392,16 +6460,16 @@ impl WordDocument {
         // no `w:r` (text typed into a box whose text was all deleted) took
         // the next run's: in the VML fallback the text went into a nested
         // box's run, and the nested box was written a second time.
-        let primary_positions: Vec<Option<usize>> = {
-            let primary_runs: HashMap<XmlNodeId, usize> = raw
-                .element(content_ids[0])
-                .and_then(|content| Self::locate_text_box_paragraph_element(content, path))
-                .map(Self::collect_text_box_run_bindings)
+        let first_paragraph = raw
+            .element(content_ids[0])
+            .and_then(|content| Self::locate_text_box_paragraph_element(content, path));
+        let primary_positions: Vec<Option<(usize, bool)>> = {
+            let primary_runs: HashMap<XmlNodeId, (usize, bool)> = first_paragraph
+                .map(Self::text_box_runs)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(run_id, _)| run_id)
                 .enumerate()
-                .map(|(position, id)| (id, position))
+                .map(|(position, run)| (run.id, (position, Self::is_object_run_element(run))))
                 .collect();
             paragraph
                 .runs
@@ -6412,37 +6480,87 @@ impl WordDocument {
                 })
                 .collect()
         };
-        let mut primary_bindings: Option<Vec<(Option<XmlNodeId>, Option<XmlNodeId>)>> = None;
+        // Each copy's run for each of the first box's, read before the first
+        // box is written. `None` for a copy without the paragraph.
+        let copy_runs: Vec<Option<Vec<Option<RunBinding>>>> = content_ids
+            .iter()
+            .map(|&content_id| {
+                let first = first_paragraph?;
+                let copy = raw
+                    .element(content_id)
+                    .and_then(|content| Self::locate_text_box_paragraph_element(content, path))?;
+                Some(
+                    Self::pair_text_box_runs(first, copy)
+                        .into_iter()
+                        .map(|run| run.map(Self::run_binding))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut primary_bindings: Option<Vec<RunBinding>> = None;
         for (index, content_id) in content_ids.iter().copied().enumerate() {
-            let override_bindings = if index == 0 {
+            // A run the copy has at its place keeps that XML; text it has no
+            // XML for (typed, or joined on from a paragraph the copy lacks) is
+            // written anew. A box, group or picture the copy lacks (left out
+            // of a fallback, or joined on from beyond the fallback's last
+            // paragraph) is left out of it: written from the model, a box came
+            // back without a fallback of its own.
+            let override_bindings: Option<Vec<Option<RunBinding>>> = if index == 0 {
                 None
             } else {
-                raw.element(content_id).and_then(|content| {
-                    Self::locate_text_box_paragraph_element(content, path).map(|element| {
-                        let elements = Self::collect_text_box_run_bindings(element);
-                        primary_positions
-                            .iter()
-                            .map(|position| {
-                                position
-                                    .and_then(|position| elements.get(position).copied())
-                                    .unwrap_or((None, None))
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                copy_runs[index].as_ref().map(|runs| {
+                    primary_positions
+                        .iter()
+                        .map(|position| match position {
+                            Some((position, object)) => {
+                                match runs.get(*position).copied().flatten() {
+                                    Some(binding) => Some(binding),
+                                    None if *object => None,
+                                    None => Some((None, None)),
+                                }
+                            }
+                            None => Some((None, None)),
+                        })
+                        .collect()
                 })
             };
 
-            let override_slice = override_bindings.as_deref();
             // Keep both the DrawingML text box and its legacy VML fallback in sync so that
             // exported DOCX files display the edited content in all Word versions.
-            Self::apply_text_box_update(
-                raw,
-                content_id,
-                path,
-                paragraph,
-                override_slice,
-                preserve_drawings,
-            );
+            match override_bindings {
+                Some(bindings) if bindings.iter().any(Option::is_none) => {
+                    let mut kept = paragraph.clone();
+                    let mut kept_bindings = Vec::new();
+                    kept.runs = std::mem::take(&mut kept.runs)
+                        .into_iter()
+                        .zip(bindings)
+                        .filter_map(|(run, binding)| {
+                            kept_bindings.push(binding?);
+                            Some(run)
+                        })
+                        .collect();
+                    Self::apply_text_box_update(
+                        raw,
+                        content_id,
+                        path,
+                        &mut kept,
+                        Some(&kept_bindings),
+                        preserve_drawings,
+                    );
+                }
+                bindings => {
+                    let bindings: Option<Vec<RunBinding>> =
+                        bindings.map(|bindings| bindings.into_iter().flatten().collect());
+                    Self::apply_text_box_update(
+                        raw,
+                        content_id,
+                        path,
+                        paragraph,
+                        bindings.as_deref(),
+                        preserve_drawings,
+                    );
+                }
+            }
 
             // Use subtree-only index rebuild for each content element.
             // This avoids O(N) full tree traversal.
@@ -6472,7 +6590,7 @@ impl WordDocument {
         content_id: XmlNodeId,
         path: &[PathEntry],
         paragraph: &mut Paragraph,
-        override_run_ids: Option<&[(Option<XmlNodeId>, Option<XmlNodeId>)]>,
+        override_run_ids: Option<&[RunBinding]>,
         preserve_drawings: bool,
     ) {
         if let Some(bindings) = override_run_ids {
@@ -6512,6 +6630,16 @@ impl WordDocument {
     /// fallback). Text box paragraphs carry no node binding of their own, so
     /// paragraph-property edits reach the package through the host run.
     pub(crate) fn text_box_paragraph_element_ids(&self, index: usize) -> Vec<XmlNodeId> {
+        self.text_box_paragraph_element_slots(index)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// [`Self::text_box_paragraph_element_ids`] by copy: one entry per
+    /// `w:txbxContent` of the host run, `None` where that copy has no such
+    /// paragraph (a fallback saved with fewer paragraphs).
+    pub(crate) fn text_box_paragraph_element_slots(&self, index: usize) -> Vec<Option<XmlNodeId>> {
         let Some(ParagraphSurface::TextBox {
             host_path,
             run_index,
@@ -6539,7 +6667,7 @@ impl WordDocument {
         }
         content_ids
             .into_iter()
-            .filter_map(|content_id| {
+            .map(|content_id| {
                 let content = raw.element(content_id)?;
                 Self::locate_text_box_paragraph_element(content, block_path)
                     .map(|element| element.id)
@@ -6562,22 +6690,73 @@ impl WordDocument {
         }
     }
 
-    fn collect_text_box_run_bindings(
-        paragraph_element: &XmlElement,
-    ) -> Vec<(Option<XmlNodeId>, Option<XmlNodeId>)> {
-        let mut bindings = Vec::new();
-        for child in paragraph_element.children.iter() {
-            if let XmlNode::Element(run_element) = child {
-                if run_element.name == "w:r" {
-                    let text_id = run_element.children.iter().find_map(|node| match node {
-                        XmlNode::Element(child) if child.name == "w:t" => Some(child.id),
-                        _ => None,
-                    });
-                    bindings.push((Some(run_element.id), text_id));
+    /// The `w:r` children of a text box paragraph, the runs a copy's runs
+    /// are paired by.
+    fn text_box_runs(paragraph_element: &XmlElement) -> Vec<&XmlElement> {
+        paragraph_element
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(run) if run.name == "w:r" => Some(run),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `run` (a `w:r`) holds a box, group, picture or other object
+    /// rather than text.
+    fn is_object_run_element(run: &XmlElement) -> bool {
+        run.children.iter().any(|child| {
+            matches!(
+                child,
+                XmlNode::Element(element)
+                    if matches!(
+                        element.name.as_str(),
+                        "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"
+                    )
+            )
+        })
+    }
+
+    fn run_binding(run: &XmlElement) -> RunBinding {
+        let text_id = run.children.iter().find_map(|node| match node {
+            XmlNode::Element(child) if child.name == "w:t" => Some(child.id),
+            _ => None,
+        });
+        (Some(run.id), text_id)
+    }
+
+    /// For each `w:r` of `first`, a text box paragraph in the box's first
+    /// copy, its run in `copy`, the same paragraph in another copy.
+    ///
+    /// Both copies are written from the same runs, so they pair in order,
+    /// but a box, group or picture only one copy has is passed over: paired
+    /// by place alone, the runs after it each took the next one's XML.
+    fn pair_text_box_runs<'a>(
+        first: &XmlElement,
+        copy: &'a XmlElement,
+    ) -> Vec<Option<&'a XmlElement>> {
+        let is_object = Self::is_object_run_element;
+        let first = Self::text_box_runs(first);
+        let copy = Self::text_box_runs(copy);
+        let mut pairs = Vec::with_capacity(first.len());
+        let mut at = 0;
+        for run in first {
+            while copy
+                .get(at)
+                .is_some_and(|other| is_object(other) && !is_object(run))
+            {
+                at += 1;
+            }
+            match copy.get(at) {
+                Some(other) if is_object(other) == is_object(run) => {
+                    pairs.push(Some(*other));
+                    at += 1;
                 }
+                _ => pairs.push(None),
             }
         }
-        bindings
+        pairs
     }
 
     fn locate_text_box_paragraph_element<'a>(
@@ -7831,6 +8010,7 @@ impl WordDocument {
         path: &[PathEntry],
         offset: usize,
         zero_width: Option<&ZeroWidthRuns>,
+        objects_before: ObjectsBeforeSplit,
     ) -> bool {
         let (container, index) = match Self::locate_paragraph_container_mut(elements, path) {
             Some(value) => value,
@@ -7854,6 +8034,7 @@ impl WordDocument {
                 } else {
                     split_runs_at_preserving_source(&mut paragraph.runs, clamped_offset, zero_width)
                 };
+                objects_before.keep(&mut paragraph.runs, &mut tail_runs);
                 let head_run_ids: HashSet<XmlNodeId> = paragraph
                     .runs
                     .iter()
@@ -7868,15 +8049,19 @@ impl WordDocument {
                 }
                 tail_runs
             }
-            None if clamped_offset == 0 => {
-                let mut taken = std::mem::take(&mut paragraph.runs);
+            None => {
+                let mut taken = if clamped_offset == 0 {
+                    std::mem::take(&mut paragraph.runs)
+                } else {
+                    Self::split_runs_keeping_ids(&mut paragraph.runs, clamped_offset)
+                };
+                objects_before.keep(&mut paragraph.runs, &mut taken);
                 for run in &mut taken {
                     run.node_id = None;
                     run.text_node_id = None;
                 }
                 taken
             }
-            None => Self::split_runs(&mut paragraph.runs, clamped_offset),
         };
         Self::ensure_formatting_carrier_run(&mut paragraph.runs, formatting_carrier.as_ref());
 
@@ -12456,19 +12641,28 @@ impl WordDocument {
                     .section
                     .get_or_insert_with(SectionProperties::default);
                 section.section_type = Some(break_type.as_ooxml().to_string());
+                Self::clear_story_references(section);
                 Some(terminator.node_id.ok_or_else(|| {
                     "following section terminator has no raw XML node".to_string()
                 })?)
             } else {
-                document
+                let section = document
                     .default_section
-                    .get_or_insert_with(SectionProperties::default)
-                    .section_type = Some(break_type.as_ooxml().to_string());
+                    .get_or_insert_with(SectionProperties::default);
+                section.section_type = Some(break_type.as_ooxml().to_string());
+                Self::clear_story_references(section);
                 None
             };
             (head_id, following_terminator_id)
         };
 
+        // The earlier half's `w:sectPr` is new, so a change the section
+        // records stays with the half that keeps that `w:sectPr` (and its
+        // `w:id` stays unique).
+        let mut active_sect_pr = active_sect_pr;
+        active_sect_pr.children.retain(
+            |child| !matches!(child, XmlNode::Element(element) if element.name == "w:sectPrChange"),
+        );
         self.replace_paragraph_section_properties_raw(head_id, active_sect_pr)?;
         let following_sect_pr_id = if let Some(paragraph_id) = following_terminator_id {
             let raw = self
@@ -12482,12 +12676,49 @@ impl WordDocument {
                 .ok_or_else(|| "raw document xml is unavailable".to_string())?
         };
         self.set_section_start_type_raw(following_sect_pr_id, break_type)?;
+        // The section the break starts is linked to the previous one, as
+        // Word makes it: its `w:sectPr` names no header or footer, and it
+        // shows the stories of the earlier half, which keeps the references.
+        // That half is the one sections further on inherit from.
+        if let Some(raw) = self.raw_document.as_mut() {
+            if let Some(sect_pr) = raw.element_mut(following_sect_pr_id) {
+                sect_pr.children.retain(|child| {
+                    !matches!(child, XmlNode::Element(element) if Self::is_story_reference(&element.name))
+                });
+            }
+            raw.rebuild_index_for_subtree(following_sect_pr_id);
+        }
+        if following_terminator_id.is_none() {
+            // The last section's first-page and even-page stories are
+            // mirrored only while it names them itself.
+            self.header_lines_first = None;
+            self.footer_lines_first = None;
+            self.header_lines_even = None;
+            self.footer_lines_even = None;
+        }
 
         if let Some(document) = self.document_mut() {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
         Ok(following_paragraph_index)
+    }
+
+    fn is_story_reference(name: &str) -> bool {
+        name == "w:headerReference" || name == "w:footerReference"
+    }
+
+    fn clear_story_references(section: &mut SectionProperties) {
+        for reference in [
+            &mut section.header_reference,
+            &mut section.footer_reference,
+            &mut section.header_reference_first,
+            &mut section.footer_reference_first,
+            &mut section.header_reference_even,
+            &mut section.footer_reference_even,
+        ] {
+            *reference = None;
+        }
     }
 
     fn paragraph_section_properties_id(
@@ -12575,26 +12806,52 @@ impl WordDocument {
         })
     }
 
-    /// Finds the default section's `<w:sectPr>` (the last one under the body),
-    /// creating it at the end of the body if absent. Returns `None` when
-    /// there is no raw document to edit (e.g. a synthetic test document).
+    /// Finds the default section's `<w:sectPr>`, the body's own, creating it
+    /// at the end of the body if absent. Never another `w:sectPr`: a
+    /// paragraph's ends an earlier section, and the one a `w:sectPrChange`
+    /// records (last in document order) holds earlier properties. Returns
+    /// `None` when there is no raw document to edit (e.g. a synthetic test
+    /// document).
     ///
-    /// A created one states Word's default section, which a document without
-    /// section properties is laid out with
-    /// ([`SectionProperties::word_default`]): written empty, the page setup
-    /// edit that created it saved its own change but dropped the page size
-    /// and line grid, and the reopened document laid out differently.
+    /// A created one states the page the last section is laid out with, so
+    /// the reopened document lays out the same: written empty, the page
+    /// setup edit that created it saved its own change but dropped the page
+    /// size and line grid. In a file without section properties that is
+    /// Word's default section ([`SectionProperties::word_default`]); when
+    /// only paragraphs end sections, the last one has no properties of its
+    /// own and takes the document's page settings (the first section's),
+    /// with no line grid or columns.
     ///
     /// [`SectionProperties::word_default`]: jade_docx_reader::SectionProperties::word_default
     fn ensure_default_sect_pr_id(&mut self) -> Result<Option<XmlNodeId>, String> {
+        // Taken now: an edit may already have given the model's last
+        // section properties of its own, but the page it laid out with
+        // follows the first section.
+        let document_page = self
+            .document
+            .as_deref()
+            .and_then(|document| document.page_settings.clone());
         let Some(raw) = self.raw_document.as_mut() else {
             return Ok(None);
         };
-        let mut sect_pr_ids = Vec::new();
-        Self::collect_element_ids_by_name(raw.root(), "w:sectPr", &mut sect_pr_ids);
-        if let Some(id) = sect_pr_ids.last().copied() {
+        if let Some(id) = Self::find_body_element_id(raw)
+            .and_then(|body| raw.element(body))
+            .and_then(|body| {
+                body.children.iter().rev().find_map(|child| match child {
+                    XmlNode::Element(element) if element.name == "w:sectPr" => Some(element.id),
+                    _ => None,
+                })
+            })
+        {
             return Ok(Some(id));
         }
+        // Chosen by the file, not the model (which an edit may already have
+        // changed): a file with section properties only on paragraphs lays
+        // its last section out with the document's page; one with none at
+        // all, with Word's default section.
+        let mut sect_pr_ids = Vec::new();
+        Self::collect_element_ids_by_name(raw.root(), "w:sectPr", &mut sect_pr_ids);
+        let inherited_page = document_page.filter(|_| !sect_pr_ids.is_empty());
         let mut body_ids = Vec::new();
         Self::collect_element_ids_by_name(raw.root(), "w:body", &mut body_ids);
         let body_id = body_ids
@@ -12610,30 +12867,65 @@ impl WordDocument {
                 })
                 .collect::<Vec<_>>()
         };
-        let children = [
-            ("w:pgSz", attributes(&[("w:w", "11906"), ("w:h", "16838")])),
-            (
-                "w:pgMar",
-                attributes(&[
-                    ("w:top", "1985"),
-                    ("w:right", "1701"),
-                    ("w:bottom", "1701"),
-                    ("w:left", "1701"),
-                    ("w:header", "851"),
-                    ("w:footer", "992"),
-                    ("w:gutter", "0"),
-                ]),
-            ),
-            (
-                "w:docGrid",
-                attributes(&[("w:type", "lines"), ("w:linePitch", "360")]),
-            ),
-        ]
-        .into_iter()
-        .map(|(name, attributes)| {
-            XmlNode::Element(raw.create_element(name, attributes, Vec::new()))
-        })
-        .collect();
+        let children: Vec<(&str, Vec<XmlAttribute>)> = if let Some(page) = inherited_page {
+            let twips = |name: &str, points: Option<f32>| {
+                points.map(|points| XmlAttribute {
+                    name: name.to_string(),
+                    value: ((points * 20.0).round() as i64).to_string(),
+                })
+            };
+            let landscape = page
+                .orientation
+                .as_deref()
+                .is_some_and(|orientation| orientation.eq_ignore_ascii_case("landscape"));
+            let size = [twips("w:w", page.width), twips("w:h", page.height)]
+                .into_iter()
+                .flatten()
+                .chain(landscape.then(|| XmlAttribute {
+                    name: "w:orient".to_string(),
+                    value: "landscape".to_string(),
+                }))
+                .collect();
+            let margins = [
+                twips("w:top", page.margin_top),
+                twips("w:right", page.margin_right),
+                twips("w:bottom", page.margin_bottom),
+                twips("w:left", page.margin_left),
+                twips("w:header", page.header_distance),
+                twips("w:footer", page.footer_distance),
+                twips("w:gutter", page.gutter),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            vec![("w:pgSz", size), ("w:pgMar", margins)]
+        } else {
+            vec![
+                ("w:pgSz", attributes(&[("w:w", "11906"), ("w:h", "16838")])),
+                (
+                    "w:pgMar",
+                    attributes(&[
+                        ("w:top", "1985"),
+                        ("w:right", "1701"),
+                        ("w:bottom", "1701"),
+                        ("w:left", "1701"),
+                        ("w:header", "851"),
+                        ("w:footer", "992"),
+                        ("w:gutter", "0"),
+                    ]),
+                ),
+                (
+                    "w:docGrid",
+                    attributes(&[("w:type", "lines"), ("w:linePitch", "360")]),
+                ),
+            ]
+        };
+        let children = children
+            .into_iter()
+            .map(|(name, attributes)| {
+                XmlNode::Element(raw.create_element(name, attributes, Vec::new()))
+            })
+            .collect();
         let sect_pr = raw.create_element("w:sectPr", Vec::new(), children);
         let id = raw
             .insert_node(
@@ -13449,6 +13741,11 @@ impl WordDocument {
         Ok(())
     }
 
+    /// The body and cell paragraph marks a decision deletes: the paragraphs
+    /// it joins with the next one, by their mark's decided change, and the
+    /// changes on marks with no paragraph after them to join (the last of
+    /// the body or of a cell, one above a table), which only lose the
+    /// change, as in Word.
     fn revision_join_paragraphs(
         &self,
         decision: RevisionDecision,
@@ -13456,9 +13753,9 @@ impl WordDocument {
         id_filter: Option<RevisionIdFilter<'_>>,
         range: Option<(usize, usize)>,
         targets: Option<&RevisionTargets>,
-    ) -> Result<Vec<(usize, XmlNodeId)>, String> {
+    ) -> Result<MarkDeletions, String> {
         let Some(raw) = self.raw_document.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(MarkDeletions::default());
         };
         let mut all_ids = Vec::new();
         if range.is_none() {
@@ -13485,7 +13782,14 @@ impl WordDocument {
                 .collect::<Vec<_>>(),
         );
         let mut joins = Vec::new();
+        let mut unjoined = Vec::new();
         for index in start..=end {
+            // A note paragraph's mark is in the note's part, and a text box
+            // paragraph's in both copies of the box: they are decided by
+            // [`Self::story_paragraph_marks_to_decide`].
+            if self.is_story_paragraph_surface(index) {
+                continue;
+            }
             let Some(element) = self
                 .paragraph(index)
                 .and_then(|paragraph| paragraph.node_id)
@@ -13522,24 +13826,31 @@ impl WordDocument {
             if ids.is_empty() {
                 continue;
             }
-            if ids.len() != 1
-                || (!self.joins_next_paragraph(index)
-                    && (index + 1 >= self.paragraph_count()
-                        || self
-                            .paragraph_after_removed_tables(index, &removed_tables)
-                            .is_none()))
-            {
+            if ids.len() != 1 {
                 return Err("Paragraph-mark revision cannot safely join its next paragraph".into());
             }
-            joins.push((index, ids[0]));
+            let joinable = self.joins_next_paragraph(index)
+                || (index + 1 < self.paragraph_count()
+                    && self
+                        .paragraph_after_removed_tables(index, &removed_tables)
+                        .is_some());
+            if joinable {
+                joins.push((index, ids[0]));
+            } else {
+                unjoined.push(ids[0]);
+            }
         }
         if range.is_none()
-            && joins.iter().map(|(_, id)| *id).collect::<HashSet<_>>()
+            && joins
+                .iter()
+                .map(|(_, id)| *id)
+                .chain(unjoined.iter().copied())
+                .collect::<HashSet<_>>()
                 != all_ids.into_iter().collect::<HashSet<_>>()
         {
             return Err("Paragraph-mark revision has no editable paragraph surface".into());
         }
-        Ok(joins)
+        Ok(MarkDeletions { joins, unjoined })
     }
 
     fn ensure_revision_decision_supported_in_range(
@@ -13614,7 +13925,7 @@ impl WordDocument {
                 .unwrap_or_else(|| raw.create_element("w:rPr", Vec::new(), Vec::new()));
             r_pr.children
                 .retain(|n| !matches!(n, XmlNode::Element(e) if is_mark(e)));
-            r_pr.children.extend(marks);
+            r_pr.children.extend(marks.iter().cloned());
             let p_pr_id = if let Some(p_pr) = p_pr {
                 p_pr.id
             } else {
@@ -13642,23 +13953,7 @@ impl WordDocument {
                 .map_err(|e| e.to_string())?;
             Ok(())
         };
-        if self.is_note_paragraph_surface(to) {
-            let (part, mut raw, id) = self
-                .note_paragraph_xml(to)
-                .ok_or("note paragraph XML is missing")?;
-            replace(&mut raw, id)?;
-            self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
-        } else {
-            let id = self
-                .paragraph(to)
-                .and_then(|p| p.node_id)
-                .ok_or("joined paragraph has no XML node")?;
-            let raw = self
-                .raw_document
-                .as_mut()
-                .ok_or("joined paragraph XML is missing")?;
-            replace(raw, id)?;
-        }
+        self.edit_paragraph_xml(to, replace)?;
         self.paragraph_mut(to)
             .ok_or("joined paragraph is missing")?
             .properties
@@ -13667,22 +13962,48 @@ impl WordDocument {
         Ok(())
     }
 
-    fn append_paragraph_mark_revisions_raw(
+    /// Runs `edit` on the XML of paragraph `index` where it is kept: the
+    /// document part, or the part of the note the paragraph belongs to, which
+    /// is written back after the edit. A text box paragraph is kept twice,
+    /// in the DrawingML box and its VML fallback: `edit` runs on each, as a
+    /// text edit writes both.
+    fn edit_paragraph_xml(
         &mut self,
-        paragraph_index: usize,
-        marks: &[XmlElement],
+        index: usize,
+        mut edit: impl FnMut(&mut DocxXmlDocument, XmlNodeId) -> Result<(), String>,
     ) -> Result<(), String> {
-        if marks.is_empty() {
+        if self.is_note_paragraph_surface(index) {
+            let (part, mut raw, id) = self
+                .note_paragraph_xml(index)
+                .ok_or("note paragraph XML is missing")?;
+            edit(&mut raw, id)?;
+            self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
             return Ok(());
         }
-        let paragraph_id = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
-            .ok_or("joined paragraph has no raw XML surface")?;
+        let mut ids = self.text_box_paragraph_element_ids(index);
+        if ids.is_empty() {
+            ids.extend(
+                self.paragraph(index)
+                    .and_then(|paragraph| paragraph.node_id),
+            );
+        }
+        if ids.is_empty() {
+            return Err("paragraph has no raw XML surface".into());
+        }
         let raw = self
             .raw_document
             .as_mut()
-            .ok_or("joined paragraph has no raw XML document")?;
+            .ok_or("paragraph has no raw XML document")?;
+        ids.into_iter().try_for_each(|id| edit(raw, id))
+    }
+
+    /// Adds the tracked changes `marks` to the mark of paragraph
+    /// `paragraph_id` (`w:pPr/w:rPr`), creating the properties it lacks.
+    fn append_paragraph_mark_revisions_xml(
+        raw: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        marks: &[XmlElement],
+    ) -> Result<(), String> {
         let paragraph = raw
             .element(paragraph_id)
             .ok_or("joined paragraph XML node was lost")?;
@@ -13735,7 +14056,6 @@ impl WordDocument {
             raw.insert_node(r_pr_id, insert_at, XmlNode::Element(mark.clone()))
                 .map_err(|error| error.to_string())?;
         }
-        self.refresh_paragraph_mark_revision(paragraph_index);
         Ok(())
     }
 
@@ -13744,17 +14064,16 @@ impl WordDocument {
     /// into the model, which the final view joins paragraphs by. Edits that
     /// add or decide a mark revision change only the XML.
     pub(crate) fn refresh_paragraph_mark_revision(&mut self, paragraph_index: usize) {
-        let Some(paragraph_id) = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
-        else {
-            return;
+        let note_paragraph;
+        let element = if self.is_note_paragraph_surface(paragraph_index) {
+            note_paragraph = self.paragraph_xml_element(paragraph_index);
+            note_paragraph.as_ref()
+        } else {
+            self.paragraph(paragraph_index)
+                .and_then(|paragraph| paragraph.node_id)
+                .and_then(|id| self.raw_document.as_ref()?.element(id))
         };
-        let Some(element) = self
-            .raw_document
-            .as_ref()
-            .and_then(|raw| raw.element(paragraph_id))
-        else {
+        let Some(element) = element else {
             return;
         };
         fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
@@ -13765,35 +14084,40 @@ impl WordDocument {
                 _ => None,
             })
         }
+        // A deletion stacked on another author's insertion keeps it as its
+        // insertion layer, as the reader gives it.
         let mark = child(element, "pPr")
             .and_then(|p_pr| child(p_pr, "rPr"))
             .and_then(|r_pr| {
-                r_pr.children.iter().find_map(|child| {
-                    let XmlNode::Element(mark) = child else {
-                        return None;
-                    };
-                    let kind = match mark.name.rsplit(':').next()? {
-                        "ins" => RevisionKind::Inserted,
-                        "del" => RevisionKind::Deleted,
-                        "moveFrom" => RevisionKind::MovedFrom,
-                        "moveTo" => RevisionKind::MovedTo,
-                        _ => return None,
-                    };
-                    let attribute = |name: &str| {
-                        mark.attributes
-                            .iter()
-                            .find(|attribute| attribute.name == name)
-                            .map(|attribute| attribute.value.clone())
-                    };
-                    Some(RevisionMark {
-                        kind,
-                        id: attribute("w:id"),
-                        author: attribute("w:author"),
-                        date: attribute("w:date"),
-                        date_utc: attribute("w16du:dateUtc"),
-                        insertion: None,
+                r_pr.children
+                    .iter()
+                    .filter_map(|child| {
+                        let XmlNode::Element(mark) = child else {
+                            return None;
+                        };
+                        let kind = match mark.name.rsplit(':').next()? {
+                            "ins" => RevisionKind::Inserted,
+                            "del" => RevisionKind::Deleted,
+                            "moveFrom" => RevisionKind::MovedFrom,
+                            "moveTo" => RevisionKind::MovedTo,
+                            _ => return None,
+                        };
+                        let attribute = |name: &str| {
+                            mark.attributes
+                                .iter()
+                                .find(|attribute| attribute.name == name)
+                                .map(|attribute| attribute.value.clone())
+                        };
+                        Some(RevisionMark {
+                            kind,
+                            id: attribute("w:id"),
+                            author: attribute("w:author"),
+                            date: attribute("w:date"),
+                            date_utc: attribute("w16du:dateUtc"),
+                            insertion: None,
+                        })
                     })
-                })
+                    .fold(None, |previous, mark| Some(mark.stacked_on(previous)))
             });
         let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
             return;
@@ -13818,44 +14142,47 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
     ) -> Result<(), String> {
+        let attributes = self.paragraph_mark_revision_attributes()?;
+        self.edit_paragraph_xml(paragraph_index, |raw, paragraph_id| {
+            let paragraph = raw
+                .element(paragraph_id)
+                .ok_or("paragraph break XML node was lost")?;
+            let r_pr_id = paragraph.children.iter().find_map(|child| match child {
+                XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
+                    p_pr.children.iter().find_map(|child| match child {
+                        XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
+                            Some(r_pr.id)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+            if let Some(r_pr_id) = r_pr_id {
+                let r_pr = raw
+                    .element_mut(r_pr_id)
+                    .ok_or("paragraph mark properties were lost")?;
+                r_pr.children.retain(|child| {
+                    !matches!(child, XmlNode::Element(element) if matches!(element.name.rsplit(':').next(), Some("ins" | "del")))
+                });
+                raw.rebuild_index_for_subtree(r_pr_id);
+            }
+            let mark = raw.create_element("w:ins", attributes.clone(), Vec::new());
+            Self::append_paragraph_mark_revisions_xml(raw, paragraph_id, &[mark])
+        })?;
+        self.refresh_paragraph_mark_revision(paragraph_index);
+        Ok(())
+    }
+
+    /// The `w:id`, author and dates of a tracked change to a paragraph mark
+    /// recorded now, with a fresh id.
+    fn paragraph_mark_revision_attributes(&mut self) -> Result<Vec<XmlAttribute>, String> {
         let session = self
             .recording_revision_session()
             .ok_or("paragraph break has no revision session")?;
-        let paragraph_id = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
-            .ok_or("paragraph break has no raw XML surface")?;
-        let raw = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?;
-        let paragraph = raw
-            .element(paragraph_id)
-            .ok_or("paragraph break XML node was lost")?;
-        let r_pr_id = paragraph.children.iter().find_map(|child| match child {
-            XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
-                p_pr.children.iter().find_map(|child| match child {
-                    XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
-                        Some(r_pr.id)
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
-        if let Some(r_pr_id) = r_pr_id {
-            let r_pr = raw
-                .element_mut(r_pr_id)
-                .ok_or("paragraph mark properties were lost")?;
-            r_pr.children.retain(|child| {
-                !matches!(child, XmlNode::Element(element) if matches!(element.name.rsplit(':').next(), Some("ins" | "del")))
-            });
-            raw.rebuild_index_for_subtree(r_pr_id);
-        }
-        let revision_id = self.allocate_revision_id().to_string();
         let mut attributes = vec![XmlAttribute {
             name: "w:id".into(),
-            value: revision_id,
+            value: self.allocate_revision_id().to_string(),
         }];
         for (name, value) in [
             ("w:author", session.author),
@@ -13869,12 +14196,7 @@ impl WordDocument {
                 });
             }
         }
-        let mark = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?
-            .create_element("w:ins", attributes, Vec::new());
-        self.append_paragraph_mark_revisions_raw(paragraph_index, &[mark])
+        Ok(attributes)
     }
 
     pub(crate) fn is_own_inserted_paragraph_break(&self, paragraph_index: usize) -> bool {
@@ -13947,59 +14269,50 @@ impl WordDocument {
     }
 
     fn mark_deleted_paragraph_break_raw(&mut self, paragraph_index: usize) -> Result<(), String> {
-        let session = self
-            .recording_revision_session()
-            .ok_or("paragraph break has no revision session")?;
-        let paragraph_id = self
-            .paragraph(paragraph_index)
-            .and_then(|paragraph| paragraph.node_id)
+        if self.recording_revision_session().is_none() {
+            return Err("paragraph break has no revision session".into());
+        }
+        let paragraph = self
+            .paragraph_xml_element(paragraph_index)
             .ok_or("paragraph break has no raw XML surface")?;
-        let raw = self
-            .raw_document
-            .as_ref()
-            .ok_or("paragraph break has no raw XML document")?;
-        let paragraph = raw
-            .element(paragraph_id)
-            .ok_or("paragraph break XML node was lost")?;
-        let has_existing_mark = paragraph.children.iter().any(|child| match child {
-            XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => {
-                p_pr.children.iter().any(|child| match child {
-                    XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => {
-                        r_pr.children.iter().any(|child| {
-                            matches!(child, XmlNode::Element(mark) if matches!(mark.name.rsplit(':').next(), Some("ins" | "del" | "moveFrom" | "moveTo")))
-                        })
-                    }
-                    _ => false,
-                })
-            }
-            _ => false,
-        });
-        if has_existing_mark {
+        let existing_marks: Vec<&str> = paragraph
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(p_pr) if p_pr.name.rsplit(':').next() == Some("pPr") => Some(p_pr),
+                _ => None,
+            })
+            .flat_map(|p_pr| &p_pr.children)
+            .filter_map(|child| match child {
+                XmlNode::Element(r_pr) if r_pr.name.rsplit(':').next() == Some("rPr") => Some(r_pr),
+                _ => None,
+            })
+            .flat_map(|r_pr| &r_pr.children)
+            .filter_map(|child| match child {
+                XmlNode::Element(mark) => mark
+                    .name
+                    .rsplit(':')
+                    .next()
+                    .filter(|name| matches!(*name, "ins" | "del" | "moveFrom" | "moveTo")),
+                _ => None,
+            })
+            .collect();
+        // A mark another author inserted takes the deletion after the
+        // insertion, as Word stacks them, and so does a mark a move put
+        // here: its deletion sits on the move as a deletion of moved text
+        // sits in its `w:moveTo`, whoever moved it (taking out the
+        // destination would leave the move's source without it). A mark
+        // already deleted or moved away has no room for another change.
+        if !matches!(existing_marks[..], [] | ["ins"] | ["moveTo"]) {
             return Err("paragraph break already has a review marker".into());
         }
-        let revision_id = self.allocate_revision_id().to_string();
-        let mut attributes = vec![XmlAttribute {
-            name: "w:id".into(),
-            value: revision_id,
-        }];
-        for (name, value) in [
-            ("w:author", session.author),
-            ("w:date", session.date),
-            ("w16du:dateUtc", session.date_utc),
-        ] {
-            if let Some(value) = value {
-                attributes.push(XmlAttribute {
-                    name: name.into(),
-                    value,
-                });
-            }
-        }
-        let mark = self
-            .raw_document
-            .as_mut()
-            .ok_or("paragraph break has no raw XML document")?
-            .create_element("w:del", attributes, Vec::new());
-        self.append_paragraph_mark_revisions_raw(paragraph_index, &[mark])
+        let attributes = self.paragraph_mark_revision_attributes()?;
+        self.edit_paragraph_xml(paragraph_index, |raw, paragraph_id| {
+            let mark = raw.create_element("w:del", attributes.clone(), Vec::new());
+            Self::append_paragraph_mark_revisions_xml(raw, paragraph_id, &[mark])
+        })?;
+        self.refresh_paragraph_mark_revision(paragraph_index);
+        Ok(())
     }
 
     /// Accepts tracked changes. `id_filter` narrows to the single revision
@@ -14146,6 +14459,21 @@ impl WordDocument {
         if decides_note_marks {
             return EditScope::Document;
         }
+        // So does joining note or text box paragraphs.
+        let joins_story_paragraphs = self
+            .story_paragraph_marks_to_decide(
+                RevisionDecision::from_accept(accept),
+                kind_filter,
+                id_filter,
+                start,
+                end,
+                targets,
+            )
+            .iter()
+            .any(|mark| mark.joins);
+        if joins_story_paragraphs {
+            return EditScope::Document;
+        }
         let range = (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end));
         match self.revision_join_paragraphs(
             RevisionDecision::from_accept(accept),
@@ -14154,7 +14482,9 @@ impl WordDocument {
             range,
             targets,
         ) {
-            Ok(joins) if joins.is_empty() => EditScope::Paragraphs(Some((start, end))),
+            Ok(deletions) if deletions.joins.is_empty() => {
+                EditScope::Paragraphs(Some((start, end)))
+            }
             _ => EditScope::Document,
         }
     }
@@ -14261,7 +14591,7 @@ impl WordDocument {
             )?;
         }
 
-        let joins = self.revision_join_paragraphs(
+        let MarkDeletions { joins, unjoined } = self.revision_join_paragraphs(
             decision,
             kind_filter.as_ref(),
             id_filter,
@@ -14283,6 +14613,14 @@ impl WordDocument {
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
             .collect();
+        let story_marks = self.story_paragraph_marks_to_decide(
+            decision,
+            kind_filter.as_ref(),
+            id_filter,
+            start,
+            end,
+            targets,
+        );
         let snapshot = if snapshot_on_failure {
             self.snapshot_including_package()
         } else {
@@ -14290,6 +14628,22 @@ impl WordDocument {
         };
         let formatting_count = if kind_filter.is_none() {
             match self.decide_formatting_revisions(decision, start, end, id_filter, targets) {
+                Ok(count) => count,
+                Err(error) => {
+                    if let Some(snapshot) = snapshot {
+                        self.restore_snapshot(snapshot);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            0
+        };
+        // Before the joins: a rejected section break hands the references
+        // of the section it ended to the one it started, whose own earlier
+        // properties come back here.
+        let section_count = if kind_filter.is_none() {
+            match self.decide_section_revisions(decision, start, end, id_filter, targets) {
                 Ok(count) => count,
                 Err(error) => {
                     if let Some(snapshot) = snapshot {
@@ -14313,7 +14667,9 @@ impl WordDocument {
                         &mut ids,
                     );
                 } else {
-                    for index in start..=end {
+                    for index in
+                        (start..=end).filter(|&index| !self.is_text_box_paragraph_surface(index))
+                    {
                         if let Some(element) = self
                             .paragraph(index)
                             .and_then(|paragraph| paragraph.node_id)
@@ -14338,6 +14694,7 @@ impl WordDocument {
             ids
         };
         paragraph_mark_ids.extend(joins.iter().map(|(_, id)| *id));
+        paragraph_mark_ids.extend(unjoined);
 
         let mut changed_runs = 0usize;
         let mut touched_paragraphs = Vec::new();
@@ -14576,13 +14933,40 @@ impl WordDocument {
             }
             return Err(error);
         }
+        let unsurfaced_count = match self.decide_unsurfaced_text_box_changes(
+            decision,
+            kind_filter.as_ref(),
+            id_filter,
+            (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end)),
+            targets,
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
+            }
+        };
         // Remove decided marks from the model before joins too. The shared
         // join transfers the surviving tail mark, which may itself have been
         // decided in this batch.
         if !paragraph_mark_ids.is_empty() {
+            // A note paragraph's mark is read by parsing its whole part:
+            // those the decision took are refreshed where it takes them.
             for index in 0..self.paragraph_count() {
-                self.refresh_paragraph_mark_revision(index);
+                if !self.is_note_paragraph_surface(index) {
+                    self.refresh_paragraph_mark_revision(index);
+                }
             }
+        }
+        // Last first, so the note paragraphs before a join keep their
+        // indices; rows and body joins find theirs by XML id.
+        if let Err(error) = self.decide_story_paragraph_marks(&story_marks) {
+            if let Some(snapshot) = snapshot {
+                self.restore_snapshot(snapshot);
+            }
+            return Err(error);
         }
         let decided_rows = match self.decide_rows(rows) {
             Ok(count) => count,
@@ -14604,44 +14988,23 @@ impl WordDocument {
             else {
                 continue;
             };
-            let Some(model_offset) = self
-                .paragraph(index)
-                .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
-            else {
+            if let Err(error) = self.join_reviewed_paragraph(index) {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);
                 } else {
                     self.revision_session = session;
                 }
-                return Err("paragraph selected for revision join was lost".into());
-            };
-            // After the note numbers that end the paragraph: Delete in front
-            // of one deletes the note, not the paragraph mark.
-            let position = TextPosition::new(
-                index,
-                self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
-                    .offset
-                    .max(self.rendered_paragraph_len(index)),
-            );
-            let range = SelectionRange::collapsed(position);
-            let mut selection = Some(range);
-            let mut context = CommandContext::new(self, &mut selection);
-            if let Err(error) = CommandExecutor::new().execute(
-                Box::new(DeleteTextCommand::new(range, DeleteDirection::Forward)),
-                &mut context,
-            ) {
-                if let Some(snapshot) = snapshot {
-                    self.restore_snapshot(snapshot);
-                } else {
-                    self.revision_session = session;
-                }
-                return Err(format!("failed to join reviewed paragraph mark: {error}"));
+                return Err(error);
             }
         }
         self.revision_session = session;
         if !paragraph_mark_ids.is_empty() {
+            // A note paragraph's mark is read by parsing its whole part:
+            // those the decision took are refreshed where it takes them.
             for index in 0..self.paragraph_count() {
-                self.refresh_paragraph_mark_revision(index);
+                if !self.is_note_paragraph_surface(index) {
+                    self.refresh_paragraph_mark_revision(index);
+                }
             }
         }
         let mut decided_notes: Vec<(NoteKind, String)> = Vec::new();
@@ -14670,13 +15033,228 @@ impl WordDocument {
                 return Err(error);
             }
         }
-        if !touched_paragraphs.is_empty() || !paragraph_mark_ids.is_empty() {
+        if !touched_paragraphs.is_empty()
+            || !paragraph_mark_ids.is_empty()
+            || !story_marks.is_empty()
+            || unsurfaced_count > 0
+        {
+            if let Err(error) = self.remove_decided_move_ranges() {
+                if let Some(snapshot) = snapshot {
+                    self.restore_snapshot(snapshot);
+                }
+                return Err(error);
+            }
             self.refresh_revision_counter();
         }
         Ok(changed_runs
             .saturating_add(paragraph_mark_ids.len())
+            .saturating_add(unsurfaced_count)
+            .saturating_add(story_marks.len())
             .saturating_add(formatting_count)
+            .saturating_add(section_count)
             .saturating_add(decided_rows))
+    }
+
+    /// Takes out the move range markers a decision left around no move, in
+    /// the document and in the notes parts.
+    fn remove_decided_move_ranges(&mut self) -> Result<(), String> {
+        if let Some(raw) = self.raw_document.as_mut() {
+            remove_decided_move_ranges(raw)?;
+        }
+        for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+            let Ok(part) = self.resolve_existing_notes_part_path(kind) else {
+                continue;
+            };
+            // Most notes parts hold no move: they are not parsed for it.
+            let Some(content) = self
+                .read_xml_part_content(&part)
+                .filter(|content| content.contains("RangeStart"))
+            else {
+                continue;
+            };
+            let mut raw = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
+            if remove_decided_move_ranges(&mut raw)? {
+                self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Joins paragraph `index` with the next one by deleting its mark, as
+    /// accepting a deleted mark or rejecting an inserted one does. The caller
+    /// takes the revision session away first, so the join is not tracked.
+    fn join_reviewed_paragraph(&mut self, index: usize) -> Result<(), String> {
+        let model_offset = self
+            .paragraph(index)
+            .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
+            .ok_or("paragraph selected for revision join was lost")?;
+        // After the note numbers that end the paragraph: Delete in front
+        // of one deletes the note, not the paragraph mark.
+        let position = TextPosition::new(
+            index,
+            self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
+                .offset
+                .max(self.rendered_paragraph_len(index)),
+        );
+        let range = SelectionRange::collapsed(position);
+        let mut selection = Some(range);
+        let mut context = CommandContext::new(self, &mut selection);
+        CommandExecutor::new()
+            .execute(
+                Box::new(DeleteTextCommand::new(range, DeleteDirection::Forward)),
+                &mut context,
+            )
+            .map(|_| ())
+            .map_err(|error| format!("failed to join reviewed paragraph mark: {error}"))
+    }
+
+    /// The tracked insertions, deletions and moves on note and text box
+    /// paragraph marks in `start..=end` a decision takes, read from the
+    /// paragraph's XML (a note's part, a box's DrawingML copy), so a
+    /// deletion stacked on an insertion or a move is decided too. A decision that deletes the mark joins
+    /// its paragraph with the next one; a note's or box's last paragraph has
+    /// none, and its mark only loses the change, as in Word.
+    fn story_paragraph_marks_to_decide(
+        &self,
+        decision: RevisionDecision,
+        kind_filter: Option<&RevisionKind>,
+        id_filter: Option<RevisionIdFilter<'_>>,
+        start: usize,
+        end: usize,
+        targets: Option<&RevisionTargets>,
+    ) -> Vec<StoryParagraphMark> {
+        let local =
+            |element: &XmlElement, name: &str| element.name.rsplit(':').next() == Some(name);
+        let child = |element: &XmlElement, name: &str| {
+            element.children.iter().find_map(|node| match node {
+                XmlNode::Element(child) if local(child, name) => Some(child.clone()),
+                _ => None,
+            })
+        };
+        let mut marks = Vec::new();
+        for index in start..=end {
+            // The model holds a mark's first change: a paragraph without one
+            // has none to read from the part.
+            if !self.is_story_paragraph_surface(index)
+                || self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_ref())
+                    .is_none()
+            {
+                continue;
+            }
+            let Some(r_pr) = self
+                .paragraph_xml_element(index)
+                .and_then(|paragraph| child(&paragraph, "pPr"))
+                .and_then(|p_pr| child(&p_pr, "rPr"))
+            else {
+                continue;
+            };
+            let joins_next = self.joins_next_paragraph(index);
+            for mark in r_pr.children.iter().filter_map(|node| match node {
+                XmlNode::Element(mark) => Some(mark),
+                _ => None,
+            }) {
+                let Some(kind) = tracked_change_kind(&mark.name) else {
+                    continue;
+                };
+                let id = mark
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == "w:id")
+                    .map(|attribute| attribute.value.clone());
+                if kind_filter.is_some_and(|filter| filter != &kind)
+                    || id_filter.is_some_and(|filter| !filter.matches(id.as_deref()))
+                    || targets
+                        .is_some_and(|targets| !targets.names_paragraph_mark(index, id.as_deref()))
+                {
+                    continue;
+                }
+                let joins = joins_next && decision.removes(&kind);
+                marks.push(StoryParagraphMark {
+                    index,
+                    kind,
+                    id,
+                    joins,
+                });
+            }
+        }
+        marks
+    }
+
+    /// Takes the tracked changes `marks` off their note and text box
+    /// paragraphs' marks, then joins the paragraphs whose decision deletes
+    /// the mark, last first.
+    fn decide_story_paragraph_marks(&mut self, marks: &[StoryParagraphMark]) -> Result<(), String> {
+        for mark in marks {
+            let name = tracked_change_name(&mark.kind);
+            self.edit_paragraph_xml(mark.index, |raw, paragraph_id| {
+                let local = |element: &XmlElement, local: &str| {
+                    element.name.rsplit(':').next() == Some(local)
+                };
+                // The mark was read from a text box's DrawingML copy: a VML
+                // copy saved without it has nothing to take.
+                let Some(r_pr_id) = raw
+                    .element(paragraph_id)
+                    .ok_or("paragraph-mark revision XML node was lost")?
+                    .children
+                    .iter()
+                    .find_map(|child| match child {
+                        XmlNode::Element(p_pr) if local(p_pr, "pPr") => {
+                            p_pr.children.iter().find_map(|child| match child {
+                                XmlNode::Element(r_pr) if local(r_pr, "rPr") => Some(r_pr.id),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                else {
+                    return Ok(());
+                };
+                let children = &mut raw
+                    .element_mut(r_pr_id)
+                    .ok_or("paragraph mark properties were lost")?
+                    .children;
+                let is_change = |child: &XmlNode| {
+                    matches!(child, XmlNode::Element(element) if local(element, name))
+                };
+                let id_of = |child: &XmlNode| match child {
+                    XmlNode::Element(element) => element
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.name == "w:id")
+                        .map(|attribute| attribute.value.clone()),
+                    _ => None,
+                };
+                // The box's copies were saved with ids of their own: in the
+                // copy whose ids differ, the change is the one of its kind.
+                let at = children
+                    .iter()
+                    .position(|child| is_change(child) && id_of(child) == mark.id)
+                    .or_else(|| children.iter().position(is_change));
+                if let Some(at) = at {
+                    children.remove(at);
+                }
+                raw.rebuild_index_for_subtree(r_pr_id);
+                Ok(())
+            })?;
+            self.refresh_paragraph_mark_revision(mark.index);
+        }
+        let mut joins: Vec<usize> = marks
+            .iter()
+            .filter(|mark| mark.joins)
+            .map(|mark| mark.index)
+            .collect();
+        joins.sort_unstable();
+        joins.dedup();
+        let session = self.revision_session.take();
+        let joined = joins
+            .into_iter()
+            .rev()
+            .try_for_each(|index| self.join_reviewed_paragraph(index));
+        self.revision_session = session;
+        joined
     }
 
     /// Inserts `text` at model offset `offset` of the paragraph at surface
@@ -35008,6 +35586,7 @@ impl WordDocument {
         middle.retain(|run| {
             let end = offset + run.text.len();
             let cancel = !zero_width.keeps(run)
+                && !is_note_own_number(run)
                 && run.revision.as_ref().is_some_and(|mark| {
                     mark.kind == RevisionKind::Inserted && mark.author == session.author
                 });
@@ -35022,7 +35601,10 @@ impl WordDocument {
                 rebase_comment_anchors_for_edit(paragraph, from, to, 0);
             }
         }
-        if middle.iter().all(|run| zero_width.keeps(run)) {
+        if middle
+            .iter()
+            .all(|run| zero_width.keeps(run) || is_note_own_number(run))
+        {
             left.extend(middle);
             left.extend(tail);
             normalize_break_runs(&mut left);
@@ -35079,10 +35661,15 @@ impl WordDocument {
         // A result-less field before the range's first text (an XE entry, a
         // computed field) sits at its edge, where an untracked deletion
         // leaves it. Marked deleted, it was saved outside the `w:del`, and
-        // accepting the deletion took it out of the model alone.
+        // accepting the deletion took it out of the model alone. Nor is a
+        // note's own number, which takes no text offset, part of a deletion
+        // that starts right after it: it goes only with its note.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
-            if zero_width.keeps(run) || (index < before_text && is_empty_field_result(run)) {
+            if zero_width.keeps(run)
+                || is_note_own_number(run)
+                || (index < before_text && is_empty_field_result(run))
+            {
                 continue;
             }
             run.revision = Some(deleted_over(run.revision.take(), &revision_mark));
@@ -35318,6 +35905,12 @@ impl WordDocument {
             self.paragraph_surfaces.get(index),
             Some(ParagraphSurface::TextBox { .. })
         )
+    }
+
+    /// Whether surface `index` is a note's or a text box's paragraph, whose
+    /// mark a review decision takes apart from the body's.
+    fn is_story_paragraph_surface(&self, index: usize) -> bool {
+        self.is_note_paragraph_surface(index) || self.is_text_box_paragraph_surface(index)
     }
 
     /// The zero-width runs an edit inside the paragraph at surface `index`
@@ -35572,6 +36165,25 @@ impl WordDocument {
         &self,
         index: usize,
     ) -> Option<(String, DocxXmlDocument, XmlNodeId)> {
+        let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
+            return None;
+        };
+        let (part, raw) = self.parse_notes_part(*kind)?;
+        let id = self.note_paragraph_xml_id(index, &raw)?;
+        Some((part, raw, id))
+    }
+
+    /// The path and parsed XML of the notes part of `kind`.
+    fn parse_notes_part(&self, kind: NoteKind) -> Option<(String, DocxXmlDocument)> {
+        let part = self.resolve_existing_notes_part_path(kind).ok()?;
+        #[cfg(test)]
+        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+        let raw = DocxXmlDocument::parse(&self.read_xml_part_content(&part)?).ok()?;
+        Some((part, raw))
+    }
+
+    /// The `w:p` of note paragraph `index` in `raw`, its notes part.
+    fn note_paragraph_xml_id(&self, index: usize, raw: &DocxXmlDocument) -> Option<XmlNodeId> {
         let ParagraphSurface::Note {
             kind,
             note_id,
@@ -35582,8 +36194,6 @@ impl WordDocument {
         };
         let note = kind.notes(self.document.as_ref()?).get(note_id)?;
         let ordinal = Self::paragraph_ordinal_for_path(&note.body, path)?;
-        let part = self.resolve_existing_notes_part_path(*kind).ok()?;
-        let raw = DocxXmlDocument::parse(&self.read_xml_part_content(&part)?).ok()?;
         let note = raw.root().children.iter().find_map(|node| match node {
             XmlNode::Element(element)
                 if element.name == kind.note_tag()
@@ -35596,9 +36206,30 @@ impl WordDocument {
             }
             _ => None,
         })?;
-        let ids = self.note_paragraph_element_ids(*kind, note_id, note, &raw);
-        let id = *ids.get(ordinal)?;
-        Some((part, raw, id))
+        let ids = self.note_paragraph_element_ids(*kind, note_id, note, raw);
+        ids.get(ordinal).copied()
+    }
+
+    /// The XML of note paragraph `index` as [`Self::note_paragraph_xml`]
+    /// gives it, from `parts`, which parses each notes part once for a pass
+    /// over many paragraphs.
+    pub(crate) fn note_paragraph_xml_in<'a>(
+        &self,
+        index: usize,
+        parts: &'a mut NoteParts,
+    ) -> Option<(&'a DocxXmlDocument, XmlNodeId)> {
+        let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
+            return None;
+        };
+        let slot = match kind {
+            NoteKind::Footnote => &mut parts.footnotes,
+            NoteKind::Endnote => &mut parts.endnotes,
+        };
+        let (_, raw) = slot
+            .get_or_insert_with(|| self.parse_notes_part(*kind))
+            .as_ref()?;
+        let id = self.note_paragraph_xml_id(index, raw)?;
+        Some((raw, id))
     }
 
     pub(crate) fn paragraph_xml_element(&self, index: usize) -> Option<XmlElement> {
@@ -35622,6 +36253,104 @@ impl WordDocument {
             .ok_or("note paragraph XML is missing")?;
         update(&mut raw, id);
         self.upsert_xml_part_content(&part, raw.to_string().map_err(|error| error.to_string())?);
+        Ok(())
+    }
+
+    /// The `w:p` backing paragraph `index` in each copy of its text box (the
+    /// DrawingML box, then its VML fallback), `None` in a copy without it;
+    /// else the paragraph's own.
+    pub(crate) fn paragraph_xml_copies(&self, index: usize) -> Vec<Option<ParagraphXmlCopy>> {
+        if !self.is_text_box_paragraph_surface(index) {
+            return vec![self
+                .paragraph_xml_element(index)
+                .map(|paragraph| ParagraphXmlCopy {
+                    inline: Self::inline_children(&paragraph),
+                    runs: None,
+                })];
+        }
+        let Some(raw) = self.raw_document.as_ref() else {
+            return Vec::new();
+        };
+        let slots: Vec<Option<&XmlElement>> = self
+            .text_box_paragraph_element_slots(index)
+            .into_iter()
+            .map(|id| id.and_then(|id| raw.element(id)))
+            .collect();
+        let first = slots.first().copied().flatten();
+        slots
+            .iter()
+            .enumerate()
+            .map(|(slot, paragraph)| {
+                let paragraph = (*paragraph)?;
+                let runs = (slot > 0).then(|| {
+                    first
+                        .map(|first| {
+                            Self::text_box_runs(first)
+                                .into_iter()
+                                .zip(Self::pair_text_box_runs(first, paragraph))
+                                .filter_map(|(run, copy)| Some((run.id, copy?.id)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                Some(ParagraphXmlCopy {
+                    inline: Self::inline_children(paragraph),
+                    runs,
+                })
+            })
+            .collect()
+    }
+
+    /// A paragraph's children but its `w:pPr`.
+    fn inline_children(paragraph: &XmlElement) -> Vec<XmlNode> {
+        paragraph
+            .children
+            .iter()
+            .filter(|node| {
+                !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The inline XML (all but `w:pPr`) of each copy of paragraph `index`,
+    /// as [`Self::paragraph_xml_copies`] gives them.
+    pub(crate) fn paragraph_inline_xml_copies(&self, index: usize) -> Vec<Option<Vec<XmlNode>>> {
+        self.paragraph_xml_copies(index)
+            .into_iter()
+            .map(|copy| copy.map(|copy| copy.inline))
+            .collect()
+    }
+
+    /// Appends inline XML, one per copy as [`Self::paragraph_inline_xml_copies`]
+    /// gives it, to the matching copy of paragraph `index`.
+    ///
+    /// A text box's copies are joined each in its own. Carried through the
+    /// paragraph's binding, which names one copy at most, the XML left the
+    /// fallback's runs with none, and a box, group or picture among them was
+    /// written again from the model: its own fallback and the changes the
+    /// model does not hold were dropped. Copies pair by the `w:txbxContent`
+    /// they are in, not by order, so a fallback lacking one paragraph or the
+    /// other is left as it is.
+    pub(crate) fn append_paragraph_inline_xml_copies(
+        &mut self,
+        index: usize,
+        copies: Vec<Option<Vec<XmlNode>>>,
+    ) -> Result<(), String> {
+        if !self.is_text_box_paragraph_surface(index) {
+            let inline = copies.into_iter().next().flatten().unwrap_or_default();
+            return self.insert_paragraph_inline_xml(index, inline, false);
+        }
+        let targets = self.text_box_paragraph_element_slots(index);
+        if let Some(raw) = self.raw_document.as_mut() {
+            for (id, inline) in targets.into_iter().zip(copies) {
+                if let (Some(id), Some(inline)) = (id, inline) {
+                    if let Some(paragraph) = raw.element_mut(id) {
+                        paragraph.children.extend(inline);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -35994,6 +36723,19 @@ impl WordDocument {
                 *model_offset == model && start + OBJECT_CHAR_LEN <= position.offset
             })
             .count()
+    }
+
+    /// Whether the last thing drawn before rendered `position` is an inline
+    /// picture, text box or equation ("AB🖼|¹CD"). Behind a mark and an
+    /// object at the same model offset, it tells which of them the caret
+    /// is right after.
+    pub fn rendered_position_follows_object(&self, position: TextPosition) -> bool {
+        let model = self.rendered_to_model_text_position(position).offset;
+        self.object_character_starts(position.paragraph)
+            .iter()
+            .any(|(_, model_offset, start)| {
+                *model_offset == model && start + OBJECT_CHAR_LEN == position.offset
+            })
     }
 
     /// Each inline picture and text box of paragraph `index` with its model
@@ -37064,7 +37806,7 @@ impl WordDocument {
     /// starting at the provided byte `offset`. Returns `false` when the index
     /// is out of range or the document is missing.
     pub fn split_paragraph_at(&mut self, index: usize, offset: usize) -> bool {
-        self.split_paragraph_at_keeping(index, offset, false)
+        self.split_paragraph_at_keeping(index, offset, false, 0)
     }
 
     /// Rewrites the `w:fldSimple` whose result `offset` falls inside, in the
@@ -37291,18 +38033,108 @@ impl WordDocument {
             .splice(first..first, ids[..3].iter().map(|&id| code_model_run(id)));
     }
 
+    /// After a split, moves the comment references that start the second
+    /// paragraph `tail` to the end of the first, `head`, when `head`'s XML
+    /// kept their ranges' ends: Word keeps a reference right after its
+    /// range end. The XML split leaves an end at the split before it, but
+    /// the reference's run went with the text after, so Enter right after
+    /// the text or picture a comment ends with ("AB🖼]※|CD") ended the range
+    /// in one paragraph and referenced it from the next (#1153). The runs
+    /// moved keep their ids, which the head's XML holds.
+    fn keep_comment_references_with_range_ends(&mut self, head: usize, tail: usize) {
+        let ends: HashSet<String> = self
+            .paragraph(head)
+            .and_then(|paragraph| paragraph.node_id)
+            .and_then(|id| self.raw_document.as_ref()?.element(id))
+            .map(|paragraph| {
+                paragraph
+                    .children
+                    .iter()
+                    .filter_map(|child| match child {
+                        XmlNode::Element(element) if element.name == "w:commentRangeEnd" => element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "w:id")
+                            .map(|attribute| attribute.value.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ends.is_empty() {
+            return;
+        }
+        let Some(tail_paragraph) = self.paragraph_mut(tail) else {
+            return;
+        };
+        let count = tail_paragraph
+            .runs
+            .iter()
+            .take_while(|run| {
+                run.text.is_empty()
+                    && !run.comment_reference_ids.is_empty()
+                    && run.comment_reference_ids.iter().all(|id| ends.contains(id))
+            })
+            .count();
+        if count == 0 {
+            return;
+        }
+        let moved: Vec<Run> = tail_paragraph.runs.drain(..count).collect();
+        let mut markers = Vec::new();
+        tail_paragraph.comment_markers.retain(|marker| {
+            let moves = marker.position == 0
+                && moved
+                    .iter()
+                    .any(|run| run.comment_reference_ids.contains(&marker.id));
+            if moves {
+                markers.push(marker.clone());
+            }
+            !moves
+        });
+        let Some(head_paragraph) = self.paragraph_mut(head) else {
+            return;
+        };
+        let head_len = paragraph_text_len(head_paragraph);
+        head_paragraph.runs.extend(moved);
+        head_paragraph
+            .comment_markers
+            .extend(markers.into_iter().map(|mut marker| {
+                marker.position = head_len;
+                marker
+            }));
+    }
+
     /// [`Self::split_paragraph_at`], with the note references at `offset`
     /// kept before the split when `references_before`: Enter with the caret
-    /// after a reference mark ("Hello¹|") leaves the mark where it is.
+    /// after a reference mark ("Hello¹|") leaves the mark where it is. So
+    /// are the first `objects_before` inline objects at `offset`, those the
+    /// caret is after ("AB🖼|C", see
+    /// [`Self::rendered_objects_before_caret`]).
     pub fn split_paragraph_at_keeping(
         &mut self,
         index: usize,
         offset: usize,
         references_before: bool,
+        objects_before: usize,
     ) -> bool {
+        let Some(paragraph) = self.paragraph(index) else {
+            return false;
+        };
+        // Use the same character boundary for the model, its comment ranges,
+        // and the XML markers. Splitting only the run at a UTF-8 boundary left
+        // comment offsets rebased by a different number of bytes.
+        let mut offset = offset.min(paragraph_text_len(paragraph));
+        while offset > 0 && !paragraph_text_is_char_boundary(paragraph, offset) {
+            offset -= 1;
+        }
         let surface = match self.paragraph_surfaces.get(index).cloned() {
             Some(surface) => surface,
             None => return false,
+        };
+        let kept_objects = ObjectsBeforeSplit {
+            count: objects_before,
+            equations: self.equations_are_objects(index).0,
+            references: references_before,
         };
 
         match surface {
@@ -37328,7 +38160,7 @@ impl WordDocument {
                 } else {
                     zero_width
                 };
-                let source_node_id = {
+                let (source_node_id, head_runs) = {
                     let Some(doc) = self.document_mut() else {
                         return false;
                     };
@@ -37343,23 +38175,33 @@ impl WordDocument {
                         offset,
                         true,
                         &zero_width,
+                        kept_objects,
                     );
 
                     let Some(result) = split_result else {
                         return false;
                     };
 
+                    let head_runs = Self::locate_paragraph(&body.elements, &original_path)
+                        .map(Self::split_head_run_ids)
+                        .unwrap_or_default();
                     if result.body_insert_index.is_some() {
                         Self::rebuild_section_ranges(doc);
                     }
 
-                    result.source_node_id
+                    (result.source_node_id, head_runs)
                 };
 
                 let (new_node_id_created, tail_run_copies) =
                     match (self.raw_document.as_mut(), source_node_id) {
                         (Some(raw), Some(source_node_id)) => {
-                            match Self::split_paragraph_element(raw, source_node_id, offset) {
+                            match Self::split_paragraph_element(
+                                raw,
+                                source_node_id,
+                                offset,
+                                objects_before,
+                                Some(&head_runs),
+                            ) {
                                 Some((new_node_id, copies)) => (Some(new_node_id), copies),
                                 None => (None, SplitTailCopies::default()),
                             }
@@ -37369,6 +38211,12 @@ impl WordDocument {
 
                 if !self.update_paragraph_surfaces_after_body_split(surface_index, &original_path) {
                     self.rebuild_paragraph_surfaces();
+                }
+                if let (Some(head), Some(tail)) = (
+                    self.surface_index_for_body(body_index),
+                    self.surface_index_for_body(body_index + 1),
+                ) {
+                    self.keep_comment_references_with_range_ends(head, tail);
                 }
                 if let Some(surface_idx) = self.surface_index_for_body(body_index + 1) {
                     if let Some(paragraph) = self.paragraph_mut(surface_idx) {
@@ -37434,7 +38282,13 @@ impl WordDocument {
                         else {
                             continue;
                         };
-                        let split = Self::split_paragraph_element(raw, paragraph_id, offset);
+                        let split = Self::split_paragraph_element(
+                            raw,
+                            paragraph_id,
+                            offset,
+                            objects_before,
+                            None,
+                        );
                         // The model binds to the first box; syncing gives the
                         // fallback the same runs by position.
                         if content_index == 0 {
@@ -37458,6 +38312,7 @@ impl WordDocument {
                     &block_path,
                     offset,
                     Some(&zero_width),
+                    kept_objects,
                 ) {
                     return false;
                 }
@@ -37494,7 +38349,11 @@ impl WordDocument {
                                     );
                                 }
                             }
-                            self.sync_paragraph_text(surface);
+                            // As in the body: the split moved a box, group
+                            // or picture of the paragraph whole. Writing it
+                            // from the model dropped a box's own fallback and
+                            // the changes the model does not hold.
+                            self.sync_paragraph_text_preserving_drawings(surface);
                         }
                     }
                 }
@@ -37513,9 +38372,12 @@ impl WordDocument {
                 else {
                     return false;
                 };
-                let Ok((part, xml)) =
-                    self.edit_note_paragraph_structure_xml(kind, &note_id, ordinal, Some(offset))
-                else {
+                let Ok((part, xml)) = self.edit_note_paragraph_structure_xml(
+                    kind,
+                    &note_id,
+                    ordinal,
+                    Some((offset, objects_before)),
+                ) else {
                     return false;
                 };
                 let Some(doc) = self.document_mut() else {
@@ -37543,7 +38405,8 @@ impl WordDocument {
                         marker.has_endnote_ref = kind == NoteKind::Endnote;
                         marker
                     });
-                if !Self::split_paragraph_by_path(&mut note.body, &path, offset, None) {
+                if !Self::split_paragraph_by_path(&mut note.body, &path, offset, None, kept_objects)
+                {
                     return false;
                 }
                 if let Some(marker) = marker {
@@ -37844,6 +38707,7 @@ impl WordDocument {
         offset: usize,
         track_body_index: bool,
         zero_width: &ZeroWidthRuns,
+        objects_before: ObjectsBeforeSplit,
     ) -> Option<SplitInfo> {
         let mut index = 0usize;
         while index < elements.len() {
@@ -37866,6 +38730,7 @@ impl WordDocument {
                                 zero_width,
                             )
                         };
+                        objects_before.keep(&mut paragraph.runs, &mut tail_runs);
 
                         // Whole runs keep the id of their XML run, for
                         // `split_paragraph_at` to bind them to its copy in
@@ -37970,6 +38835,7 @@ impl WordDocument {
                         remaining,
                         offset,
                         zero_width,
+                        objects_before,
                     ) {
                         return Some(info);
                     }
@@ -37990,6 +38856,7 @@ impl WordDocument {
         remaining: &mut usize,
         offset: usize,
         zero_width: &ZeroWidthRuns,
+        objects_before: ObjectsBeforeSplit,
     ) -> Option<SplitInfo> {
         for row in &mut table.rows {
             for cell in &mut row.cells {
@@ -37999,6 +38866,7 @@ impl WordDocument {
                     offset,
                     false,
                     zero_width,
+                    objects_before,
                 ) {
                     return Some(info);
                 }
@@ -38133,17 +39001,7 @@ impl WordDocument {
     }
 
     /// Splits the run sequence at `offset`, returning the trailing runs while
-    /// leaving the head portion in place and clearing XML identifiers.
-    fn split_runs(runs: &mut Vec<Run>, offset: usize) -> Vec<Run> {
-        let mut right = Self::split_runs_keeping_ids(runs, offset);
-        for run in &mut right {
-            run.node_id = None;
-            run.text_node_id = None;
-        }
-        right
-    }
-
-    /// [`Self::split_runs`], except that the trailing runs that were not cut
+    /// leaving the head portion in place. The trailing runs that were not cut
     /// keep their XML identifiers; the right half of a run cut in two has
     /// none.
     fn split_runs_keeping_ids(runs: &mut Vec<Run>, offset: usize) -> Vec<Run> {
@@ -38309,16 +39167,25 @@ impl WordDocument {
     /// Splits the `w:p` at `paragraph_id` at text `offset`: the element keeps
     /// the head and a copy holding the tail goes right after it. Returns the
     /// copy's id and each XML run moved to the tail mapped to its copy.
+    /// `head_runs` are the XML elements the model's head paragraph still
+    /// points at (see [`Self::split_head_run_ids`]), when the model split
+    /// first.
     fn split_paragraph_element(
         raw: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
         offset: usize,
+        objects_before: usize,
+        head_runs: Option<&HashSet<XmlNodeId>>,
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
         let mut original = raw.element(paragraph_id).cloned()?;
-        let (mut head_children, tail_children) =
-            Self::split_paragraph_anchor_children(&original.children, offset);
+        let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
+            &original.children,
+            offset,
+            objects_before,
+            head_runs,
+        );
         // The tail keeps the original paragraph mark: its section break (see
         // the model split) and its revision.
         Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
@@ -38481,9 +39348,29 @@ impl WordDocument {
         }
     }
 
+    /// The XML elements the runs of `head`, a split's first paragraph in the
+    /// model, point at: their `w:r`s and their fields' source elements.
+    fn split_head_run_ids(head: &Paragraph) -> HashSet<XmlNodeId> {
+        head.runs
+            .iter()
+            .flat_map(|run| {
+                [
+                    run.node_id,
+                    run.field.as_ref().and_then(|field| field.source_field_id),
+                ]
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Splits a paragraph's children at text `offset`. `head_runs`, when
+    /// given, places a simple field holding range markers on the side the
+    /// model put its run (see the field arm below).
     fn split_paragraph_anchor_children(
         children: &[XmlNode],
         offset: usize,
+        mut objects_before: usize,
+        head_runs: Option<&HashSet<XmlNodeId>>,
     ) -> (Vec<XmlNode>, Vec<XmlNode>) {
         fn text_len(node: &XmlNode) -> usize {
             match node {
@@ -38499,8 +39386,10 @@ impl WordDocument {
                         .sum(),
                     "w:tab" | "w:ptab" | "w:br" | "w:cr" | "w:softHyphen" | "w:noBreakHyphen"
                     | "w:sym" => 1,
-                    // A ruby's guide text is drawn above its base, not in the body.
-                    "w:rt" => 0,
+                    // A ruby's guide text is drawn above its base, not in the body;
+                    // a text box's is its own story. Counted, a marker after a
+                    // box went to the side of a split past its place.
+                    "w:rt" | "w:txbxContent" => 0,
                     _ => element.children.iter().map(text_len).sum(),
                 },
                 XmlNode::Comment(_) => 0,
@@ -38543,22 +39432,25 @@ impl WordDocument {
             matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
         }
 
-        /// The range markers anywhere in `nodes`, in document order.
-        fn collect_range_markers(nodes: &[XmlNode], out: &mut Vec<XmlNode>) {
-            for node in nodes {
-                match node {
-                    node if is_range_marker(node) => out.push(node.clone()),
-                    XmlNode::Element(element) => collect_range_markers(&element.children, out),
-                    _ => {}
-                }
-            }
+        /// Whether `element` holds any of `ids` at any depth.
+        fn holds_any(element: &XmlElement, ids: &HashSet<XmlNodeId>) -> bool {
+            element.children.iter().any(|node| {
+                matches!(node, XmlNode::Element(child) if ids.contains(&child.id) || holds_any(child, ids))
+            })
         }
 
-        fn strip_range_markers(element: &mut XmlElement) {
-            element.children.retain(|node| !is_range_marker(node));
-            for node in &mut element.children {
-                if let XmlNode::Element(child) = node {
-                    strip_range_markers(child);
+        /// Records every range start anywhere in `nodes` as gone to the tail.
+        fn note_tail_starts<'a>(
+            nodes: &'a [XmlNode],
+            tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+        ) {
+            for node in nodes {
+                if let XmlNode::Element(element) = node {
+                    match range_marker(element) {
+                        Some((kind, false)) => tail_starts.push((kind, anchor_id(element))),
+                        Some(_) => {}
+                        None => note_tail_starts(&element.children, tail_starts),
+                    }
                 }
             }
         }
@@ -38654,13 +39546,27 @@ impl WordDocument {
         fn split<'a>(
             children: &'a [XmlNode],
             offset: usize,
+            head_runs: Option<&HashSet<XmlNodeId>>,
             position: &mut usize,
             // Ranges whose start went to the tail, by kind and id.
             tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+            objects_kept: &mut usize,
+            object_at_split: &mut bool,
         ) -> (Vec<XmlNode>, Vec<XmlNode>) {
             let mut head = Vec::new();
             let mut tail = Vec::new();
             for child in children {
+                let before_split = *position < offset || (*position == offset && *objects_kept > 0);
+                if *position == offset
+                    && matches!(child, XmlNode::Element(run)
+                        if run.name == "w:r" && WordDocument::is_object_run_element(run))
+                {
+                    if *objects_kept > 0 {
+                        *objects_kept -= 1;
+                    } else {
+                        *object_at_split = true;
+                    }
+                }
                 let element = match child {
                     XmlNode::Element(element) => Some(element),
                     _ => None,
@@ -38687,7 +39593,7 @@ impl WordDocument {
                     });
                 let anchor = element.and_then(|element| Some((range_marker(element)?, element)));
                 if let Some(modeled) = zero_width_field {
-                    if *position < offset || (*position == offset && !modeled) {
+                    if before_split || (*position == offset && !modeled) {
                         head.push(child.clone());
                     } else {
                         tail.push(child.clone());
@@ -38698,8 +39604,11 @@ impl WordDocument {
                     // unless its start went to the tail: a collapsed range
                     // (Word's `_GoBack`, an empty comment) at the split moves
                     // whole instead of ending a paragraph before it starts.
-                    let to_head = *position < offset
-                        || (*position == offset && is_end_anchor && !tail_starts.contains(&key));
+                    let to_head = before_split
+                        || (*position == offset
+                            && is_end_anchor
+                            && !*object_at_split
+                            && !tail_starts.contains(&key));
                     if to_head {
                         head.push(child.clone());
                     } else {
@@ -38709,38 +39618,46 @@ impl WordDocument {
                         tail.push(child.clone());
                     }
                 } else if let Some(field) = element.filter(|element| {
-                    element.name == "w:fldSimple"
-                        && *position + text_len(child) > offset
-                        && contains_range_marker(element)
+                    element.name == "w:fldSimple" && contains_range_marker(element)
                 }) {
-                    // The sync rebuilds a simple field the split reaches from
-                    // the model, dropping the markers in it: they go just
-                    // outside the field instead, starts before it and ends
-                    // after it, on the side of the split each falls on.
-                    let (head_children, tail_children) =
-                        split(&field.children, offset, position, tail_starts);
-                    let mut field = field.clone();
-                    strip_range_markers(&mut field);
-                    for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
-                    {
-                        let mut markers = Vec::new();
-                        collect_range_markers(&children, &mut markers);
-                        let (ends, starts): (Vec<_>, Vec<_>) =
-                            markers.into_iter().partition(|node| {
-                                matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
-                            });
-                        side.extend(starts);
-                        side.push(XmlNode::Element(field.clone()));
-                        side.extend(ends);
+                    // A simple field keeps the range markers in it and goes
+                    // whole to the side its model run went to: each half's
+                    // runs stay bound to their XML, so the sync keeps the
+                    // field as written. Rebuilt from the model instead, it
+                    // lost its markers or became plain text. The split never
+                    // falls inside an editable result (that field was made
+                    // complex first), but this count is no model offset: it
+                    // includes the cached result of a field the model holds
+                    // as one unit (QUOTE, AUTHOR) and leaves out a note
+                    // reference mark. Without the model's runs (a note is
+                    // rebuilt from the model anyway), one at or after the
+                    // split moves with the text after it.
+                    let to_tail = match head_runs {
+                        Some(head_runs) => {
+                            !head_runs.contains(&field.id) && !holds_any(field, head_runs)
+                        }
+                        None => *position >= offset,
+                    };
+                    if to_tail {
+                        note_tail_starts(&field.children, tail_starts);
+                        tail.push(child.clone());
+                    } else {
+                        head.push(child.clone());
                     }
-                    continue;
                 } else if let Some(container) = element.filter(|element| {
                     !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
                         && !element.children.is_empty()
                 }) {
                     let began_before_split = *position < offset;
-                    let (head_children, tail_children) =
-                        split(&container.children, offset, position, tail_starts);
+                    let (head_children, tail_children) = split(
+                        &container.children,
+                        offset,
+                        head_runs,
+                        position,
+                        tail_starts,
+                        objects_kept,
+                        object_at_split,
+                    );
                     head.push(shell(container, head_children, true));
                     if began_before_split && container.name != "w:sdtContent" {
                         // The tail's sync rebuilds a container the split fell
@@ -38762,7 +39679,15 @@ impl WordDocument {
             (head, tail)
         }
 
-        split(children, offset, &mut 0, &mut Vec::new())
+        split(
+            children,
+            offset,
+            head_runs,
+            &mut 0,
+            &mut Vec::new(),
+            &mut objects_before,
+            &mut false,
+        )
     }
 
     #[cfg_attr(
@@ -40000,7 +40925,7 @@ impl WordDocument {
         kind: NoteKind,
         note_id: &str,
         ordinal: usize,
-        split_offset: Option<usize>,
+        split_at: Option<(usize, usize)>,
     ) -> Result<(String, String), String> {
         let part = self.ensure_notes_part(kind)?;
         let existing = self
@@ -40027,7 +40952,7 @@ impl WordDocument {
         let paragraphs = self.note_paragraph_element_ids(kind, note_id, note, &raw);
         let id = *paragraphs.get(ordinal).ok_or("note paragraph is missing")?;
         let path = raw.path(id).ok_or("note paragraph path is missing")?;
-        if let Some(offset) = split_offset {
+        if let Some((offset, objects_before)) = split_at {
             let parent = raw
                 .parent_id(id)
                 .ok_or("note paragraph parent is missing")?;
@@ -40036,7 +40961,7 @@ impl WordDocument {
                 .cloned()
                 .ok_or("note paragraph is missing")?;
             let (head_children, tail_children) =
-                Self::split_paragraph_anchor_children(&tail.children, offset);
+                Self::split_paragraph_anchor_children(&tail.children, offset, objects_before, None);
             raw.element_mut(id)
                 .ok_or("note paragraph is missing")?
                 .children = head_children;
@@ -46134,6 +47059,27 @@ fn normalize_background_hex(input: &str) -> Option<String> {
 /// file left unidentified.
 type FormattingRevisionTarget = (usize, usize, Option<String>, String);
 
+/// What [`WordDocument::revision_join_paragraphs`] finds a decision
+/// deletes: the paragraphs it joins with the next one, each with its
+/// mark's decided change, and the decided changes of marks with no
+/// paragraph after them to join.
+#[derive(Debug, Default)]
+struct MarkDeletions {
+    joins: Vec<(usize, XmlNodeId)>,
+    unjoined: Vec<XmlNodeId>,
+}
+
+/// A tracked change on the mark of a note or text box paragraph that a
+/// review decision takes.
+#[derive(Debug)]
+struct StoryParagraphMark {
+    index: usize,
+    kind: RevisionKind,
+    id: Option<String>,
+    /// Whether deciding it deletes the mark, joining the next paragraph.
+    joins: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RevisionTargets {
     runs: HashMap<usize, Vec<(usize, usize, Option<String>)>>,
@@ -46201,6 +47147,14 @@ impl RevisionTargets {
 
     fn has_paragraph_mark(&self, paragraph: usize) -> bool {
         self.marks.contains_key(&paragraph)
+    }
+
+    /// Whether a target names the paragraph-mark revision `id` of
+    /// `paragraph`.
+    fn names_paragraph_mark(&self, paragraph: usize, id: Option<&str>) -> bool {
+        self.marks
+            .get(&paragraph)
+            .is_some_and(|ids| ids.iter().any(|wanted| wanted.as_deref() == id))
     }
 
     fn contains_run(&self, paragraph: usize, start: usize, end: usize, id: Option<&str>) -> bool {
@@ -46323,18 +47277,10 @@ fn has_unhandled_paragraph_mark_revision(
                     XmlNode::Element(child) => Some(child),
                     _ => None,
                 }) {
-                    let kind = match mark.name.rsplit(':').next() {
-                        Some("ins") => RevisionKind::Inserted,
-                        Some("del") => RevisionKind::Deleted,
-                        _ => continue,
+                    let Some(kind) = tracked_change_kind(&mark.name) else {
+                        continue;
                     };
-                    if decision.is_some_and(|decision| {
-                        matches!(
-                            (decision, &kind),
-                            (RevisionDecision::Accept, RevisionKind::Inserted)
-                                | (RevisionDecision::Reject, RevisionKind::Deleted)
-                        )
-                    }) {
+                    if decision.is_some_and(|decision| !decision.removes(&kind)) {
                         continue;
                     }
                     if kind_filter.is_some_and(|filter| filter != &kind) {
@@ -46399,17 +47345,10 @@ fn collect_paragraph_mark_revision_ids(
                     XmlNode::Element(child) => Some(child),
                     _ => None,
                 }) {
-                    let kind = match mark.name.rsplit(':').next() {
-                        Some("ins") => RevisionKind::Inserted,
-                        Some("del") => RevisionKind::Deleted,
-                        _ => continue,
+                    let Some(kind) = tracked_change_kind(&mark.name) else {
+                        continue;
                     };
-                    let needs_join = matches!(
-                        (decision, &kind),
-                        (RevisionDecision::Accept, RevisionKind::Deleted)
-                            | (RevisionDecision::Reject, RevisionKind::Inserted)
-                    );
-                    if needs_join != join
+                    if decision.removes(&kind) != join
                         || kind_filter.is_some_and(|filter| filter != &kind)
                         || id_filter.is_some_and(|filter| !filter.matches_mark(mark))
                     {
@@ -46419,6 +47358,13 @@ fn collect_paragraph_mark_revision_ids(
                 }
             }
         }
+    }
+    // A text box's paragraphs are surfaces of their own, decided with both
+    // copies of the box by [`WordDocument::story_paragraph_marks_to_decide`]:
+    // collected with the paragraph holding the box too, their marks were
+    // taken twice.
+    if element.name.rsplit(':').next() == Some("txbxContent") {
+        return;
     }
     for child in element.children.iter().filter_map(|node| match node {
         XmlNode::Element(child) => Some(child),
@@ -46430,7 +47376,7 @@ fn collect_paragraph_mark_revision_ids(
 
 /// Whether `run` is a note's own number: the `w:footnoteRef` or
 /// `w:endnoteRef` that opens a footnote or endnote, with no text of its own.
-fn is_note_own_number(run: &Run) -> bool {
+pub(crate) fn is_note_own_number(run: &Run) -> bool {
     (run.has_footnote_ref || run.has_endnote_ref)
         && run.text.is_empty()
         && run.footnote_reference_ids.is_empty()
@@ -46451,11 +47397,117 @@ fn deleted_over(previous: Option<RevisionMark>, deletion: &RevisionMark) -> Revi
     mark
 }
 
+/// Takes out of `raw` the move range markers (`w:moveFromRangeStart` and
+/// `End`, `w:moveToRangeStart` and `End`) that no longer bracket any of
+/// their move: a decision taking a move's source or destination takes its
+/// range with it, as Word does. Returns whether it took any.
+fn remove_decided_move_ranges(raw: &mut DocxXmlDocument) -> Result<bool, String> {
+    enum Item {
+        Start(bool, String, XmlNodeId),
+        End(bool, String, XmlNodeId),
+        /// A part of a move: its text, or a paragraph mark it carries.
+        Moved(bool),
+    }
+    fn walk(element: &XmlElement, items: &mut Vec<Item>) {
+        let id = || {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name.rsplit(':').next() == Some("id"))
+                .map(|attribute| attribute.value.clone())
+                .unwrap_or_default()
+        };
+        let local = element.name.rsplit(':').next().unwrap_or_default();
+        match local {
+            "moveFromRangeStart" | "moveToRangeStart" => {
+                items.push(Item::Start(local.starts_with("moveFrom"), id(), element.id));
+                return;
+            }
+            "moveFromRangeEnd" | "moveToRangeEnd" => {
+                items.push(Item::End(local.starts_with("moveFrom"), id(), element.id));
+                return;
+            }
+            "moveFrom" | "moveTo" => items.push(Item::Moved(local == "moveFrom")),
+            _ => {}
+        }
+        let children = element.children.iter().filter_map(|node| match node {
+            XmlNode::Element(child) => Some(child),
+            _ => None,
+        });
+        if local == "p" {
+            // A paragraph's mark ends it: a move it carries is read there,
+            // after the range markers inside the paragraph.
+            let is_properties = |child: &&XmlElement| child.name.rsplit(':').next() == Some("pPr");
+            let (properties, content): (Vec<_>, Vec<_>) = children.partition(is_properties);
+            for child in content.into_iter().chain(properties) {
+                walk(child, items);
+            }
+        } else {
+            for child in children {
+                walk(child, items);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    walk(raw.root(), &mut items);
+    let mut removed = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let Item::Start(from, id, start) = item else {
+            continue;
+        };
+        // A join can carry the start past an end between paragraphs: the
+        // markers then bracket nothing, the wrong way round.
+        let Some((end_at, end)) = items
+            .iter()
+            .enumerate()
+            .find_map(|(end_at, item)| match item {
+                Item::End(end_from, end_id, end) if end_from == from && end_id == id => {
+                    Some((end_at, *end))
+                }
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if end_at > at
+            && items[at + 1..end_at]
+                .iter()
+                .any(|item| matches!(item, Item::Moved(moved_from) if moved_from == from))
+        {
+            continue;
+        }
+        removed.extend([*start, end]);
+    }
+    // Last first, so the paths of those before stay put.
+    let mut paths = removed
+        .into_iter()
+        .filter_map(|id| raw.path(id))
+        .collect::<Vec<_>>();
+    paths.sort_by(|a, b| b.as_slice().cmp(a.as_slice()));
+    paths.dedup();
+    for path in &paths {
+        raw.remove_node(path).map_err(|error| error.to_string())?;
+    }
+    Ok(!paths.is_empty())
+}
+
 fn collect_max_revision_id(element: &XmlElement) -> u32 {
     fn recurse(element: &XmlElement, max_id: &mut u32) {
+        // A move's ids are revision ids too: left out, a change recorded
+        // on a moved paragraph mark took the id of the `w:moveTo` beside
+        // it, and a decision by that id reached the move instead.
         if matches!(
             element.name.as_str(),
-            "w:ins" | "w:del" | "w:rPrChange" | "w:pPrChange"
+            "w:ins"
+                | "w:del"
+                | "w:moveFrom"
+                | "w:moveTo"
+                | "w:moveFromRangeStart"
+                | "w:moveFromRangeEnd"
+                | "w:moveToRangeStart"
+                | "w:moveToRangeEnd"
+                | "w:rPrChange"
+                | "w:pPrChange"
         ) {
             for attr in &element.attributes {
                 if attr.name == "w:id" {
@@ -47340,8 +48392,26 @@ fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
     run == 0 && offset > 0
 }
 
+/// The notes parts a pass over note paragraphs read, each parsed once
+/// ([`WordDocument::note_paragraph_xml_in`]).
+#[derive(Default)]
+pub(crate) struct NoteParts {
+    footnotes: Option<Option<(String, DocxXmlDocument)>>,
+    endnotes: Option<Option<(String, DocxXmlDocument)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a note paragraph's part was parsed on this thread.
+    static NOTE_PART_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
+    mod note_mark_refresh {
+        include!("word_document_note_mark_refresh_tests.rs");
+    }
+
     mod body_index {
         include!("word_document_body_index_tests.rs");
     }
@@ -49353,7 +50423,7 @@ mod tests {
     }
 
     #[test]
-    fn paragraph_mark_at_container_edge_fails_without_partial_acceptance() {
+    fn paragraph_mark_at_container_edge_only_loses_its_change() {
         let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:tbl><w:tr><w:tc><w:p><w:pPr><w:rPr><w:del w:id="31"/></w:rPr></w:pPr><w:ins w:id="32"><w:r><w:t>Cell</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>
 <w:p><w:r><w:t>Body</w:t></w:r></w:p>
@@ -49361,9 +50431,16 @@ mod tests {
         let data = build_document_docx(document_xml);
         let mut word_doc =
             executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
-        let before = exported_document_xml(&word_doc);
-        assert!(word_doc.accept_revisions(None, None, None, None).is_err());
-        assert_eq!(exported_document_xml(&word_doc), before);
+        // The cell's last mark has no paragraph to join: accepting its
+        // deletion takes the change off it, as Word does.
+        assert_eq!(word_doc.accept_revisions(None, None, None, None), Ok(2));
+        let xml = exported_document_xml(&word_doc);
+        assert!(
+            !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+            "{xml}"
+        );
+        assert_eq!(word_doc.paragraph_count(), 2);
+        assert_eq!(word_doc.paragraph(0).map(paragraph_text_len), Some(4));
     }
 
     #[test]

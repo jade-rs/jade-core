@@ -155,7 +155,8 @@ fn main() {
             doc.export_pdf_with_options(options)
         } else {
             doc.export_pdf_for_word_print_comparison(options)
-        }.unwrap();
+        }
+        .unwrap();
         std::fs::write(pdf_path, pdf).unwrap();
     }
     if !without_page_image {

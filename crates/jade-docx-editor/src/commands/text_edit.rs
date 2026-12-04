@@ -1120,14 +1120,90 @@ impl ZeroWidthRuns {
     }
 
     /// Whether `run` is a note reference, or a part of a field with no text
-    /// of its own, that a split at it leaves before it.
+    /// of its own, that a split at it leaves before it. An inline picture
+    /// or text box is not: it is drawn after the caret Word shows behind a
+    /// mark ("AB¹|🖼CD"), and Enter there moves it down (#1153).
     fn stays_before_split(&self, run: &Run) -> bool {
         self.references_before_split
             && run.text.is_empty()
+            && !crate::word_document::WordDocument::is_inline_object_run(run)
             && (!run.footnote_reference_ids.is_empty()
                 || !run.endnote_reference_ids.is_empty()
                 || run.field.is_some()
                 || self.keeps(run))
+    }
+}
+
+/// The inline objects a paragraph split keeps before it: the caret Word
+/// shows right after a picture or text box ("AB🖼|C") is at the object's
+/// model offset, as the caret in front of it is, and Enter there leaves the
+/// object in the first paragraph. The split by offset alone sent it to the
+/// second (#1150).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ObjectsBeforeSplit {
+    /// How many object characters at the split the caret is after
+    /// (`WordDocument::rendered_objects_before_caret`).
+    pub count: usize,
+    /// Whether the paragraph's inline equations are object characters too
+    /// (`WordDocument::equations_are_objects`).
+    pub equations: bool,
+    /// Whether the caret is behind a note reference mark at the split
+    /// (`WordDocument::rendered_position_follows_reference_mark`): the
+    /// marks after the kept objects stay with them, as a mark at the split
+    /// does ("AB🖼¹|CD" gives "AB🖼¹" / "CD"), and so does whatever empty
+    /// run sits between (a comment's reference, an XE field).
+    pub references: bool,
+}
+
+impl ObjectsBeforeSplit {
+    /// Moves the runs at the front of `tail`, up to and with the
+    /// `count`th object, to the end of `head`. A split at the objects'
+    /// offset puts them, and the empty runs between them, in `tail`.
+    pub(crate) fn keep(self, head: &mut Vec<Run>, tail: &mut Vec<Run>) {
+        if self.count == 0 {
+            return;
+        }
+        let mut seen = 0;
+        for (index, run) in tail.iter().enumerate() {
+            if !run.text.is_empty() {
+                return;
+            }
+            if crate::word_document::WordDocument::is_inline_object_run(run)
+                || (self.equations && crate::word_document::WordDocument::is_inline_math_run(run))
+            {
+                seen += 1;
+                if seen == self.count {
+                    // Through the last mark before the next text or
+                    // object: a comment's reference or a field with no
+                    // text (an XE entry) between them goes along.
+                    let marks = if self.references {
+                        tail[index + 1..]
+                            .iter()
+                            .take_while(|run| {
+                                run.text.is_empty()
+                                    && !crate::word_document::WordDocument::is_inline_object_run(
+                                        run,
+                                    )
+                                    && !(self.equations
+                                        && crate::word_document::WordDocument::is_inline_math_run(
+                                            run,
+                                        ))
+                            })
+                            .enumerate()
+                            .filter(|(_, run)| {
+                                !run.footnote_reference_ids.is_empty()
+                                    || !run.endnote_reference_ids.is_empty()
+                            })
+                            .last()
+                            .map_or(0, |(at, _)| at + 1)
+                    } else {
+                        0
+                    };
+                    head.extend(tail.drain(..=index + marks));
+                    return;
+                }
+            }
+        }
     }
 }
 

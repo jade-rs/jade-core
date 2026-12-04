@@ -36,6 +36,8 @@ pub use painter::PerfPainter;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use wasm_bindgen::JsValue;
 
 const PAGE_WIDTH_PX: f64 = 816.0;
@@ -78,6 +80,23 @@ pub fn perf_measured_region(body: &mut dyn FnMut()) {
     // Keep ThinLTO from specializing the callback away from the named boundary.
     std::hint::black_box(body)();
     std::hint::black_box(());
+}
+
+static MEASURED_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `body` through [`perf_measured_region`] and records its wall time.
+///
+/// The clock reads stay outside the named boundary, so Callgrind counts are
+/// unaffected.
+fn timed_region(body: &mut dyn FnMut()) {
+    let started = Instant::now();
+    perf_measured_region(body);
+    MEASURED_NANOS.store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Wall time of the last measured region, in nanoseconds.
+pub fn measured_region_nanos() -> u64 {
+    MEASURED_NANOS.load(Ordering::Relaxed)
 }
 
 /// The repository root, where the fixtures and fonts live.
@@ -283,14 +302,14 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
     match scenario {
         "load" => {
             let mut loaded = None;
-            perf_measured_region(&mut || loaded = Some(load(&bytes, options)));
+            timed_region(&mut || loaded = Some(load(&bytes, options)));
             loaded.ok_or("load did not run")??;
         }
         "layout" => {
             let model = load(&bytes, options)?;
             let mut renderer = renderer()?;
             let mut result = Ok(());
-            perf_measured_region(&mut || result = render_cold(&mut renderer, &model, options));
+            timed_region(&mut || result = render_cold(&mut renderer, &model, options));
             result?;
         }
         "repaint" => {
@@ -300,7 +319,7 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
             let mut renderer = renderer()?;
             render_cold(&mut renderer, &model, options)?;
             let mut result = Ok(());
-            perf_measured_region(&mut || {
+            timed_region(&mut || {
                 renderer.mark_full_repaint();
                 result = render_cold(&mut renderer, &model, options);
             });
@@ -313,7 +332,7 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
             let paragraph = keystroke_paragraph(&renderer).ok_or("no paragraph on page 1")?;
             let mut executor = CommandExecutor::new();
             let mut result = Ok(());
-            perf_measured_region(&mut || {
+            timed_region(&mut || {
                 for _ in 0..keystrokes() {
                     result = type_one(&mut renderer, &mut model, paragraph, options, &mut executor);
                     if result.is_err() {
@@ -328,7 +347,7 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
             // `BandTyping`.
             let mut typing = BandTyping::open(&bytes, options, renderer()?)?;
             let mut result = Ok(());
-            perf_measured_region(&mut || {
+            timed_region(&mut || {
                 for _ in 0..keystrokes() {
                     result = typing.type_one(options);
                     if result.is_err() {
@@ -344,7 +363,7 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
             let mut model = load(&bytes, options)?;
             insert_text(&mut model, 0)?;
             let mut exported = Ok(Vec::new());
-            perf_measured_region(&mut || {
+            timed_region(&mut || {
                 exported = model
                     .export_docx()
                     .map_err(|err| format!("export: {err:?}"));

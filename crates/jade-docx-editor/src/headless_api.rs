@@ -8083,7 +8083,10 @@ fn revision_target_run_ids(
     let mut ids = vec![target.id.clone()];
     for (listed, pieces) in groups {
         if !listed.paragraph_mark
-            && !matches!(listed.kind.as_str(), "runFormat" | "paragraphFormat")
+            && !matches!(
+                listed.kind.as_str(),
+                "runFormat" | "paragraphFormat" | "sectionFormat"
+            )
             && listed.paragraph == target.paragraph
             && target.start_offset <= listed.start_offset
             && listed.end_offset <= target.end_offset
@@ -8224,6 +8227,7 @@ fn revision_groups(
         word_doc
             .formatting_revision_snapshots()
             .into_iter()
+            .chain(word_doc.section_revision_snapshots())
             .map(|snapshot| {
                 let ids = vec![snapshot.id.clone()];
                 (snapshot, ids)
@@ -8252,7 +8256,8 @@ pub struct RevisionSelector {
 fn revision_span(revision: &HeadlessRevisionSnapshot) -> ((usize, usize), (usize, usize)) {
     let start = (revision.paragraph, revision.start_offset);
     let end = if revision.paragraph_mark
-        || revision.kind == "paragraphFormat" && revision.start_offset == revision.end_offset
+        || matches!(revision.kind.as_str(), "paragraphFormat" | "sectionFormat")
+            && revision.start_offset == revision.end_offset
     {
         (revision.paragraph, revision.start_offset.saturating_add(1))
     } else {
@@ -8311,7 +8316,10 @@ fn revision_is_shown(revision: &HeadlessRevisionSnapshot, selector: &RevisionSel
         kinds.iter().any(|kind| {
             kind == &revision.kind
                 || kind == "formatted"
-                    && matches!(revision.kind.as_str(), "runFormat" | "paragraphFormat")
+                    && matches!(
+                        revision.kind.as_str(),
+                        "runFormat" | "paragraphFormat" | "sectionFormat"
+                    )
         })
     }) && selector
         .authors
@@ -8350,8 +8358,11 @@ pub fn revision_targets_for(
             end_offset: revision.end_offset,
             paragraph_mark: revision.paragraph_mark,
             id: revision.id.clone(),
-            format_change: matches!(revision.kind.as_str(), "runFormat" | "paragraphFormat")
-                .then(|| revision.kind.clone()),
+            format_change: matches!(
+                revision.kind.as_str(),
+                "runFormat" | "paragraphFormat" | "sectionFormat"
+            )
+            .then(|| revision.kind.clone()),
         })
         .collect()
 }

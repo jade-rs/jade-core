@@ -890,12 +890,7 @@ impl InsertTextCommand {
                     .document
                     .paragraph_mut(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let _ = split_runs_at_preserving_source(
-                    &mut paragraph.runs,
-                    start_offset,
-                    &folded.zero_width,
-                );
-                paragraph.runs.retain(|run| !folded.drops(run));
+                folded.keep_before(&mut paragraph.runs, start_offset);
             }
             let retained_first = ctx
                 .document
@@ -958,7 +953,7 @@ impl InsertTextCommand {
                 .remove_paragraph_range_at(start.paragraph + 1, end.paragraph);
 
             ctx.document
-                .insert_paragraph_inline_xml(start.paragraph, tail_inline_xml, false)
+                .append_paragraph_inline_xml_copies(start.paragraph, tail_inline_xml)
                 .map_err(CommandError::Custom)?;
             {
                 let paragraph = ctx

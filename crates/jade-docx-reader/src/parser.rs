@@ -496,7 +496,9 @@ impl DocumentParser {
                             let mark = Self::build_revision_mark(e, Self::revision_kind(e));
                             if parsing_paragraph_run_props {
                                 if let Some(props) = current_paragraph_props.as_mut() {
-                                    props.mark_revision = Some(Box::new(mark.clone()));
+                                    let previous = props.mark_revision.take().map(|mark| *mark);
+                                    props.mark_revision =
+                                        Some(Box::new(mark.clone().stacked_on(previous)));
                                 }
                             }
                             // Popped again by the matching end tag.
@@ -2092,10 +2094,11 @@ impl DocumentParser {
                     b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo" => {
                         if parsing_paragraph_run_props {
                             if let Some(props) = current_paragraph_props.as_mut() {
-                                props.mark_revision = Some(Box::new(Self::build_revision_mark(
-                                    e,
-                                    Self::revision_kind(e),
-                                )));
+                                let previous = props.mark_revision.take().map(|mark| *mark);
+                                props.mark_revision = Some(Box::new(
+                                    Self::build_revision_mark(e, Self::revision_kind(e))
+                                        .stacked_on(previous),
+                                ));
                             }
                         }
                     }
@@ -7226,6 +7229,15 @@ impl DocumentParser {
 
         let bytes = writer.into_inner();
         Ok(String::from_utf8(bytes)?)
+    }
+
+    /// The blocks and plain text of a text box's content (what its
+    /// `w:txbxContent` holds), parsed as loading parses them.
+    pub fn parse_text_box_xml(
+        &self,
+        inner_xml: &str,
+    ) -> Result<(Vec<BodyElement>, String), Box<dyn std::error::Error>> {
+        self.parse_text_box_content(inner_xml)
     }
 
     fn parse_text_box_content(
@@ -18385,6 +18397,33 @@ mod tests {
         assert!((spacing.after_lines.unwrap() - 1.0).abs() < EPS);
         assert!((spacing.line.unwrap() - 2.0).abs() < EPS);
         assert_eq!(spacing.line_rule.as_deref(), Some("auto"));
+    }
+
+    /// One author's deletion of a mark another inserted, as Word saves it:
+    /// the deletion, with the insertion as its layer.
+    #[test]
+    fn a_deletion_stacked_on_an_inserted_paragraph_mark_keeps_the_insertion() {
+        let body = r#"
+    <w:p>
+      <w:pPr><w:rPr><w:ins w:id="1" w:author="A"/><w:del w:id="2" w:author="B"/></w:rPr></w:pPr>
+      <w:r><w:t>Aaa</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Bbb</w:t></w:r></w:p>
+"#;
+        let document = parse_document_from_body(body);
+        let body = document.body.expect("body");
+        let mark = body
+            .elements
+            .iter()
+            .find_map(BodyElement::as_paragraph)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|props| props.mark_revision.as_deref())
+            .expect("stacked mark");
+        assert_eq!(mark.kind, RevisionKind::Deleted);
+        assert_eq!(mark.id.as_deref(), Some("2"));
+        let insertion = mark.insertion.as_deref().expect("insertion layer");
+        assert_eq!(insertion.kind, RevisionKind::Inserted);
+        assert_eq!(insertion.author.as_deref(), Some("A"));
     }
 
     #[test]
