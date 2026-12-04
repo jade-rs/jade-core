@@ -38016,7 +38016,7 @@ impl WordDocument {
                 } else {
                     zero_width
                 };
-                let source_node_id = {
+                let (source_node_id, head_runs) = {
                     let Some(doc) = self.document_mut() else {
                         return false;
                     };
@@ -38038,11 +38038,14 @@ impl WordDocument {
                         return false;
                     };
 
+                    let head_runs = Self::locate_paragraph(&body.elements, &original_path)
+                        .map(Self::split_head_run_ids)
+                        .unwrap_or_default();
                     if result.body_insert_index.is_some() {
                         Self::rebuild_section_ranges(doc);
                     }
 
-                    result.source_node_id
+                    (result.source_node_id, head_runs)
                 };
 
                 let (new_node_id_created, tail_run_copies) =
@@ -38053,6 +38056,7 @@ impl WordDocument {
                                 source_node_id,
                                 offset,
                                 objects_before,
+                                Some(&head_runs),
                             ) {
                                 Some((new_node_id, copies)) => (Some(new_node_id), copies),
                                 None => (None, SplitTailCopies::default()),
@@ -38139,6 +38143,7 @@ impl WordDocument {
                             paragraph_id,
                             offset,
                             objects_before,
+                            None,
                         );
                         // The model binds to the first box; syncing gives the
                         // fallback the same runs by position.
@@ -39018,17 +39023,25 @@ impl WordDocument {
     /// Splits the `w:p` at `paragraph_id` at text `offset`: the element keeps
     /// the head and a copy holding the tail goes right after it. Returns the
     /// copy's id and each XML run moved to the tail mapped to its copy.
+    /// `head_runs` are the XML elements the model's head paragraph still
+    /// points at (see [`Self::split_head_run_ids`]), when the model split
+    /// first.
     fn split_paragraph_element(
         raw: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
         offset: usize,
         objects_before: usize,
+        head_runs: Option<&HashSet<XmlNodeId>>,
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
         let mut original = raw.element(paragraph_id).cloned()?;
-        let (mut head_children, tail_children) =
-            Self::split_paragraph_anchor_children(&original.children, offset, objects_before);
+        let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
+            &original.children,
+            offset,
+            objects_before,
+            head_runs,
+        );
         // The tail keeps the original paragraph mark: its section break (see
         // the model split) and its revision.
         Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
@@ -39191,13 +39204,29 @@ impl WordDocument {
         }
     }
 
-    /// The children of a `w:p` split at text `offset`, the first
-    /// `objects_before` objects there (see [`ObjectsBeforeSplit`]) and
-    /// whatever comes before them on the head's side.
+    /// The XML elements the runs of `head`, a split's first paragraph in the
+    /// model, point at: their `w:r`s and their fields' source elements.
+    fn split_head_run_ids(head: &Paragraph) -> HashSet<XmlNodeId> {
+        head.runs
+            .iter()
+            .flat_map(|run| {
+                [
+                    run.node_id,
+                    run.field.as_ref().and_then(|field| field.source_field_id),
+                ]
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Splits a paragraph's children at text `offset`. `head_runs`, when
+    /// given, places a simple field holding range markers on the side the
+    /// model put its run (see the field arm below).
     fn split_paragraph_anchor_children(
         children: &[XmlNode],
         offset: usize,
         mut objects_before: usize,
+        head_runs: Option<&HashSet<XmlNodeId>>,
     ) -> (Vec<XmlNode>, Vec<XmlNode>) {
         fn text_len(node: &XmlNode) -> usize {
             match node {
@@ -39259,22 +39288,25 @@ impl WordDocument {
             matches!(node, XmlNode::Element(element) if range_marker(element).is_some())
         }
 
-        /// The range markers anywhere in `nodes`, in document order.
-        fn collect_range_markers(nodes: &[XmlNode], out: &mut Vec<XmlNode>) {
-            for node in nodes {
-                match node {
-                    node if is_range_marker(node) => out.push(node.clone()),
-                    XmlNode::Element(element) => collect_range_markers(&element.children, out),
-                    _ => {}
-                }
-            }
+        /// Whether `element` holds any of `ids` at any depth.
+        fn holds_any(element: &XmlElement, ids: &HashSet<XmlNodeId>) -> bool {
+            element.children.iter().any(|node| {
+                matches!(node, XmlNode::Element(child) if ids.contains(&child.id) || holds_any(child, ids))
+            })
         }
 
-        fn strip_range_markers(element: &mut XmlElement) {
-            element.children.retain(|node| !is_range_marker(node));
-            for node in &mut element.children {
-                if let XmlNode::Element(child) = node {
-                    strip_range_markers(child);
+        /// Records every range start anywhere in `nodes` as gone to the tail.
+        fn note_tail_starts<'a>(
+            nodes: &'a [XmlNode],
+            tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
+        ) {
+            for node in nodes {
+                if let XmlNode::Element(element) = node {
+                    match range_marker(element) {
+                        Some((kind, false)) => tail_starts.push((kind, anchor_id(element))),
+                        Some(_) => {}
+                        None => note_tail_starts(&element.children, tail_starts),
+                    }
                 }
             }
         }
@@ -39370,6 +39402,7 @@ impl WordDocument {
         fn split<'a>(
             children: &'a [XmlNode],
             offset: usize,
+            head_runs: Option<&HashSet<XmlNodeId>>,
             position: &mut usize,
             // Ranges whose start went to the tail, by kind and id.
             tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
@@ -39441,37 +39474,32 @@ impl WordDocument {
                         tail.push(child.clone());
                     }
                 } else if let Some(field) = element.filter(|element| {
-                    element.name == "w:fldSimple"
-                        && *position + text_len(child) > offset
-                        && contains_range_marker(element)
+                    element.name == "w:fldSimple" && contains_range_marker(element)
                 }) {
-                    // The sync rebuilds a simple field the split reaches from
-                    // the model, dropping the markers in it: they go just
-                    // outside the field instead, starts before it and ends
-                    // after it, on the side of the split each falls on.
-                    let (head_children, tail_children) = split(
-                        &field.children,
-                        offset,
-                        position,
-                        tail_starts,
-                        objects_kept,
-                        object_at_split,
-                    );
-                    let mut field = field.clone();
-                    strip_range_markers(&mut field);
-                    for (side, children) in [(&mut head, head_children), (&mut tail, tail_children)]
-                    {
-                        let mut markers = Vec::new();
-                        collect_range_markers(&children, &mut markers);
-                        let (ends, starts): (Vec<_>, Vec<_>) =
-                            markers.into_iter().partition(|node| {
-                                matches!(node, XmlNode::Element(element) if range_marker(element).is_some_and(|(_, is_end)| is_end))
-                            });
-                        side.extend(starts);
-                        side.push(XmlNode::Element(field.clone()));
-                        side.extend(ends);
+                    // A simple field keeps the range markers in it and goes
+                    // whole to the side its model run went to: each half's
+                    // runs stay bound to their XML, so the sync keeps the
+                    // field as written. Rebuilt from the model instead, it
+                    // lost its markers or became plain text. The split never
+                    // falls inside an editable result (that field was made
+                    // complex first), but this count is no model offset: it
+                    // includes the cached result of a field the model holds
+                    // as one unit (QUOTE, AUTHOR) and leaves out a note
+                    // reference mark. Without the model's runs (a note is
+                    // rebuilt from the model anyway), one at or after the
+                    // split moves with the text after it.
+                    let to_tail = match head_runs {
+                        Some(head_runs) => {
+                            !head_runs.contains(&field.id) && !holds_any(field, head_runs)
+                        }
+                        None => *position >= offset,
+                    };
+                    if to_tail {
+                        note_tail_starts(&field.children, tail_starts);
+                        tail.push(child.clone());
+                    } else {
+                        head.push(child.clone());
                     }
-                    continue;
                 } else if let Some(container) = element.filter(|element| {
                     !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
                         && !element.children.is_empty()
@@ -39480,6 +39508,7 @@ impl WordDocument {
                     let (head_children, tail_children) = split(
                         &container.children,
                         offset,
+                        head_runs,
                         position,
                         tail_starts,
                         objects_kept,
@@ -39509,6 +39538,7 @@ impl WordDocument {
         split(
             children,
             offset,
+            head_runs,
             &mut 0,
             &mut Vec::new(),
             &mut objects_before,
@@ -40787,7 +40817,7 @@ impl WordDocument {
                 .cloned()
                 .ok_or("note paragraph is missing")?;
             let (head_children, tail_children) =
-                Self::split_paragraph_anchor_children(&tail.children, offset, objects_before);
+                Self::split_paragraph_anchor_children(&tail.children, offset, objects_before, None);
             raw.element_mut(id)
                 .ok_or("note paragraph is missing")?
                 .children = head_children;
