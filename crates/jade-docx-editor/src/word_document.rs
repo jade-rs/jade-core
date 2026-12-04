@@ -14667,6 +14667,7 @@ impl WordDocument {
             end,
             targets,
         );
+        let move_ranges_before = self.active_move_ranges()?;
         let snapshot = if snapshot_on_failure {
             self.snapshot_including_package()
         } else {
@@ -15084,7 +15085,7 @@ impl WordDocument {
             || !story_marks.is_empty()
             || unsurfaced_count > 0
         {
-            if let Err(error) = self.remove_decided_move_ranges() {
+            if let Err(error) = self.remove_decided_move_ranges(&move_ranges_before) {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);
                 }
@@ -15101,26 +15102,45 @@ impl WordDocument {
             .saturating_add(decided_rows))
     }
 
-    /// Takes out the move range markers a decision left around no move, in
-    /// the document and in the notes parts.
-    fn remove_decided_move_ranges(&mut self) -> Result<(), String> {
-        if let Some(raw) = self.raw_document.as_mut() {
-            remove_decided_move_ranges(raw)?;
-        }
+    /// Records the move ranges that still contain revisions before the
+    /// decision, so cleanup can leave already empty ranges alone.
+    fn active_move_ranges(&self) -> Result<ActiveMoveRanges, String> {
+        let document = self
+            .raw_document
+            .as_ref()
+            .map_or_else(HashSet::new, |raw| active_move_range_keys(raw.root()));
+        let mut notes = Vec::new();
         for kind in [NoteKind::Footnote, NoteKind::Endnote] {
             let Ok(part) = self.resolve_existing_notes_part_path(kind) else {
                 continue;
             };
-            // Most notes parts hold no move: they are not parsed for it.
-            let Some(content) = self
-                .read_xml_part_content(&part)
-                .filter(|content| content.contains("RangeStart"))
-            else {
+            let Some(content) = self.read_xml_part_content(&part).filter(|content| {
+                content.contains("moveFromRangeStart") || content.contains("moveToRangeStart")
+            }) else {
+                continue;
+            };
+            let raw = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
+            let active = active_move_range_keys(raw.root());
+            if !active.is_empty() {
+                notes.push((part, active));
+            }
+        }
+        Ok(ActiveMoveRanges { document, notes })
+    }
+
+    /// Removes markers whose range lost its last move revision in this
+    /// decision, in the document and in the notes parts.
+    fn remove_decided_move_ranges(&mut self, before: &ActiveMoveRanges) -> Result<(), String> {
+        if let Some(raw) = self.raw_document.as_mut() {
+            remove_decided_move_ranges(raw, &before.document)?;
+        }
+        for (part, active) in &before.notes {
+            let Some(content) = self.read_xml_part_content(part) else {
                 continue;
             };
             let mut raw = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
-            if remove_decided_move_ranges(&mut raw)? {
-                self.upsert_xml_part_content(&part, raw.to_string().map_err(|e| e.to_string())?);
+            if remove_decided_move_ranges(&mut raw, active)? {
+                self.upsert_xml_part_content(part, raw.to_string().map_err(|e| e.to_string())?);
             }
         }
         Ok(())
@@ -47565,94 +47585,107 @@ fn deleted_over(previous: Option<RevisionMark>, deletion: &RevisionMark) -> Revi
     mark
 }
 
-/// Takes out of `raw` the move range markers (`w:moveFromRangeStart` and
-/// `End`, `w:moveToRangeStart` and `End`) that no longer bracket any of
-/// their move: a decision taking a move's source or destination takes its
-/// range with it, as Word does. Returns whether it took any.
-fn remove_decided_move_ranges(raw: &mut DocxXmlDocument) -> Result<bool, String> {
-    enum Item {
-        Start(bool, String, XmlNodeId),
-        End(bool, String, XmlNodeId),
-        /// A part of a move: its text, or a paragraph mark it carries.
-        Moved(bool),
+/// A move range's direction (source if true) and the `w:id` shared by its
+/// start and end. Two parts can reuse the same range ID.
+type MoveRangeKey = (bool, String);
+
+struct ActiveMoveRanges {
+    document: HashSet<MoveRangeKey>,
+    notes: Vec<(String, HashSet<MoveRangeKey>)>,
+}
+
+#[derive(Default)]
+struct MoveRange {
+    // The number of move revisions of the same direction seen at each marker.
+    start: Option<(XmlNodeId, usize)>,
+    end: Option<(XmlNodeId, usize)>,
+    ambiguous: bool,
+}
+
+impl MoveRange {
+    fn markers(&self) -> Option<([XmlNodeId; 2], bool)> {
+        let (start, start_count) = self.start?;
+        let (end, end_count) = self.end?;
+        (!self.ambiguous).then_some(([start, end], start_count < end_count))
     }
-    fn walk(element: &XmlElement, items: &mut Vec<Item>) {
-        let id = || {
-            element
-                .attributes
-                .iter()
-                .find(|attribute| attribute.name.rsplit(':').next() == Some("id"))
-                .map(|attribute| attribute.value.clone())
-                .unwrap_or_default()
-        };
+}
+
+fn move_ranges(root: &XmlElement) -> HashMap<MoveRangeKey, MoveRange> {
+    fn walk(
+        element: &XmlElement,
+        seen: &mut [usize; 2],
+        ranges: &mut HashMap<MoveRangeKey, MoveRange>,
+    ) {
         let local = element.name.rsplit(':').next().unwrap_or_default();
+        let from = local.starts_with("moveFrom");
+        let count = &mut seen[usize::from(from)];
         match local {
-            "moveFromRangeStart" | "moveToRangeStart" => {
-                items.push(Item::Start(local.starts_with("moveFrom"), id(), element.id));
+            "moveFromRangeStart" | "moveToRangeStart" | "moveFromRangeEnd" | "moveToRangeEnd" => {
+                if let Some(id) = element.attributes.iter().find(|attribute| {
+                    attribute.name.rsplit(':').next() == Some("id") && !attribute.value.is_empty()
+                }) {
+                    let range = ranges.entry((from, id.value.clone())).or_default();
+                    let marker = if local.ends_with("Start") {
+                        &mut range.start
+                    } else {
+                        &mut range.end
+                    };
+                    range.ambiguous |= marker.replace((element.id, *count)).is_some();
+                }
                 return;
             }
-            "moveFromRangeEnd" | "moveToRangeEnd" => {
-                items.push(Item::End(local.starts_with("moveFrom"), id(), element.id));
-                return;
-            }
-            "moveFrom" | "moveTo" => items.push(Item::Moved(local == "moveFrom")),
+            "moveFrom" | "moveTo" => *count += 1,
             _ => {}
         }
+
         let children = element.children.iter().filter_map(|node| match node {
             XmlNode::Element(child) => Some(child),
             _ => None,
         });
         if local == "p" {
-            // A paragraph's mark ends it: a move it carries is read there,
-            // after the range markers inside the paragraph.
+            // A paragraph's mark ends it, after the range markers in its content.
             let is_properties = |child: &&XmlElement| child.name.rsplit(':').next() == Some("pPr");
-            let (properties, content): (Vec<_>, Vec<_>) = children.partition(is_properties);
-            for child in content.into_iter().chain(properties) {
-                walk(child, items);
+            for child in children.clone().filter(|child| !is_properties(child)) {
+                walk(child, seen, ranges);
+            }
+            for child in children.filter(is_properties) {
+                walk(child, seen, ranges);
             }
         } else {
             for child in children {
-                walk(child, items);
+                walk(child, seen, ranges);
             }
         }
     }
-    let mut items = Vec::new();
-    walk(raw.root(), &mut items);
-    let mut removed = Vec::new();
-    for (at, item) in items.iter().enumerate() {
-        let Item::Start(from, id, start) = item else {
-            continue;
-        };
-        // A join can carry the start past an end between paragraphs: the
-        // markers then bracket nothing, the wrong way round.
-        let Some((end_at, end)) = items
-            .iter()
-            .enumerate()
-            .find_map(|(end_at, item)| match item {
-                Item::End(end_from, end_id, end) if end_from == from && end_id == id => {
-                    Some((end_at, *end))
-                }
-                _ => None,
-            })
-        else {
-            continue;
-        };
-        if end_at > at
-            && items[at + 1..end_at]
-                .iter()
-                .any(|item| matches!(item, Item::Moved(moved_from) if moved_from == from))
-        {
-            continue;
-        }
-        removed.extend([*start, end]);
-    }
-    // Last first, so the paths of those before stay put.
-    let mut paths = removed
+
+    let mut ranges = HashMap::new();
+    walk(root, &mut [0; 2], &mut ranges);
+    ranges
+}
+
+fn active_move_range_keys(root: &XmlElement) -> HashSet<MoveRangeKey> {
+    move_ranges(root)
         .into_iter()
+        .filter_map(|(key, range)| range.markers().filter(|(_, active)| *active).map(|_| key))
+        .collect()
+}
+
+fn remove_decided_move_ranges(
+    raw: &mut DocxXmlDocument,
+    before: &HashSet<MoveRangeKey>,
+) -> Result<bool, String> {
+    if before.is_empty() {
+        return Ok(false);
+    }
+    let mut paths = move_ranges(raw.root())
+        .into_iter()
+        .filter(|(key, _)| before.contains(key))
+        .filter_map(|(_, range)| range.markers().filter(|(_, active)| !active))
+        .flat_map(|(ids, _)| ids)
         .filter_map(|id| raw.path(id))
         .collect::<Vec<_>>();
+    // Last first, so the paths of those before stay put.
     paths.sort_by(|a, b| b.as_slice().cmp(a.as_slice()));
-    paths.dedup();
     for path in &paths {
         raw.remove_node(path).map_err(|error| error.to_string())?;
     }
