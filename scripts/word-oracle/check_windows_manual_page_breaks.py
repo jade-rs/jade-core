@@ -736,6 +736,41 @@ def check_facing_drawings(output_dir, native_executable, system_fonts):
                       independent_print_layout=True, compare_vector_shapes=shapes)
 
 
+def compare_picture_text_layer(word_pdf, native_pdf, label):
+    import pymupdf
+
+    def behind_text(pdf):
+        with pymupdf.open(pdf) as document:
+            require(len(document) == 1, f'{label}: expected one layer-control page')
+            marks = document[0].get_bboxlog()
+        images = [(index, pymupdf.Rect(bounds)) for index, (kind, bounds) in enumerate(marks)
+                  if kind == 'fill-image']
+        require(len(images) == 1, f'{label}: expected one layer-control picture')
+        image_index, image_bounds = images[0]
+        overlapping = [index for index, (kind, bounds) in enumerate(marks)
+                       if kind == 'fill-text' and image_bounds.intersects(pymupdf.Rect(bounds))]
+        require(overlapping, f'{label}: expected text overlapping the picture')
+        after = [index > image_index for index in overlapping]
+        require(all(after) or not any(after), f'{label}: overlapping text is split across picture layers')
+        return all(after)
+
+    compare_facing_picture_bounds(word_pdf, native_pdf, label, raster_grid=True)
+    require(behind_text(word_pdf) == behind_text(native_pdf),
+            f'{label}: picture paint order differs from Word')
+
+
+def check_picture_layers(output_dir, native_executable, system_fonts):
+    from generate_windows_picture_layer_cases import picture_layer_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'drawing-picture-layers' / f'word-{WORD_VERSION}.zip',
+        '62b90c64790bc71bc60cba0a9efd61b6c6a50a6665ce7a1896f72db62637413a',
+        {name for name, *_ in picture_layer_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        independent_print_layout=True, compare_vector_shapes=compare_picture_text_layer,
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -825,6 +860,7 @@ def check(output_dir, native_executable, system_fonts):
     check_facing_paragraph_frames(output_dir, native_executable, system_fonts)
     check_facing_drawings(output_dir, native_executable, system_fonts)
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
+    check_picture_layers(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
