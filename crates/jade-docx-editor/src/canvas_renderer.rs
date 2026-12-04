@@ -28381,7 +28381,7 @@ where
         let rows = ((tail_height / dot).round() as usize) / 3;
         if closes_box && !shared_with_leading_column && rows >= 2 {
             self.paint_word_pdf_close_dash_mask(
-                left, full_end, width, tail_height, rows, 2.0 * dot, &edge.color, commands_out,
+                left, full_end, width, tail_height, rows, 2.0 * dot, true, &edge.color, commands_out,
             );
         } else {
             self.paint_paragraph_border_edge(
@@ -28401,17 +28401,29 @@ where
         height: f64,
         rows: usize,
         shift: f64,
+        clamp_leading_sample: bool,
         color: &Rc<str>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
         let pixel_height = height / rows as f64;
         let period = 5.0 * width;
-        let pdf_inset = 0.6 * windows_word_dash_width_px(0.0);
+        let dot = windows_word_dash_width_px(0.0);
+        let pdf_inset = 0.6 * dot;
         let mut ink_start = None;
         for row in 0..=rows {
             let y = top + pixel_height * row as f64;
             let sample = y + pixel_height * 0.5 - shift;
-            if row < rows && sample.rem_euclid(period) < 4.0 * width {
+            let ink = if clamp_leading_sample && sample < top {
+                // A terminal bitmap crops the shifted sample at its origin.
+                // Evaluate this boundary on the printer grid so a whole
+                // period begins with ink even after floating-point rounding.
+                let start_dots = (top / dot).round();
+                let period_dots = (period / dot).round();
+                start_dots.rem_euclid(period_dots) < (4.0 * width / dot).round()
+            } else {
+                sample.rem_euclid(period) < 4.0 * width
+            };
+            if row < rows && ink {
                 ink_start.get_or_insert(y);
             } else if let Some(start) = ink_start.take() {
                 self.fill_vector_rect(left, start + pdf_inset, width, y - start, color, commands_out);
@@ -28509,7 +28521,7 @@ where
                     for tile in 0..complete_tiles {
                         let top = tile_start + tile as f64 * period;
                         self.paint_word_pdf_close_dash_mask(
-                            left, top, width, period, full_rows, side_pdf_shift,
+                            left, top, width, period, full_rows, side_pdf_shift, false,
                             &edge.color, commands_out,
                         );
                     }
@@ -28518,7 +28530,7 @@ where
                     let rows = ((height / device_dot).round() as usize) / 3;
                     if rows >= 2 {
                         self.paint_word_pdf_close_dash_mask(
-                            left, top, width, height, rows, side_pdf_shift,
+                            left, top, width, height, rows, side_pdf_shift, false,
                             &edge.color, commands_out,
                         );
                     } else {

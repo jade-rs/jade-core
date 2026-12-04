@@ -405,12 +405,17 @@ def close_narrow_column_variants():
         yield f'{base}8-space{padding}-column', f'{base}{width}-space{padding}-column-paper{height}', width, height, None
 
 
-def close_narrow_column_origin_variants():
+def close_narrow_column_origin_variants(origins=(991, 1001, 1015, 1025), *, suffix='origin'):
     base = f'{PREFIX}hairline-join-close-side-double-size'
-    for width, padding, origin in product((6, 12), (0, 4), (991, 1001, 1015, 1025)):
+    for width, padding, origin in product((6, 12), (0, 4), origins):
         seed = f'{base}8-space{padding}-column'
-        name = f'{base}{width}-space{padding}-column-origin{origin}'
+        name = f'{base}{width}-space{padding}-column-{suffix}{origin}'
         yield seed, name, width, 3500 + origin - 1008, origin
+
+
+def close_narrow_terminal_phase_variants():
+    yield from close_narrow_column_origin_variants((996, 998, 1000, 1002, 1004),
+                                                  suffix='terminal-origin')
 
 
 def generate_close_narrow_columns(output, fixtures=FIXTURES, *, variants=close_narrow_column_variants):
@@ -523,4 +528,6 @@ if __name__ == '__main__':
         for fixture in generate_close_auto_fit_controls(FIXTURES, variants()):
             print(fixture)
     for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_column_origin_variants):
+        print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_phase_variants):
         print(fixture)
