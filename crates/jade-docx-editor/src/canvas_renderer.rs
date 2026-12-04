@@ -25742,12 +25742,36 @@ where
                     paragraph_offset,
                     column_right,
                 )?;
-                let Some(split_line) = floating_table_wrap::first_word_between_float_edges(
+                let full_width = content_right - x;
+                let split_line = floating_table_wrap::first_word_between_float_edges(
                     &layout_text,
                     &lines,
                     &paragraph_style,
-                    content_right - x,
-                ) else {
+                    full_width,
+                )
+                .or_else(|| {
+                    if !legacy || early_picture_anchor.is_none() {
+                        return None;
+                    }
+                    // A final word can remain intact but extend past a narrow
+                    // segment, where its last letters would be clipped. It
+                    // needs the same clearance as a word split across bands.
+                    let index = lines.len().checked_sub(1)?;
+                    let line = &lines[index];
+                    let text = layout_text.get(line.first_source_offset()?..)?.trim_end();
+                    let available = paragraph_style.line_base_width(full_width, index);
+                    let advance = line
+                        .clusters
+                        .iter()
+                        .map(|cluster| cluster.width)
+                        .sum::<f64>();
+                    (!text.is_empty()
+                        && !text.contains(' ')
+                        && available < full_width
+                        && advance > available + 0.01)
+                        .then_some(index)
+                });
+                let Some(split_line) = split_line else {
                     break;
                 };
                 let mut band = split_line;
