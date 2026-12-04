@@ -20758,6 +20758,7 @@ impl OffscreenDocumentView {
                     | "movedTo"
                     | "runFormat"
                     | "paragraphFormat"
+                    | "sectionFormat"
                     | "formatted"
                     | "insertedRow"
                     | "deletedRow"

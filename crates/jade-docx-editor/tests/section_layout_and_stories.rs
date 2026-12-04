@@ -738,3 +738,516 @@ fn a_tracked_section_break_in_a_table_still_lets_reject_all_run() {
         Some(xml)
     );
 }
+
+const BREAK_TYPES: [(HeadlessSectionBreakType, &str); 4] = [
+    (HeadlessSectionBreakType::NextPage, "nextPage"),
+    (HeadlessSectionBreakType::Continuous, "continuous"),
+    (HeadlessSectionBreakType::EvenPage, "evenPage"),
+    (HeadlessSectionBreakType::OddPage, "oddPage"),
+];
+
+/// Paragraph 0 is in the first section (ended by a paragraph's `w:sectPr`),
+/// paragraph 5 in the last (ended by the body's).
+const BREAK_PARAGRAPHS: [usize; 2] = [0, 5];
+
+fn element_signature(node: roxmltree::Node<'_, '_>) -> String {
+    let mut attributes: Vec<String> = node
+        .attributes()
+        // Revision ids (w:id) aside; relationship ids (r:id) count.
+        .filter(|attribute| {
+            attribute.name() != "id"
+                || attribute.namespace()
+                    != Some("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+        })
+        .map(|attribute| {
+            let prefix = match attribute.namespace() {
+                Some(namespace) if namespace.ends_with("/relationships") => "r:",
+                _ => "",
+            };
+            format!("{prefix}{}={}", attribute.name(), attribute.value())
+        })
+        .collect();
+    attributes.sort();
+    let children: String = node
+        .children()
+        .filter(|child| child.is_element())
+        .map(element_signature)
+        .collect();
+    format!(
+        "<{}{}>{children}",
+        node.tag_name().name(),
+        attributes.join(",")
+    )
+}
+
+/// Every section's `w:sectPr` in document order, each as the list of its
+/// children, revision ids aside: what the sections say, not how ids came out.
+fn section_properties(xml: &str) -> Vec<Vec<String>> {
+    let document = roxmltree::Document::parse(xml).expect("document.xml parses");
+    document
+        .descendants()
+        .filter(|node| node.tag_name().name() == "sectPr")
+        .filter(|node| {
+            node.parent()
+                .is_none_or(|parent| parent.tag_name().name() != "sectPrChange")
+        })
+        .map(|node| {
+            node.children()
+                .filter(|child| child.is_element())
+                .map(element_signature)
+                .collect()
+        })
+        .collect()
+}
+
+fn document_xml(document: &WordDocument) -> String {
+    part(&document.export_docx().unwrap(), "word/document.xml").unwrap()
+}
+
+fn paragraph_text(document: &WordDocument, index: usize) -> String {
+    document
+        .paragraph(index)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect()
+}
+
+/// The headers and footers each paragraph's pages show.
+fn stories_per_paragraph(document: &WordDocument) -> Vec<String> {
+    let stories = document.section_header_footers();
+    (0..document.paragraph_count())
+        .map(|index| {
+            let section = document.section_index_for_paragraph(index).unwrap();
+            let story = &stories[section];
+            format!(
+                "{:?}",
+                (
+                    &story.header,
+                    &story.footer,
+                    &story.header_first,
+                    &story.footer_first,
+                    &story.header_even,
+                    &story.footer_even,
+                    story.title_page,
+                )
+            )
+        })
+        .collect()
+}
+
+fn is_reference(child: &str) -> bool {
+    child.starts_with("<headerReference") || child.starts_with("<footerReference")
+}
+
+const ROLES: [(&str, &str); 4] = [
+    ("header", "default"),
+    ("header", "first"),
+    ("footer", "default"),
+    ("footer", "first"),
+];
+
+#[test]
+fn a_section_break_leaves_the_new_following_section_linked() {
+    // Word gives the section a break starts "Link to Previous": its
+    // w:sectPr names no header or footer, and it shows the stories the
+    // earlier half keeps. The earlier half (the paragraph's new w:sectPr)
+    // keeps the references — later sections that inherit find them there.
+    // Both halves wrote every reference, and the following section showed
+    // "Link to Previous" off while sharing the earlier half's parts.
+    let original = load("header-footer-sections.docx");
+    let original_xml = document_xml(&original);
+    let original_sections = section_properties(&original_xml);
+    let original_stories = stories_per_paragraph(&original);
+    for paragraph in BREAK_PARAGRAPHS {
+        for (break_type, w_type) in BREAK_TYPES {
+            let context = format!("paragraph {paragraph}, {w_type}");
+            let mut document = load("header-footer-sections.docx");
+            let mut executor = CommandExecutor::new();
+            run(
+                &mut document,
+                &mut executor,
+                vec![HeadlessCommand::InsertSectionBreak {
+                    paragraph,
+                    offset: 8,
+                    break_type,
+                }],
+            );
+            assert_eq!(document.section_count(), 3, "{context}");
+            let split = original.section_index_for_paragraph(paragraph).unwrap();
+            let xml = document_xml(&document);
+            let sections = section_properties(&xml);
+            assert_eq!(sections.len(), 3, "{context}: {xml}");
+            // The earlier half is the section as it was.
+            assert_eq!(sections[split], original_sections[split], "{context}");
+            // The following half: the same, but linked and starting as asked.
+            let expected: Vec<String> = original_sections[split]
+                .iter()
+                .filter(|child| !is_reference(child))
+                .map(|child| {
+                    if child.starts_with("<type") {
+                        format!("<typeval={w_type}>")
+                    } else {
+                        child.clone()
+                    }
+                })
+                .collect();
+            assert_eq!(sections[split + 1], expected, "{context}: {xml}");
+            assert!(!xml.contains("sectPrChange"), "{context}: {xml}");
+            // Sections the break did not touch say what they said.
+            for (index, section) in original_sections.iter().enumerate() {
+                if index != split {
+                    let at = if index < split { index } else { index + 1 };
+                    assert_eq!(&sections[at], section, "{context}");
+                }
+            }
+
+            let check = |document: &WordDocument, label: &str| {
+                for (role, variant) in ROLES {
+                    assert!(
+                        document
+                            .header_footer_linked(split + 1, role, variant)
+                            .unwrap(),
+                        "{context} {label}: {role} {variant}"
+                    );
+                }
+                // Every page shows what it showed before the break.
+                let stories = stories_per_paragraph(document);
+                assert_eq!(stories.len(), original_stories.len() + 1);
+                for (index, story) in stories.iter().enumerate() {
+                    let before = if index <= paragraph { index } else { index - 1 };
+                    assert_eq!(
+                        story, &original_stories[before],
+                        "{context} {label}: paragraph {index}"
+                    );
+                }
+            };
+            check(&document, "in the session");
+            let saved = document.export_docx().unwrap();
+            let reopened = load_bytes(&saved);
+            check(&reopened, "reopened");
+            assert_eq!(
+                section_properties(&document_xml(&reopened)),
+                sections,
+                "{context}"
+            );
+
+            // One undo step gives the file back; redo the break, byte for byte.
+            undo(&mut document, &mut executor);
+            assert_eq!(document_xml(&document), original_xml, "{context}");
+            executor
+                .redo(&mut CommandContext::new(&mut document, &mut None))
+                .expect("redo");
+            assert_eq!(document_xml(&document), xml, "{context}");
+        }
+    }
+}
+
+#[test]
+fn the_new_section_unlinks_from_the_previous_one() {
+    // Unlinked, the section a break started gets a copy of the story it
+    // showed; the earlier half keeps its own, untouched.
+    for paragraph in BREAK_PARAGRAPHS {
+        let mut document = load("header-footer-sections.docx");
+        let split = document.section_index_for_paragraph(paragraph).unwrap();
+        apply(
+            &mut document,
+            None,
+            vec![HeadlessCommand::InsertSectionBreak {
+                paragraph,
+                offset: 8,
+                break_type: HeadlessSectionBreakType::Continuous,
+            }],
+        );
+        let before = document_xml(&document);
+        let earlier = section_properties(&before)[split].clone();
+        let shown = document.section_header_footers()[split + 1].header.clone();
+        assert!(shown.is_some(), "paragraph {paragraph}");
+        apply(
+            &mut document,
+            None,
+            vec![HeadlessCommand::SetHeaderFooterLink {
+                section: split + 1,
+                role: "header".to_string(),
+                variant: "default".to_string(),
+                linked: false,
+            }],
+        );
+        assert!(!document
+            .header_footer_linked(split + 1, "header", "default")
+            .unwrap());
+        assert!(document
+            .header_footer_linked(split + 1, "footer", "default")
+            .unwrap());
+        let stories = document.section_header_footers();
+        assert_eq!(stories[split + 1].header, shown, "paragraph {paragraph}");
+        let xml = document_xml(&document);
+        let sections = section_properties(&xml);
+        assert_eq!(sections[split], earlier, "paragraph {paragraph}");
+        let own: Vec<_> = sections[split + 1]
+            .iter()
+            .filter(|child| is_reference(child))
+            .collect();
+        assert_eq!(own.len(), 1, "paragraph {paragraph}: {xml}");
+        assert!(own[0].starts_with("<headerReference"), "{xml}");
+        let inherited = earlier
+            .iter()
+            .find(|child| child.starts_with("<headerReference") && child.contains("type=default"))
+            .unwrap();
+        assert_ne!(own[0], inherited, "a part of its own: {xml}");
+
+        let reopened = load_bytes(&document.export_docx().unwrap());
+        assert!(!reopened
+            .header_footer_linked(split + 1, "header", "default")
+            .unwrap());
+        assert_eq!(reopened.section_header_footers()[split + 1].header, shown);
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_section_break_gives_back_the_following_section() {
+    // The following section takes the break's start type. Word records the
+    // section's earlier properties in w:sectPrChange so Reject All brings
+    // them back; the type stayed, and a nextPage section went continuous.
+    let bytes = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/header-footer-sections.docx"),
+    )
+    .unwrap();
+    let original = load_bytes(&bytes);
+    let original_xml = document_xml(&original);
+    let original_sections = section_properties(&original_xml);
+    let original_texts: Vec<_> = (0..original.paragraph_count())
+        .map(|index| paragraph_text(&original, index))
+        .collect();
+    let original_stories = stories_per_paragraph(&original);
+    for paragraph in BREAK_PARAGRAPHS {
+        for (break_type, w_type) in BREAK_TYPES {
+            let context = format!("paragraph {paragraph}, {w_type}");
+            let split = original.section_index_for_paragraph(paragraph).unwrap();
+            let mut document = load_bytes(&bytes);
+            let mut executor = CommandExecutor::new();
+            run(
+                &mut document,
+                &mut executor,
+                vec![
+                    HeadlessCommand::StartChangeTracking {
+                        author: Some("reviewer".to_string()),
+                        initials: None,
+                        date: Some("2026-12-04T00:00:00Z".to_string()),
+                        date_utc: None,
+                    },
+                    HeadlessCommand::InsertSectionBreak {
+                        paragraph,
+                        offset: 8,
+                        break_type,
+                    },
+                ],
+            );
+            let tracked = document.export_docx().unwrap();
+            let xml = part(&tracked, "word/document.xml").unwrap();
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let changes: Vec<_> = parsed
+                .descendants()
+                .filter(|node| node.tag_name().name() == "sectPrChange")
+                .collect();
+            // The fixture's sections start on a new page: a next-page break
+            // changes nothing Word records about the following section.
+            if w_type == "nextPage" {
+                assert!(changes.is_empty(), "{context}: {xml}");
+            } else {
+                assert_eq!(changes.len(), 1, "{context}: {xml}");
+                let change = changes[0];
+                let attribute = |name| {
+                    change
+                        .attributes()
+                        .find(|attribute| attribute.name() == name)
+                        .map(|attribute| attribute.value().to_string())
+                };
+                assert_eq!(attribute("author").as_deref(), Some("reviewer"));
+                assert_eq!(attribute("date").as_deref(), Some("2026-12-04T00:00:00Z"));
+                assert!(attribute("id").is_some(), "{context}");
+                // On the following section's own w:sectPr, last.
+                let owner = change.parent().unwrap();
+                assert_eq!(owner.tag_name().name(), "sectPr");
+                assert_eq!(owner.children().rfind(|c| c.is_element()), Some(change));
+                let owners: Vec<_> = parsed
+                    .descendants()
+                    .filter(|node| {
+                        node.tag_name().name() == "sectPr"
+                            && node.parent().unwrap().tag_name().name() != "sectPrChange"
+                    })
+                    .collect();
+                assert_eq!(owners[split + 1], owner, "{context}");
+                // It holds the section's properties before the break, which
+                // a w:sectPrChange states without story references.
+                let previous: Vec<String> = change
+                    .children()
+                    .find(|child| child.tag_name().name() == "sectPr")
+                    .unwrap()
+                    .children()
+                    .filter(|child| child.is_element())
+                    .map(element_signature)
+                    .collect();
+                let expected: Vec<String> = original_sections[split]
+                    .iter()
+                    .filter(|child| !is_reference(child))
+                    .cloned()
+                    .collect();
+                assert_eq!(previous, expected, "{context}");
+            }
+
+            for accept in [false, true] {
+                let label = format!("{context}, accept={accept}");
+                let mut decided = load_bytes(&tracked);
+                apply(&mut decided, None, vec![all_revisions(accept)]);
+                let check = |decided: &WordDocument| {
+                    let decided_xml = document_xml(decided);
+                    assert!(
+                        !decided_xml.contains("sectPrChange"),
+                        "{label}: {decided_xml}"
+                    );
+                    assert!(!decided_xml.contains("<w:ins "), "{label}: {decided_xml}");
+                    let sections = section_properties(&decided_xml);
+                    if accept {
+                        assert_eq!(decided.section_count(), 3, "{label}");
+                        assert_eq!(decided.section_layout(Some(split + 1)).start, w_type);
+                        assert!(
+                            sections[split + 1].contains(&format!("<typeval={w_type}>")),
+                            "{label}: {decided_xml}"
+                        );
+                        assert!(
+                            !sections[split + 1].iter().any(|c| is_reference(c)),
+                            "{label}: {decided_xml}"
+                        );
+                    } else {
+                        assert_eq!(decided.section_count(), 2, "{label}");
+                        assert_eq!(decided.section_layout(Some(split)).start, "nextPage");
+                        assert_eq!(sections, original_sections, "{label}: {decided_xml}");
+                        let texts: Vec<_> = (0..decided.paragraph_count())
+                            .map(|index| paragraph_text(decided, index))
+                            .collect();
+                        assert_eq!(texts, original_texts, "{label}");
+                        assert_eq!(stories_per_paragraph(decided), original_stories, "{label}");
+                    }
+                };
+                check(&decided);
+                check(&load_bytes(&decided.export_docx().unwrap()));
+
+                // In the session too, and undoing the decision gives back the
+                // tracked break.
+                run(&mut document, &mut executor, vec![all_revisions(accept)]);
+                check(&document);
+                undo(&mut document, &mut executor);
+                assert_eq!(document_xml(&document), xml, "{label}");
+            }
+
+            // Undo takes the break out, redo gives it back, byte for byte.
+            undo(&mut document, &mut executor);
+            assert_eq!(document_xml(&document), original_xml, "{context}");
+            executor
+                .redo(&mut CommandContext::new(&mut document, &mut None))
+                .expect("redo");
+            assert_eq!(document_xml(&document), xml, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_section_properties_change_is_listed_and_decided_on_its_own() {
+    // Word lists the following section's changed start type as a
+    // formatting change of its own: rejecting just that gives the section
+    // its earlier start and keeps the break.
+    let mut tracked = load("header-footer-sections.docx");
+    apply(
+        &mut tracked,
+        None,
+        vec![
+            HeadlessCommand::StartChangeTracking {
+                author: Some("reviewer".to_string()),
+                initials: None,
+                date: Some("2026-12-04T00:00:00Z".to_string()),
+                date_utc: None,
+            },
+            HeadlessCommand::InsertSectionBreak {
+                paragraph: 0,
+                offset: 8,
+                break_type: HeadlessSectionBreakType::Continuous,
+            },
+            HeadlessCommand::StopChangeTracking,
+        ],
+    );
+    let bytes = tracked.export_docx().unwrap();
+    let response = execute_headless_queries_on_document(
+        &tracked,
+        &HeadlessQueryRequest {
+            queries: vec![HeadlessQuery::Revisions {
+                start_revision: 0,
+                max_revisions: 100,
+                kind: None,
+                author: None,
+                date_from: None,
+                date_to: None,
+            }],
+        },
+    )
+    .unwrap();
+    let HeadlessQueryResult::Revisions { revisions, .. } = &response.results[0] else {
+        panic!("revisions");
+    };
+    let listed: Vec<_> = revisions
+        .iter()
+        .filter(|revision| revision.kind == "sectionFormat")
+        .collect();
+    assert_eq!(listed.len(), 1, "{revisions:?}");
+    let change = listed[0];
+    assert_eq!(change.author.as_deref(), Some("reviewer"));
+    // At the mark of the paragraph that ends the section it changed.
+    assert_eq!(
+        tracked.section_index_for_paragraph(change.paragraph),
+        Some(1)
+    );
+    assert_eq!(
+        change.start_offset,
+        paragraph_text(&tracked, change.paragraph).len()
+    );
+
+    let by_id = HeadlessCommand::RejectRevisions {
+        kind: None,
+        start_paragraph: None,
+        end_paragraph: None,
+        revision_id: change.id.clone(),
+        revision_ids: None,
+        revision_targets: None,
+    };
+    let by_target = HeadlessCommand::RejectRevisions {
+        kind: None,
+        start_paragraph: None,
+        end_paragraph: None,
+        revision_id: None,
+        revision_ids: None,
+        revision_targets: Some(jade_docx_editor::headless_api::revision_targets_for(&[
+            change,
+        ])),
+    };
+    for command in [by_id, by_target] {
+        let mut document = load_bytes(&bytes);
+        apply(&mut document, None, vec![command]);
+        assert_eq!(document.section_count(), 3, "the break stays");
+        let xml = document_xml(&document);
+        assert!(!xml.contains("sectPrChange"), "{xml}");
+        assert!(xml.contains("<w:ins "), "the break is still tracked: {xml}");
+        let sections = section_properties(&xml);
+        assert!(
+            sections[1].contains(&"<typeval=nextPage>".to_string()),
+            "{xml}"
+        );
+        assert!(
+            !sections[1].iter().any(|child| is_reference(child)),
+            "{xml}"
+        );
+        // The pages lay out with it too.
+        assert_eq!(document.section_layout(Some(1)).start, "nextPage");
+    }
+}

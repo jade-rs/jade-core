@@ -912,6 +912,8 @@ pub mod ole_objects;
 #[cfg(test)]
 #[path = "word_document/revision_dates.rs"]
 mod revision_dates;
+#[path = "word_document/section_revisions.rs"]
+mod section_revisions;
 #[path = "word_document/signature_lines.rs"]
 mod signature_lines;
 #[path = "word_document/table_revisions.rs"]
@@ -12448,14 +12450,16 @@ impl WordDocument {
                     .section
                     .get_or_insert_with(SectionProperties::default);
                 section.section_type = Some(break_type.as_ooxml().to_string());
+                Self::clear_story_references(section);
                 Some(terminator.node_id.ok_or_else(|| {
                     "following section terminator has no raw XML node".to_string()
                 })?)
             } else {
-                document
+                let section = document
                     .default_section
-                    .get_or_insert_with(SectionProperties::default)
-                    .section_type = Some(break_type.as_ooxml().to_string());
+                    .get_or_insert_with(SectionProperties::default);
+                section.section_type = Some(break_type.as_ooxml().to_string());
+                Self::clear_story_references(section);
                 None
             };
             (head_id, following_terminator_id)
@@ -12474,12 +12478,49 @@ impl WordDocument {
                 .ok_or_else(|| "raw document xml is unavailable".to_string())?
         };
         self.set_section_start_type_raw(following_sect_pr_id, break_type)?;
+        // The section the break starts is linked to the previous one, as
+        // Word makes it: its `w:sectPr` names no header or footer, and it
+        // shows the stories of the earlier half, which keeps the references.
+        // That half is the one sections further on inherit from.
+        if let Some(raw) = self.raw_document.as_mut() {
+            if let Some(sect_pr) = raw.element_mut(following_sect_pr_id) {
+                sect_pr.children.retain(|child| {
+                    !matches!(child, XmlNode::Element(element) if Self::is_story_reference(&element.name))
+                });
+            }
+            raw.rebuild_index_for_subtree(following_sect_pr_id);
+        }
+        if following_terminator_id.is_none() {
+            // The last section's first-page and even-page stories are
+            // mirrored only while it names them itself.
+            self.header_lines_first = None;
+            self.footer_lines_first = None;
+            self.header_lines_even = None;
+            self.footer_lines_even = None;
+        }
 
         if let Some(document) = self.document_mut() {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
         Ok(following_paragraph_index)
+    }
+
+    fn is_story_reference(name: &str) -> bool {
+        name == "w:headerReference" || name == "w:footerReference"
+    }
+
+    fn clear_story_references(section: &mut SectionProperties) {
+        for reference in [
+            &mut section.header_reference,
+            &mut section.footer_reference,
+            &mut section.header_reference_first,
+            &mut section.footer_reference_first,
+            &mut section.header_reference_even,
+            &mut section.footer_reference_even,
+        ] {
+            *reference = None;
+        }
     }
 
     fn paragraph_section_properties_id(
@@ -14288,6 +14329,22 @@ impl WordDocument {
         } else {
             0
         };
+        // Before the joins: a rejected section break hands the references
+        // of the section it ended to the one it started, whose own earlier
+        // properties come back here.
+        let section_count = if kind_filter.is_none() {
+            match self.decide_section_revisions(decision, start, end, id_filter, targets) {
+                Ok(count) => count,
+                Err(error) => {
+                    if let Some(snapshot) = snapshot {
+                        self.restore_snapshot(snapshot);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            0
+        };
         let mut paragraph_mark_ids = {
             let mut ids = Vec::new();
             if let Some(raw) = self.raw_document.as_ref() {
@@ -14663,6 +14720,7 @@ impl WordDocument {
         Ok(changed_runs
             .saturating_add(paragraph_mark_ids.len())
             .saturating_add(formatting_count)
+            .saturating_add(section_count)
             .saturating_add(decided_rows))
     }
 

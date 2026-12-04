@@ -110,9 +110,13 @@ impl Command for InsertSectionBreakCommand {
         // one carrying its `w:sectPr`. Rejecting it joins the paragraphs and
         // takes the section with it.
         if tracked {
+            // The section the break starts takes the break's start type;
+            // Word keeps what it said before in `w:sectPrChange`, so Reject
+            // gives it back.
             if let Err(error) = ctx
                 .document
                 .mark_inserted_paragraph_break(following.saturating_sub(1))
+                .and_then(|()| ctx.document.record_split_section_change(following))
             {
                 ctx.document.restore_snapshot(snapshot);
                 *ctx.selection = previous_selection;
@@ -565,17 +569,27 @@ mod tests {
             .insert_section_break_at(0, 2, SectionBreakType::NextPage)
             .expect("insert section break");
 
-        // Both sections name the same stories, so deleting the break later
-        // leaves the joined section with them.
+        // The earlier section keeps the stories; the one the break starts
+        // names none, as Word saves a section linked to the previous one.
         let xml = export_document_xml(&document);
         let (head, following) = xml.split_once("</w:sectPr>").expect("two sections");
-        for section in [head, following] {
-            assert!(section.contains(r#"r:id="rId5""#) && section.contains(r#"r:id="rId6""#));
-        }
+        assert!(head.contains(r#"r:id="rId5""#) && head.contains(r#"r:id="rId6""#));
+        assert!(!following.contains("Reference"), "{following}");
         for (role, variant) in [("header", "default"), ("footer", "first")] {
             assert!(!document.header_footer_linked(0, role, variant).unwrap());
             assert!(document.header_footer_linked(1, role, variant).unwrap());
         }
+
+        // Deleting the break hands the joined section the stories it showed.
+        assert!(document
+            .remove_section_break_at_paragraph(0)
+            .expect("remove the break"));
+        let xml = export_document_xml(&document);
+        assert_eq!(xml.matches("<w:sectPr").count(), 1, "{xml}");
+        assert!(
+            xml.contains(r#"r:id="rId5""#) && xml.contains(r#"r:id="rId6""#),
+            "{xml}"
+        );
     }
 
     #[test]

@@ -917,6 +917,11 @@ fn middle_section_properties_survive_a_section_break() {
                 .expect("section break");
             let mut expected = set_values.clone();
             expected.insert(at, set_values[at].clone());
+            if name == "own header" {
+                // The section a break starts is linked to the previous one:
+                // the earlier half keeps the header, the later names none.
+                expected[at + 1] = "false".to_string();
+            }
             let model = section_values(&word_doc, read);
             assert_eq!(model, expected, "{label}: the model keeps the change");
             assert_eq!(
