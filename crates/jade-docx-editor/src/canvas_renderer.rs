@@ -1791,6 +1791,21 @@ struct DrawingOverlapFrame {
 }
 
 impl DrawingOverlapFrame {
+    fn from_region(region: &RegisteredObjectRegion) -> Option<Self> {
+        let (allow_overlap, effects) = region.drawing_collision?;
+        Some(Self::new(
+            FloatingObjectTransform {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                rotation_deg: region.rotation_deg,
+            },
+            allow_overlap,
+            effects,
+        ))
+    }
+
     fn new(
         transform: FloatingObjectTransform,
         allow_overlap: bool,
@@ -26169,6 +26184,20 @@ where
                         section_index,
                     )?
                 } else {
+                    let next_transforms = self.windows_lookahead_collision_transforms(
+                        &lookahead,
+                        paragraph_index,
+                        &floating_paint_objects,
+                        &collision_transforms,
+                        &fitted_shape_heights,
+                        FloatingImageAnchors {
+                            paragraph_top: float_anchor_top,
+                            line_height,
+                            column: float_anchor_column,
+                            text: None,
+                            resolved: None,
+                        },
+                    );
                     self.float_lookahead_exclusions(
                         &lookahead,
                         paragraph_index,
@@ -26181,6 +26210,7 @@ where
                         natural_height,
                         bottom_border,
                         line_height,
+                        &next_transforms,
                     )
                 };
                 // Most next-paragraph shapes never overlap this paragraph. Only
@@ -46962,6 +46992,15 @@ where
         }
     }
 
+    fn windows_floating_overlap_option(&self, drawing: &FloatingPaintObject<'_>) -> Option<bool> {
+        match drawing {
+            FloatingPaintObject::Image { image, .. } => self.windows_picture_overlap_option(image),
+            FloatingPaintObject::TextBox { text_box, .. } => {
+                self.windows_shape_overlap_option(text_box)
+            }
+        }
+    }
+
     fn plan_windows_drawing_overlap(
         &self,
         paragraph_index: usize,
@@ -46975,29 +47014,16 @@ where
         if drawings.is_empty() || self.object_transform_preview.is_some() {
             return Ok(result);
         }
-        let overlap_option = |drawing: &FloatingPaintObject<'_>| match drawing {
-            FloatingPaintObject::Image { image, .. } => self.windows_picture_overlap_option(image),
-            FloatingPaintObject::TextBox { text_box, .. } => {
-                self.windows_shape_overlap_option(text_box)
-            }
-        };
         let already_painted = self.object_debug_regions.borrow();
         let previous = || {
-            already_painted
-                .iter()
-                .filter(|drawing| {
-                    drawing.page == self.current_page_number
-                        && drawing.paragraph_index < paragraph_index
-                })
-                .filter_map(|drawing| {
-                    drawing
-                        .drawing_collision
-                        .map(|collision| (drawing, collision))
-                })
+            already_painted.iter().filter(|drawing| {
+                drawing.page == self.current_page_number
+                    && drawing.paragraph_index < paragraph_index
+            })
         };
         let current_forbids_overlap = drawings
             .iter()
-            .any(|drawing| overlap_option(drawing) == Some(false));
+            .any(|drawing| self.windows_floating_overlap_option(drawing) == Some(false));
         let has_line_relative_square = position_square_anchors
             && drawings.iter().any(|drawing| {
                 matches!(drawing, FloatingPaintObject::Image { image, .. }
@@ -47006,28 +47032,19 @@ where
             });
         if !current_forbids_overlap
             && !has_line_relative_square
-            && !previous().any(|(_, (allow, _))| !allow)
+            && !previous().any(|region| region.drawing_collision.is_some_and(|(allow, _)| !allow))
         {
             return Ok(result);
         }
         let mut frames: Vec<_> = previous()
-            .map(|(drawing, (allow_overlap, effects))| {
-                let transform = FloatingObjectTransform {
-                    x: drawing.x,
-                    y: drawing.y,
-                    width: drawing.width,
-                    height: drawing.height,
-                    rotation_deg: drawing.rotation_deg,
-                };
-                DrawingOverlapFrame::new(transform, allow_overlap, effects)
-            })
+            .filter_map(DrawingOverlapFrame::from_region)
             .collect();
         let legacy = self
             .document_east_asian_rules
             .compatibility_mode
             .is_some_and(|mode| mode < 15);
         for drawing in drawings {
-            let Some(allow_overlap) = overlap_option(drawing) else {
+            let Some(allow_overlap) = self.windows_floating_overlap_option(drawing) else {
                 continue;
             };
             let run_index = drawing.run_index();

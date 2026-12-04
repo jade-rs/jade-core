@@ -1209,6 +1209,30 @@ def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
             system_fonts, ('--without-page-image',), page_size_tolerance=.05,
             independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
         )
+def check_square_drawing_collisions(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_drawing_overlap_cases import square_drawing_collision_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'mixed-drawing-square-collision-suite' / f'word-{WORD_VERSION}.zip',
+        '69399efa3a57b3c41730d435b32cc65b606e8b6b0808fc8165a595ea52a7114b',
+        {name for name, *_ in square_drawing_collision_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_rotated_mixed_drawing_collisions(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_drawing_overlap_cases import rotated_mixed_collision_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'rotated-mixed-collision' / f'word-{WORD_VERSION}.zip',
+        '9f67c56958f7c1b50ec563031867842fd2e2d5574f9203083f4d42dd45fc9e90',
+        {name for name, *_ in rotated_mixed_collision_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1364,6 +1388,8 @@ def check(output_dir, native_executable, system_fonts):
     check_shape_wrap_distances(output_dir, native_executable, system_fonts)
     check_shape_contour_contacts(output_dir, native_executable, system_fonts)
     check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts)
+    check_square_drawing_collisions(output_dir, native_executable, system_fonts)
+    check_rotated_mixed_drawing_collisions(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
