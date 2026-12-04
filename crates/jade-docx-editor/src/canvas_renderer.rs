@@ -3345,6 +3345,8 @@ struct ResolvedParagraphBorders {
     outgoing: Option<ParagraphBorderAfter>,
     top: Option<ResolvedBorderEdge>,
     bottom: Option<ResolvedBorderEdge>,
+    invisible_top_padding_px: f64,
+    invisible_bottom_padding_px: f64,
     left: Option<ResolvedBorderEdge>,
     right: Option<ResolvedBorderEdge>,
     bar: Option<ResolvedBorderEdge>,
@@ -3432,6 +3434,16 @@ fn resolve_paragraph_borders(
         outgoing: None,
         top: resolve(&borders.top, false),
         bottom: resolve(&borders.bottom, false),
+        invisible_top_padding_px: points_to_px(
+            jade_docx_layout::line_metrics::word_paragraph_invisible_border_padding_pt(
+                borders.top.as_ref(),
+            ),
+        ),
+        invisible_bottom_padding_px: points_to_px(
+            jade_docx_layout::line_metrics::word_paragraph_invisible_border_padding_pt(
+                borders.bottom.as_ref(),
+            ),
+        ),
         left: resolve(&borders.left, true),
         right: resolve(&borders.right, true),
         // Windows Word retains this facing-page border in the file.
@@ -22629,7 +22641,7 @@ where
                     .bottom
                     .as_ref()
                     .and_then(|edge| edge.val.as_deref())
-                    .is_none_or(|value| value == "none")
+                    .is_none()
                     && [&borders.left, &borders.right]
                         .into_iter()
                         .flatten()
@@ -28231,6 +28243,12 @@ where
             };
             let (mut top_gap, top_corner) = extension(top_edge.filter(|_| incoming.is_none()));
             let (mut bottom_gap, bottom_corner) = extension(bottom_edge);
+            if is_first_line && incoming.is_none() {
+                top_gap += borders.invisible_top_padding_px;
+            }
+            if is_last_line {
+                bottom_gap += borders.invisible_bottom_padding_px;
+            }
             let patterned = windows_box && windows_paragraph_dash_pattern(edge.kind).is_some();
             if let Some(join) = incoming {
                 if patterned {
