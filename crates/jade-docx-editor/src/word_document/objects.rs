@@ -77,7 +77,34 @@ fn clip_references(element: &XmlElement, ids: &mut HashSet<String>) {
     }
 }
 
+/// The `relativeHeight` Word gives the first floating object, which the
+/// writer also falls back to for one without a height.
+pub(crate) const BASE_RELATIVE_HEIGHT: u32 = 251_659_264;
+/// How far apart Word spaces the heights of objects stacked one on another.
+pub(crate) const RELATIVE_HEIGHT_STEP: u32 = 1_024;
+
 impl WordDocument {
+    /// The `relativeHeight` that puts a new floating object in front of
+    /// every other one, as Word stacks an object it inserts, or takes out of
+    /// line with the text, on top.
+    pub(crate) fn front_relative_height(&self) -> u32 {
+        (0..self.paragraph_count())
+            .filter_map(|index| self.paragraph(index))
+            .flat_map(|paragraph| &paragraph.runs)
+            .filter_map(|run| {
+                run.image
+                    .as_ref()
+                    .map(|image| &image.layout)
+                    .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout))
+            })
+            .filter(|layout| layout.kind != RunImageKind::Inline)
+            .map(|layout| layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT))
+            .max()
+            .map_or(BASE_RELATIVE_HEIGHT, |front| {
+                front.saturating_add(RELATIVE_HEIGHT_STEP)
+            })
+    }
+
     /// Copies only the selected drawing, including legacy VML and alternate
     /// fallbacks, rather than the ordinary text sharing its anchor run.
     pub fn copy_object(&self, target: FloatingObjectTarget) -> Result<ObjectClip, String> {
@@ -262,6 +289,23 @@ impl WordDocument {
         self.ensure_roundtrip_xml()
             .map_err(|error| error.to_string())?;
         let mut drawing = clip.drawing.clone();
+        // Word pastes a floating object in front of every other one, its
+        // original included.
+        fn bring_to_front(element: &mut XmlElement, height: &str) {
+            if element.name == "wp:anchor" {
+                for attr in &mut element.attributes {
+                    if attr.name == "relativeHeight" {
+                        attr.value = height.to_string();
+                    }
+                }
+            }
+            for node in &mut element.children {
+                if let XmlNode::Element(child) = node {
+                    bring_to_front(child, height);
+                }
+            }
+        }
+        bring_to_front(&mut drawing, &self.front_relative_height().to_string());
         let mut paths = HashMap::new();
         let mut next = 1u32;
         for old in clip.parts.keys() {
