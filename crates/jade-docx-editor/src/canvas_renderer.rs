@@ -25469,6 +25469,20 @@ where
             }))
             .collect::<Vec<_>>();
         floating_paint_objects.sort_by_key(FloatingPaintObject::run_index);
+        let mut fitted_shape_heights = HashMap::new();
+        for &(run_index, text_box) in &floating_text_boxes {
+            if text_box.extras().fits_shape_to_text
+                && self.windows_shape_overlap_option(text_box).is_some()
+            {
+                let run_id = paragraph.runs.get(run_index).and_then(|run| run.node_id);
+                let fitted = run_id
+                    .and_then(|id| self.fitted_text_box_heights.get(&id).copied())
+                    .or_else(|| self.fitted_text_box_height(text_box, run_id));
+                if let Some(height) = fitted {
+                    fitted_shape_heights.insert(run_index, height);
+                }
+            }
+        }
         let position_square_anchors = floating_images.len() > 1
             && floating_images.iter().all(|(_, image, _)| {
                 matches!(image.layout.wrap, WrapMode::Square | WrapMode::None)
@@ -25476,6 +25490,7 @@ where
         let collision_transforms = self.plan_windows_drawing_overlap(
             paragraph_index,
             &floating_paint_objects,
+            &fitted_shape_heights,
             FloatingImageAnchors {
                 paragraph_top: float_anchor_top,
                 line_height,
@@ -36380,12 +36395,14 @@ where
             kind: FloatingObjectKind::TextBox,
         };
         let transform = resolved.unwrap_or_else(|| {
+            let fitted_height = self.fitted_text_box_height(text_box, None);
             self.floating_text_box_transform(
                 text_box,
                 target,
                 paragraph_start_y,
                 line_height,
                 anchor_column,
+                fitted_height,
             )
         });
         let result = self.render_floating_text_box_inner(
@@ -36407,6 +36424,7 @@ where
         paragraph_start_y: f64,
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
+        fitted_height: Option<f64>,
     ) -> FloatingObjectTransform {
         // A text box is at least a line tall. A line shape is its own extent:
         // a perfectly horizontal one (`cy` of a pixel, or none) made a line
@@ -36424,9 +36442,7 @@ where
         } else {
             text_box.width_px.unwrap_or(200.0).max(1.0)
         };
-        let height = self
-            .fitted_text_box_height(text_box, None)
-            .unwrap_or(height);
+        let height = fitted_height.unwrap_or(height);
         self.resolve_floating_object_transform(
             target,
             width,
@@ -46950,6 +46966,7 @@ where
         &self,
         paragraph_index: usize,
         drawings: &[FloatingPaintObject<'_>],
+        fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
         position_square_anchors: bool,
         natural_anchor: impl Fn(usize) -> Result<Option<(f64, f64)>, JsValue>,
@@ -47055,6 +47072,7 @@ where
                     anchors.paragraph_top,
                     anchors.line_height,
                     anchors.column,
+                    fitted_shape_heights.get(&run_index).copied(),
                 ),
             };
             let effects = effect_extent(drawing.layout()).unwrap_or_default();
