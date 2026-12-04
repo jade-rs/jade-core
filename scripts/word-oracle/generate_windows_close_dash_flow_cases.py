@@ -531,10 +531,17 @@ def unbordered_fit_variants():
     ):
         for height, line in product(heights, (240, 276, 360)):
             yield (f'{PREFIX}hairline-join-close-side-double-size8-space0-column',
-                   f'{PREFIX}auto-unbordered-fit-{kind}-paper{height}-line{line}', kind, height, line)
+                   f'{PREFIX}auto-unbordered-fit-{kind}-paper{height}-line{line}', kind, height, line, 1)
 
 
-def generate_unbordered_fit_cases(output, fixtures=FIXTURES):
+def kept_auto_border_fit_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    for height, line in product((4002, 4014, 4026, 4038, 4050), (240, 276, 360)):
+        name = f'{PREFIX}auto-unbordered-fit-after-box-paper{height}-line{line}'
+        yield seed, name, 'after-box', height, line, 2
+
+
+def generate_unbordered_fit_cases(output, fixtures=FIXTURES, *, variants=unbordered_fit_variants):
     seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
     with ZipFile(fixtures / f'{seed}.docx') as archive:
         original = {member: archive.read(member) for member in archive.namelist()}
@@ -543,16 +550,18 @@ def generate_unbordered_fit_cases(output, fixtures=FIXTURES):
     before, after = paragraphs[0], paragraphs[-1]
     if 'Reference before' not in before[0] or 'Reference after' not in after[0]:
         raise ValueError(f'Expected the original sample paragraphs in {seed}')
-    for _, name, kind, height, line in unbordered_fit_variants():
+    for _, name, kind, height, line, columns in variants():
         spacing = f'<w:spacing w:line="{line}" w:lineRule="auto"/>'
         last = after[0].replace('<w:pPr></w:pPr>', f'<w:pPr>{spacing}</w:pPr>')
         if kind == 'plain':
             prefix = ''.join(before[0].replace('Reference before', f'Plain paragraph {i}') for i in range(1, 4))
             xml = source[:before.start()] + prefix + last + source[after.end():]
-            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
         else:
             xml = source[:after.start()] + last + source[after.end():]
+        if columns == 1:
             xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        else:
+            xml = xml.replace('w:w="12240"', 'w:w="12258"')
         parts = original.copy()
         parts['word/document.xml'] = xml.replace('w:h="3900"', f'w:h="{height}"').encode()
         write(output / f'{name}.docx', parts)
@@ -618,4 +627,6 @@ if __name__ == '__main__':
     for fixture in generate_unbordered_fit_cases(FIXTURES):
         print(fixture)
     for fixture in generate_close_auto_fit_controls(FIXTURES, close_auto_compat15_fit_variants(), compatibility=15):
+        print(fixture)
+    for fixture in generate_unbordered_fit_cases(FIXTURES, variants=kept_auto_border_fit_variants):
         print(fixture)

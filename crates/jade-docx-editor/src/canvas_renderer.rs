@@ -29135,6 +29135,35 @@ where
             band_count as f64 * line_height
         };
 
+        let kept_auto_separator = auto_line_multiple
+            .filter(|&multiple| {
+                multiple > 1.0
+                    && keep_lines_enabled
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && paragraph_style.word_grid_line_sizing.is_none()
+                    && lines.last().is_some_and(|line| {
+                        matches!(line.break_kind, LineBreakKind::ParagraphEnd)
+                            && !line.clusters.iter().any(|cluster| cluster.inline_object_bounds_px().is_some())
+                    })
+            })
+            .and_then(|multiple| {
+                let separator = paragraph_borders.as_ref()?.outgoing?.separator?;
+                Some((multiple, separator.0 + separator.1))
+            });
+
+        let kept_auto_height = kept_auto_separator.map(|(multiple, divider)| {
+            // The final line and its divider fit together under keepLines.
+            // Additional automatic leading still advances the painted band.
+            let last_height = band_height(band_count - 1);
+            let content = lines.last()
+                .and_then(|line| line.content_box_px_with_paragraph_mark(paragraph_mark_font_box))
+                .map_or(0.0, |(ascent, descent)| ascent + descent);
+            let top_leading = (last_height - content).max(0.0) * top_leading_share;
+            let last_fit = (last_height / multiple).max(top_leading + content).min(last_height);
+            paragraph_height - last_height + last_fit + divider
+        });
+
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
         // on one page. This is stronger than widow/orphan control, so when it
         // forces a page advance we skip the widow split logic below.
@@ -29143,7 +29172,7 @@ where
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             let full_body_height = (bottom_limit - self.effective_body_top()).max(0.0);
-            let total_height = paragraph_height;
+            let total_height = kept_auto_height.unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
                 self.ensure_space(total_height)?;
                 keep_lines_handled = true;
@@ -29223,6 +29252,9 @@ where
             // Word's widow rule is not applied (word-mac-grid-tall-face).
             let band_fit_height = |band: usize| {
                 let height = band_height(band);
+                if let Some(total) = kept_auto_height.filter(|_| band + 1 == band_count) {
+                    return height + total - paragraph_height;
+                }
                 let start = band_starts[band];
                 let padding_may_cross = paragraph_style.word_grid_line_sizing.is_some()
                     || paragraph_style
@@ -30463,7 +30495,7 @@ where
                 };
                 // Windows fits the final text line on a single-spaced band.
                 // Keep the authored leading when advancing after painting.
-                let fit_height = if paragraph_borders.is_none()
+                let fit_height = if (paragraph_borders.is_none() || kept_auto_separator.is_some())
                     && paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && line_has_visible_text
                     && line_index + 1 == lines_len
