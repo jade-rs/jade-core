@@ -25,7 +25,7 @@ from compare_windows_close_dash_print import (
     compare_close_leading_tail_pdf, compare_close_resumed_pdf,
 )
 from generate_windows_close_dash_flow_cases import (
-    close_auto_column_fit_variants, close_narrow_column_variants,
+    close_auto_column_fit_variants, close_narrow_column_origin_variants, close_narrow_column_variants,
     close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
@@ -173,6 +173,7 @@ CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda
 CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256 = '81996f6c0319ff7172b92c0a9bc27c5b07e5a3d9f6d3a91c556ad85506c6b85d'
 CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256 = 'b4e0a38381c66c24bc679fa7b58525065600e2dce05c99c96fb05393c8c2477e'
 CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256 = 'db7647298cb83b78d50fb543a92e08f21c187e9b85be1de82dad7ef12bdc4ef6'
+CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256 = '4605365fe2f4f917c2a7d3cc6d0d31f9239c4dac18657839774a4a9a2944e5f4'
 CLOSE_NARROW_COLUMN_CAPTURE_SHA256 = '0cf4355848b71ce6947eabbf995ac4ef9b32e96cdaa5e20a08a385ecf5f6b29d'
 CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
 CLOSE_LEADING_PDF_CAPTURE_SHA256 = '30df6edf3f078ea8b58443effb7d823b372917ebfc79721792f9997f692e94d1'
@@ -852,6 +853,7 @@ if __name__ == '__main__':
     for mode, digest, variants, compare_sides in (
         ('close-auto-column-fit', CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256, close_auto_column_fit_variants, False),
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants, True),
+        ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants, True),
         ('close-auto-stroke-fit', CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256, close_auto_stroke_fit_variants, False),
         ('close-auto-leading-fit', CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256, close_auto_leading_fit_variants, False),
     ):
@@ -861,3 +863,16 @@ if __name__ == '__main__':
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=comparator)
+
+    # Resumed pages have their own repeated PDF mask. Check it separately
+    # from the first-page print-layout comparisons above.
+    for mode, digest, variants in (
+        ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
+        ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        check_capture(capture, digest, {case[1] for case in variants()},
+                      args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
+                      args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
+                      page_size_tolerance=.05, independent_print_layout=True,
+                      compare_vector_shapes=compare_close_resumed_pdf)
