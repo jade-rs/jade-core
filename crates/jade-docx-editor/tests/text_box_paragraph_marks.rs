@@ -468,6 +468,87 @@ fn text_box_run(content: &str, fallback: Option<&str>) -> String {
     }
 }
 
+#[test]
+fn enter_keeps_a_bookmarked_simple_field_in_both_text_box_copies() {
+    for instruction in ["AUTHOR", "QUOTE &quot;q&quot;"] {
+        let content = |bookmark_id: u32| {
+            format!(
+                r#"<w:p><w:r><w:t>ab</w:t></w:r><w:fldSimple w:instr=" {instruction} "><w:r><w:t>pqr</w:t></w:r></w:fldSimple><w:fldSimple w:instr=" {instruction} "><w:bookmarkStart w:id="{bookmark_id}" w:name="mark"/><w:r><w:t>uvw</w:t></w:r><w:bookmarkEnd w:id="{bookmark_id}"/></w:fldSimple><w:r><w:t>cd</w:t></w:r></w:p>"#
+            )
+        };
+        let body = format!(
+            "<w:p>{}</w:p>",
+            text_box_run(&content(7), Some(&content(8)))
+        );
+        let data = common::package(&body, &[]);
+        for tracked in [false, true] {
+            for after_field in [false, true] {
+                let mut document = common::load(&data);
+                let paragraph = first_box_paragraph(&document);
+                let runs = &document.paragraph(paragraph).unwrap().runs;
+                // A live AUTHOR field can have no model text even when its
+                // cached result is nonempty. Use the plain text on each side
+                // to choose caret offsets that distinguish the two cases.
+                let length: usize = runs.iter().map(|run| run.text.len()).sum();
+                let offset = if after_field { length - 1 } else { 2 };
+                let rendered_offset = document
+                    .model_to_rendered_text_position(TextPosition::new(paragraph, offset))
+                    .offset;
+                let mut executor = CommandExecutor::new();
+                if tracked {
+                    apply(
+                        &mut document,
+                        &mut executor,
+                        json!([{ "type": "start_change_tracking", "author": "reviewer" }]),
+                    );
+                }
+                let before = xml(&document);
+                apply(
+                    &mut document,
+                    &mut executor,
+                    json!([{ "type": "insert_paragraph_break", "paragraph": paragraph, "offset": rendered_offset }]),
+                );
+                let check = |document: &WordDocument| {
+                    let saved = xml(document);
+                    let parts = copies(&saved);
+                    assert_eq!(parts.len(), 2);
+                    for (part, id) in parts.into_iter().zip([7, 8]) {
+                        assert_eq!(part.matches("<w:fldSimple ").count(), 2, "{part}");
+                        let paragraphs: Vec<_> = part.split_terminator("</w:p>").collect();
+                        assert_eq!(paragraphs.len(), 2, "{part}");
+                        let anchor = format!(r#"<w:bookmarkStart w:id="{id}" w:name="mark"/>"#);
+                        assert_eq!(part.matches(&anchor).count(), 1, "{part}");
+                        assert!(
+                            paragraphs[usize::from(!after_field)]
+                                .split("<w:fldSimple ")
+                                .skip(1)
+                                .any(|field| field.split_once("</w:fldSimple>").is_some_and(
+                                    |(field, _)| {
+                                        field.contains(&anchor)
+                                            && field.contains(&format!(
+                                                r#"<w:bookmarkEnd w:id="{id}"/>"#
+                                            ))
+                                    }
+                                )),
+                            "{instruction} tracked={tracked} after_field={after_field} \
+                             offset={offset} rendered_offset={rendered_offset}: {part}"
+                        );
+                    }
+                };
+                check(&document);
+                let after = xml(&document);
+                let reopened = reload(&document);
+                check(&reopened);
+                assert_eq!(box_texts(&reopened), box_texts(&document));
+                undo(&mut document, &mut executor);
+                assert_eq!(xml(&document), before);
+                redo(&mut document, &mut executor);
+                assert_eq!(xml(&document), after);
+            }
+        }
+    }
+}
+
 /// A group of one text box around `content`, with a VML group around
 /// `fallback`: the editor gives its paragraphs no surface of their own.
 fn grouped_box_run(content: &str, fallback: &str) -> String {
