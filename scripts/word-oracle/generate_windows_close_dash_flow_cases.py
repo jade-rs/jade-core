@@ -479,6 +479,39 @@ def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES):
         yield name
 
 
+def close_narrow_terminal_paper_tie_variants():
+    yield from close_narrow_column_origin_variants((1006,), suffix='terminal-origin')
+
+
+def pdf_paper_tie_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    heights = (3486, 3498, 3510, 3522, 3534, 3546, 3558, 3570, 3990, 4002, 4014, 4026,
+               5994, 6006, 8010, 10002, 11910, 12234, 12246, 15834, 15846, 16830, 16842, 16854)
+    widths = (11886, 11898, 11910, 11922, 11934, 11946, 11958, 11970, 12222, 12234, 12246, 12258,
+              12270, 12282, 14394, 14406, 16842, 16854, 16866, 17010, 17202, 18006, 19602, 20010)
+    for width, height in zip(widths, heights, strict=True):
+        yield seed, f'{PREFIX}pdf-paper-tie-w{width}-h{height}', width, height
+
+
+def generate_pdf_paper_ties(output, fixtures=FIXTURES):
+    for seed, name, width, height in pdf_paper_tie_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        original = '<w:pgSz w:w="12240" w:h="3900"/>'
+        if xml.count(original) != 1:
+            raise ValueError(f'Expected the original paper bounds in {seed}')
+        xml = xml.replace(original, f'<w:pgSz w:w="{width}" w:h="{height}"/>')
+        body = re.search(r'(<w:body>)(<w:p\b.*?</w:p>).*?(<w:sectPr\b.*?</w:sectPr>)(</w:body>)',
+                         xml, re.S)
+        if body is None or 'Reference before' not in body[2]:
+            raise ValueError(f'Expected the original paper probe text in {seed}')
+        xml = xml[:body.start()] + ''.join(body.groups()) + xml[body.end():]
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -530,4 +563,8 @@ if __name__ == '__main__':
     for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_column_origin_variants):
         print(fixture)
     for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_phase_variants):
+        print(fixture)
+    for fixture in generate_pdf_paper_ties(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_paper_tie_variants):
         print(fixture)
