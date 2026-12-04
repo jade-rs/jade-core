@@ -2005,7 +2005,7 @@ impl TableCellRectangle {
         &self.cells
     }
 
-    /// A range ending at the next row start includes the preceding break.
+    /// A selection of whole rows includes the break after its last cell.
     pub fn includes_trailing_break(&self) -> bool {
         self.trailing_break
     }
@@ -22714,8 +22714,7 @@ impl WordDocument {
     }
 
     /// If the endpoints diverge at two cells of one table, select the grid
-    /// rectangle spanned by those cells. A range from one row start to
-    /// another selects the preceding whole rows.
+    /// rectangle spanned by those cells.
     pub fn table_cell_rectangle(&self, selection: SelectionRange) -> Option<TableCellRectangle> {
         let (start, end) = selection.normalized();
         if start.paragraph == end.paragraph {
@@ -22743,23 +22742,6 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
-        if first_row < last_row
-            && first_cell == 0
-            && last_cell == 0
-            && start.offset == 0
-            && end.offset == 0
-            && first[common + 1..] == [PathEntry::Element(0)]
-            && last[common + 1..] == [PathEntry::Element(0)]
-        {
-            let cells = (first_row..last_row)
-                .flat_map(|row| (0..table.rows[row].cells.len()).map(move |cell| (row, cell)))
-                .collect();
-            return Some(TableCellRectangle {
-                table_path: table_path.to_vec(),
-                cells,
-                trailing_break: true,
-            });
-        }
         let first = *Self::row_cell_boundaries(table.rows.get(first_row)?).get(first_cell)?;
         let last = *Self::row_cell_boundaries(table.rows.get(last_row)?).get(last_cell)?;
         let left = first.start.min(last.start);
@@ -22772,11 +22754,28 @@ impl WordDocument {
                     .map(move |cell| (row, cell.cell_index))
             })
             .collect();
-        Some(TableCellRectangle {
+        let mut rectangle = TableCellRectangle {
             table_path: table_path.to_vec(),
             cells,
             trailing_break: false,
-        })
+        };
+        if start.offset == 0
+            && first_cell == 0
+            && last_cell + 1 == table.rows[last_row].cells.len()
+            && rectangle.len()
+                == table.rows[first_row..=last_row]
+                    .iter()
+                    .map(|row| row.cells.len())
+                    .sum::<usize>()
+        {
+            rectangle.trailing_break = rectangle
+                .cell_range(self, 0)
+                .is_some_and(|range| range.anchor == start)
+                && rectangle
+                    .cell_range(self, rectangle.len() - 1)
+                    .is_some_and(|range| range.focus == end);
+        }
+        Some(rectangle)
     }
 
     /// Where each original editable paragraph lands after a cell edit. Body
