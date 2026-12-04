@@ -48,6 +48,24 @@ def shape_contour_vertical_variants():
         yield name, mode, wrap, contour, top, bottom
 
 
+def shape_contour_contact_variants():
+    for wrap, y, offset in product(('tight', 'through'), (138, 156), (-2, -1, 0, 1, 2)):
+        name = f'word-windows-edge-shape-contour-contact-{wrap}-y{y}-{offset:+d}twip'
+        yield name, wrap, y, offset
+
+
+def shape_wrap_compat12_variants():
+    stems = (
+        'shape-wrap-distance-square-conflict', 'textbox-wrap-distance-square-conflict',
+        'shape-wrap-distance-square-missing', 'textbox-wrap-distance-square-missing',
+        'shape-wrap-distance-top-bottom-conflict', 'textbox-wrap-distance-top-bottom-missing',
+        'shape-contour-tight-rect-top18-bottom12', 'shape-contour-through-triangle-top18-bottom12',
+    )
+    for stem in stems:
+        prefix = f'word-windows-edge-{stem}'
+        yield f'{prefix}-compat12', f'{prefix}-compat14'
+
+
 def shape_graphic(kind):
     has_text = kind == 'textbox'
     story = (
@@ -125,5 +143,30 @@ def generate_shape_contour_vertical_cases(output, fixtures=FIXTURES):
             settings = parts['word/settings.xml']
             assert settings.count(COMPATIBILITY) == 1
             parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="15"'))
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_contour_contact_cases(output, fixtures=FIXTURES):
+    for name, wrap, y, offset in shape_contour_contact_variants():
+        seed = f'word-windows-edge-shape-contour-{wrap}-rect-top18-bottom12-compat15'
+        parts = read_seed(fixtures, seed)
+        position = y * 12700 + offset * 635
+        xml, count = re.subn(
+            rb'(<wp:positionV relativeFrom="page"><wp:posOffset>)[0-9]+',
+            rb'\g<1>%d' % position, parts['word/document.xml'],
+        )
+        assert count == 1
+        parts['word/document.xml'] = xml
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_wrap_compat12_cases(output, fixtures=FIXTURES):
+    for name, seed in shape_wrap_compat12_variants():
+        parts = read_seed(fixtures, seed)
+        settings = parts['word/settings.xml']
+        assert settings.count(COMPATIBILITY) == 1
+        parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="12"'))
         write(output / f'{name}.docx', parts)
         yield name

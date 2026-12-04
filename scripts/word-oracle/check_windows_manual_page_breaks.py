@@ -1135,6 +1135,24 @@ def check_shape_wrap_distances(output_dir, native_executable, system_fonts):
             compare_vector_shapes=compare_wrapping_shape_bounds,
         )
 
+
+def check_shape_contour_contacts(output_dir, native_executable, system_fonts):
+    from generate_windows_shape_wrap_distance_cases import (
+        shape_contour_contact_variants, shape_wrap_compat12_variants,
+    )
+
+    for group, variants, digest in (
+        ('shape-contour-edge', shape_contour_contact_variants,
+         '9f58281705e2a2d197e9791a1a46f3294329259f503f2c240a682307b0b7be58'),
+        ('shape-wrap-compat12', shape_wrap_compat12_variants,
+         '3461acb699f32e7f1e20349afa6fff653ccadaf1ecd1e4de4c84da78dc13efd1'),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants()}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=compare_wrapping_shape_bounds,
+        )
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1288,6 +1306,7 @@ def check(output_dir, native_executable, system_fonts):
     check_horizontal_contour_distances(output_dir, native_executable, system_fonts)
     check_picture_distance_precedence(output_dir, native_executable, system_fonts)
     check_shape_wrap_distances(output_dir, native_executable, system_fonts)
+    check_shape_contour_contacts(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
