@@ -771,6 +771,19 @@ def check(output_dir, native_executable, system_fonts):
     check_facing_paragraph_frames(output_dir, native_executable, system_fonts)
     check_facing_drawings(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
+    check_display_math_style_size(output_dir, native_executable, system_fonts)
+
+
+def check_display_math_style_size(output_dir, native_executable, system_fonts):
+    from generate_windows_display_math_size_cases import display_math_size_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'display-math-style-size' / f'word-{WORD_VERSION}.zip',
+        'b427bc824980c38d9fc0d9f7f04bce22994361d9d17f7ff2c5e19ab8bc958eda',
+        {name for name, _, _ in display_math_size_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        independent_print_layout=True,
+    )
 
 
 if __name__ == '__main__':
