@@ -687,6 +687,16 @@ def check_floating_facing_flow(output_dir, native_executable, system_fonts):
                   compare_vector_shapes=check_edge_shapes)
 
 
+def check_facing_paragraph_frames(output_dir, native_executable, system_fonts):
+    from generate_windows_facing_paragraph_frame_cases import frame_variants
+
+    capture = CAPTURE_ROOT / 'facing-paragraph-frames' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, 'f77b7ef80779e0b4ef65995c8191c25c4aa3d998e09f7c1002215b688e6e0dc1',
+                  {name for name, *_ in frame_variants()}, output_dir, native_executable,
+                  system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True)
+
+
 def check(output_dir, native_executable, system_fonts):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
@@ -701,6 +711,7 @@ def check(output_dir, native_executable, system_fonts):
     check_mirrored_table_page_flow(output_dir, native_executable, system_fonts)
     check_floating_facing_anchors(output_dir, native_executable, system_fonts)
     check_floating_facing_flow(output_dir, native_executable, system_fonts)
+    check_facing_paragraph_frames(output_dir, native_executable, system_fonts)
 
 
 if __name__ == '__main__':
