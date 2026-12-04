@@ -47204,7 +47204,7 @@ where
                 .compatibility_mode
                 .unwrap_or(15)
                 < 15;
-        let polygon = if matches!(layout.wrap, WrapMode::Tight | WrapMode::Through) {
+        let mut polygon = if matches!(layout.wrap, WrapMode::Tight | WrapMode::Through) {
             layout.wrap_polygon.as_ref().and_then(|polygon| {
                 (polygon.points.len() >= 3).then(|| {
                     let sin = radians.sin();
@@ -47248,14 +47248,7 @@ where
                         points,
                         distance_top,
                         distance_bottom,
-                        // Legacy Word leaves two twips at the requested left
-                        // edge before committing the next word.
-                        distance_left: layout.dist_left.unwrap_or(0.0)
-                            + if legacy_contour && layout.wrap_text == WrapTextSide::Left {
-                                points_to_px(0.10)
-                            } else {
-                                0.0
-                            },
+                        distance_left: layout.dist_left.unwrap_or(0.0),
                         distance_right: layout.dist_right.unwrap_or(0.0),
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
                     }
@@ -47317,6 +47310,12 @@ where
         } else {
             layout.wrap_text
         };
+        if windows_picture && wrap_text == WrapTextSide::Left {
+            if let Some(polygon) = &mut polygon {
+                // Word leaves two twips at the selected left contour edge.
+                polygon.distance_left += points_to_px(0.10);
+            }
+        }
         Some(FloatExclusion {
             top: object_top - distance_top,
             bottom: object_bottom + distance_bottom,
