@@ -1779,6 +1779,9 @@ struct FloatingImageAnchors {
     text: Option<(f64, f64)>,
 }
 
+/// The anchor position and paragraph bottom before wrapping around a picture.
+type FixedLinePictureAnchor = ((f64, f64), f64);
+
 impl FloatingPaintObject<'_> {
     fn run_index(&self) -> usize {
         match self {
@@ -46551,7 +46554,7 @@ where
         x: f64,
         column_right: f64,
         line_height: f64,
-    ) -> Result<Option<((f64, f64), f64)>, JsValue> {
+    ) -> Result<Option<FixedLinePictureAnchor>, JsValue> {
         if !style.exact_line_spacing
             || style.bidi
             || style.word_grid_line_sizing.is_some()
