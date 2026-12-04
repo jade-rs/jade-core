@@ -47154,6 +47154,18 @@ where
         let windows_picture = kind == FloatingObjectKind::Image
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let mut distances = layout.wrap_distances();
+        if let Some(anchor) = layout.options().wrap_distances.filter(|_| windows_picture) {
+            // Word uses the anchor clearances, with a 9 pt horizontal default
+            // when an attribute is omitted.
+            distances = anchor;
+            distances.left = Some(anchor.left.unwrap_or(points_to_px(9.0)));
+            distances.right = Some(anchor.right.unwrap_or(points_to_px(9.0)));
+        }
+        let distance_left = distances.left.unwrap_or(0.0);
+        let distance_right = distances.right.unwrap_or(0.0);
+        let distance_top = distances.top.unwrap_or(0.0);
+        let distance_bottom = distances.bottom.unwrap_or(0.0);
         let windows_rectangular_wrap =
             windows_picture && matches!(layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
         let (wrap_width, wrap_height) = if windows_rectangular_wrap {
@@ -47189,8 +47201,8 @@ where
         let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
         if layout.wrap == WrapMode::TopAndBottom {
             return Some(FloatExclusion {
-                top: box_top - layout.dist_top.unwrap_or(0.0),
-                bottom: box_bottom + layout.dist_bottom.unwrap_or(0.0),
+                top: box_top - distance_top,
+                bottom: box_bottom + distance_bottom,
                 left: f64::NEG_INFINITY,
                 right: f64::INFINITY,
                 wrap_text: WrapTextSide::BothSides,
@@ -47236,20 +47248,19 @@ where
                     let (distance_top, distance_bottom) = if legacy_contour {
                         (0.0, 0.0)
                     } else {
-                        let bottom = layout.dist_bottom.unwrap_or(0.0);
-                        let contact = if windows_picture && bottom > 0.0 {
+                        let contact = if windows_picture && distance_bottom > 0.0 {
                             points_to_px(0.05)
                         } else {
                             0.0
                         };
-                        (layout.dist_top.unwrap_or(0.0), bottom + contact)
+                        (distance_top, distance_bottom + contact)
                     };
                     FloatWrapPolygon {
                         points,
                         distance_top,
                         distance_bottom,
-                        distance_left: layout.dist_left.unwrap_or(0.0),
-                        distance_right: layout.dist_right.unwrap_or(0.0),
+                        distance_left,
+                        distance_right,
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
                     }
                 })
@@ -47282,15 +47293,13 @@ where
         });
         let (object_left, object_right, object_top, object_bottom) =
             polygon_bounds.unwrap_or((box_left, box_right, box_top, box_bottom));
-        let (distance_top, distance_bottom) = polygon.as_ref().map_or(
-            (
-                layout.dist_top.unwrap_or(0.0),
-                layout.dist_bottom.unwrap_or(0.0),
-            ),
-            |polygon| (polygon.distance_top, polygon.distance_bottom),
-        );
-        let left = object_left - layout.dist_left.unwrap_or(0.0);
-        let right = object_right + layout.dist_right.unwrap_or(0.0);
+        let (distance_top, distance_bottom) = polygon
+            .as_ref()
+            .map_or((distance_top, distance_bottom), |polygon| {
+                (polygon.distance_top, polygon.distance_bottom)
+            });
+        let left = object_left - distance_left;
+        let right = object_right + distance_right;
         let wrap_text = if windows_picture
             && !legacy_contour
             && polygon.is_some()

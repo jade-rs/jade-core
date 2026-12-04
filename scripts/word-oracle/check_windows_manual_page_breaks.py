@@ -1069,6 +1069,28 @@ def check_rotated_picture_contours(output_dir, native_executable, system_fonts):
     )
 
 
+def check_picture_distance_precedence(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_picture_distance_precedence_cases import wrap_distance_variants
+
+    archives = {
+        'contour-override': 'ba528a64264040cd4debfcb08e0764b761a40a152d83b2fe4095b9792e2299e1',
+        'square-override': '8fd739f541a1017e83d185b0ccd4d749fb7bd7b05934b5b439fd8044202182c0',
+        'contour-no-anchor': 'a531cf4023b218c5715d1c733951109ee9d3a92cf2fde0eea4d32f319f99e3a9',
+        'vertical-override': 'db7da15dfe3454e1c11fe14d8bca49069ea20a4c4db899b5d75ff044a6b8692e',
+    }
+    for group, digest in archives.items():
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for cohort, name, *_ in wrap_distance_variants() if cohort == group},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                          allow_transparent_padding=True),
+        )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1220,6 +1242,7 @@ def check(output_dir, native_executable, system_fonts):
     check_contour_picture_wrap_sides(output_dir, native_executable, system_fonts)
     check_contour_picture_distances(output_dir, native_executable, system_fonts)
     check_horizontal_contour_distances(output_dir, native_executable, system_fonts)
+    check_picture_distance_precedence(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
