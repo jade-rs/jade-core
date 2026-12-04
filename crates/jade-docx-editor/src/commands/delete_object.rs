@@ -1,6 +1,7 @@
 use super::paragraph_undo::ParagraphRangeUndo;
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Run;
+use crate::word_document::objects::TrackedObjectDeletion;
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -70,11 +71,33 @@ impl Command for DeleteObjectCommand {
                 "the selected run has no matching object".into(),
             ));
         }
+        // With changes tracked, Word marks the object deleted, and removes
+        // outright only one the author inserted with changes tracked.
+        let tracked = ctx
+            .document
+            .tracked_object_deletion(self.target)
+            .map_err(CommandError::Custom)?;
+        if tracked == Some(TrackedObjectDeletion::AlreadyDeleted) {
+            return Err(CommandError::Custom(
+                "the object is already marked deleted".into(),
+            ));
+        }
         let caret = self.caret_after(ctx);
         let mut undo = ParagraphRangeUndo::begin(
             ctx,
             Some((self.target.paragraph_index, self.target.paragraph_index)),
         )?;
+        if tracked == Some(TrackedObjectDeletion::Mark) {
+            if let Err(error) = ctx.document.mark_object_deleted(self.target) {
+                undo.abort(ctx);
+                return Err(CommandError::Custom(error));
+            }
+            ctx.document.rebuild_paragraph_surfaces();
+            *ctx.selection = Some(caret);
+            undo.finish(ctx);
+            self.undo = Some(undo);
+            return Ok(());
+        }
         ctx.document.clear_object_run_drawing(self.target);
         let paragraph = ctx
             .document

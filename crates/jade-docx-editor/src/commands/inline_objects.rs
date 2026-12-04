@@ -10,15 +10,13 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// The inline object a collapsed caret deletes: the one just before it for
 /// Backspace, just after it for Delete. `None` when the next character that
-/// way is not one (or changes are tracked, which Word records instead).
+/// way is not one. With changes tracked, deleting it marks it deleted
+/// ([`DeleteObjectCommand`]), as Word records it.
 pub fn inline_object_beside_caret(
     document: &WordDocument,
     caret: TextPosition,
     backwards: bool,
 ) -> Option<(FloatingObjectTarget, TextPosition)> {
-    if document.revision_session().is_some() {
-        return None;
-    }
     const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
     // The object whose character is the next one that way.
     document
