@@ -25356,8 +25356,11 @@ where
             };
             let width = image.width_px.unwrap_or(line_height).max(1.0);
             let height = image.height_px.unwrap_or(line_height).max(1.0);
+            let rectangular_wrap =
+                matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom);
+            let contour_wrap = matches!(image.layout.wrap, WrapMode::Tight | WrapMode::Through);
             let uses_text_anchor = !image.layout.behind_doc
-                && matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom)
+                && (rectangular_wrap || contour_wrap)
                 && Self::windows_picture_uses_text_anchor(&image.layout);
             let exclusion = |text_anchor| {
                 self.floating_object_wrap_exclusion_in_column(
@@ -25371,19 +25374,20 @@ where
                     text_anchor,
                 )
             };
-            let natural_anchor = if uses_text_anchor && unobstructed_picture_paragraph {
-                self.natural_fixed_line_picture_anchor(
-                    *anchor_offset,
-                    &layout_text,
-                    &run_styles,
-                    &paragraph_style,
-                    x,
-                    column_right,
-                    line_height,
-                )?
-            } else {
-                None
-            };
+            let natural_anchor =
+                if uses_text_anchor && rectangular_wrap && unobstructed_picture_paragraph {
+                    self.natural_fixed_line_picture_anchor(
+                        *anchor_offset,
+                        &layout_text,
+                        &run_styles,
+                        &paragraph_style,
+                        x,
+                        column_right,
+                        line_height,
+                    )?
+                } else {
+                    None
+                };
             let resolved = natural_anchor.and_then(|(position, natural_bottom)| {
                 let mut bounds = exclusion(Some(position))?;
                 if bounds.square_drawing {
@@ -46788,6 +46792,9 @@ where
                 polygon: None,
             });
         }
+        let windows_picture = target.kind == FloatingObjectKind::Image
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let polygon = if matches!(layout.wrap, WrapMode::Tight | WrapMode::Through) {
             layout.wrap_polygon.as_ref().and_then(|polygon| {
                 (polygon.points.len() >= 3).then(|| {
@@ -46814,10 +46821,20 @@ where
                         })
                         .collect::<Vec<_>>()
                         .into();
+                    // Windows Word applies side clearance to a picture
+                    // contour and uses the contour itself for its Y extent.
+                    let (distance_top, distance_bottom) = if windows_picture {
+                        (0.0, 0.0)
+                    } else {
+                        (
+                            layout.dist_top.unwrap_or(0.0),
+                            layout.dist_bottom.unwrap_or(0.0),
+                        )
+                    };
                     FloatWrapPolygon {
                         points,
-                        distance_top: layout.dist_top.unwrap_or(0.0),
-                        distance_bottom: layout.dist_bottom.unwrap_or(0.0),
+                        distance_top,
+                        distance_bottom,
                         distance_left: layout.dist_left.unwrap_or(0.0),
                         distance_right: layout.dist_right.unwrap_or(0.0),
                         allow_internal_gaps: matches!(layout.wrap, WrapMode::Through),
@@ -46852,9 +46869,16 @@ where
         });
         let (object_left, object_right, object_top, object_bottom) =
             polygon_bounds.unwrap_or((box_left, box_right, box_top, box_bottom));
+        let (distance_top, distance_bottom) = polygon.as_ref().map_or(
+            (
+                layout.dist_top.unwrap_or(0.0),
+                layout.dist_bottom.unwrap_or(0.0),
+            ),
+            |polygon| (polygon.distance_top, polygon.distance_bottom),
+        );
         Some(FloatExclusion {
-            top: object_top - layout.dist_top.unwrap_or(0.0),
-            bottom: object_bottom + layout.dist_bottom.unwrap_or(0.0),
+            top: object_top - distance_top,
+            bottom: object_bottom + distance_bottom,
             left: object_left - layout.dist_left.unwrap_or(0.0),
             right: object_right + layout.dist_right.unwrap_or(0.0),
             wrap_text: layout.wrap_text,
