@@ -1176,9 +1176,10 @@ def compare_mixed_drawing_bounds(word_pdf, native_pdf, name):
     word = painted_objects(word_pdf)
     native = painted_objects(native_pdf)
     require(len(word) == len(native) == 2, f'{name}: expected two drawings, Word {word}, native {native}')
-    if any(label == 'picture' for _, label, _ in word):
+    pictures = sum(label == 'picture' for _, label, _ in word)
+    if pictures:
         compare_facing_picture_bounds(
-            word_pdf, native_pdf, name, raster_grid=True, single_picture=True,
+            word_pdf, native_pdf, name, raster_grid=True, pictures_per_page=pictures,
             allow_transparent_padding=True, grid_edge_tolerance=.06,
         )
     for expected, actual in zip(word, native):
@@ -1190,15 +1191,24 @@ def compare_mixed_drawing_bounds(word_pdf, native_pdf, name):
 
 
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
-    from generate_windows_mixed_drawing_overlap_cases import mixed_overlap_control_variants
-
-    check_capture(
-        CAPTURE_ROOT / 'mixed-drawing-overlap-controls' / f'word-{WORD_VERSION}.zip',
-        '837984fb5d8c5748c2c203c1f44459c27501cd5d81a756c60d68278c7a4c614c',
-        {name for name, *_ in mixed_overlap_control_variants()}, output_dir, native_executable,
-        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
-        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    from generate_windows_mixed_drawing_overlap_cases import (
+        mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
     )
+
+    for group, variants, digest in (
+        ('mixed-drawing-overlap-controls', mixed_overlap_control_variants,
+         '837984fb5d8c5748c2c203c1f44459c27501cd5d81a756c60d68278c7a4c614c'),
+        ('mixed-drawing-static-collisions', mixed_overlap_collision_variants,
+         'd7680afb9a6060c7d87d9b4030688d88cb4911a431c7ecada45b8c67fd7291cc'),
+        ('drawing-overlap-edges', overlap_page_edge_variants,
+         '12991cf1b06cb3268cb5f97db35ebd15788493b03c742f98d067a21302f350e5'),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants()}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
