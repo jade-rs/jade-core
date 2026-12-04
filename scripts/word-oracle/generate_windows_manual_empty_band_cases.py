@@ -107,3 +107,37 @@ def generate_lookahead_auto_line_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (document[:anchor.start()] + drawing + document[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def single_line_shape_offset_variants():
+    for timing, wrap, height, offset in product(('first', 'second'), ('none', 'square'), (12, 42), (-4, 4)):
+        direction = 'above' if offset < 0 else 'below'
+        name = f'word-windows-edge-single-line-offset-{timing}-{wrap}-height{height}-{direction}'
+        yield name, timing, wrap, height, offset
+
+
+def generate_single_line_shape_offset_cases(output, fixtures=FIXTURES):
+    for name, timing, wrap, height, offset in single_line_shape_offset_variants():
+        parts = read_seed(fixtures, SEED)
+
+        def content(paragraph):
+            anchors = list(re.finditer(r'<w:r><w:drawing>.*?</w:drawing></w:r>', paragraph))
+            assert len(anchors) == 2
+            first, companion = anchors
+            drawing = set_offset('V', 'line', offset, first[0])
+            drawing = drawing.replace('cy="533400"', f'cy="{height * 12700}"')
+            if wrap == 'none':
+                drawing = drawing.replace('<wp:wrapSquare wrapText="bothSides"/>', '<wp:wrapNone/>')
+            before = paragraph[:first.start()]
+            label = LABEL.format('Anchor on this line')
+            if timing == 'first':
+                manual = '<w:r><w:br/></w:r>'
+                assert before.endswith(manual)
+                before = before.removesuffix(manual) + drawing + manual + label
+            else:
+                before += label + drawing
+            return before + paragraph[companion.end():]
+
+        replace_second_paragraph(parts, content)
+        write(output / f'{name}.docx', parts)
+        yield name
