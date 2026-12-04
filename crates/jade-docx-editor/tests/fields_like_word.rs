@@ -4,6 +4,8 @@
 //! fields — in a session over a blank Japanese document, as either shell
 //! drives it.
 
+mod common;
+
 use std::collections::HashMap;
 use std::future::Future;
 
@@ -1871,6 +1873,162 @@ mod stateful {
             }
         }
         output.finish().unwrap().into_inner()
+    }
+
+    fn track_field_deletion(source: &[u8], start_offset: usize, end_offset: usize) -> Vec<u8> {
+        let mut session = Session {
+            document: common::load(source),
+            selection: None,
+            executor: CommandExecutor::new(),
+        };
+        session
+            .apply_commands(
+                vec![
+                    HeadlessCommand::StartChangeTracking {
+                        author: Some("Reviewer".into()),
+                        initials: None,
+                        date: None,
+                        date_utc: None,
+                    },
+                    HeadlessCommand::ReplaceRange {
+                        start_paragraph: 0,
+                        start_offset,
+                        end_paragraph: 0,
+                        end_offset,
+                        text: String::new(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        session.document.export_docx().unwrap()
+    }
+
+    #[test]
+    fn accepting_a_tracked_deletion_removes_the_whole_field() {
+        let source = body_source(concat!(
+            r#"<w:p><w:r><w:t>Abefore</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>QUOTE 42</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>42</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>afterB</w:t></w:r></w:p>"#,
+        ));
+        // The model offsets count "AbeforeafterB" because QUOTE has a cached result.
+        let tracked = track_field_deletion(&source, 1, 12);
+        let mut accepted = common::load(&tracked);
+        accepted.accept_revisions(None, None, None, None).unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(!xml.contains("<w:fldChar"), "{xml}");
+        assert!(!xml.contains("QUOTE 42"), "{xml}");
+        let xml = common::part(&tracked, "word/document.xml");
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let deletion_id = |node: roxmltree::Node<'_, '_>| {
+            node.ancestors()
+                .find(|parent| parent.has_tag_name("del"))
+                .and_then(|parent| {
+                    parent.attribute((
+                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                        "id",
+                    ))
+                })
+                .map(str::to_owned)
+        };
+        let instruction = parsed
+            .descendants()
+            .find(|node| node.has_tag_name("delInstrText"))
+            .unwrap();
+        assert_eq!(instruction.text(), Some("QUOTE 42"));
+        let id = deletion_id(instruction).unwrap();
+        for marker in parsed
+            .descendants()
+            .filter(|node| node.has_tag_name("fldChar"))
+        {
+            assert_eq!(deletion_id(marker).as_deref(), Some(id.as_str()), "{xml}");
+        }
+
+        let mut accepted = common::load(&tracked);
+        accepted
+            .accept_revisions(None, None, None, Some(&id))
+            .unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(
+            !xml.contains("<w:fldChar") && !xml.contains("QUOTE 42"),
+            "{xml}"
+        );
+
+        let mut rejected = common::load(&tracked);
+        rejected
+            .reject_revisions(None, None, None, Some(&id))
+            .unwrap();
+        let xml = common::document_xml(&rejected);
+        assert!(xml.contains("<w:instrText>QUOTE 42</w:instrText>"), "{xml}");
+        assert!(xml.contains("<w:t>42</w:t>"), "{xml}");
+    }
+
+    #[test]
+    fn a_tracked_deletion_can_cover_the_whole_editable_field_result() {
+        let source = body_source(concat!(
+            r#"<w:p><w:r><w:t>A</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>REF Example</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>0123</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>B</w:t></w:r></w:p>"#,
+        ));
+
+        let partial = track_field_deletion(&source, 2, 4);
+        let mut accepted = common::load(&partial);
+        accepted.accept_revisions(None, None, None, None).unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(
+            xml.contains("<w:instrText>REF Example</w:instrText>"),
+            "{xml}"
+        );
+
+        let whole = track_field_deletion(&source, 1, 5);
+        let mut accepted = common::load(&whole);
+        accepted.accept_revisions(None, None, None, None).unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(!xml.contains("<w:fldChar"), "{xml}");
+        assert!(!xml.contains("REF Example"), "{xml}");
+    }
+
+    #[test]
+    fn a_shared_field_boundary_is_deleted_when_both_fields_are_selected() {
+        let source = body_source(concat!(
+            r#"<w:p><w:r><w:t>A</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>REF First</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>01</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>REF Second</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>23</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>B</w:t></w:r></w:p>"#,
+        ));
+
+        let first = track_field_deletion(&source, 1, 3);
+        let mut accepted = common::load(&first);
+        accepted.accept_revisions(None, None, None, None).unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(xml.contains("REF Second"), "{xml}");
+        assert!(xml.contains(r#"w:fldCharType="begin""#), "{xml}");
+        assert!(xml.contains("<w:t>23</w:t>"), "{xml}");
+
+        let both = track_field_deletion(&source, 1, 5);
+        let mut accepted = common::load(&both);
+        accepted.accept_revisions(None, None, None, None).unwrap();
+        let xml = common::document_xml(&accepted);
+        assert!(!xml.contains("<w:fldChar"), "{xml}");
+        assert!(
+            !xml.contains("REF First") && !xml.contains("REF Second"),
+            "{xml}"
+        );
     }
 
     fn toc_sequence(

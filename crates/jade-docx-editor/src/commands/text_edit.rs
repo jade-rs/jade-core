@@ -1104,7 +1104,7 @@ impl ZeroWidthRuns {
         self.field_code.insert(id);
     }
 
-    fn protects_field_code(&self, run: &Run) -> bool {
+    pub(crate) fn protects_field_code(&self, run: &Run) -> bool {
         run.text.is_empty() && run.node_id.is_some_and(|id| self.field_code.contains(&id))
     }
 

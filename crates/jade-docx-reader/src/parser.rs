@@ -2081,7 +2081,7 @@ impl DocumentParser {
                                 current_run_field_text.clear();
                             }
                         }
-                        b"w:instrText" => {
+                        b"w:instrText" | b"w:delInstrText" => {
                             in_instr_text = true;
                             current_instr_text.clear();
                         }
@@ -3753,7 +3753,7 @@ impl DocumentParser {
                         }
                         current_text.clear();
                     }
-                    b"w:instrText" => {
+                    b"w:instrText" | b"w:delInstrText" => {
                         in_instr_text = false;
                         if let Some(field) = active_fields
                             .iter_mut()

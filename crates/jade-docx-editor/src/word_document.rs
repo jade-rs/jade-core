@@ -36623,6 +36623,120 @@ impl WordDocument {
         changed
     }
 
+    /// Instructions and field delimiters that fall inside the deletion.
+    /// Only complete fields are eligible, since an edit of the result can
+    /// leave the field in place to be updated later.
+    fn covered_complex_field_code(
+        &self,
+        paragraph_index: usize,
+        start: usize,
+        end: usize,
+        zero_width: &ZeroWidthRuns,
+    ) -> HashSet<XmlNodeId> {
+        let Some(paragraph) = self.paragraph(paragraph_index) else {
+            return HashSet::new();
+        };
+        if !paragraph
+            .runs
+            .iter()
+            .any(|run| zero_width.protects_field_code(run))
+        {
+            return HashSet::new();
+        }
+        let Some(element) = paragraph
+            .node_id
+            .and_then(|id| self.raw_document.as_ref()?.element(id))
+        else {
+            return HashSet::new();
+        };
+        let mut positions = HashMap::new();
+        let xml_positions: HashMap<_, _> = element
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| match node {
+                XmlNode::Element(run) if run.name == "w:r" => Some((run.id, index)),
+                _ => None,
+            })
+            .collect();
+        let mut offset = 0;
+        for (index, run) in paragraph.runs.iter().enumerate() {
+            if let Some(id) = run.node_id.filter(|_| zero_width.protects_field_code(run)) {
+                positions.insert(id, (index, offset));
+            }
+            offset += run.text.len();
+        }
+        let mut events = Vec::new();
+        Self::collect_field_events(&element.children, &mut events);
+        let mut event_counts = HashMap::new();
+        for (id, _) in &events {
+            *event_counts.entry(*id).or_insert(0) += 1;
+        }
+        let mut open = Vec::new();
+        let mut spans: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+        for (id, event) in events {
+            match event {
+                FieldEvent::Begin => open.push(positions.get(&id).copied()),
+                FieldEvent::End => {
+                    let (Some(Some((mut first, from))), Some(&(last, to))) =
+                        (open.pop(), positions.get(&id))
+                    else {
+                        continue;
+                    };
+                    let includes_field = if from == to {
+                        start < from && to < end
+                    } else {
+                        start <= from && to <= end
+                    };
+                    if includes_field && first <= last {
+                        // Nested fields and adjacent fields with a shared
+                        // boundary run can be covered together.
+                        while let Some(span) = spans.last().filter(|span| *span.end() >= first) {
+                            first = first.min(*span.start());
+                            spans.pop();
+                        }
+                        spans.push(first..=last);
+                    }
+                }
+                FieldEvent::Code(_) | FieldEvent::Separate => {}
+            }
+        }
+        spans
+            .into_iter()
+            .filter(|span| {
+                // A boundary run can also contain the adjacent field's
+                // code. Keep that run together unless both are selected.
+                let (Some(first), Some(last)) = (
+                    paragraph.runs[*span.start()].node_id,
+                    paragraph.runs[*span.end()].node_id,
+                ) else {
+                    return false;
+                };
+                let (Some(&xml_first), Some(&xml_last)) =
+                    (xml_positions.get(&first), xml_positions.get(&last))
+                else {
+                    return false;
+                };
+                event_counts.get(&first) == Some(&1)
+                    && event_counts.get(&last) == Some(&1)
+                    && paragraph.runs[span.clone()]
+                        .iter()
+                        .all(|run| run.revision.is_none())
+                    && element
+                        .children
+                        .get(xml_first..=xml_last)
+                        .is_some_and(|nodes| {
+                            // Adjacent runs can share one deletion wrapper.
+                            nodes.iter().all(
+                                |node| matches!(node, XmlNode::Element(run) if run.name == "w:r"),
+                            )
+                        })
+            })
+            .flat_map(|span| paragraph.runs[span].iter())
+            .filter_map(|run| run.node_id.filter(|_| zero_width.protects_field_code(run)))
+            .collect()
+    }
+
     fn apply_text_deletion_revision(
         &mut self,
         paragraph_index: usize,
@@ -36638,6 +36752,14 @@ impl WordDocument {
 
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
         let zero_width = self.zero_width_runs(paragraph_index);
+        let covered_code = self.covered_complex_field_code(
+            paragraph_index,
+            start,
+            start.saturating_add(length),
+            &zero_width,
+        );
+        let covers_field_code =
+            |run: &Run| run.node_id.is_some_and(|id| covered_code.contains(&id));
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
@@ -36670,7 +36792,7 @@ impl WordDocument {
         let mut removed = Vec::new();
         middle.retain(|run| {
             let end = offset + run.text.len();
-            let cancel = !zero_width.keeps(run)
+            let cancel = (!zero_width.keeps(run) || covers_field_code(run))
                 && !is_note_own_number(run)
                 && run.revision.as_ref().is_some_and(|mark| {
                     mark.kind == RevisionKind::Inserted && mark.author == session.author
@@ -36686,10 +36808,9 @@ impl WordDocument {
                 rebase_comment_anchors_for_edit(paragraph, from, to, 0);
             }
         }
-        if middle
-            .iter()
-            .all(|run| zero_width.keeps(run) || is_note_own_number(run))
-        {
+        if middle.iter().all(|run| {
+            (zero_width.keeps(run) && !covers_field_code(run)) || is_note_own_number(run)
+        }) {
             left.extend(middle);
             left.extend(tail);
             normalize_break_runs(&mut left);
@@ -36738,7 +36859,7 @@ impl WordDocument {
             run.revision_node_id = None;
         }
 
-        // As for an insertion: a field's code stays out of the revision.
+        // Only a complete field takes its instructions into the deletion.
         // Text that is still a tracked insertion stays one, inside the
         // deletion, as Word keeps it: rejecting the deletion gives the
         // insertion back, and rejecting every change removes the text.
@@ -36751,15 +36872,18 @@ impl WordDocument {
         // that starts right after it: it goes only with its note.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
-            if zero_width.keeps(run)
+            let field_code = covers_field_code(run);
+            if (zero_width.keeps(run) && !field_code)
                 || is_note_own_number(run)
                 || (index < before_text && is_empty_field_result(run))
             {
                 continue;
             }
             run.revision = Some(deleted_over(run.revision.take(), &revision_mark));
-            run.node_id = None;
-            run.text_node_id = None;
+            if !field_code {
+                run.node_id = None;
+                run.text_node_id = None;
+            }
             run.revision_node_id = None;
         }
 
@@ -37040,7 +37164,7 @@ impl WordDocument {
                 };
                 match child.name.as_str() {
                     "w:rPr" | "w:t" | "w:delText" => {}
-                    "w:instrText" => {
+                    "w:instrText" | "w:delInstrText" => {
                         holds_more = true;
                         zero_width.mark_field_code(element.id);
                     }
@@ -42497,6 +42621,20 @@ impl WordDocument {
             let preserved_before = preserved_inline_children.len();
             let rebuilt_before = existing_text_box_drawing.is_some() || vml_text_box_replaced;
             match child {
+                XmlNode::Element(mut element)
+                    if matches!(element.name.as_str(), "w:instrText" | "w:delInstrText") =>
+                {
+                    match run.revision.as_ref().map(|mark| &mark.kind) {
+                        Some(RevisionKind::Deleted) => element.name = "w:delInstrText".to_string(),
+                        None => element.name = "w:instrText".to_string(),
+                        _ => {}
+                    }
+                    preserved_inline_children.push(PreservedRunChild {
+                        offset: logical_offset,
+                        node: XmlNode::Element(element),
+                        consumed_text: None,
+                    });
+                }
                 XmlNode::Element(element)
                     if keeps_unread_text
                         && (element.name == "w:t" || element.name == "w:delText")
@@ -47258,7 +47396,79 @@ impl WordDocument {
             }
         }
 
-        new_children
+        Self::join_deleted_field_runs(new_children, runs)
+    }
+
+    /// Persist the runs of a complete field deletion under one review ID.
+    /// Saving consecutive wrappers separately gives them independent IDs,
+    /// so reviewing one of those wrappers could split the field.
+    fn join_deleted_field_runs(children: Vec<XmlNode>, runs: &mut [Run]) -> Vec<XmlNode> {
+        fn deletion(node: &XmlNode) -> Option<&XmlElement> {
+            match node {
+                XmlNode::Element(element) if element.name == "w:del" => Some(element),
+                _ => None,
+            }
+        }
+        let contains_code = |node| {
+            deletion(node).is_some_and(|wrapper| {
+                wrapper.children.iter().any(|child| {
+                    matches!(child, XmlNode::Element(run) if run.name == "w:r" && run.children.iter().any(
+                        |part| matches!(part, XmlNode::Element(part) if matches!(part.name.as_str(), "w:delInstrText" | "w:fldChar"))
+                    ))
+                })
+            })
+        };
+        if !children.iter().any(contains_code) {
+            return children;
+        }
+        let groups: Vec<_> = children
+            .chunk_by(|left, right| {
+                deletion(left)
+                    .zip(deletion(right))
+                    .is_some_and(|(left, right)| {
+                        left.attributes
+                            .iter()
+                            .map(|attribute| (&attribute.name, &attribute.value))
+                            .eq(right
+                                .attributes
+                                .iter()
+                                .map(|attribute| (&attribute.name, &attribute.value)))
+                    })
+            })
+            .map(|group| {
+                (
+                    group.len(),
+                    group.len() > 1 && group.iter().any(contains_code),
+                )
+            })
+            .collect();
+        let mut output = Vec::with_capacity(children.len());
+        let mut children = children.into_iter();
+        let mut wrapper_ids = HashMap::new();
+        for (len, join) in groups {
+            let mut group = children.by_ref().take(len);
+            if !join {
+                output.extend(group);
+                continue;
+            }
+            let Some(XmlNode::Element(mut first)) = group.next() else {
+                unreachable!("group of deletion wrappers");
+            };
+            for node in group {
+                let XmlNode::Element(mut wrapper) = node else {
+                    unreachable!("group of deletion wrappers");
+                };
+                wrapper_ids.insert(wrapper.id, first.id);
+                first.children.append(&mut wrapper.children);
+            }
+            output.push(XmlNode::Element(first));
+        }
+        for run in runs {
+            if let Some(id) = run.revision_node_id.and_then(|id| wrapper_ids.get(&id)) {
+                run.revision_node_id = Some(*id);
+            }
+        }
+        output
     }
 
     /// Reuse one authored run without changing the editable model's pieces.
@@ -47433,7 +47643,7 @@ impl WordDocument {
                         Some("end") => FieldEvent::End,
                         _ => continue,
                     },
-                    "w:instrText" => FieldEvent::Code(
+                    "w:instrText" | "w:delInstrText" => FieldEvent::Code(
                         child
                             .children
                             .iter()

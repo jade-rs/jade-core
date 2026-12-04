@@ -19,6 +19,7 @@ const AUTHOR: &str = "Me";
 const DATE: &str = "2026-12-05T00:00:00Z";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const PICTURE_FIELD_PARAGRAPH: usize = 4;
 
 fn graphic(id: u32, embed: &str) -> String {
     format!(
@@ -389,7 +390,8 @@ fn check(index: usize, from: usize, how: How) -> (String, String) {
         "{context}: accepted"
     );
     assert_references_resolve(&accepted, &format!("{context}: accepted"));
-    let rejected = saved(&document_xml(&decided(&after, false)), index);
+    let rejected_xml = document_xml(&decided(&after, false));
+    let rejected = saved(&rejected_xml, index);
     let original = saved(&document_xml(&decided(&seed, false)), index);
     assert_eq!(rejected.drawings, original.drawings, "{context}: rejected");
     assert_eq!(rejected.shown, original.shown, "{context}: rejected");
@@ -397,6 +399,17 @@ fn check(index: usize, from: usize, how: How) -> (String, String) {
         rejected.authors.is_empty() && rejected.deleted.is_empty(),
         "{context}: rejected"
     );
+    if index == PICTURE_FIELD_PARAGRAPH {
+        assert!(xml.contains("<w:delInstrText"), "{context}: {xml}");
+        assert!(
+            !document_xml(&accepted).contains("INCLUDEPICTURE"),
+            "{context}: accepting leaves the picture field's instruction"
+        );
+        assert!(
+            rejected_xml.contains("INCLUDEPICTURE") && !rejected_xml.contains("<w:delInstrText"),
+            "{context}: {rejected_xml}"
+        );
+    }
 
     // Undo and redo, byte for byte.
     session.undo();
@@ -446,7 +459,7 @@ fn a_picture_in_a_hyperlink_goes_with_it() {
 #[test]
 fn a_picture_in_a_field_result_goes_with_it() {
     for how in [How::Delete, How::Replace] {
-        let (shown, _) = check(4, 2, how);
+        let (shown, _) = check(PICTURE_FIELD_PARAGRAPH, 2, how);
         assert_eq!(shown, "Fir", "{how:?}");
     }
 }
