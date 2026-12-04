@@ -1,8 +1,8 @@
 use crate::commands::format_image::ImageLayoutPreset;
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
-    ImagePosition, Run, RunImageKind, TextBoxBorderStyle, TextBoxVerticalAlignment, WrapMode,
-    WrapTextSide,
+    AnchorWrapDistances, ImagePosition, Run, RunImageKind, TextBoxBorderStyle,
+    TextBoxVerticalAlignment, WrapMode, WrapTextSide,
 };
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -144,6 +144,17 @@ impl Command for FormatTextBoxCommand {
             ));
         }
         self.previous_selection = *ctx.selection;
+        let makes_floating = self
+            .spec
+            .layout
+            .is_some_and(|preset| preset != ImageLayoutPreset::Inline)
+            || self.spec.horizontal_align.is_some()
+            || self.spec.vertical_align.is_some();
+        let front = if makes_floating {
+            ctx.document.front_relative_height_if_inline(self.target)
+        } else {
+            None
+        };
         let paragraph = ctx
             .document
             .paragraph_mut(self.target.paragraph_index)
@@ -258,16 +269,12 @@ impl Command for FormatTextBoxCommand {
                 align: Some(align.clone()),
             });
         }
-        for (destination, value) in [
-            (&mut text_box.layout.dist_top, self.spec.dist_top),
-            (&mut text_box.layout.dist_bottom, self.spec.dist_bottom),
-            (&mut text_box.layout.dist_left, self.spec.dist_left),
-            (&mut text_box.layout.dist_right, self.spec.dist_right),
-        ] {
-            if let Some(value) = value {
-                *destination = Some(value);
-            }
-        }
+        text_box.layout.set_wrap_distances(AnchorWrapDistances {
+            top: self.spec.dist_top,
+            bottom: self.spec.dist_bottom,
+            left: self.spec.dist_left,
+            right: self.spec.dist_right,
+        });
         for (destination, value) in [
             (&mut text_box.insets.left_px, self.spec.inset_left),
             (&mut text_box.insets.top_px, self.spec.inset_top),
@@ -284,6 +291,10 @@ impl Command for FormatTextBoxCommand {
         if let Some(rotation) = self.spec.rotation_deg {
             let normalized = rotation.rem_euclid(360.0);
             text_box.layout.rotation_deg = (normalized.abs() > f64::EPSILON).then_some(normalized);
+        }
+        // Word stacks a shape it takes out of line with the text in front.
+        if let Some(front) = front {
+            text_box.layout.relative_height = Some(front);
         }
 
         ctx.document

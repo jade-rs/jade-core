@@ -452,6 +452,19 @@ pub struct AnchorOptions {
     /// is zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_extent: Option<EffectExtent>,
+    /// The drawing anchor's authored wrap distances, including omitted sides,
+    /// when they cannot be recovered from the effective layout distances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_distances: Option<AnchorWrapDistances>,
+}
+
+/// Clearances on a DrawingML anchor, in CSS pixels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+pub struct AnchorWrapDistances {
+    pub top: Option<f64>,
+    pub bottom: Option<f64>,
+    pub left: Option<f64>,
+    pub right: Option<f64>,
 }
 
 /// The extra extent added to each edge of a drawing's `wp:extent` "to
@@ -545,5 +558,31 @@ impl RunImageLayout {
 
     pub fn hidden(&self) -> bool {
         self.options().hidden
+    }
+
+    pub fn wrap_distances(&self) -> AnchorWrapDistances {
+        AnchorWrapDistances {
+            top: self.dist_top,
+            bottom: self.dist_bottom,
+            left: self.dist_left,
+            right: self.dist_right,
+        }
+    }
+
+    pub fn set_wrap_distances(&mut self, distances: AnchorWrapDistances) {
+        self.dist_top = distances.top.or(self.dist_top);
+        self.dist_bottom = distances.bottom.or(self.dist_bottom);
+        self.dist_left = distances.left.or(self.dist_left);
+        self.dist_right = distances.right.or(self.dist_right);
+        if let Some(original) = self
+            .options
+            .as_deref_mut()
+            .and_then(|options| options.wrap_distances.as_mut())
+        {
+            original.top = distances.top.or(original.top);
+            original.bottom = distances.bottom.or(original.bottom);
+            original.left = distances.left.or(original.left);
+            original.right = distances.right.or(original.right);
+        }
     }
 }

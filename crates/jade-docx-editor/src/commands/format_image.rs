@@ -1,5 +1,7 @@
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::{ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon};
+use crate::document::{
+    AnchorWrapDistances, ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon,
+};
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -138,6 +140,19 @@ impl Command for FormatImageCommand {
             ));
         }
         self.previous_selection = *ctx.selection;
+        let makes_floating = self
+            .spec
+            .layout
+            .is_some_and(|preset| preset != ImageLayoutPreset::Inline)
+            || self.spec.x.is_some()
+            || self.spec.y.is_some()
+            || self.spec.horizontal_align.is_some()
+            || self.spec.vertical_align.is_some();
+        let front = if makes_floating {
+            ctx.document.front_relative_height_if_inline(self.target)
+        } else {
+            None
+        };
         let paragraph = ctx
             .document
             .paragraph_mut(self.target.paragraph_index)
@@ -156,7 +171,6 @@ impl Command for FormatImageCommand {
             .image
             .as_mut()
             .ok_or_else(|| CommandError::Custom("target run does not contain image".into()))?;
-
         let previous = (image.width_px, image.height_px, image.layout.rotation_deg);
         if let Some(width) = self.spec.width_px {
             image.width_px = Some(width);
@@ -276,15 +290,15 @@ impl Command for FormatImageCommand {
                 align: None,
             });
         }
-        for (destination, value) in [
-            (&mut image.layout.dist_top, self.spec.dist_top),
-            (&mut image.layout.dist_bottom, self.spec.dist_bottom),
-            (&mut image.layout.dist_left, self.spec.dist_left),
-            (&mut image.layout.dist_right, self.spec.dist_right),
-        ] {
-            if let Some(value) = value {
-                *destination = Some(value);
-            }
+        image.layout.set_wrap_distances(AnchorWrapDistances {
+            top: self.spec.dist_top,
+            bottom: self.spec.dist_bottom,
+            left: self.spec.dist_left,
+            right: self.spec.dist_right,
+        });
+        // Word stacks a picture it takes out of line with the text in front.
+        if let Some(front) = front {
+            image.layout.relative_height = Some(front);
         }
         // Synced without preserving drawings: the modeled frame and
         // transform are patched into the picture's drawing.

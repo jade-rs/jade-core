@@ -77,7 +77,145 @@ fn clip_references(element: &XmlElement, ids: &mut HashSet<String>) {
     }
 }
 
+/// The `relativeHeight` Word gives the first floating object, which the
+/// writer also falls back to for one without a height.
+pub(crate) const BASE_RELATIVE_HEIGHT: u32 = 251_659_264;
+/// How far apart Word spaces the heights of objects stacked one on another.
+pub(crate) const RELATIVE_HEIGHT_STEP: u32 = 1_024;
+
+/// What deleting a drawing object with changes tracked comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackedObjectDeletion {
+    /// Its run is to be marked deleted ([`WordDocument::mark_object_deleted`]),
+    /// and it stays until that is accepted.
+    Mark,
+    /// It is already marked deleted; nothing changes.
+    AlreadyDeleted,
+    /// It is the author's own tracked insertion, which goes outright.
+    OwnInsertion,
+}
+
 impl WordDocument {
+    /// The `relativeHeight` that puts a new floating object in front of
+    /// every other one, as Word stacks an object it inserts, or takes out of
+    /// line with the text, on top.
+    pub(crate) fn front_relative_height(&self) -> u32 {
+        (0..self.paragraph_count())
+            .filter_map(|index| self.paragraph(index))
+            .flat_map(|paragraph| &paragraph.runs)
+            .filter_map(|run| {
+                run.image
+                    .as_ref()
+                    .map(|image| &image.layout)
+                    .or_else(|| run.text_box.as_ref().map(|text_box| &text_box.layout))
+            })
+            .filter(|layout| layout.kind != RunImageKind::Inline)
+            .map(|layout| layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT))
+            .max()
+            .map_or(BASE_RELATIVE_HEIGHT, |front| {
+                front.saturating_add(RELATIVE_HEIGHT_STEP)
+            })
+    }
+
+    pub(crate) fn front_relative_height_if_inline(
+        &self,
+        target: FloatingObjectTarget,
+    ) -> Option<u32> {
+        let run = self
+            .paragraph(target.paragraph_index)?
+            .runs
+            .get(target.run_index)?;
+        let layout = match target.kind {
+            FloatingObjectKind::Image => &run.image.as_ref()?.layout,
+            FloatingObjectKind::TextBox => &run.text_box.as_ref()?.layout,
+        };
+        (layout.kind == RunImageKind::Inline).then(|| self.front_relative_height())
+    }
+
+    /// What deleting `target` comes to while change tracking records, as
+    /// Word deletes a picture, shape or text box; `None` when nothing
+    /// records. Changes nothing.
+    pub(crate) fn tracked_object_deletion(
+        &self,
+        target: FloatingObjectTarget,
+    ) -> Result<Option<TrackedObjectDeletion>, String> {
+        let Some(session) = self.recording_revision_session() else {
+            return Ok(None);
+        };
+        let run = self
+            .paragraph(target.paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get(target.run_index))
+            .ok_or("the object's run is missing")?;
+        if run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+            return Ok(Some(TrackedObjectDeletion::AlreadyDeleted));
+        }
+        if run.revision.as_ref().is_some_and(|mark| {
+            mark.kind == RevisionKind::Inserted && mark.author == session.author
+        }) {
+            return Ok(Some(TrackedObjectDeletion::OwnInsertion));
+        }
+        // Marking the run would mark its text deleted too.
+        if !run.text.is_empty() {
+            return Err("the object shares its run with text".into());
+        }
+        Ok(Some(TrackedObjectDeletion::Mark))
+    }
+
+    /// Marks the run holding `target`'s drawing deleted, for a
+    /// [`TrackedObjectDeletion::Mark`]: the run, with its drawing and any
+    /// VML copy, goes into a `w:del` with an id, author and date of its own,
+    /// and the object and the parts it refers to stay until the deletion is
+    /// accepted. It joins a deletion of this session right beside it.
+    pub(crate) fn mark_object_deleted(
+        &mut self,
+        target: FloatingObjectTarget,
+    ) -> Result<(), String> {
+        let session = self
+            .recording_revision_session()
+            .ok_or("changes are not tracked")?;
+        let runs = &self
+            .paragraph(target.paragraph_index)
+            .ok_or("the object's paragraph is missing")?
+            .runs;
+        let matches_session = |mark: &RevisionMark| {
+            mark.kind == RevisionKind::Deleted
+                && mark.id.is_some()
+                && mark.author == session.author
+                && mark.date == session.date
+                && mark.date_utc == session.date_utc
+        };
+        let neighbor = target
+            .run_index
+            .checked_sub(1)
+            .and_then(|before| runs.get(before))
+            .into_iter()
+            .chain(runs.get(target.run_index + 1))
+            .filter_map(|run| run.revision.as_ref())
+            .find(|mark| matches_session(mark))
+            .cloned();
+        let mut mark = match neighbor {
+            Some(mark) => mark,
+            None => RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: Some(self.allocate_revision_id().to_string()),
+                author: session.author.clone(),
+                date: session.date.clone(),
+                date_utc: session.date_utc.clone(),
+                insertion: None,
+            },
+        };
+        mark.insertion = None;
+        if let Some(run) = self
+            .paragraph_mut(target.paragraph_index)
+            .and_then(|paragraph| paragraph.runs.get_mut(target.run_index))
+        {
+            run.revision = Some(deleted_over(run.revision.take(), &mark));
+            run.revision_node_id = None;
+        }
+        self.sync_paragraph_text_preserving_drawings(target.paragraph_index);
+        Ok(())
+    }
+
     /// Copies only the selected drawing, including legacy VML and alternate
     /// fallbacks, rather than the ordinary text sharing its anchor run.
     pub fn copy_object(&self, target: FloatingObjectTarget) -> Result<ObjectClip, String> {
@@ -262,6 +400,28 @@ impl WordDocument {
         self.ensure_roundtrip_xml()
             .map_err(|error| error.to_string())?;
         let mut drawing = clip.drawing.clone();
+        // Word pastes a floating object in front of every other one, its
+        // original included.
+        fn bring_to_front(element: &mut XmlElement, height: &mut impl FnMut() -> String) {
+            if element.name == "wp:anchor" {
+                for attr in &mut element.attributes {
+                    if attr.name == "relativeHeight" {
+                        attr.value = height();
+                    }
+                }
+            }
+            for node in &mut element.children {
+                if let XmlNode::Element(child) = node {
+                    bring_to_front(child, height);
+                }
+            }
+        }
+        let mut front = None;
+        bring_to_front(&mut drawing, &mut || {
+            front
+                .get_or_insert_with(|| self.front_relative_height().to_string())
+                .clone()
+        });
         let mut paths = HashMap::new();
         let mut next = 1u32;
         for old in clip.parts.keys() {
