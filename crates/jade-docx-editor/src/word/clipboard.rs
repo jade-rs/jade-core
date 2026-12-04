@@ -8,11 +8,10 @@
 //! the system clipboard as before; a shell keeps the copy beside it and
 //! pastes it whenever the clipboard still holds that text.
 
-use jade_docx_headless_api::{
-    HeadlessCommand, HeadlessQuery, HeadlessQueryResult, HeadlessRunStyle,
-};
+use jade_docx_headless_api::{HeadlessCommand, HeadlessRunStyle};
 
-use super::{query, Position, WordFormatting, WordSession};
+use super::{Position, WordFormatting, WordSession};
+use crate::headless_api::paragraph_content_snapshot;
 
 /// A run of copied text and its character formatting.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -340,11 +339,7 @@ pub trait WordClipboard: WordSession {
         };
         let mut paragraphs = Vec::new();
         for index in selected {
-            let Some(HeadlessQueryResult::Paragraph {
-                value: Some(snapshot),
-                ..
-            }) = query(document, HeadlessQuery::Paragraph { paragraph: index })
-            else {
+            let Some(snapshot) = paragraph_content_snapshot(document, index) else {
                 continue;
             };
             let from = if rectangle.is_none() && index == start.paragraph {
