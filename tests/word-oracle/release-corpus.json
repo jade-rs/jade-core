@@ -60294,6 +60294,54 @@
     {
       "fixture": "word-windows-edge-textbox-wrap-distance-top-bottom-missing-compat12",
       "docx_sha256": "109c6fb614d4e1ace5c888bbd1dc4cb993ba09a6e93ba6643de3b9913ada9fe6"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-picture-shape-none-same-flags11",
+      "docx_sha256": "1f246d37a891f19d0c0628a1d866e1185bf431ca75c43fefd02231c4cf5142da"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-picture-shape-none-separate-flags11",
+      "docx_sha256": "2cd88e1f063c8d886480c16af2cc94eff44db44f9cdc4a142f925a2707e3a961"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-picture-shape-square-same-flags11",
+      "docx_sha256": "4cf36a23a5460db8cec1604d28d55350132a8bca46bde93539342c092cb63ed1"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-picture-shape-square-separate-flags11",
+      "docx_sha256": "0078822b51759b9c5968bce673779462f046270898795f05362d296e744f7247"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-picture-none-same-flags11",
+      "docx_sha256": "e76e4f5a619f5a39052490658ab9ff96e31c0a28dac8634aa3a668b000b1774d"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-picture-none-separate-flags11",
+      "docx_sha256": "a94eddeb7fe90e18e8a2141fbe19bd975a7193c0d77ea256cc8a9d7909684e03"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-picture-square-same-flags11",
+      "docx_sha256": "b0d059b5f0b02570726d5ba17a67834c40b09231fdd641cc628722a867d8025a"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-picture-square-separate-flags11",
+      "docx_sha256": "058cbd443d315996006f27570626283c796383b5953b6cf561fa9299d235f2a0"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-shape-none-same-flags11",
+      "docx_sha256": "944086b68b52172f84b4c62f03431e638444b920d7dc72338b93a9ac1574f515"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-shape-none-separate-flags11",
+      "docx_sha256": "e0e0c7647f21e641391e4563b96a3e38b105fd1928aa857073c5b67975053ff7"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-shape-square-same-flags11",
+      "docx_sha256": "8c5a02c4f3f209fe94969395423c15a9ce839f50de0266091c6eac538eb4036f"
+    },
+    {
+      "fixture": "word-windows-edge-mixed-overlap-shape-shape-square-separate-flags11",
+      "docx_sha256": "6483f54121c59d7c076af437d8b11bd47a8ec455f66f0f37cb15970080f4f2eb"
     }
   ]
 }

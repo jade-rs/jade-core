@@ -1153,6 +1153,52 @@ def check_shape_contour_contacts(output_dir, native_executable, system_fonts):
             ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
             compare_vector_shapes=compare_wrapping_shape_bounds,
         )
+
+
+def compare_mixed_drawing_bounds(word_pdf, native_pdf, name):
+    colors = {'teal': (98, 191, 162), 'orange': (185, 99, 67)}
+
+    def painted_objects(path):
+        with pymupdf.open(path) as pdf:
+            objects = []
+            for page in pdf:
+                objects.extend((page.number, 'picture', ()) for _ in page.get_image_info())
+                for drawing in page.get_drawings():
+                    fill = drawing.get('fill')
+                    if not fill or len(fill) != 3:
+                        continue
+                    for label, color in colors.items():
+                        if all(abs(actual - expected / 255) <= .002
+                               for actual, expected in zip(fill, color)):
+                            objects.append((page.number, label, tuple(drawing['rect'])))
+            return sorted(objects)
+
+    word = painted_objects(word_pdf)
+    native = painted_objects(native_pdf)
+    require(len(word) == len(native) == 2, f'{name}: expected two drawings, Word {word}, native {native}')
+    if any(label == 'picture' for _, label, _ in word):
+        compare_facing_picture_bounds(
+            word_pdf, native_pdf, name, raster_grid=True, single_picture=True,
+            allow_transparent_padding=True, grid_edge_tolerance=.06,
+        )
+    for expected, actual in zip(word, native):
+        require(
+            expected[:2] == actual[:2]
+            and all(abs(a - b) <= .035 for a, b in zip(expected[2], actual[2])),
+            f'{name}: Word drawing {expected} differs from native {actual}',
+        )
+
+
+def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_drawing_overlap_cases import mixed_overlap_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'mixed-drawing-overlap-controls' / f'word-{WORD_VERSION}.zip',
+        '837984fb5d8c5748c2c203c1f44459c27501cd5d81a756c60d68278c7a4c614c',
+        {name for name, *_ in mixed_overlap_control_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1307,6 +1353,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_distance_precedence(output_dir, native_executable, system_fonts)
     check_shape_wrap_distances(output_dir, native_executable, system_fonts)
     check_shape_contour_contacts(output_dir, native_executable, system_fonts)
+    check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
