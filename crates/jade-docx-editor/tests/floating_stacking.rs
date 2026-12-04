@@ -1,8 +1,11 @@
 //! #1346: Word stacks floating objects by `relativeHeight` (DrawingML) or
 //! `z-index` (VML), and puts each new one in front. The VML-only shapes of an
-//! older document count when finding the front; new ink goes in front; a
-//! pasted object's VML copy stacks where its anchor does; and Arrange sorts
-//! an object without a height where the writer saves it.
+//! older document count when finding the front; a negative `z-index` puts a
+//! shape behind the text, in a stack apart from those in front of it; new ink
+//! goes in front; a pasted object's VML copy stacks where its anchor does;
+//! Arrange restacks a VML shape itself, not the `v:shapetype` before it, and
+//! a DrawingML object's VML copy with it; and Arrange sorts an object without
+//! a height where the writer saves it.
 
 mod common;
 
@@ -13,7 +16,7 @@ use jade_docx_editor::commands::paste_object::PasteObjectCommand;
 use jade_docx_editor::commands::set_ink_annotations::SetInkAnnotationsCommand;
 use jade_docx_editor::commands::set_ink_drawings::SetInkDrawingsCommand;
 use jade_docx_editor::commands::Command;
-use jade_docx_editor::word::objects::{stacking_index, Arrange, WordObjects};
+use jade_docx_editor::word::objects::{body_objects, stacking_index, Arrange, WordObjects};
 use jade_docx_editor::word::{CellLayout, WordSession};
 use jade_docx_editor::word_document::ink_drawing::InkDrawingSpec;
 use jade_docx_editor::word_document::{
@@ -85,10 +88,23 @@ impl WordSession for Session {
     }
 }
 
+/// The `v:shapetype` Word writes before a text box's `v:shape` in the same
+/// `w:pict`.
+const SHAPETYPE: &str = r##"<v:shapetype xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>"##;
+
 fn vml_shape(name: &str, z_index: Option<i64>) -> String {
+    vml_shape_with(name, z_index, "")
+}
+
+/// A VML-only text box, as Word writes one: its `v:shapetype` first.
+fn typed_vml_shape(name: &str, z_index: Option<i64>) -> String {
+    vml_shape_with(name, z_index, SHAPETYPE)
+}
+
+fn vml_shape_with(name: &str, z_index: Option<i64>, shapetype: &str) -> String {
     let z_index = z_index.map(|z| format!(";z-index:{z}")).unwrap_or_default();
     format!(
-        r##"<w:r><w:pict><v:shape xmlns:v="{V}" id="{name}" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>"##
+        r##"<w:r><w:pict>{shapetype}<v:shape xmlns:v="{V}" id="{name}" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>"##
     )
 }
 
@@ -107,11 +123,11 @@ fn anchor(name: &str, id: u32, height: u32, behind: bool) -> String {
 }
 
 /// A text box as Word 2010+ saves one, its VML copy at the matching
-/// `z-index`.
+/// `z-index` after the `v:shapetype` it draws from.
 fn alternate_box(name: &str, id: u32, height: u32, behind: bool) -> String {
     let z_index = i64::from(height) - if behind { BEHIND } else { 0 };
     format!(
-        r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{}</w:drawing></mc:Choice><mc:Fallback><w:pict><v:rect xmlns:v="{V}" id="{name}" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
+        r##"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{}</w:drawing></mc:Choice><mc:Fallback><w:pict>{SHAPETYPE}<v:shape xmlns:v="{V}" id="{name}" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:{z_index}"><v:textbox><w:txbxContent><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"##,
         anchor(name, id, height, behind)
     )
 }
@@ -126,7 +142,9 @@ fn inline_box(name: &str, id: u32) -> String {
 /// One object a paragraph, in this order:
 /// 0. a VML-only text box at `z-index:251665408`;
 /// 1. a VML-only shape behind the text at `z-index:-251646976`, which is
-///    `relativeHeight` 251669504, the front of the document;
+///    `relativeHeight` 251669504: the top of the stack behind the text,
+///    higher than any object in front of it, which does not lift where a
+///    new one in front goes;
 /// 2. a text box with its VML copy at 251660288;
 /// 3. one behind the text at 251661312;
 /// 4. an inline text box;
@@ -152,7 +170,10 @@ fn seed() -> Vec<u8> {
     common::package(&body, &[])
 }
 
-const FRONT: u32 = 251_669_504;
+/// The highest object in front of the text: `VmlFront`.
+const FRONT: u32 = 251_665_408;
+/// The highest object behind the text: `VmlBehind`.
+const BEHIND_FRONT: u32 = 251_669_504;
 const STEP: u32 = 1_024;
 
 /// The model's paragraph for body paragraph `index`.
@@ -212,6 +233,16 @@ fn z_index(style: &str) -> Option<i64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
+/// A VML shape right inside a `w:pict`, not the `v:shapetype` it draws
+/// from.
+fn is_vml_shape(node: roxmltree::Node) -> bool {
+    node.tag_name().namespace() == Some(V)
+        && !node.has_tag_name((V, "shapetype"))
+        && node
+            .parent()
+            .is_some_and(|parent| parent.has_tag_name((W, "pict")))
+}
+
 /// Every saved floating object, in document order, as `(name, how it
 /// stacks)`: a DrawingML one by its `docPr` name, a VML-only one by its id.
 fn stacked(bytes: &[u8]) -> Vec<(String, Stacked)> {
@@ -246,10 +277,7 @@ fn stacked(bytes: &[u8]) -> Vec<(String, Stacked)> {
                 .and_then(|fallback| {
                     fallback
                         .descendants()
-                        .find(|shape| {
-                            shape.tag_name().namespace() == Some(V)
-                                && shape.parent().is_some_and(|p| p.has_tag_name((W, "pict")))
-                        })
+                        .find(|shape| is_vml_shape(*shape))
                         .and_then(|shape| shape.attribute("style"))
                         .and_then(z_index)
                 });
@@ -263,10 +291,7 @@ fn stacked(bytes: &[u8]) -> Vec<(String, Stacked)> {
                     z_index: fallback,
                 },
             ));
-        } else if node.tag_name().namespace() == Some(V)
-            && node
-                .parent()
-                .is_some_and(|parent| parent.has_tag_name((W, "pict")))
+        } else if is_vml_shape(node)
             && !in_fallback(node)
             && !node
                 .ancestors()
@@ -346,7 +371,16 @@ fn vml_shapes_are_read_at_their_z_index() {
     let document = common::load(&seed());
     assert_eq!(relative_height(&document, 0), Some(251_665_408));
     // Behind the text: z-index -251646976 is relativeHeight 251669504.
-    assert_eq!(relative_height(&document, 1), Some(FRONT));
+    assert_eq!(relative_height(&document, 1), Some(BEHIND_FRONT));
+    let behind: Vec<_> = body_objects(&document)
+        .iter()
+        .map(|object| object.behind_text)
+        .collect();
+    assert_eq!(
+        behind,
+        [false, true, false, true, false, false, false],
+        "VmlFront, VmlBehind, AltBox, AltBehind, InlineBox, VmlNoZ, LowBox"
+    );
     assert_eq!(relative_height(&document, 5), None);
     // Saved as they were.
     let saved = stacked(&export(&document));
@@ -497,9 +531,13 @@ fn a_pasted_behind_text_box_keeps_its_vml_copy_behind() {
     let added = edit(&mut session, |session| paste(session, 3));
     assert_eq!(added.len(), 1, "{added:?}");
     let stacked = &added[0].1;
+    // At the top of the stack behind the text.
     assert!(stacked.behind);
-    assert_eq!(stacked.height, Some(FRONT + STEP));
-    assert_eq!(stacked.z_index, Some(i64::from(FRONT + STEP) - BEHIND));
+    assert_eq!(stacked.height, Some(BEHIND_FRONT + STEP));
+    assert_eq!(
+        stacked.z_index,
+        Some(i64::from(BEHIND_FRONT + STEP) - BEHIND)
+    );
 }
 
 /// Arrange after a paste sends the copy to the back, restacking every other
@@ -558,4 +596,143 @@ fn arrange_sorts_an_object_without_a_height_at_the_base() {
         stacking_index(&session.document, low),
         stacking_index(&session.document, no_height)
     );
+}
+
+/// Arrange restacks a VML-only shape Word wrote with its `v:shapetype`
+/// first: the shape's own `z-index` changes, so the document reopens in the
+/// new order, and the shape behind the text stays behind it.
+#[test]
+fn arrange_restacks_a_vml_shape_after_its_shapetype() {
+    let paragraph = |object: String| format!("<w:p><w:r><w:t>Host</w:t></w:r>{object}</w:p>");
+    let body = [
+        paragraph(typed_vml_shape("A", Some(251_665_408))),
+        paragraph(typed_vml_shape("B", Some(-251_646_976))),
+        paragraph(typed_vml_shape("C", Some(251_670_528))),
+        paragraph(typed_vml_shape("D", None)),
+    ]
+    .concat();
+    let mut session = Session::new(common::load(&common::package(&body, &[])));
+    let c = target(&session.document, 2);
+    edit(&mut session, |session| {
+        session.arrange_object(c, Arrange::ToBack).unwrap();
+    });
+    assert_eq!(stacking_index(&session.document, c), Some(0));
+    let saved = export(&session.document);
+    let reopened = common::load(&saved);
+    for index in 0..4 {
+        let target = target(&session.document, index);
+        assert_eq!(
+            stacking_index(&reopened, target),
+            stacking_index(&session.document, target),
+            "shape {index}"
+        );
+        assert_eq!(
+            relative_height(&reopened, index),
+            relative_height(&session.document, index),
+            "shape {index}"
+        );
+    }
+    // The shapetypes keep no z-index; each shape has its own.
+    let xml = common::part(&saved, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    for shapetype in parsed
+        .descendants()
+        .filter(|node| node.has_tag_name((V, "shapetype")))
+    {
+        assert!(shapetype.attribute("style").is_none(), "{xml}");
+    }
+    let z_indexes: Vec<_> = stacked(&saved)
+        .into_iter()
+        .map(|(name, stacked)| (name, stacked.z_index))
+        .collect();
+    let height = |index| i64::from(relative_height(&session.document, index).unwrap());
+    assert_eq!(
+        z_indexes,
+        [
+            ("A".to_string(), Some(height(0))),
+            ("B".to_string(), Some(height(1) - BEHIND)),
+            ("C".to_string(), Some(height(2))),
+            ("D".to_string(), Some(height(3))),
+        ]
+    );
+    assert!(body_objects(&reopened)[1].behind_text);
+}
+
+/// A negative `z-index` puts a VML shape behind the text, as Word draws it,
+/// saved back as it was; and one at `z-index:-1`, read as 503316479, does
+/// not lift a new object in front of the text above the highest one there.
+#[test]
+fn a_negative_z_index_is_behind_the_text_in_its_own_stack() {
+    let paragraph = |object: String| format!("<w:p><w:r><w:t>Host</w:t></w:r>{object}</w:p>");
+    let body = [
+        paragraph(vml_shape("Front", Some(251_665_408))),
+        paragraph(vml_shape("MinusOne", Some(-1))),
+        paragraph(typed_vml_shape("Behind", Some(-251_646_976))),
+        "<w:p/>".to_string(),
+    ]
+    .concat();
+    let bytes = common::package(&body, &[]);
+    let document = common::load(&bytes);
+    let behind: Vec<_> = body_objects(&document)
+        .iter()
+        .map(|object| (object.z_order, object.behind_text))
+        .collect();
+    assert_eq!(
+        behind,
+        [
+            (251_665_408, false),
+            (503_316_479, true),
+            (251_669_504, true)
+        ]
+    );
+    // Saved as it was: nothing new written for the VML shapes.
+    let body_of = |bytes: &[u8]| {
+        let xml = common::part(bytes, "word/document.xml");
+        xml[xml.find("<w:body>").unwrap()..].to_string()
+    };
+    assert_eq!(body_of(&export(&document)), body_of(&bytes));
+
+    let mut session = Session::new(document);
+    let added = edit(&mut session, |session| {
+        let paragraph = surface(&session.document, 3);
+        session
+            .apply_command(
+                HeadlessCommand::InsertShape {
+                    paragraph,
+                    offset: 0,
+                    shape: HeadlessShapeKind::Rectangle,
+                    width_px: 40.0,
+                    height_px: 40.0,
+                    fill_color: None,
+                    border_color: None,
+                    border_width_px: 1.0,
+                    text: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+    });
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].1.height, Some(251_665_408 + STEP), "{added:?}");
+    assert!(!added[0].1.behind, "{added:?}");
+}
+
+/// Arrange moves a DrawingML object's VML copy with its anchor, in front of
+/// the text and behind it.
+#[test]
+fn arrange_restacks_the_vml_copy_too() {
+    let mut session = Session::new(common::load(&seed()));
+    for (index, arrange) in [(2, Arrange::ToFront), (3, Arrange::ToBack)] {
+        let object = target(&session.document, index);
+        edit(&mut session, |session| {
+            session.arrange_object(object, arrange).unwrap();
+        });
+        let name = ["AltBox", "AltBehind"][index - 2];
+        let saved = stacked(&export(&session.document));
+        let (_, copy) = saved.iter().find(|(found, _)| found == name).unwrap();
+        let height = relative_height(&session.document, index).unwrap();
+        assert_eq!(copy.height, Some(height), "{saved:?}");
+        let expected = i64::from(height) - if copy.behind { BEHIND } else { 0 };
+        assert_eq!(copy.z_index, Some(expected), "{name}: {saved:?}");
+    }
 }

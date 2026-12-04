@@ -149,7 +149,10 @@ impl Command for FormatImageCommand {
             || self.spec.horizontal_align.is_some()
             || self.spec.vertical_align.is_some();
         let front = if makes_floating {
-            ctx.document.front_relative_height_if_inline(self.target)
+            ctx.document.front_relative_height_if_inline(
+                self.target,
+                self.spec.layout == Some(ImageLayoutPreset::BehindText),
+            )
         } else {
             None
         };

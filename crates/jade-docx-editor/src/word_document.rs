@@ -16859,7 +16859,7 @@ impl WordDocument {
             .map(f64::from)
             .unwrap_or(72.0);
         // Word stacks a new shape in front of every other object.
-        let relative_height = Some(self.front_relative_height());
+        let relative_height = Some(self.front_relative_height(false));
 
         let text_box = RunTextBox {
             width_px: Some(spec.width_px),
@@ -21834,7 +21834,7 @@ impl WordDocument {
             let relationship =
                 self.add_image_media_part(&bytes, InlineImageMime::Png, "aidocsink")?;
             // Word puts new ink in front of every other object.
-            let relative_height = Some(self.front_relative_height());
+            let relative_height = Some(self.front_relative_height(false));
             let run = Run {
                 text: String::new(),
                 properties: None,
