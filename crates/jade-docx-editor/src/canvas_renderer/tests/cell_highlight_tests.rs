@@ -660,3 +660,165 @@ fn nested_cells_inside_a_filled_cell_are_not_filled_again() {
         );
     }
 }
+
+/// A one-part package holding `body`.
+fn docx(body: &str) -> Vec<u8> {
+    use std::io::Write;
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+    );
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, content) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            ("word/document.xml", document.as_str()),
+        ] {
+            zip.start_file(path, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// A cell holding `text`, with `properties` (`w:gridSpan`, `w:vMerge`).
+fn grid_cell(text: &str, properties: &str) -> String {
+    let paragraph = if text.is_empty() {
+        "<w:p/>".to_string()
+    } else {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>{properties}</w:tcPr>{paragraph}</w:tc>"#
+    )
+}
+
+/// "before", a three-column table of `rows`, "after".
+fn grid_body(rows: &[&[String]]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|cells| format!("<w:tr>{}</w:tr>", cells.concat()))
+        .collect();
+    format!(
+        r#"<w:p><w:r><w:t>before</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>{rows}</w:tbl><w:p><w:r><w:t>after</w:t></w:r></w:p>"#
+    )
+}
+
+/// Drags from the cell at `from` to the cell at `to` (row, grid column) and
+/// returns the texts of the paragraphs the canvas highlights and of those
+/// the editor's Delete, Cut and Copy work on, sorted.
+fn highlighted_and_edited(
+    body: &str,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> (Vec<String>, Vec<String>) {
+    let word = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &docx(body),
+        &crate::Options::default(),
+    ))
+    .unwrap();
+    let document = Rc::clone(word.document.as_ref().unwrap());
+    let (mut renderer, _pages) = selected_renderer(&document, &options_for_seek_tests());
+    let (from, to) = (
+        cell_id(&renderer, from.0, from.1),
+        cell_id(&renderer, to.0, to.1),
+    );
+    select_cells(&mut renderer, from, to);
+    let text = |paragraph: usize| -> String {
+        word.paragraph(paragraph)
+            .unwrap()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect()
+    };
+    let layouts = renderer.cell_layouts_debug();
+    let mut highlighted: Vec<String> = renderer
+        .selection
+        .selected_cell_ids_rect()
+        .unwrap()
+        .into_iter()
+        .flat_map(|id| layouts[id].paragraphs.clone())
+        .map(text)
+        .collect();
+    highlighted.sort();
+    highlighted.dedup();
+    let range = renderer.selection.selection_range().unwrap();
+    let rectangle = word.table_cell_rectangle(range).unwrap();
+    let mut edited: Vec<String> = rectangle.paragraphs(&word).map(text).collect();
+    edited.sort();
+    (highlighted, edited)
+}
+
+fn sorted(texts: &[&str]) -> Vec<String> {
+    let mut texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn a_rectangle_grows_over_a_cell_spanning_columns_in_the_highlight_and_the_edit() {
+    let plain = |text: &str| grid_cell(text, "");
+    // a1 b1 c1 / A2 (spanning a and b) c2 / a3 b3 c3.
+    let body = grid_body(&[
+        &[plain("a1"), plain("b1"), plain("c1")],
+        &[grid_cell("A2", r#"<w:gridSpan w:val="2"/>"#), plain("c2")],
+        &[plain("a3"), plain("b3"), plain("c3")],
+    ]);
+    // b1 to b3 cuts through A2, which takes column a in.
+    let (highlighted, edited) = highlighted_and_edited(&body, (0, 1), (2, 1));
+    assert_eq!(highlighted, sorted(&["a1", "b1", "A2", "a3", "b3"]));
+    assert_eq!(edited, highlighted);
+    // b1 to c2 likewise.
+    let (highlighted, edited) = highlighted_and_edited(&body, (0, 1), (1, 2));
+    assert_eq!(highlighted, sorted(&["a1", "b1", "c1", "A2", "c2"]));
+    assert_eq!(edited, highlighted);
+    // a3 to c3 does not reach the row above.
+    let (highlighted, edited) = highlighted_and_edited(&body, (2, 0), (2, 2));
+    assert_eq!(highlighted, sorted(&["a3", "b3", "c3"]));
+    assert_eq!(edited, highlighted);
+}
+
+#[test]
+fn a_rectangle_grows_over_a_vertical_merge_in_the_highlight_and_the_edit() {
+    let plain = |text: &str| grid_cell(text, "");
+    // a1 merged down over row 2: a1 b1 c1 / (a1) b2 c2 / a3 b3 c3.
+    let body = grid_body(&[
+        &[
+            grid_cell("a1", r#"<w:vMerge w:val="restart"/>"#),
+            plain("b1"),
+            plain("c1"),
+        ],
+        &[grid_cell("", "<w:vMerge/>"), plain("b2"), plain("c2")],
+        &[plain("a3"), plain("b3"), plain("c3")],
+    ]);
+    // The canvas paints the merge's continuation (the empty "") with a1,
+    // which owns it; the editor empties it with a1.
+    let with_continuation = |highlighted: &[String]| {
+        let mut texts = highlighted.to_vec();
+        texts.push(String::new());
+        texts.sort();
+        texts
+    };
+    // a1 to b1 takes the whole merge, and b2 beside it.
+    let (highlighted, edited) = highlighted_and_edited(&body, (0, 0), (0, 1));
+    assert_eq!(highlighted, sorted(&["a1", "b1", "b2"]));
+    assert_eq!(edited, with_continuation(&highlighted));
+    // b2 to a3 reaches the merge from below, up to row 1.
+    let (highlighted, edited) = highlighted_and_edited(&body, (1, 1), (2, 0));
+    assert_eq!(highlighted, sorted(&["a1", "b1", "b2", "a3", "b3"]));
+    assert_eq!(edited, with_continuation(&highlighted));
+    // b2 to c3 leaves the merged column alone.
+    let (highlighted, edited) = highlighted_and_edited(&body, (1, 1), (2, 2));
+    assert_eq!(highlighted, sorted(&["b2", "c2", "b3", "c3"]));
+    assert_eq!(edited, highlighted);
+}

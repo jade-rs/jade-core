@@ -410,6 +410,7 @@ fn dialog_session(above: &str) -> TableDialogSession {
                 row: index / 2,
                 column: index % 2,
                 column_span: 1,
+                row_span: 1,
                 ..Default::default()
             })
             .collect(),

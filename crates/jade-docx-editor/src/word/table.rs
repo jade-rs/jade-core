@@ -2526,6 +2526,7 @@ mod tests {
             row,
             column,
             column_span: 1,
+            row_span: 1,
             order: row * 10 + column,
         }
     }
