@@ -3388,17 +3388,16 @@ impl ResolvedParagraphBorders {
 fn resolve_paragraph_borders(
     borders: &jade_docx_reader::document::ParagraphBorders,
 ) -> Option<ResolvedParagraphBorders> {
-    fn resolve(
-        edge: &Option<jade_docx_reader::document::BorderEdge>,
-        vertical_side: bool,
-    ) -> Option<ResolvedBorderEdge> {
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let resolve = |edge: &Option<jade_docx_reader::document::BorderEdge>,
+                   vertical_side: bool|
+     -> Option<ResolvedBorderEdge> {
         let edge = edge.as_ref()?;
         if !edge.is_visible() {
             return None;
         }
         let kind = parse_border_kind(edge.val.as_ref());
-        let windows = jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
             (true, kind)
                 if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
@@ -3426,7 +3425,7 @@ fn resolve_paragraph_borders(
             color: Rc::from(edge.color.as_deref().unwrap_or("#000000")),
             kind,
         })
-    }
+    };
     let resolved = ResolvedParagraphBorders {
         incoming: None,
         outgoing: None,
@@ -3434,7 +3433,13 @@ fn resolve_paragraph_borders(
         bottom: resolve(&borders.bottom, false),
         left: resolve(&borders.left, true),
         right: resolve(&borders.right, true),
-        bar: resolve(&borders.bar, false),
+        // Windows Word retains this facing-page border in the file.
+        // Its print layout and PDF omit the legacy rule.
+        bar: if windows {
+            None
+        } else {
+            resolve(&borders.bar, false)
+        },
     };
     if resolved.is_empty() {
         None
@@ -22547,31 +22552,29 @@ where
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
-                borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
-                    && [
-                        (&borders.top, false),
-                        (&borders.bottom, false),
-                        (&borders.left, true),
-                        (&borders.right, true),
-                    ]
-                    .into_iter()
-                    .all(|(edge, vertical)| {
-                        edge.as_ref().is_none_or(|edge| {
-                            let kind = parse_border_kind(edge.val.as_ref());
-                            !edge.is_visible()
-                                || matches!(kind, BorderKind::Single | BorderKind::Double)
-                                || vector_pattern(kind)
-                                || vertical
-                                    && kind == BorderKind::DashSmallGap
-                                    && edge.size_eighths.is_some()
-                        })
-                    })
-                    && borders.between.as_ref().is_none_or(|edge| {
+                [
+                    (&borders.top, false),
+                    (&borders.bottom, false),
+                    (&borders.left, true),
+                    (&borders.right, true),
+                ]
+                .into_iter()
+                .all(|(edge, vertical)| {
+                    edge.as_ref().is_none_or(|edge| {
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
-                            || windows_paragraph_dash_pattern(kind).is_some()
+                            || vector_pattern(kind)
+                            || vertical
+                                && kind == BorderKind::DashSmallGap
+                                && edge.size_eighths.is_some()
                     })
+                }) && borders.between.as_ref().is_none_or(|edge| {
+                    let kind = parse_border_kind(edge.val.as_ref());
+                    !edge.is_visible()
+                        || matches!(kind, BorderKind::Single | BorderKind::Double)
+                        || windows_paragraph_dash_pattern(kind).is_some()
+                })
             });
         // Without a bottom rule, Word extends the patterned sides through the
         // space after the paragraph. An explicit nil bottom stops at the line.
@@ -22582,7 +22585,6 @@ where
                     .as_ref()
                     .and_then(|edge| edge.val.as_deref())
                     .is_none_or(|value| value == "none")
-                    && borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
                     && [&borders.left, &borders.right]
                         .into_iter()
                         .flatten()
@@ -54032,7 +54034,10 @@ mod tests {
     }
 
     #[test]
-    fn paragraph_bar_border_is_resolved_for_rendering() {
+    fn paragraph_bar_border_respects_the_word_platform() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
         use jade_docx_reader::document::{BorderEdge, ParagraphBorders};
         let borders = ParagraphBorders {
             bar: Some(BorderEdge {
@@ -54043,10 +54048,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(
-            resolve_paragraph_borders(&borders).is_some(),
-            "Word's w:bar paragraph border must not disappear"
-        );
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let windows = resolve_paragraph_borders(&borders);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = resolve_paragraph_borders(&borders);
+        set_word_layout_platform(saved);
+        assert!(windows.is_none());
+        assert!(mac.is_some());
     }
 
     #[test]
