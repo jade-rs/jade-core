@@ -532,3 +532,365 @@ fn rejecting_a_deletion_inside_a_link_leaves_no_deletion() {
     let reopened = common::load(&rejected);
     assert!(text_deletions(&reopened, 3).is_empty());
 }
+
+// Ranges whose objects sit where the range has no text, objects inside
+// other revisions and containers, and a selection of a picture alone.
+
+const OTHER: &str = r#"w:author="Other" w:date="2026-01-01T00:00:00Z""#;
+
+fn inserted_by_other(id: u32, inner: &str) -> String {
+    format!(r#"<w:ins w:id="{id}" {OTHER}>{inner}</w:ins>"#)
+}
+
+fn paragraph(inner: &str) -> String {
+    format!("<w:p>{inner}</w:p>")
+}
+
+fn at(start: (usize, usize), end: (usize, usize)) -> SelectionRange {
+    SelectionRange::new(
+        TextPosition::new(start.0, start.1),
+        TextPosition::new(end.0, end.1),
+    )
+}
+
+/// Each object in the body: whether a `w:del` holds it.
+fn body_drawings_deleted(xml: &str) -> Vec<bool> {
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name((W, "drawing")))
+        .map(|node| {
+            node.ancestors()
+                .any(|ancestor| ancestor.has_tag_name((W, "del")))
+        })
+        .collect()
+}
+
+/// No `w:del` sits inside another: a run is deleted once.
+fn assert_no_nested_deletions(xml: &str) {
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    for node in parsed
+        .descendants()
+        .filter(|node| node.has_tag_name((W, "del")))
+    {
+        assert!(
+            !node
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| ancestor.has_tag_name((W, "del"))),
+            "a w:del inside a w:del: {xml}"
+        );
+    }
+}
+
+/// Every object in the model's paragraphs, whether it is marked deleted.
+fn all_objects_deleted(document: &WordDocument) -> Vec<bool> {
+    (0..document.paragraph_count())
+        .flat_map(|index| {
+            document
+                .paragraph(index)
+                .unwrap()
+                .runs
+                .iter()
+                .filter(|run| run.image.is_some() || run.text_box.is_some())
+                .map(|run| run.revision.as_ref().is_some_and(|mark| mark.is_deletion()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Deletes `range` of `body` with changes tracked, and checks every object
+/// in the body is marked deleted, live and saved, without a deletion inside
+/// another; that accepting takes them and rejecting gives them back; and
+/// that undo and redo are byte for byte. Returns the saved document.
+fn check_all_objects_deleted(body: &str, range: SelectionRange, how: How) -> Vec<u8> {
+    let seed = common::package(body, &[("a.png", common::png())]);
+    let mut session = common::Session::new(tracking(&seed));
+    let before = export(&session.document);
+    let objects = all_objects_deleted(&session.document).len();
+    assert!(objects > 0);
+    delete(&mut session, range, how);
+    let after = export(&session.document);
+    let xml = document_xml(&after);
+    let context = format!("{how:?} {range:?}: {xml}");
+    assert_eq!(
+        all_objects_deleted(&session.document),
+        vec![true; objects],
+        "{context}"
+    );
+    assert_eq!(
+        body_drawings_deleted(&xml),
+        vec![true; objects],
+        "{context}"
+    );
+    assert_no_nested_deletions(&xml);
+    assert_references_resolve(&after, &context);
+    assert_eq!(
+        all_objects_deleted(&common::load(&after)),
+        vec![true; objects],
+        "{context}: reopened"
+    );
+    let accepted = decided(&after, true);
+    assert!(
+        body_drawings_deleted(&document_xml(&accepted)).is_empty(),
+        "{context}: accepted"
+    );
+    // (An object in another author's insertion goes with it.)
+    let rejected = document_xml(&decided(&after, false));
+    assert!(
+        body_drawings_deleted(&rejected)
+            .iter()
+            .all(|deleted| !deleted),
+        "{context}: rejected {rejected}"
+    );
+    session.undo();
+    assert!(export(&session.document) == before, "{context}: undo");
+    session.redo();
+    assert!(export(&session.document) == after, "{context}: redo");
+    after
+}
+
+/// #1356 review: a paragraph of the range with no text in it still has its
+/// objects marked: a picture alone in its paragraph, inline or floating.
+#[test]
+fn a_picture_alone_in_its_paragraph_goes_with_the_range() {
+    for picture in [inline_picture(1, "rId10"), floating_picture(1, "rId10")] {
+        let body = [
+            paragraph(&text("AB")),
+            paragraph(&picture),
+            paragraph(&text("CD")),
+        ]
+        .concat();
+        for how in [How::Delete, How::Replace] {
+            let after = check_all_objects_deleted(&body, at((0, 1), (2, 1)), how);
+            assert_eq!(saved(&document_xml(&after), 2).deleted, "C", "{how:?}");
+        }
+    }
+}
+
+/// An inline picture at the end of the first paragraph, after the range's
+/// start, and one at the start of the last, before its end.
+#[test]
+fn a_picture_at_a_paragraph_edge_inside_the_range_goes_with_it() {
+    let end_of_first = [
+        paragraph(&format!("{}{}", text("AB"), inline_picture(1, "rId10"))),
+        paragraph(&text("CD")),
+    ]
+    .concat();
+    let start_of_last = [
+        paragraph(&text("AB")),
+        paragraph(&format!("{}{}", inline_picture(1, "rId10"), text("CD"))),
+    ]
+    .concat();
+    for how in [How::Delete, How::Replace] {
+        let after = check_all_objects_deleted(&end_of_first, at((0, 2), (1, 1)), how);
+        assert_eq!(saved(&document_xml(&after), 0).shown, "AB", "{how:?}");
+        // The range ends right after the picture: "CD" stays.
+        let after = check_all_objects_deleted(&start_of_last, at((0, 1), (1, 3)), how);
+        assert_eq!(saved(&document_xml(&after), 1).shown, "CD", "{how:?}");
+    }
+}
+
+/// A picture in another author's insertion, in a link or not, goes into a
+/// deletion inside that insertion (`w:ins > w:del > w:r`), as Word writes
+/// it; rejecting the deletion leaves the insertion as it was.
+#[test]
+fn a_picture_in_another_authors_insertion_is_deleted_inside_it() {
+    let inserted = inserted_by_other(7, &format!("{}{}", text("x"), inline_picture(1, "rId10")));
+    for (name, inner) in [
+        ("body", inserted.clone()),
+        (
+            "link",
+            format!(r#"<w:hyperlink w:anchor="target">{inserted}</w:hyperlink>"#),
+        ),
+    ] {
+        let body = paragraph(&format!("{}{}{}", text("AB"), inner, text("CD")));
+        for how in [How::Delete, How::Replace] {
+            let after = check_all_objects_deleted(&body, at((0, 1), (0, 8)), how);
+            let xml = document_xml(&after);
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let drawing = parsed
+                .descendants()
+                .find(|node| node.has_tag_name((W, "drawing")))
+                .unwrap();
+            let revisions: Vec<&str> = drawing
+                .ancestors()
+                .filter(|node| node.has_tag_name((W, "ins")) || node.has_tag_name((W, "del")))
+                .map(|node| node.tag_name().name())
+                .collect();
+            assert_eq!(revisions, ["del", "ins"], "{name} {how:?}: {xml}");
+            let ins = drawing
+                .ancestors()
+                .find(|node| node.has_tag_name((W, "ins")))
+                .unwrap();
+            assert_eq!(ins.attribute((W, "author")), Some("Other"), "{name}");
+
+            // Rejecting only the deletions gives back the insertion alone.
+            for live in [false, true] {
+                let mut document = common::load(&after);
+                document
+                    .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+                    .unwrap();
+                let rejected = if live {
+                    common::document_xml(&document)
+                } else {
+                    common::document_xml(&common::load(&export(&document)))
+                };
+                assert_eq!(
+                    body_drawings_deleted(&rejected),
+                    [false],
+                    "{name} {how:?}: {rejected}"
+                );
+                let parsed = roxmltree::Document::parse(&rejected).unwrap();
+                let drawing = parsed
+                    .descendants()
+                    .find(|node| node.has_tag_name((W, "drawing")))
+                    .unwrap();
+                assert!(
+                    drawing
+                        .ancestors()
+                        .any(|node| node.has_tag_name((W, "ins"))),
+                    "{name} {how:?}: {rejected}"
+                );
+            }
+        }
+    }
+}
+
+/// Rejecting a deletion made inside another author's insertion in a link,
+/// of a picture or of text, takes away the `w:del` and keeps the `w:ins`.
+#[test]
+fn rejecting_a_deletion_inside_an_insertion_in_a_link_unwraps_it() {
+    let body = paragraph(&format!(
+        r#"{}<w:hyperlink w:anchor="target">{}{}{}</w:hyperlink>{}"#,
+        text("AB"),
+        text("li"),
+        inserted_by_other(7, &text("xy")),
+        inserted_by_other(8, &inline_picture(1, "rId10")),
+        text("CD")
+    ));
+    let seed = common::package(&body, &[("a.png", common::png())]);
+    let mut session = common::Session::new(tracking(&seed));
+    session.run(Box::new(DeleteTextCommand::new(
+        at((0, 3), (0, 9)),
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    assert_no_nested_deletions(&document_xml(&after));
+    for live in [true, false] {
+        let mut document = if live {
+            session.document.clone()
+        } else {
+            common::load(&after)
+        };
+        document
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        let xml = common::document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        assert!(
+            !parsed
+                .descendants()
+                .any(|node| node.has_tag_name((W, "del"))),
+            "live {live}: {xml}"
+        );
+        let insertions: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "ins")))
+            .map(|node| node.attribute((W, "id")).unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(insertions, ["7", "8"], "live {live}: {xml}");
+        assert_eq!(saved(&xml, 0).shown, "ABlixyCD", "live {live}");
+    }
+}
+
+/// An object another author already deleted keeps that deletion; it is not
+/// deleted again.
+#[test]
+fn an_already_deleted_picture_keeps_its_deletion() {
+    let deleted = format!(
+        r#"<w:del w:id="8" {OTHER}>{}</w:del>"#,
+        inline_picture(1, "rId10")
+    );
+    for (name, inner) in [
+        ("body", deleted.clone()),
+        (
+            "link",
+            format!(r#"<w:hyperlink w:anchor="target">{deleted}</w:hyperlink>"#),
+        ),
+    ] {
+        let body = paragraph(&format!("{}{}{}", text("AB"), inner, text("CD")));
+        for how in [How::Delete, How::Replace] {
+            let seed = common::package(&body, &[("a.png", common::png())]);
+            let mut session = common::Session::new(tracking(&seed));
+            delete(&mut session, at((0, 1), (0, 6)), how);
+            let xml = common::document_xml(&session.document);
+            assert_no_nested_deletions(&xml);
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let drawing = parsed
+                .descendants()
+                .find(|node| node.has_tag_name((W, "drawing")))
+                .unwrap();
+            let deletion = drawing
+                .ancestors()
+                .find(|node| node.has_tag_name((W, "del")))
+                .unwrap_or_else(|| panic!("{name} {how:?}: {xml}"));
+            assert_eq!(deletion.attribute((W, "author")), Some("Other"), "{name}");
+            assert_eq!(deletion.attribute((W, "id")), Some("8"), "{name}");
+            let state = saved(&xml, 0);
+            assert_eq!((state.shown.as_str(), state.deleted.as_str()), ("AD", "BC"));
+        }
+    }
+}
+
+/// A picture in a smart tag or a content control goes with the text around
+/// it, as in a link.
+#[test]
+fn a_picture_in_a_smart_tag_or_content_control_goes_with_it() {
+    let inner = format!("{}{}{}", text("x"), inline_picture(1, "rId10"), text("y"));
+    for (name, container) in [
+        (
+            "smartTag",
+            format!(r#"<w:smartTag w:uri="u" w:element="e">{inner}</w:smartTag>"#),
+        ),
+        (
+            "sdt",
+            format!(
+                r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#
+            ),
+        ),
+    ] {
+        let body = paragraph(&format!("{}{}{}", text("AB"), container, text("CD")));
+        for how in [How::Delete, How::Replace] {
+            let after = check_all_objects_deleted(&body, at((0, 1), (0, 8)), how);
+            let state = saved(&document_xml(&after), 0);
+            assert_eq!(
+                (state.shown.as_str(), state.deleted.as_str()),
+                ("AD", "BxyC"),
+                "{name} {how:?}"
+            );
+        }
+    }
+}
+
+/// A selection of an inline picture and nothing else marks the picture
+/// deleted and leaves the text beside it alone.
+#[test]
+fn a_selection_of_only_a_picture_deletes_only_it() {
+    let body = paragraph(&format!(
+        "{}{}{}",
+        text("AB"),
+        inline_picture(1, "rId10"),
+        text("CD")
+    ));
+    let object = '\u{fffc}'.len_utf8();
+    for how in [How::Delete, How::Replace] {
+        let after = check_all_objects_deleted(&body, at((0, 2), (0, 2 + object)), how);
+        let state = saved(&document_xml(&after), 0);
+        assert_eq!(
+            (state.shown.as_str(), state.deleted.as_str()),
+            ("ABCD", ""),
+            "{how:?}"
+        );
+    }
+}

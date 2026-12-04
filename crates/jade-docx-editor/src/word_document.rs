@@ -36224,6 +36224,13 @@ impl WordDocument {
         self.objects_in_tracked_deletion = covered;
     }
 
+    /// Whether [`Self::cover_objects_in_tracked_deletion`] noted objects in
+    /// `paragraph_index` that are not marked yet.
+    pub(crate) fn covers_objects_in(&self, paragraph_index: usize) -> bool {
+        self.objects_in_tracked_deletion
+            .contains_key(&paragraph_index)
+    }
+
     /// Forgets what [`Self::cover_objects_in_tracked_deletion`] noted.
     pub(crate) fn clear_objects_in_tracked_deletion(&mut self) {
         self.objects_in_tracked_deletion.clear();
@@ -36232,8 +36239,10 @@ impl WordDocument {
     /// Marks the objects noted for `paragraph_index` deleted, joining the
     /// deletion beside each, as the text around them was just marked. One
     /// the author inserted with changes tracked goes outright, as own
-    /// inserted text does. Whether anything changed.
-    fn mark_covered_objects_deleted(&mut self, paragraph_index: usize) -> bool {
+    /// inserted text does. Whether anything changed. Callers call it for a
+    /// paragraph of the range that has no text in it, which
+    /// [`Self::apply_deletion_revision`] is not called for.
+    pub(crate) fn mark_covered_objects_deleted(&mut self, paragraph_index: usize) -> bool {
         let Some(ordinals) = self.objects_in_tracked_deletion.remove(&paragraph_index) else {
             return false;
         };
@@ -47712,32 +47721,30 @@ impl WordDocument {
             run,
             preserve_drawings,
             in_field_instruction,
-            false,
+            EnclosingRevisions::default(),
         )
     }
 
-    /// [`Self::update_run_in_container`], `revised` when a revision element
-    /// (`w:ins`, `w:del`, a move) already holds `container`.
+    /// [`Self::update_run_in_container`], inside the revision elements
+    /// `enclosing` names.
     ///
     /// A run marked deleted in place keeps its element, so it is not written
     /// afresh in a `w:del` as a new run is: a picture in a link, marked
     /// deleted with the text around it, was saved outside the deletion. It
-    /// goes into one here, unless a revision element around it already says
-    /// what it is.
+    /// goes into one here, unless a deletion around it already holds it;
+    /// inside another author's `w:ins` the `w:del` goes within it, as Word
+    /// writes it: `<w:ins><w:del><w:r>`.
     fn update_run_in_revised_container(
         doc: &mut DocxXmlDocument,
         mut container: XmlElement,
         run: &Run,
         preserve_drawings: bool,
         in_field_instruction: bool,
-        revised: bool,
+        enclosing: EnclosingRevisions,
     ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
         let run_id = run.node_id?;
-        let revised = revised
-            || matches!(
-                container.name.as_str(),
-                "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
-            );
+        let enclosing = enclosing.within(&container.name);
+        let deleted_mark = run.revision.as_ref().filter(|mark| mark.is_deletion());
         for child in container.children.iter_mut() {
             if let XmlNode::Element(child_element) = child {
                 if child_element.name == "w:r" && child_element.id == run_id {
@@ -47750,23 +47757,26 @@ impl WordDocument {
                         in_field_instruction,
                     )?;
                     let updated_id = updated.id;
-                    let newly_deleted =
-                        !revised && run.revision.as_ref().is_some_and(RevisionMark::is_deletion);
-                    *child = XmlNode::Element(if newly_deleted {
-                        Self::wrap_run_element(doc, run, updated)
-                    } else {
-                        updated
+                    *child = XmlNode::Element(match deleted_mark {
+                        Some(_) if enclosing.deleted => updated,
+                        Some(mark) if enclosing.inserted => {
+                            Self::revision_wrapper(doc, mark, XmlNode::Element(updated))
+                        }
+                        Some(_) => Self::wrap_run_element(doc, run, updated),
+                        None => updated,
                     });
                     return Some((container, updated_id, text_id));
                 }
                 // And the other way: a revision element that holds just this
-                // run, which is no longer marked (its deletion rejected, its
-                // insertion accepted), goes, leaving the run.
-                let lone_run = matches!(
-                    child_element.name.as_str(),
-                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
-                ) && run.revision.is_none()
-                    && !revised
+                // run, which no longer carries it (its deletion rejected, its
+                // insertion accepted), goes, leaving the run in whatever
+                // still holds it.
+                let stale = match child_element.name.as_str() {
+                    "w:del" | "w:moveFrom" => deleted_mark.is_none(),
+                    "w:ins" | "w:moveTo" => run.revision.is_none() && !enclosing.any(),
+                    _ => false,
+                };
+                let lone_run = stale
                     && match child_element
                         .children
                         .iter()
@@ -47808,7 +47818,7 @@ impl WordDocument {
                             run,
                             preserve_drawings,
                             in_field_instruction,
-                            revised,
+                            enclosing,
                         )?;
                     *child = XmlNode::Element(updated_container);
                     return Some((container, updated_id, text_id));
@@ -48534,6 +48544,29 @@ pub(crate) fn is_note_own_number(run: &Run) -> bool {
         && run.text.is_empty()
         && run.footnote_reference_ids.is_empty()
         && run.endnote_reference_ids.is_empty()
+}
+
+/// The revision elements around a run in the paragraph's XML: whether one
+/// is an insertion (`w:ins`, `w:moveTo`) and whether one is a deletion
+/// (`w:del`, `w:moveFrom`).
+#[derive(Clone, Copy, Default)]
+struct EnclosingRevisions {
+    inserted: bool,
+    deleted: bool,
+}
+
+impl EnclosingRevisions {
+    /// These, inside the element named `name` too.
+    fn within(self, name: &str) -> Self {
+        Self {
+            inserted: self.inserted || matches!(name, "w:ins" | "w:moveTo"),
+            deleted: self.deleted || matches!(name, "w:del" | "w:moveFrom"),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.inserted || self.deleted
+    }
 }
 
 /// `deletion` laid over a run that carried `previous`: deleted text that is
