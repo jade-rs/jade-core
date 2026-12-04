@@ -739,12 +739,15 @@ def check_facing_drawings(output_dir, native_executable, system_fonts):
 def check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts):
     from functools import partial
 
+    from generate_windows_cell_margin_picture_cases import cell_margin_picture_variants
     from generate_windows_facing_cell_picture_cases import facing_cell_picture_variants
     from generate_windows_facing_math_cases import facing_math_variants
 
     for group, digest, variants, shapes in (
         ('facing-cell-pictures', '522263363460017e1d3ae2f6b5f8b96008363b819cc3753a8470d08f6d219d04',
          facing_cell_picture_variants, partial(compare_facing_picture_bounds, raster_grid=True)),
+        ('facing-cell-margin-pictures', '7b9e37ae1752353aee71a26ab261f40cd8ab10e5e4e6c3586c1bd13afa671e19',
+         cell_margin_picture_variants, partial(compare_facing_picture_bounds, raster_grid=True)),
         ('facing-display-math', 'a20abf077e6be3ab9097b164ea63477530ccfa78628c8a0c193acabaa6455720',
          facing_math_variants, None),
     ):
