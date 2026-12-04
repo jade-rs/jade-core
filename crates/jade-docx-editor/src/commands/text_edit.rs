@@ -1062,6 +1062,7 @@ fn run_carries_content_besides_field(run: &Run) -> bool {
 pub(crate) struct ZeroWidthRuns {
     field_chars: HashMap<XmlNodeId, FieldChars>,
     field_code: HashSet<XmlNodeId>,
+    opaque_drawings: HashSet<XmlNodeId>,
     /// A split at a note reference keeps the reference before it: the caret
     /// Word shows after a mark ("Hello¹|") is at the mark's model offset.
     references_before_split: bool,
@@ -1085,6 +1086,7 @@ impl ZeroWidthRuns {
     pub(crate) fn extend(&mut self, other: ZeroWidthRuns) {
         self.field_chars.extend(other.field_chars);
         self.field_code.extend(other.field_code);
+        self.opaque_drawings.extend(other.opaque_drawings);
     }
 
     /// The `w:fldChar`s of `run` when it is one of the zero-width runs kept.
@@ -1106,6 +1108,15 @@ impl ZeroWidthRuns {
 
     pub(crate) fn protects_field_code(&self, run: &Run) -> bool {
         run.text.is_empty() && run.node_id.is_some_and(|id| self.field_code.contains(&id))
+    }
+
+    pub(crate) fn mark_opaque_drawing(&mut self, id: XmlNodeId) {
+        self.opaque_drawings.insert(id);
+    }
+
+    pub(crate) fn holds_opaque_drawing(&self, run: &Run) -> bool {
+        run.node_id
+            .is_some_and(|id| self.opaque_drawings.contains(&id))
     }
 
     fn closes_field(&self, run: &Run) -> bool {
