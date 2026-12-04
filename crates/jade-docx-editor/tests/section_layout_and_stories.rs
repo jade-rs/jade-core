@@ -400,7 +400,17 @@ fn a_story_keeps_out_what_word_keeps_out_of_headers() {
     let story = document.story_docx(0, "header", "default", 1).unwrap();
     let mut edited = load_bytes(&story);
     let at = |offset| Some(SelectionRange::collapsed(TextPosition::new(0, offset)));
+    // The footnote goes in tracked: its run sits in a w:ins of its own.
     for (selection, command) in [
+        (
+            at(0),
+            HeadlessCommand::StartChangeTracking {
+                author: Some("reviewer".to_string()),
+                initials: None,
+                date: None,
+                date_utc: None,
+            },
+        ),
         (
             at(0),
             HeadlessCommand::InsertFootnote {
@@ -409,6 +419,7 @@ fn a_story_keeps_out_what_word_keeps_out_of_headers() {
                 text: "note".to_string(),
             },
         ),
+        (at(0), HeadlessCommand::StopChangeTracking),
         (
             at(0),
             HeadlessCommand::InsertEndnote {
@@ -457,6 +468,36 @@ fn a_story_keeps_out_what_word_keeps_out_of_headers() {
         "w:sectPr",
     ] {
         assert!(!header.contains(construct), "{construct} in {header}");
+    }
+    assert!(
+        !header.contains("<w:ins ") && !header.contains("<w:ins>"),
+        "no revision mark is left holding nothing: {header}"
+    );
+    // Nor do the parts the story kept its notes and comments in come along:
+    // only the main document may relate to them.
+    let header_relationships = part(&bytes, "word/_rels/header1.xml.rels").unwrap_or_default();
+    let content_types = part(&bytes, "[Content_Types].xml").unwrap();
+    for name in [
+        "footnotes",
+        "endnotes",
+        "comments",
+        "commentsExtended",
+        "commentsIds",
+        "commentsExtensible",
+        "people",
+    ] {
+        assert!(
+            !header_relationships.contains(&format!("/{name}\"")),
+            "{name} related from the header: {header_relationships}"
+        );
+        assert!(
+            part(&bytes, &format!("word/{name}.xml")).is_none(),
+            "word/{name}.xml in the package"
+        );
+        assert!(
+            !content_types.contains(&format!("/word/{name}.xml")),
+            "{name} override: {content_types}"
+        );
     }
     let text: String = header
         .split('<')
@@ -573,6 +614,125 @@ fn a_tracked_section_break_is_an_inserted_paragraph_mark() {
     executor
         .redo(&mut CommandContext::new(&mut document, &mut selection))
         .unwrap();
+    assert_eq!(
+        part(&document.export_docx().unwrap(), "word/document.xml"),
+        Some(xml)
+    );
+}
+
+fn all_revisions(accept: bool) -> HeadlessCommand {
+    if accept {
+        HeadlessCommand::AcceptRevisions {
+            kind: None,
+            start_paragraph: None,
+            end_paragraph: None,
+            revision_id: None,
+            revision_ids: None,
+            revision_targets: None,
+        }
+    } else {
+        HeadlessCommand::RejectRevisions {
+            kind: None,
+            start_paragraph: None,
+            end_paragraph: None,
+            revision_id: None,
+            revision_ids: None,
+            revision_targets: None,
+        }
+    }
+}
+
+fn run(
+    document: &mut WordDocument,
+    executor: &mut CommandExecutor,
+    commands: Vec<HeadlessCommand>,
+) {
+    apply_headless_commands_with_executor_to_document(
+        document,
+        executor,
+        None,
+        &HeadlessEditRequest { commands },
+    )
+    .expect("commands apply");
+}
+
+fn undo(document: &mut WordDocument, executor: &mut CommandExecutor) {
+    executor
+        .undo(&mut CommandContext::new(document, &mut None))
+        .expect("undo");
+}
+
+#[test]
+fn a_tracked_section_break_in_a_table_still_lets_reject_all_run() {
+    // In a cell the break splits the table and ends its section on an empty
+    // paragraph between the halves. Marked inserted, that mark was followed
+    // by a table and Reject All failed outright; until reject can join the
+    // tables again (#1252) the split stays untracked.
+    let mut document = load("header-footer-sections.docx");
+    let mut executor = CommandExecutor::new();
+    run(
+        &mut document,
+        &mut executor,
+        vec![HeadlessCommand::InsertTable {
+            after_paragraph: 0,
+            rows: 3,
+            columns: 2,
+            column_widths: Vec::new(),
+            caret_offset: None,
+        }],
+    );
+    let cell = (0..document.paragraph_count())
+        .filter(|&index| document.paragraph_is_in_table(index))
+        .nth(2)
+        .expect("row 2's first cell");
+    let with_table = part(&document.export_docx().unwrap(), "word/document.xml");
+    run(
+        &mut document,
+        &mut executor,
+        vec![
+            HeadlessCommand::StartChangeTracking {
+                author: Some("reviewer".to_string()),
+                initials: None,
+                date: None,
+                date_utc: None,
+            },
+            HeadlessCommand::InsertSectionBreak {
+                paragraph: cell,
+                offset: 0,
+                break_type: HeadlessSectionBreakType::NextPage,
+            },
+        ],
+    );
+    assert_eq!(document.section_count(), 3);
+    let split = document.export_docx().unwrap();
+    let xml = part(&split, "word/document.xml").unwrap();
+    assert_eq!(xml.matches("<w:tbl>").count(), 2, "{xml}");
+    assert!(!xml.contains("<w:ins "), "{xml}");
+
+    // Both decisions run, in the session and on the reopened file.
+    for accept in [false, true] {
+        run(&mut document, &mut executor, vec![all_revisions(accept)]);
+        assert_eq!(document.section_count(), 3, "accept={accept}");
+        undo(&mut document, &mut executor);
+        let mut reopened = load_bytes(&split);
+        apply(&mut reopened, None, vec![all_revisions(accept)]);
+        assert_eq!(reopened.section_count(), 3, "accept={accept}");
+        let saved = reopened.export_docx().unwrap();
+        assert_eq!(load_bytes(&saved).section_count(), 3, "accept={accept}");
+    }
+    assert_eq!(
+        part(&document.export_docx().unwrap(), "word/document.xml"),
+        Some(xml.clone())
+    );
+
+    undo(&mut document, &mut executor);
+    assert_eq!(
+        part(&document.export_docx().unwrap(), "word/document.xml"),
+        with_table
+    );
+    executor
+        .redo(&mut CommandContext::new(&mut document, &mut None))
+        .expect("redo");
     assert_eq!(
         part(&document.export_docx().unwrap(), "word/document.xml"),
         Some(xml)

@@ -76,6 +76,14 @@ impl Command for InsertSectionBreakCommand {
             )));
         }
 
+        // A break in a table cell splits the table and ends its section on an
+        // empty paragraph between the halves. Rejecting that mark would have
+        // to join the two tables again, which reject cannot do yet (#1252),
+        // so only a break in a body paragraph is tracked.
+        let tracked = ctx.document.revision_session().is_some()
+            && ctx
+                .document
+                .is_top_level_body_paragraph_surface(model_position.paragraph);
         let previous_selection = *ctx.selection;
         let snapshot = ctx
             .document
@@ -101,7 +109,7 @@ impl Command for InsertSectionBreakCommand {
         // inserted paragraph mark: the mark that ends the new section, the
         // one carrying its `w:sectPr`. Rejecting it joins the paragraphs and
         // takes the section with it.
-        if ctx.document.revision_session().is_some() {
+        if tracked {
             if let Err(error) = ctx
                 .document
                 .mark_inserted_paragraph_break(following.saturating_sub(1))
