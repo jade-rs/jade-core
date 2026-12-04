@@ -93,6 +93,11 @@ impl InsertTextCommand {
     fn apply_edit(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let (start, end) = self.range.normalized();
+        let end = range_end_in_its_story(ctx.document, start, end)?;
+        if end != self.range.normalized().1 {
+            // Redo sees the range as applied.
+            self.range = SelectionRange::new(start, end);
+        }
         if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
             return self.apply_across_hosted_stories(ctx, start, end, joins);
         }
@@ -374,6 +379,10 @@ impl InsertTextCommand {
                     .paragraphs_share_a_container(start.paragraph, index)
             })
         {
+            // The paragraphs of the notes and text boxes the range's
+            // paragraphs host are listed among them but are not part of it.
+            let range_paragraphs =
+                range_story_paragraphs(ctx.document, start.paragraph, end.paragraph);
             // Nothing is removed here, so the paragraphs, a journal of the XML
             // and the revision id counter restore the cleared cells exactly; a
             // note keeps its XML in its own part, which the journal does not
@@ -393,7 +402,7 @@ impl InsertTextCommand {
             let result = (|| -> CommandResult<usize> {
                 let recording = ctx.document.revision_session().is_some();
                 let mut insert_offset = start_offset;
-                for index in start.paragraph..=end.paragraph {
+                for &index in &range_paragraphs {
                     let len = ctx
                         .document
                         .paragraph(index)
@@ -1068,6 +1077,79 @@ fn sibling_story_paragraphs(
     Some(paragraphs)
 }
 
+/// The paragraphs of a range from `start` to `end` that crosses a container
+/// boundary (cell to cell, body to cell), in order, skipping the paragraphs
+/// of the notes and text boxes hosted in the range, which are listed right
+/// after their host.
+///
+/// A range with an end in a note has both there
+/// ([`range_end_in_its_story`]). Within a hosted story whose paragraphs
+/// [`WordDocument::story_neighbor`] does not walk — from cell to cell of a
+/// table inside a footnote — the range keeps only the paragraphs of that
+/// story listed from `start` to `end`, never those of another story listed
+/// between them.
+///
+/// [`WordDocument::story_neighbor`]: crate::word_document::WordDocument::story_neighbor
+fn range_story_paragraphs(
+    document: &crate::word_document::WordDocument,
+    start: usize,
+    end: usize,
+) -> Vec<usize> {
+    let mut paragraphs = vec![start];
+    let mut paragraph = start;
+    while paragraph < end {
+        match document.story_neighbor(paragraph, true) {
+            Some(next) if next <= end => {
+                paragraphs.push(next);
+                paragraph = next;
+            }
+            _ => {
+                return (start..=end)
+                    .filter(|&index| document.paragraphs_share_a_story(start, index))
+                    .collect()
+            }
+        }
+    }
+    paragraphs
+}
+
+/// Where a range from `start` to `end` ends within `start`'s story, as Word
+/// selects.
+///
+/// Select All runs from the start of the body to the end of the last
+/// paragraph listed, which is a note's when the last body paragraph
+/// references one (or the document has endnotes): it ends at the end of the
+/// last body paragraph instead, and the notes whose marks it holds go with
+/// it. A range that leaves a note — into the body, another note or a table
+/// cell — is refused, rather than clearing (or marking deleted) the text of
+/// every story listed in between under ids another story holds. A range
+/// into a text box is left to the paths that handle it.
+fn range_end_in_its_story(
+    document: &crate::word_document::WordDocument,
+    start: TextPosition,
+    end: TextPosition,
+) -> CommandResult<TextPosition> {
+    let in_a_note = |index| document.is_note_paragraph_surface(index);
+    if !(in_a_note(start.paragraph) || in_a_note(end.paragraph))
+        || document.paragraphs_share_a_story(start.paragraph, end.paragraph)
+    {
+        return Ok(end);
+    }
+    if document.is_body_paragraph_surface(start.paragraph) {
+        let last = (start.paragraph..end.paragraph)
+            .rev()
+            .find(|&index| document.is_body_paragraph_surface(index))
+            .unwrap_or(start.paragraph);
+        return Ok(TextPosition::new(
+            last,
+            document.rendered_paragraph_len(last),
+        ));
+    }
+    Err(CommandError::Custom(
+        "a range cannot run from a note into another story".into(),
+    ))
+}
+
 /// For a range from one body paragraph to a later sibling with paragraphs of
 /// other stories listed between them — a footnote follows the paragraph that
 /// references it, a text box its host — the number of paragraph marks the
@@ -1234,6 +1316,12 @@ impl Command for InsertTextCommand {
             paragraph.runs = backup.clone();
             if let Some(anchors) = &self.previous_anchors {
                 anchors.restore(paragraph);
+            }
+            // Before the sync: writing a note's part reserves the ids it
+            // gives split revision pieces, and lowering the counter after
+            // that handed one of them out again.
+            if let Some(counter) = self.previous_revision_id.take() {
+                ctx.document.restore_revision_id_counter(counter);
             }
             ctx.document
                 .sync_paragraph_text_preserving_drawings(self.paragraph_index);
