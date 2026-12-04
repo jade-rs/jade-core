@@ -41717,6 +41717,7 @@ where
             }
             text_end = end;
             scratch.observe_font_slot(resolved_style, step.font_slot);
+            #[cfg(target_arch = "wasm32")]
             scratch.x_positions.push(x + step.x_offset);
         }
 
@@ -41734,6 +41735,7 @@ where
             scratch.text.push_str(&segment_text[text_start..text_end]);
             scratch.text.push_str(first_text);
             scratch.observe_font_slot(resolved_style, first.font_slot);
+            #[cfg(target_arch = "wasm32")]
             scratch.x_positions.push(x + first.x_offset);
             for step in rest {
                 if !crate::draw_command::executor::try_append_bmp_glyph(
@@ -41743,9 +41745,16 @@ where
                     return Ok(false);
                 }
                 scratch.observe_font_slot(resolved_style, step.font_slot);
+                #[cfg(target_arch = "wasm32")]
                 scratch.x_positions.push(x + step.x_offset);
             }
         }
+
+        // Native builds fill the reserved vector in one exact-size extension.
+        #[cfg(not(target_arch = "wasm32"))]
+        scratch
+            .x_positions
+            .extend(glyph_steps.iter().map(|step| x + step.x_offset));
 
         if scratch.single_font_run {
             let Some(font_slot) = scratch.first_font_slot else {
