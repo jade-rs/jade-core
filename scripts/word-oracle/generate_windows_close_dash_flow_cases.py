@@ -568,6 +568,91 @@ def generate_unbordered_fit_cases(output, fixtures=FIXTURES, *, variants=unborde
         yield name
 
 
+def legacy_bar_flow_variants():
+    for size, padding, place in product((4, 8, 16), (0, 4), ('column', 'page')):
+        seed = f'{PREFIX}hairline-join-close-side-double-size8-space{padding}-column'
+        yield seed, f'{seed}-bar-size{size}-{place}', size, place
+
+
+def generate_legacy_bar_flow(output, fixtures=FIXTURES):
+    for seed, name, size, place in legacy_bar_flow_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        bar = f'<w:bar w:val="dashSmallGap" w:sz="{size}" w:space="4" w:color="C060C0"/>'
+        xml = xml.replace('</w:pBdr>', bar + '</w:pBdr>')
+        if place == 'page':
+            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def legacy_bar_box_variants(mirrored=False):
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    for style, border in product(('single', 'dashSmallGap'), ('bar', 'box', 'mixed')):
+        name = f'{PREFIX}bar-{border}-{style.lower()}-mirror{int(mirrored)}'
+        yield seed, name, style, border
+
+
+def generate_legacy_bar_boxes(output, fixtures=FIXTURES, *, mirrored=False):
+    for seed, name, style, border in legacy_bar_box_variants(mirrored):
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        bar = f'<w:bar w:val="{style}" w:sz="8" w:space="4" w:color="C060C0"/>'
+        if border == 'bar':
+            xml = re.sub(r'<w:pBdr>.*?</w:pBdr>', f'<w:pBdr>{bar}</w:pBdr>', xml)
+        elif border == 'box':
+            xml = xml.replace('</w:pBdr>', bar + '</w:pBdr>')
+        else:
+            bars = iter((bar, bar.replace('C060C0', 'C061C0'), ''))
+            xml = re.sub(r'</w:pBdr>', lambda _: next(bars) + '</w:pBdr>', xml)
+        xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        parts['word/document.xml'] = xml.replace('w:right="1152"', 'w:right="1320"').encode()
+        if mirrored:
+            settings = parts['word/settings.xml'].decode()
+            parts['word/settings.xml'] = settings.replace(
+                '<w:proofState', '<w:mirrorMargins/><w:proofState').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def single_column_mirror_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    for height, right, kind in product((2450, 2600), (960, 1320), ('separate', 'hard', 'explicit')):
+        single = height == 2600 and kind == 'hard'
+        suffix = '-single' if single else ''
+        name = f'{PREFIX}single-column-mirror-{kind}{suffix}-h{height}-right{right}'
+        yield seed, name, height, right, kind, single
+
+
+def generate_single_column_mirrors(output, fixtures=FIXTURES):
+    for seed, name, height, right, kind, single in single_column_mirror_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {key: archive.read(key) for key in archive.namelist()}
+        source = parts['word/document.xml'].decode()
+        paragraphs = list(re.finditer(r'<w:p\b.*?</w:p>', source, re.S))
+        run = re.search(r'<w:r>.*?</w:r>', paragraphs[0][0])[0]
+        labels = [run.replace('Reference before', f'Mirror line {i}') for i in range(1, 6)]
+        line = ' w:line="240" w:lineRule="auto"' if single else ''
+        properties = f'<w:pPr><w:widowControl w:val="0"/><w:spacing w:after="0"{line}/></w:pPr>'
+        if kind == 'separate':
+            body = ''.join(f'<w:p>{properties}{label}</w:p>' for label in labels)
+        else:
+            line_break = '<w:r><w:br/></w:r>' if kind == 'hard' else '<w:r><w:br w:type="page"/></w:r>'
+            body = f'<w:p>{properties}{line_break.join(labels)}</w:p>'
+        xml = source[:paragraphs[0].start()] + body + source[paragraphs[-1].end():]
+        xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        xml = xml.replace('w:h="3900"', f'w:h="{height}"').replace('w:right="1152"', f'w:right="{right}"')
+        parts['word/document.xml'] = xml.encode()
+        settings = parts['word/settings.xml'].decode()
+        parts['word/settings.xml'] = settings.replace(
+            '<w:proofState', '<w:mirrorMargins/><w:proofState').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -629,4 +714,11 @@ if __name__ == '__main__':
     for fixture in generate_close_auto_fit_controls(FIXTURES, close_auto_compat15_fit_variants(), compatibility=15):
         print(fixture)
     for fixture in generate_unbordered_fit_cases(FIXTURES, variants=kept_auto_border_fit_variants):
+        print(fixture)
+    for generate in (generate_legacy_bar_flow, generate_legacy_bar_boxes):
+        for fixture in generate(FIXTURES):
+            print(fixture)
+    for fixture in generate_legacy_bar_boxes(FIXTURES, mirrored=True):
+        print(fixture)
+    for fixture in generate_single_column_mirrors(FIXTURES):
         print(fixture)

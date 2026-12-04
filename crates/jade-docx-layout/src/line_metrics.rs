@@ -4658,11 +4658,6 @@ pub fn word_paragraphs_share_border_box(
                 borders.between.as_ref(),
                 lower_borders.between.as_ref(),
                 false,
-            )
-            && word_windows_paragraph_border_edges_match(
-                borders.bar.as_ref(),
-                lower_borders.bar.as_ref(),
-                false,
             ));
     if !matching_borders {
         return false;

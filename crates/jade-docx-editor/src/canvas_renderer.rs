@@ -3388,17 +3388,16 @@ impl ResolvedParagraphBorders {
 fn resolve_paragraph_borders(
     borders: &jade_docx_reader::document::ParagraphBorders,
 ) -> Option<ResolvedParagraphBorders> {
-    fn resolve(
-        edge: &Option<jade_docx_reader::document::BorderEdge>,
-        vertical_side: bool,
-    ) -> Option<ResolvedBorderEdge> {
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    let resolve = |edge: &Option<jade_docx_reader::document::BorderEdge>,
+                   vertical_side: bool|
+     -> Option<ResolvedBorderEdge> {
         let edge = edge.as_ref()?;
         if !edge.is_visible() {
             return None;
         }
         let kind = parse_border_kind(edge.val.as_ref());
-        let windows = jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let width_px = match (windows, kind) {
             (true, kind)
                 if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
@@ -3426,7 +3425,7 @@ fn resolve_paragraph_borders(
             color: Rc::from(edge.color.as_deref().unwrap_or("#000000")),
             kind,
         })
-    }
+    };
     let resolved = ResolvedParagraphBorders {
         incoming: None,
         outgoing: None,
@@ -3434,7 +3433,13 @@ fn resolve_paragraph_borders(
         bottom: resolve(&borders.bottom, false),
         left: resolve(&borders.left, true),
         right: resolve(&borders.right, true),
-        bar: resolve(&borders.bar, false),
+        // Windows Word retains this facing-page border in the file.
+        // Its print layout and PDF omit the legacy rule.
+        bar: if windows {
+            None
+        } else {
+            resolve(&borders.bar, false)
+        },
     };
     if resolved.is_empty() {
         None
@@ -5777,6 +5782,8 @@ where
     /// Whether justified lines ending in a manual break are spread (no
     /// `doNotExpandShiftReturn`).
     document_expands_shift_return: bool,
+    /// Whether Windows Word swaps the two vertical paragraph borders on facing odd pages.
+    document_swaps_facing_paragraph_borders: bool,
     /// `ulTrailSpace`: spaces at a line's end are underlined.
     document_underlines_trailing_spaces: bool,
     /// Auto paragraph spacing follows HTML's margins (no
@@ -11781,6 +11788,7 @@ where
             document_no_tab_hanging_indent: false,
             document_hyphenation: jade_docx_reader::HyphenationSettings::default(),
             document_expands_shift_return: false,
+            document_swaps_facing_paragraph_borders: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
             document_aligns_tables_row_by_row: false,
@@ -18883,7 +18891,10 @@ where
         // Word for Windows derives row alignment from the layout mode when
         // opening a DOCX. On Mac the authored compatibility option applies.
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-        self.document_aligns_tables_row_by_row = match word_layout_platform() {
+        let word_platform = word_layout_platform();
+        self.document_swaps_facing_paragraph_borders = word_platform == WordLayoutPlatform::Windows
+            && document.compat.option("swapBordersFacingPages");
+        self.document_aligns_tables_row_by_row = match word_platform {
             WordLayoutPlatform::Windows => document
                 .east_asian_line_breaking
                 .compatibility_mode
@@ -22547,31 +22558,29 @@ where
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
-                borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
-                    && [
-                        (&borders.top, false),
-                        (&borders.bottom, false),
-                        (&borders.left, true),
-                        (&borders.right, true),
-                    ]
-                    .into_iter()
-                    .all(|(edge, vertical)| {
-                        edge.as_ref().is_none_or(|edge| {
-                            let kind = parse_border_kind(edge.val.as_ref());
-                            !edge.is_visible()
-                                || matches!(kind, BorderKind::Single | BorderKind::Double)
-                                || vector_pattern(kind)
-                                || vertical
-                                    && kind == BorderKind::DashSmallGap
-                                    && edge.size_eighths.is_some()
-                        })
-                    })
-                    && borders.between.as_ref().is_none_or(|edge| {
+                [
+                    (&borders.top, false),
+                    (&borders.bottom, false),
+                    (&borders.left, true),
+                    (&borders.right, true),
+                ]
+                .into_iter()
+                .all(|(edge, vertical)| {
+                    edge.as_ref().is_none_or(|edge| {
                         let kind = parse_border_kind(edge.val.as_ref());
                         !edge.is_visible()
                             || matches!(kind, BorderKind::Single | BorderKind::Double)
-                            || windows_paragraph_dash_pattern(kind).is_some()
+                            || vector_pattern(kind)
+                            || vertical
+                                && kind == BorderKind::DashSmallGap
+                                && edge.size_eighths.is_some()
                     })
+                }) && borders.between.as_ref().is_none_or(|edge| {
+                    let kind = parse_border_kind(edge.val.as_ref());
+                    !edge.is_visible()
+                        || matches!(kind, BorderKind::Single | BorderKind::Double)
+                        || windows_paragraph_dash_pattern(kind).is_some()
+                })
             });
         // Without a bottom rule, Word extends the patterned sides through the
         // space after the paragraph. An explicit nil bottom stops at the line.
@@ -22582,7 +22591,6 @@ where
                     .as_ref()
                     .and_then(|edge| edge.val.as_deref())
                     .is_none_or(|value| value == "none")
-                    && borders.bar.as_ref().is_none_or(|edge| !edge.is_visible())
                     && [&borders.left, &borders.right]
                         .into_iter()
                         .flatten()
@@ -28067,10 +28075,21 @@ where
         incoming: Option<ParagraphBorderContinuation>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
-        let left_w = borders.left.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let right_w = borders.right.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let left_space = borders.left.as_ref().map(|e| e.space_px).unwrap_or(0.0);
-        let right_space = borders.right.as_ref().map(|e| e.space_px).unwrap_or(0.0);
+        let (left, right) = if self.document_swaps_facing_paragraph_borders
+            && (self.mirror_margins || self.even_and_odd_headers)
+            && !self.pageless_mode
+            && !self
+                .page_number_value(self.current_page_number)
+                .is_multiple_of(2)
+        {
+            (borders.right.as_ref(), borders.left.as_ref())
+        } else {
+            (borders.left.as_ref(), borders.right.as_ref())
+        };
+        let left_w = left.map(|e| e.width_px).unwrap_or(0.0);
+        let right_w = right.map(|e| e.width_px).unwrap_or(0.0);
+        let left_space = left.map(|e| e.space_px).unwrap_or(0.0);
+        let right_space = right.map(|e| e.space_px).unwrap_or(0.0);
         // Horizontal rules span the full outer box so the corners meet.
         let box_left = base_x - left_space - left_w;
         let box_right = right_limit + right_space + right_w;
@@ -28090,10 +28109,7 @@ where
             edge.filter(|edge| edge.kind == BorderKind::Double)
                 .map_or(0.0, |edge| edge.width_px)
         };
-        let horizontal_corners = [
-            double_width(borders.left.as_ref()),
-            double_width(borders.right.as_ref()),
-        ];
+        let horizontal_corners = [double_width(left), double_width(right)];
         let bar_outer = borders
             .bar
             .as_ref()
@@ -28144,9 +28160,9 @@ where
             ]
         });
         for (edge, side, outer) in [
-            (borders.left.as_ref(), BorderSide::Left, box_left),
+            (left, BorderSide::Left, box_left),
             (borders.bar.as_ref(), BorderSide::Left, bar_outer),
-            (borders.right.as_ref(), BorderSide::Right, box_right),
+            (right, BorderSide::Right, box_right),
         ] {
             let Some(edge) = edge else { continue };
             let double = windows_box && edge.kind == BorderKind::Double;
@@ -28256,7 +28272,7 @@ where
                 commands_out,
             );
         }
-        let side_edges = [borders.left.as_ref(), borders.right.as_ref()];
+        let side_edges = [left, right];
         for (edge, side) in [
             (top_edge, BorderSide::Top),
             (bottom_edge, BorderSide::Bottom),
@@ -28902,7 +28918,9 @@ where
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
-        let rewrap_after_column_move = self.column_layout.count() > 1
+        let column_origin_can_change = self.column_layout.count() > 1
+            || (self.mirror_margins && self.view_geometry.is_none() && !self.pageless_mode);
+        let rewrap_after_column_move = column_origin_can_change
             && !self.pageless_mode
             && !self.measuring_keep_next
             && !self.rendering_header_footer_story
@@ -28994,7 +29012,8 @@ where
             && self.paragraph_frame_column.is_none()
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
-        let can_measure_column_flow = rewrap_after_column_move
+        let can_measure_column_flow = self.column_layout.count() > 1
+            && rewrap_after_column_move
             && !self.rendering_page_footnotes
             && !keep_lines_enabled
             && !keep_next_enabled
@@ -30751,7 +30770,7 @@ where
                 self.current_page_number == page_before_space
                     && self.column_index == column_before_space
             });
-            if self.column_layout.count() > 1 {
+            if column_origin_can_change {
                 let new_origin = self.current_column_x();
                 if (new_origin - column_origin_x).abs() > COLUMN_EPS {
                     column_origin_x = new_origin;
@@ -54032,7 +54051,10 @@ mod tests {
     }
 
     #[test]
-    fn paragraph_bar_border_is_resolved_for_rendering() {
+    fn paragraph_bar_border_respects_the_word_platform() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
         use jade_docx_reader::document::{BorderEdge, ParagraphBorders};
         let borders = ParagraphBorders {
             bar: Some(BorderEdge {
@@ -54043,10 +54065,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(
-            resolve_paragraph_borders(&borders).is_some(),
-            "Word's w:bar paragraph border must not disappear"
-        );
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let windows = resolve_paragraph_borders(&borders);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = resolve_paragraph_borders(&borders);
+        set_word_layout_platform(saved);
+        assert!(windows.is_none());
+        assert!(mac.is_some());
     }
 
     #[test]

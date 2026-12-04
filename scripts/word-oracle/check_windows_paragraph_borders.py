@@ -4,10 +4,13 @@ import argparse
 from functools import partial
 from pathlib import Path
 
+import pymupdf
+
 from check_platform_coordinates import require
 from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
 from compare_windows_borders import compare, rectangles, uncovered
 from compare_windows_dash_marks import axis_aligned_dash_rectangles, compare_dash_marks, compare_tiled_dash_marks
+from generate_windows_facing_paragraph_border_cases import facing_border_variants
 from generate_windows_mixed_paragraph_border_cases import (
     COLOURS, coloured_variants, double_box_spacing_variants, double_separator_variants,
     mixed_box_variants, rtl_mixed_box_variants,
@@ -29,7 +32,8 @@ from generate_windows_close_dash_flow_cases import (
     close_narrow_terminal_phase_variants,
     close_narrow_terminal_paper_tie_variants, pdf_paper_tie_variants,
     close_auto_compat15_fit_variants, close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
-    kept_auto_border_fit_variants, unbordered_fit_variants,
+    kept_auto_border_fit_variants, legacy_bar_box_variants, legacy_bar_flow_variants,
+    single_column_mirror_variants, unbordered_fit_variants,
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
     close_side_column_variants, close_side_dashed_divider_variants, close_side_divider_padding_variants,
@@ -175,6 +179,11 @@ CLOSE_CLOSING_TAIL_CAPTURE_SHA256 = '37d618d1443d1813404c9751d18b684b7f2c6921a7f
 CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda180210fd02868ae5b10875'
 CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256 = '81996f6c0319ff7172b92c0a9bc27c5b07e5a3d9f6d3a91c556ad85506c6b85d'
 CLOSE_AUTO_COMPAT15_CAPTURE_SHA256 = '630b7bc8d92545fe355f0e19d89d3826a0e29166c7e3d7e08cb84e8cc10c06b9'
+LEGACY_BAR_FLOW_CAPTURE_SHA256 = 'bed5156e0311f345c05fa6828f313956e5e837e1c76fea32ce22080fcfff0704'
+MIRRORED_BAR_CAPTURE_SHA256 = '6ed1aa97498c71b2c612349e407347192ff02f9ba07b083f477a942c5b6adb79'
+FACING_PARAGRAPH_BORDERS_CAPTURE_SHA256 = 'be45a264ad20f02d0043b01a8cb669fe35614f93f4ab9562e927ec3f0604e4f1'
+SINGLE_COLUMN_MIRROR_CAPTURE_SHA256 = '58b896b31293aedf6f3d17e2bac12cf7766f52f8614cd976a5a9ac6813e8044e'
+LEGACY_BAR_BOX_CAPTURE_SHA256 = '2184dc7d1971e9132039bba8dd6bfaade976eae3f8df2745f974701224e84275'
 KEPT_AUTO_BORDER_FIT_CAPTURE_SHA256 = 'c122b3a456b47a763095d70e1c84d7eedbeec448378bf06a97a1e39c0636e077'
 AUTO_UNBORDERED_FIT_CAPTURE_SHA256 = 'b3a94e8d9498bca3216f122e46e45c453515d2fc5660d87eeaaec97f6abece3e'
 CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256 = 'b4e0a38381c66c24bc679fa7b58525065600e2dce05c99c96fb05393c8c2477e'
@@ -222,6 +231,41 @@ def compare_coloured_borders(word_pdf, native_pdf, fixture, *, dash_rectangles=N
             missing, extra = uncovered(expected, observed), uncovered(observed, expected)
             require(not missing and not extra,
                     f'{fixture}: page {page} {side} rules differ: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def compare_facing_paragraph_borders(word_pdf, native_pdf, fixture):
+    for colour in ('548235', '7030A0'):
+        ink = tuple(value / 255 for value in bytes.fromhex(colour))
+        word = rectangles(word_pdf, ink=ink)
+        native = rectangles(native_pdf, ink=ink)
+        require(len(word) == len(native) and any(word), f'{fixture}: incomplete facing borders for {colour}')
+        for page, (expected, observed) in enumerate(zip(word, native), 1):
+            missing, extra = uncovered(expected, observed), uncovered(observed, expected)
+            require(not missing and not extra,
+                    f'{fixture}: page {page} {colour} borders differ: missing {missing[:2]}, extra {extra[:2]}')
+
+
+def compare_legacy_bar_absence(word_pdf, native_pdf, fixture):
+    inks = {(192, 96, 192), (192, 97, 192)}
+    for renderer, pdf in (('Word', word_pdf), ('JADE', native_pdf)):
+        with pymupdf.open(pdf) as document:
+            for page in document:
+                for shape in page.get_drawings():
+                    for colour in (shape.get('fill'), shape.get('color')):
+                        require(colour is None or tuple(round(ch * 255) for ch in colour) not in inks,
+                                f'{fixture}: {renderer} painted a legacy bar on page {page.number + 1}')
+                # Word's PDF close dashes use a flat RGB image and an alpha mask.
+                for image in page.get_image_info(xrefs=True):
+                    if image['xref']:
+                        colour = pymupdf.Pixmap(document, image['xref']).pixel(0, 0)
+                        require(colour not in inks,
+                                f'{fixture}: {renderer} painted a legacy bar tile on page {page.number + 1}')
+
+
+def compare_legacy_bar_print(capture, word_pdf, native_pdf, fixture):
+    compare_legacy_bar_absence(word_pdf, native_pdf, fixture)
+    if '-bar-bar-' not in fixture:
+        compare_close_dash_sides(capture, word_pdf, native_pdf, fixture)
 
 
 def compare_patterned_borders(word_pdf, native_pdf, fixture):
@@ -897,3 +941,32 @@ if __name__ == '__main__':
                       args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
                       page_size_tolerance=.05, independent_print_layout=True,
                       compare_vector_shapes=compare_narrow_resumed_pdf)
+
+    for mode, digest, variants in (
+        ('legacy-bar-flow', LEGACY_BAR_FLOW_CAPTURE_SHA256, legacy_bar_flow_variants),
+        ('legacy-bar-boxes', LEGACY_BAR_BOX_CAPTURE_SHA256, legacy_bar_box_variants),
+        ('legacy-bar-mirrored', MIRRORED_BAR_CAPTURE_SHA256, partial(legacy_bar_box_variants, mirrored=True)),
+    ):
+        capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
+        for options, comparator, output in (
+            (('--without-page-image',), partial(compare_legacy_bar_print, capture), args.output_directory),
+            (('--without-page-image', '--word-pdf-patterns'), compare_legacy_bar_absence,
+             args.output_directory / 'word-pdf'),
+        ):
+            check_capture(capture, digest, {case[1] for case in variants()},
+                          output.resolve(), args.native_executable.resolve(),
+                          args.system_fonts, options, page_size_tolerance=.05,
+                          independent_print_layout=True, compare_vector_shapes=comparator)
+
+    capture = CAPTURE_ROOT / 'paragraph-single-column-mirror' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, SINGLE_COLUMN_MIRROR_CAPTURE_SHA256, {case[1] for case in single_column_mirror_variants()},
+                  args.output_directory.resolve(), args.native_executable.resolve(),
+                  args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                  independent_print_layout=True)
+
+    capture = CAPTURE_ROOT / 'paragraph-facing-borders' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, FACING_PARAGRAPH_BORDERS_CAPTURE_SHA256,
+                  {case[0] for case in facing_border_variants()}, args.output_directory.resolve(),
+                  args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
+                  page_size_tolerance=.05, independent_print_layout=True,
+                  compare_vector_shapes=compare_facing_paragraph_borders)
