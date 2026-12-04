@@ -231,6 +231,32 @@ def generate_close_side_dashed_dividers(output, fixtures=FIXTURES):
         yield name
 
 
+def close_side_divider_padding_variants():
+    for width, kind, padding in product((8, 16), ('double', 'dashed'), (1, 2, 3)):
+        seed = f'{PREFIX}hairline-join-close-side-double-size{width}-space4-line330'
+        yield seed, f'{seed}-between-{kind}-pad{padding}', kind, padding
+
+
+def generate_close_side_divider_paddings(output, fixtures=FIXTURES):
+    for seed, name, kind, padding in close_side_divider_padding_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+
+        def update(match):
+            edge = match[0]
+            if 'w:val="double"' not in edge or 'w:space="4"' not in edge:
+                raise ValueError(f'Unexpected divider in {seed}')
+            return edge.replace('w:val="double"', f'w:val="{kind}"').replace('w:space="4"', f'w:space="{padding}"')
+
+        xml, count = re.subn(r'<w:between\b[^>]*/>', update, xml)
+        if count != 3:
+            raise ValueError(f'Expected three matching dividers in {seed}')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -259,4 +285,6 @@ if __name__ == '__main__':
     for fixture in generate_close_side_column_pages(FIXTURES):
         print(fixture)
     for fixture in generate_close_side_dashed_dividers(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_side_divider_paddings(FIXTURES):
         print(fixture)
