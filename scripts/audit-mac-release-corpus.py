@@ -8,6 +8,8 @@ changes to visible, deleted, or field-instruction text. It cannot establish
 Word rendering fidelity or equivalence of all non-text XML.
 """
 
+from __future__ import annotations
+
 from collections import Counter
 from pathlib import Path
 import posixpath
