@@ -25297,7 +25297,9 @@ where
         // anchor is in: the one this paragraph starts in, even when its lines
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
+        let float_anchor_page = self.current_page_number;
         let mut paragraph_float_exclusions = Vec::new();
+        let mut text_anchored_picture_exclusions = HashMap::new();
         for (run_index, image, _) in &floating_images {
             let target = FloatingObjectTarget {
                 paragraph_index,
@@ -25312,7 +25314,14 @@ where
                 float_anchor_top,
                 line_height,
                 float_anchor_column,
+                None,
             ) {
+                if !image.layout.behind_doc
+                    && matches!(image.layout.wrap, WrapMode::Square | WrapMode::TopAndBottom)
+                    && Self::windows_picture_uses_text_anchor(&image.layout)
+                {
+                    text_anchored_picture_exclusions.insert(*run_index, bounds.clone());
+                }
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&image.layout)));
             }
         }
@@ -25341,6 +25350,7 @@ where
                 float_anchor_top,
                 line_height,
                 float_anchor_column,
+                None,
             ) {
                 paragraph_float_exclusions.push((bounds, anchored_to_line(&text_box.layout)));
             }
@@ -26529,11 +26539,26 @@ where
                     image,
                     anchor_offset,
                 } => {
-                    let text_anchor = self.floating_picture_text_anchor(
+                    let mut text_anchor = self.floating_picture_text_anchor(
                         paragraph_index,
                         anchor_offset,
                         &image.layout,
                     );
+                    if self.current_page_number == float_anchor_page {
+                        if let Some(provisional) = text_anchored_picture_exclusions.get(&run_index)
+                        {
+                            text_anchor = self.resolve_trailing_picture_anchor(
+                                paragraph_index,
+                                run_index,
+                                anchor_offset,
+                                image,
+                                float_anchor_top,
+                                line_height,
+                                float_anchor_column,
+                                provisional,
+                            );
+                        }
+                    }
                     let _ = self.render_floating_image(
                         image,
                         paragraph_index,
@@ -46285,10 +46310,13 @@ where
     }
 
     fn windows_no_wrap_picture_uses_text_anchor(layout: &RunImageLayout) -> bool {
+        layout.wrap == WrapMode::None && Self::windows_picture_uses_text_anchor(layout)
+    }
+
+    fn windows_picture_uses_text_anchor(layout: &RunImageLayout) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 
         word_layout_platform() == WordLayoutPlatform::Windows
-            && layout.wrap == WrapMode::None
             && layout.simple_position.is_none()
             && (layout.position_h.as_ref().is_some_and(|position| {
                 position.relative_from.as_deref() == Some("character")
@@ -46308,6 +46336,14 @@ where
         if !Self::windows_no_wrap_picture_uses_text_anchor(layout) {
             return None;
         }
+        self.floating_text_anchor_on_current_page(paragraph_index, offset)
+    }
+
+    fn floating_text_anchor_on_current_page(
+        &self,
+        paragraph_index: usize,
+        offset: usize,
+    ) -> Option<(f64, f64)> {
         let (x, line) = self.selection.floating_anchor_at_position(TextPosition {
             paragraph: paragraph_index,
             offset,
@@ -46315,6 +46351,56 @@ where
         // A paragraph may finish on another page. Its earlier lines cannot
         // be painted into the current page as if they were local coordinates.
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
+    }
+
+    /// Use the actual drawing rectangle for subsequent paragraphs when both
+    /// the provisional and resolved exclusions begin after the anchor text.
+    /// Floats that can change their own anchor line still use paragraph wrapping.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_trailing_picture_anchor(
+        &mut self,
+        paragraph_index: usize,
+        run_index: usize,
+        offset: usize,
+        image: &RunImage,
+        paragraph_start_y: f64,
+        line_height: f64,
+        anchor_column: Option<(f64, f64)>,
+        provisional: &FloatExclusion,
+    ) -> Option<(f64, f64)> {
+        if provisional.top < self.current_y {
+            return None;
+        }
+        let text_anchor = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let bounds = self.floating_object_wrap_exclusion_in_column(
+            FloatingObjectTarget {
+                paragraph_index,
+                run_index,
+                kind: FloatingObjectKind::Image,
+            },
+            image.width_px.unwrap_or(line_height),
+            image.height_px.unwrap_or(line_height),
+            &image.layout,
+            paragraph_start_y,
+            line_height,
+            anchor_column,
+            Some(text_anchor),
+        )?;
+        if bounds.top < self.current_y {
+            return None;
+        }
+        // This paragraph's exclusions were appended after earlier drawings.
+        let entry = self
+            .active_float_exclusions
+            .iter_mut()
+            .rev()
+            .find(|entry| {
+                !entry.is_table
+                    && entry.page_number == self.current_page_number
+                    && entry.bounds == *provisional
+            })?;
+        entry.bounds = bounds;
+        Some(text_anchor)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -46407,6 +46493,7 @@ where
             paragraph_start_y,
             line_height,
             None,
+            None,
         )
     }
 
@@ -46422,6 +46509,7 @@ where
         paragraph_start_y: f64,
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
+        text_anchor: Option<(f64, f64)>,
     ) -> Option<FloatExclusion> {
         if !matches!(
             layout.wrap,
@@ -46437,7 +46525,7 @@ where
             paragraph_start_y,
             line_height,
             anchor_column,
-            None,
+            text_anchor,
         );
         let radians = transform.rotation_deg.to_radians();
         let rotated_width =
