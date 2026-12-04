@@ -4045,7 +4045,15 @@ fn normalize_css_color(color: &str) -> String {
 fn windows_word_pdf_paper_size(logical: (f64, f64)) -> (f64, f64) {
     let extent = |points: f64| {
         let twips = (points * 20.0).round();
-        let pixels = ((twips * 5.0 + 6.0) / 12.0).floor();
+        let fractional_twips = twips.rem_euclid(20.0);
+        // Word rounds a half-dot down at .7 or .9 points. The other
+        // half-dot positions round up, on either axis.
+        let rounding_bias = if fractional_twips == 14.0 || fractional_twips == 18.0 {
+            5.0
+        } else {
+            6.0
+        };
+        let pixels = ((twips * 5.0 + rounding_bias) / 12.0).floor();
         if pixels.is_finite() && pixels >= 1.0 {
             pixels * 0.12
         } else {
@@ -4066,6 +4074,9 @@ mod windows_pdf_paper_tests {
             ((595.1, 841.9), (595.08, 841.92)),
             ((595.3, 841.9), (595.32, 841.92)),
             ((595.5, 841.9), (595.56, 841.92)),
+            ((594.9, 174.9), (594.84, 174.84)),
+            ((596.7, 176.7), (596.64, 176.64)),
+            ((611.7, 842.7), (611.64, 842.64)),
             ((595.3, (16842.0 / 15.0) * 0.75), (595.32, 842.16)),
             ((1584.0, 841.9), (1584.0, 841.92)),
         ] {

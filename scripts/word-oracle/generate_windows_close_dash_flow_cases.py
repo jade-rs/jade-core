@@ -405,12 +405,17 @@ def close_narrow_column_variants():
         yield f'{base}8-space{padding}-column', f'{base}{width}-space{padding}-column-paper{height}', width, height, None
 
 
-def close_narrow_column_origin_variants():
+def close_narrow_column_origin_variants(origins=(991, 1001, 1015, 1025), *, suffix='origin'):
     base = f'{PREFIX}hairline-join-close-side-double-size'
-    for width, padding, origin in product((6, 12), (0, 4), (991, 1001, 1015, 1025)):
+    for width, padding, origin in product((6, 12), (0, 4), origins):
         seed = f'{base}8-space{padding}-column'
-        name = f'{base}{width}-space{padding}-column-origin{origin}'
+        name = f'{base}{width}-space{padding}-column-{suffix}{origin}'
         yield seed, name, width, 3500 + origin - 1008, origin
+
+
+def close_narrow_terminal_phase_variants():
+    yield from close_narrow_column_origin_variants((996, 998, 1000, 1002, 1004),
+                                                  suffix='terminal-origin')
 
 
 def generate_close_narrow_columns(output, fixtures=FIXTURES, *, variants=close_narrow_column_variants):
@@ -444,7 +449,12 @@ def close_auto_leading_fit_variants():
         yield seed, f'{seed}-auto-leading-paper{height}-stroke{stroke}-line{line}', height, stroke, 2, line
 
 
-def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES):
+def close_auto_compat15_fit_variants():
+    for seed, name, height, stroke, columns, line in close_auto_stroke_fit_variants():
+        yield seed, name.replace('-auto-limit-', '-auto-compat15-'), height, stroke, columns, line
+
+
+def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES, *, compatibility=None):
     for seed, name, height, stroke, columns, line in variants:
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
@@ -470,6 +480,81 @@ def generate_close_auto_fit_controls(output, variants, fixtures=FIXTURES):
             close = spacings[-1].end() - 2
             xml = xml[:close] + f' w:line="{line}" w:lineRule="auto"' + xml[close:]
         parts['word/document.xml'] = xml.encode()
+        if compatibility is not None:
+            settings = parts['word/settings.xml'].decode()
+            settings, count = re.subn(r'(<w:compatSetting w:name="compatibilityMode"[^>]* w:val=)"14"',
+                                      lambda match: f'{match[1]}"{compatibility}"', settings)
+            if count != 1:
+                raise ValueError(f'Expected the original compatibility mode in {seed}')
+            parts['word/settings.xml'] = settings.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_narrow_terminal_paper_tie_variants():
+    yield from close_narrow_column_origin_variants((1006,), suffix='terminal-origin')
+
+
+def pdf_paper_tie_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    heights = (3486, 3498, 3510, 3522, 3534, 3546, 3558, 3570, 3990, 4002, 4014, 4026,
+               5994, 6006, 8010, 10002, 11910, 12234, 12246, 15834, 15846, 16830, 16842, 16854)
+    widths = (11886, 11898, 11910, 11922, 11934, 11946, 11958, 11970, 12222, 12234, 12246, 12258,
+              12270, 12282, 14394, 14406, 16842, 16854, 16866, 17010, 17202, 18006, 19602, 20010)
+    for width, height in zip(widths, heights, strict=True):
+        yield seed, f'{PREFIX}pdf-paper-tie-w{width}-h{height}', width, height
+
+
+def generate_pdf_paper_ties(output, fixtures=FIXTURES):
+    for seed, name, width, height in pdf_paper_tie_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        original = '<w:pgSz w:w="12240" w:h="3900"/>'
+        if xml.count(original) != 1:
+            raise ValueError(f'Expected the original paper bounds in {seed}')
+        xml = xml.replace(original, f'<w:pgSz w:w="{width}" w:h="{height}"/>')
+        body = re.search(r'(<w:body>)(<w:p\b.*?</w:p>).*?(<w:sectPr\b.*?</w:sectPr>)(</w:body>)',
+                         xml, re.S)
+        if body is None or 'Reference before' not in body[2]:
+            raise ValueError(f'Expected the original paper probe text in {seed}')
+        xml = xml[:body.start()] + ''.join(body.groups()) + xml[body.end():]
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def unbordered_fit_variants():
+    for kind, heights in (
+        ('after-box', (5142, 5166, 5190, 5214, 5238)),
+        ('plain', (3790, 3802, 3814, 3826, 3838, 3850, 3862)),
+    ):
+        for height, line in product(heights, (240, 276, 360)):
+            yield (f'{PREFIX}hairline-join-close-side-double-size8-space0-column',
+                   f'{PREFIX}auto-unbordered-fit-{kind}-paper{height}-line{line}', kind, height, line)
+
+
+def generate_unbordered_fit_cases(output, fixtures=FIXTURES):
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    with ZipFile(fixtures / f'{seed}.docx') as archive:
+        original = {member: archive.read(member) for member in archive.namelist()}
+    source = original['word/document.xml'].decode()
+    paragraphs = list(re.finditer(r'<w:p\b.*?</w:p>', source, re.S))
+    before, after = paragraphs[0], paragraphs[-1]
+    if 'Reference before' not in before[0] or 'Reference after' not in after[0]:
+        raise ValueError(f'Expected the original sample paragraphs in {seed}')
+    for _, name, kind, height, line in unbordered_fit_variants():
+        spacing = f'<w:spacing w:line="{line}" w:lineRule="auto"/>'
+        last = after[0].replace('<w:pPr></w:pPr>', f'<w:pPr>{spacing}</w:pPr>')
+        if kind == 'plain':
+            prefix = ''.join(before[0].replace('Reference before', f'Plain paragraph {i}') for i in range(1, 4))
+            xml = source[:before.start()] + prefix + last + source[after.end():]
+            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        else:
+            xml = source[:after.start()] + last + source[after.end():]
+            xml = xml.replace('<w:cols w:space="720" w:num="2"/>', '<w:cols w:space="720"/>')
+        parts = original.copy()
+        parts['word/document.xml'] = xml.replace('w:h="3900"', f'w:h="{height}"').encode()
         write(output / f'{name}.docx', parts)
         yield name
 
@@ -523,4 +608,14 @@ if __name__ == '__main__':
         for fixture in generate_close_auto_fit_controls(FIXTURES, variants()):
             print(fixture)
     for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_column_origin_variants):
+        print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_phase_variants):
+        print(fixture)
+    for fixture in generate_pdf_paper_ties(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_terminal_paper_tie_variants):
+        print(fixture)
+    for fixture in generate_unbordered_fit_cases(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_auto_fit_controls(FIXTURES, close_auto_compat15_fit_variants(), compatibility=15):
         print(fixture)

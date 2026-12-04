@@ -26,7 +26,10 @@ from compare_windows_close_dash_print import (
 )
 from generate_windows_close_dash_flow_cases import (
     close_auto_column_fit_variants, close_narrow_column_origin_variants, close_narrow_column_variants,
-    close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
+    close_narrow_terminal_phase_variants,
+    close_narrow_terminal_paper_tie_variants, pdf_paper_tie_variants,
+    close_auto_compat15_fit_variants, close_auto_leading_fit_variants, close_auto_stroke_fit_variants,
+    unbordered_fit_variants,
     close_box_foot_variants, close_box_minimum_variants, close_divider_spacing_variants,
     close_resumed_pdf_variants, close_side_column_origin_variants, close_side_column_page_variants,
     close_side_column_variants, close_side_dashed_divider_variants, close_side_divider_padding_variants,
@@ -171,8 +174,13 @@ CLOSE_TAIL_WIDTH_CAPTURE_SHA256 = 'ab579f6a9d9768e4fa8738b6bfc499e28dbf80244ae25
 CLOSE_CLOSING_TAIL_CAPTURE_SHA256 = '37d618d1443d1813404c9751d18b684b7f2c6921a7f233489a2172e215c85eae'
 CLOSE_LEADING_WIDTH_CAPTURE_SHA256 = '0f676fc37210f3142cc63ff4cfec220132b35ebcda180210fd02868ae5b10875'
 CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256 = '81996f6c0319ff7172b92c0a9bc27c5b07e5a3d9f6d3a91c556ad85506c6b85d'
+CLOSE_AUTO_COMPAT15_CAPTURE_SHA256 = '630b7bc8d92545fe355f0e19d89d3826a0e29166c7e3d7e08cb84e8cc10c06b9'
+AUTO_UNBORDERED_FIT_CAPTURE_SHA256 = 'b3a94e8d9498bca3216f122e46e45c453515d2fc5660d87eeaaec97f6abece3e'
 CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256 = 'b4e0a38381c66c24bc679fa7b58525065600e2dce05c99c96fb05393c8c2477e'
 CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256 = 'db7647298cb83b78d50fb543a92e08f21c187e9b85be1de82dad7ef12bdc4ef6'
+PDF_PAPER_TIE_CAPTURE_SHA256 = 'f71bd6e8507a8a2683d1caa701266b2ed705274f9ef6788939e86c0bfdce353a'
+NARROW_PAPER_TIE_CAPTURE_SHA256 = '170aca4d369f4227a8fb9c0a363205fadc6d9229bb15d62221502ebfb9f28e3f'
+CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256 = 'e45a299616073ba5f378e4620270fb550b5706b26004fd2725db05f2ae240bee'
 CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256 = '4605365fe2f4f917c2a7d3cc6d0d31f9239c4dac18657839774a4a9a2944e5f4'
 CLOSE_NARROW_COLUMN_CAPTURE_SHA256 = '0cf4355848b71ce6947eabbf995ac4ef9b32e96cdaa5e20a08a385ecf5f6b29d'
 CLOSE_LEADING_TAIL_CAPTURE_SHA256 = 'dade8992fbdef705f06310a754f2752498e7a8ee412224038ac5eac1be6f2a33'
@@ -298,6 +306,11 @@ def compare_close_box_foot(word_pdf, native_pdf, fixture):
         word_pdf, native_pdf, fixture, dash_rectangles=axis_aligned_dash_rectangles,
         between=True, paged=True, absent=('bottom',) if '-bottom-none-' in fixture else (),
     )
+
+
+def compare_narrow_resumed_pdf(word_pdf, native_pdf, fixture):
+    compare_close_resumed_pdf(word_pdf, native_pdf, fixture)
+    compare_close_closing_tail_pdf(word_pdf, native_pdf, fixture)
 
 
 def compare_close_dash_dividers(word_pdf, native_pdf, fixture):
@@ -854,25 +867,31 @@ if __name__ == '__main__':
         ('close-auto-column-fit', CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256, close_auto_column_fit_variants, False),
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants, True),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants, True),
+        ('close-narrow-terminal-phase', CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256, close_narrow_terminal_phase_variants, True),
+        ('pdf-paper-tie', PDF_PAPER_TIE_CAPTURE_SHA256, pdf_paper_tie_variants, False),
+        ('close-narrow-terminal-paper-tie', NARROW_PAPER_TIE_CAPTURE_SHA256, close_narrow_terminal_paper_tie_variants, True),
         ('close-auto-stroke-fit', CLOSE_AUTO_STROKE_FIT_CAPTURE_SHA256, close_auto_stroke_fit_variants, False),
         ('close-auto-leading-fit', CLOSE_AUTO_LEADING_FIT_CAPTURE_SHA256, close_auto_leading_fit_variants, False),
+        ('close-auto-compat15', CLOSE_AUTO_COMPAT15_CAPTURE_SHA256, close_auto_compat15_fit_variants, False),
+        ('auto-unbordered-fit', AUTO_UNBORDERED_FIT_CAPTURE_SHA256, unbordered_fit_variants, False),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         comparator = partial(compare_close_dash_sides, capture) if compare_sides else None
         check_capture(capture, digest, {case[1] for case in variants()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
-                      independent_print_layout=True, compare_vector_shapes=comparator)
+                      independent_print_layout=mode not in ('pdf-paper-tie', 'auto-unbordered-fit'), compare_vector_shapes=comparator)
 
-    # Resumed pages have their own repeated PDF mask. Check it separately
-    # from the first-page print-layout comparisons above.
+    # Check the repeated and terminal PDF masks on resumed pages.
     for mode, digest, variants in (
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
+        ('close-narrow-terminal-phase', CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256, close_narrow_terminal_phase_variants),
+        ('close-narrow-terminal-paper-tie', NARROW_PAPER_TIE_CAPTURE_SHA256, close_narrow_terminal_paper_tie_variants),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         check_capture(capture, digest, {case[1] for case in variants()},
                       args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
                       page_size_tolerance=.05, independent_print_layout=True,
-                      compare_vector_shapes=compare_close_resumed_pdf)
+                      compare_vector_shapes=compare_narrow_resumed_pdf)
