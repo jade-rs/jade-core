@@ -5917,7 +5917,8 @@ pub struct FloatLineSegment {
     /// one: `wrapText="bothSides"` text continues on the far side of an
     /// object instead of starting a new band.
     pub shares_band_with_previous: bool,
-    /// Windows square-wrap rules apply to the drawings forming this band.
+    /// Windows keeps whole words when flowing between the drawing's
+    /// segments. The same rule applies to square and contour wrapping.
     pub windows_square_drawing: bool,
 }
 
@@ -5926,6 +5927,9 @@ pub const BOTH_SIDES_MIN_SEGMENT_PX: f64 = 72.0;
 
 /// Windows Word admits an 18pt gap beside a square-wrapped float.
 pub const WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX: f64 = 24.0;
+
+/// Windows Word uses a 9pt free segment for tight and through wrapping.
+const WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX: f64 = 12.0;
 
 impl FloatExclusion {
     /// Whether this exclusion's vertical band overlaps the half-open line band
@@ -6306,6 +6310,7 @@ fn line_available_segments_with_contour_bottom(
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
     let mut windows_square_drawing = crate::line_metrics::word_layout_platform()
         == crate::line_metrics::WordLayoutPlatform::Windows;
+    let mut windows_contour_drawing = windows_square_drawing;
     for exclusion in exclusions.iter().filter(|exclusion| {
         exclusion.overlaps_line(
             line_top,
@@ -6336,6 +6341,7 @@ fn line_available_segments_with_contour_bottom(
             if clipped.1 > clipped.0 {
                 occupied.push(clipped);
                 windows_square_drawing &= exclusion.square_drawing;
+                windows_contour_drawing = false;
             }
         }
     }
@@ -6344,6 +6350,8 @@ fn line_available_segments_with_contour_bottom(
     }
     let minimum_width = if windows_square_drawing {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
+    } else if windows_contour_drawing {
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
     } else {
         BOTH_SIDES_MIN_SEGMENT_PX
     };
@@ -6359,10 +6367,11 @@ fn line_available_segments_with_contour_bottom(
     if content_right - cursor >= minimum_width - 1e-6 {
         gaps.push((cursor, content_right - cursor));
     }
+    let windows_drawing_words = windows_square_drawing || windows_contour_drawing;
     if gaps.len() >= 2 {
-        (gaps, windows_square_drawing)
+        (gaps, windows_drawing_words)
     } else {
-        (single(), windows_square_drawing)
+        (single(), windows_drawing_words)
     }
 }
 

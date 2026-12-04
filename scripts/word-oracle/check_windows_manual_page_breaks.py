@@ -844,6 +844,27 @@ def check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
     )
 
 
+def check_contour_text_segments(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_concave_picture_cases import concave_picture_variants
+    from generate_windows_contour_side_gap_cases import contour_side_gap_variants
+
+    for group, digest, variants in (
+        ('picture-contour-side-gaps', 'a441bace7a7caed85ff2fa85ee7c28aef617b900350ea5776ca045ae94c7f884',
+         contour_side_gap_variants),
+        ('concave-picture-contours', '5dbd8ed06b0a02f3a0abe91e4c8b08e95925786aeb8b8b42c273994d8c27ab40',
+         concave_picture_variants),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants()},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+        )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -968,6 +989,7 @@ def check(output_dir, native_executable, system_fonts):
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_contour_anchored_pictures(output_dir, native_executable, system_fonts)
+    check_contour_text_segments(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
