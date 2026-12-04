@@ -138,7 +138,19 @@ impl Command for FormatImageCommand {
             ));
         }
         self.previous_selection = *ctx.selection;
-        let front = ctx.document.front_relative_height();
+        let makes_floating = self
+            .spec
+            .layout
+            .is_some_and(|preset| preset != ImageLayoutPreset::Inline)
+            || self.spec.x.is_some()
+            || self.spec.y.is_some()
+            || self.spec.horizontal_align.is_some()
+            || self.spec.vertical_align.is_some();
+        let front = if makes_floating {
+            ctx.document.front_relative_height_if_inline(self.target)
+        } else {
+            None
+        };
         let paragraph = ctx
             .document
             .paragraph_mut(self.target.paragraph_index)
@@ -157,8 +169,6 @@ impl Command for FormatImageCommand {
             .image
             .as_mut()
             .ok_or_else(|| CommandError::Custom("target run does not contain image".into()))?;
-        let was_inline = image.layout.kind == RunImageKind::Inline;
-
         let previous = (image.width_px, image.height_px, image.layout.rotation_deg);
         if let Some(width) = self.spec.width_px {
             image.width_px = Some(width);
@@ -289,7 +299,7 @@ impl Command for FormatImageCommand {
             }
         }
         // Word stacks a picture it takes out of line with the text in front.
-        if was_inline && image.layout.kind == RunImageKind::Floating {
+        if let Some(front) = front {
             image.layout.relative_height = Some(front);
         }
         // Synced without preserving drawings: the modeled frame and
