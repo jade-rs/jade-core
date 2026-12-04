@@ -488,14 +488,20 @@ fn select_word_faces(families: BTreeSet<String>, fallback: &[FontFace]) -> Vec<F
     fallback.iter().cloned().chain(installed).collect()
 }
 
-fn loaded_families(document: &jade_docx_editor::word_document::WordDocument) -> BTreeSet<String> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PackageFontNames {
+    named: BTreeSet<String>,
+    has_equations: bool,
+}
+
+fn loaded_families(document: &jade_docx_editor::word_document::WordDocument) -> PackageFontNames {
     let windows = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-    let mut named = BTreeSet::new();
+    let mut names = PackageFontNames::default();
     for (part, xml) in document.source_xml_parts() {
-        collect_xml_families(xml, part.ends_with("fontTable.xml"), windows, &mut named);
+        collect_xml_families(xml, part.ends_with("fontTable.xml"), windows, &mut names);
     }
-    named
+    names
 }
 
 /// Every font family an Office package's parts name: Word's `w:rFonts`
@@ -503,17 +509,17 @@ fn loaded_families(document: &jade_docx_editor::word_document::WordDocument) -> 
 /// theme's per-script list only for Japanese), and SpreadsheetML's font and
 /// rich-run names.
 pub fn families_named_in(package: &[u8]) -> BTreeSet<String> {
-    read_xml_font_families(package).unwrap_or_default()
+    read_xml_font_families(package).unwrap_or_default().named
 }
 
 /// Apply the normal ZIP limits, inflating only XML parts. A large picture or
 /// embedded font program has no family names for this XML-based query.
-fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<BTreeSet<String>> {
+fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<PackageFontNames> {
     use jade_opc::package_limits::{open_checked_archive, read_part, PackageLoadLimits};
 
     let limits = PackageLoadLimits::default();
     let mut archive = open_checked_archive(package, limits)?;
-    let mut named = BTreeSet::new();
+    let mut names = PackageFontNames::default();
     let mut total = 0;
     let windows = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
@@ -534,16 +540,16 @@ fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<BTreeSet<String>> 
         let Ok(xml) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        collect_xml_families(xml, font_table, windows, &mut named);
+        collect_xml_families(xml, font_table, windows, &mut names);
     }
-    Ok(named)
+    Ok(names)
 }
 
-fn collect_xml_families(xml: &str, font_table: bool, windows: bool, named: &mut BTreeSet<String>) {
-    font_names_in_xml(xml, font_table, named);
+fn collect_xml_families(xml: &str, font_table: bool, windows: bool, names: &mut PackageFontNames) {
+    names.has_equations |= font_names_in_xml(xml, font_table, &mut names.named);
     if font_table && windows {
         if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
-            named.extend(
+            names.named.extend(
                 table
                     .windows_fallback_names()
                     .map(|(_, fallback)| fallback.to_string()),
@@ -555,16 +561,20 @@ fn collect_xml_families(xml: &str, font_table: bool, windows: bool, named: &mut 
 /// The families a Word document's text may be drawn in: those it names, and
 /// those jade's font resolution falls back to for each of them.
 pub fn word_families(package: &[u8]) -> BTreeSet<String> {
-    word_families_with_fallbacks(families_named_in(package))
+    word_families_with_fallbacks(read_xml_font_families(package).unwrap_or_default())
 }
 
-fn word_families_with_fallbacks(mut named: BTreeSet<String>) -> BTreeSet<String> {
+fn word_families_with_fallbacks(names: PackageFontNames) -> BTreeSet<String> {
     use jade_docx_layout::font_resolver::{
         resolve_font_families, DEFAULT_COMPLEX_FONT_STACK, DEFAULT_EAST_ASIA_FONT_STACK,
         DEFAULT_LATIN_FONT_STACK,
     };
     use jade_docx_reader::document::{RunFonts, RunProperties};
     use std::rc::Rc;
+    let PackageFontNames {
+        mut named,
+        has_equations,
+    } = names;
 
     // An altChunk's HTML is set in Japanese Word's web font, which no part
     // of the package names.
@@ -579,6 +589,10 @@ fn word_families_with_fallbacks(mut named: BTreeSet<String>) -> BTreeSet<String>
     }
     // Retain the default math face as well as a document's named math font.
     families.insert(MATH_FAMILY.to_string());
+    // The canvas lists this face when the authored math glyph is unavailable.
+    if has_equations {
+        families.insert(jade_docx_editor::canvas_renderer::WORD_MATH_FALLBACK_FAMILY.to_string());
+    }
     // Word for Mac measures a numbering label's suffix space in Arial, named
     // or not; without it the space takes the fallback face's width.
     stack_families(
@@ -625,7 +639,8 @@ fn stack_families(stack: &str, out: &mut BTreeSet<String>) {
 }
 
 /// Collects the font names in one part's XML.
-fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
+fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) -> bool {
+    let mut has_equations = false;
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
@@ -642,6 +657,7 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
             .next()
             .unwrap_or("");
         let local = name.rsplit(':').next().unwrap_or(name);
+        has_equations |= local == "oMath";
         let attributes: &[&str] = match local {
             "rFonts" => &["ascii", "hAnsi", "eastAsia", "cs"],
             "mathFont" => &["val"],
@@ -669,6 +685,7 @@ fn font_names_in_xml(xml: &str, font_table: bool, out: &mut BTreeSet<String>) {
             }
         }
     }
+    has_equations
 }
 
 /// The unescaped value of `key` (unprefixed or with any prefix) in a tag.
@@ -1237,6 +1254,7 @@ mod tests {
             set_word_layout_platform(platform);
             for fixture in [
                 "hello.docx",
+                "math.docx",
                 "contract.docx",
                 "image-inline.docx",
                 "alt-chunk-html.docx",
@@ -1249,7 +1267,14 @@ mod tests {
                 .unwrap();
                 assert_eq!(
                     loaded_families(&document),
-                    families_named_in(&source),
+                    read_xml_font_families(&source).unwrap(),
+                    "{fixture}"
+                );
+                let fallback = jade_docx_editor::canvas_renderer::WORD_MATH_FALLBACK_FAMILY;
+                assert!(!families_named_in(&source).contains(fallback), "{fixture}");
+                assert_eq!(
+                    word_families(&source).contains(fallback),
+                    fixture == "math.docx",
                     "{fixture}"
                 );
             }

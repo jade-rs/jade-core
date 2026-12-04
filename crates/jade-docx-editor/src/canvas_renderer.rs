@@ -511,7 +511,9 @@ mod math;
 mod model_decoration_text;
 #[cfg(feature = "opentype-math")]
 pub use math::paint_boxed_math as paint_styled_math;
-pub use math::{MathZone, OwnedMathGlyph, OwnedMathPlan, OwnedMathShape};
+pub use math::{
+    MathZone, OwnedMathGlyph, OwnedMathPlan, OwnedMathShape, WORD_MATH_FALLBACK_FAMILY,
+};
 use model_decoration_text::ModelDecorationText;
 struct RenderHostSlot<P: Painter>
 where

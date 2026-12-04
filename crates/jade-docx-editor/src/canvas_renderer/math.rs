@@ -148,11 +148,14 @@ impl<P: Painter> StyledMathMeasure for StyledPainterMeasure<'_, P> {
         }
     }
 }
+/// The fallback requested by the equation painter for missing authored glyphs.
+pub const WORD_MATH_FALLBACK_FAMILY: &str = "STIX Two Math";
+
 fn styled_font(style: MathTextStyle<'_>) -> String {
     // Prefer a math face for missing authored glyphs instead of mixing generic
     // serif operators with a separate Unicode alphabetic fallback.
     format!(
-        "{:.2}px '{}', 'STIX Two Math', math, serif",
+        "{:.2}px '{}', '{WORD_MATH_FALLBACK_FAMILY}', math, serif",
         style.size_px,
         style.family.replace('\'', "\\'")
     )
