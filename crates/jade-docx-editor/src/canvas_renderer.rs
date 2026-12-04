@@ -20697,12 +20697,17 @@ where
         math: &MathParagraph,
         char_unit_pt: f64,
     ) -> (f64, f64, f64) {
+        // Windows Word fixes the paragraph indents of a display equation
+        // to their authored sides, even when mirrorIndents is set.
+        let mirror_indents_on_page = self.current_page_number.is_multiple_of(2)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let (paragraph_x, paragraph_width) = jade_docx_layout::math_layout::math_block_content_box(
             math.properties.as_deref(),
             self.current_column_x(),
             self.current_column_width(),
             char_unit_pt,
-            self.current_page_number.is_multiple_of(2),
+            mirror_indents_on_page,
             self.math_settings.use_display_defaults,
         );
         let (math_x, math_width) = self
