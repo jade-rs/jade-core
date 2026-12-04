@@ -24988,74 +24988,91 @@ where
                 continue;
             }
 
+            let floating_anchor = || {
+                let Some(before) = run
+                    .object_offsets()
+                    .last()
+                    .and_then(|&offset| run.text.get(..offset))
+                else {
+                    return current_pos;
+                };
+                // The layout measures offsets in the displayed text. Caps
+                // transforms can change the byte length before the anchor.
+                let caps = resolved_run_properties.as_ref().is_some_and(|props| {
+                    props.caps == Some(true) || props.small_caps == Some(true)
+                });
+                current_pos + Self::apply_caps_display_transform(before, caps).len()
+            };
             if let Some(text_box) = run.text_box.as_ref().filter(|_| field_code.is_none()) {
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
-                    floating_text_boxes.push((run_index, text_box, current_pos));
+                    floating_text_boxes.push((run_index, text_box, floating_anchor()));
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                } else {
+                    let start_pos = current_pos;
+                    // The selection's text keeps an inline text box's object
+                    // character, as its offsets do: the caret goes either side.
+                    debug_text
+                        .get_or_insert_with(|| layout_text.clone())
+                        .push('\u{fffc}');
+                    layout_text.push('\u{fffc}');
+                    current_pos = layout_text.len();
+                    let width = text_box.width_px.unwrap_or(200.0).max(1.0);
+                    let saved_height = text_box
+                        .height_px
+                        .unwrap_or(line_height * 2.0)
+                        .max(line_height);
+                    let height = self
+                        .fitted_text_box_height(text_box, run.node_id)
+                        .unwrap_or(saved_height)
+                        + self.inline_text_box_outline_space_px(text_box);
+                    inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
+                    run_styles.push(RunStyle {
+                        start: start_pos,
+                        end: current_pos,
+                        properties: resolved_run_properties,
+                        revision: run.revision.clone(),
+                        hyperlink: run.hyperlink.clone(),
+                        inline_object: Some(InlineObject {
+                            width,
+                            height,
+                            descent: 0.0,
+                        }),
+                    });
                     continue;
                 }
-
-                let start_pos = current_pos;
-                // The selection's text keeps an inline text box's object
-                // character, as its offsets do: the caret goes either side.
-                debug_text
-                    .get_or_insert_with(|| layout_text.clone())
-                    .push('\u{fffc}');
-                layout_text.push('\u{fffc}');
-                current_pos = layout_text.len();
-                let width = text_box.width_px.unwrap_or(200.0).max(1.0);
-                let saved_height = text_box
-                    .height_px
-                    .unwrap_or(line_height * 2.0)
-                    .max(line_height);
-                let height = self
-                    .fitted_text_box_height(text_box, run.node_id)
-                    .unwrap_or(saved_height)
-                    + self.inline_text_box_outline_space_px(text_box);
-                inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
-                run_styles.push(RunStyle {
-                    start: start_pos,
-                    end: current_pos,
-                    properties: resolved_run_properties,
-                    revision: run.revision.clone(),
-                    hyperlink: run.hyperlink.clone(),
-                    inline_object: Some(InlineObject {
-                        width,
-                        height,
-                        descent: 0.0,
-                    }),
-                });
-                continue;
-            }
-
-            if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
+            } else if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
                 if matches!(image.layout.kind, RunImageKind::Floating) {
-                    floating_images.push((run_index, image, current_pos));
+                    floating_images.push((run_index, image, floating_anchor()));
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                } else {
+                    let start_pos = current_pos;
+                    // As an inline text box's (above).
+                    debug_text
+                        .get_or_insert_with(|| layout_text.clone())
+                        .push('\u{fffc}');
+                    layout_text.push('\u{fffc}');
+                    current_pos = layout_text.len();
+                    let (width, height) = inline_picture_size(image, line_height);
+                    inline_images.insert(start_pos, (run_index, image));
+                    run_styles.push(RunStyle {
+                        start: start_pos,
+                        end: current_pos,
+                        properties: resolved_run_properties,
+                        revision: run.revision.clone(),
+                        hyperlink: run.hyperlink.clone(),
+                        inline_object: Some(InlineObject {
+                            width,
+                            height,
+                            descent: 0.0,
+                        }),
+                    });
                     continue;
                 }
-
-                let start_pos = current_pos;
-                // As an inline text box's (above).
-                debug_text
-                    .get_or_insert_with(|| layout_text.clone())
-                    .push('\u{fffc}');
-                layout_text.push('\u{fffc}');
-                current_pos = layout_text.len();
-                let (width, height) = inline_picture_size(image, line_height);
-                inline_images.insert(start_pos, (run_index, image));
-                run_styles.push(RunStyle {
-                    start: start_pos,
-                    end: current_pos,
-                    properties: resolved_run_properties,
-                    revision: run.revision.clone(),
-                    hyperlink: run.hyperlink.clone(),
-                    inline_object: Some(InlineObject {
-                        width,
-                        height,
-                        descent: 0.0,
-                    }),
-                });
-                continue;
             }
 
             // Most paragraphs contain several text runs. Reuse the temporary
@@ -81410,6 +81427,54 @@ mod tests {
             })
             .expect("text font");
         assert!(font.contains("bold") && font.contains("24.00pt"), "{font}");
+    }
+
+    #[test]
+    fn floating_object_does_not_hide_text_from_its_source_run() {
+        for kind in [FloatingObjectKind::Image, FloatingObjectKind::TextBox] {
+            let mut document = doc_with_paragraph_texts(&["ABCD", "EF"]);
+            let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[0]
+            else {
+                panic!("paragraph");
+            };
+            let run = &mut paragraph.runs[0];
+            let layout = RunImageLayout {
+                kind: RunImageKind::Floating,
+                wrap: WrapMode::None,
+                ..Default::default()
+            };
+            match kind {
+                FloatingObjectKind::Image => {
+                    run.image = Some(RunImage {
+                        width_px: Some(48.0),
+                        height_px: Some(32.0),
+                        layout,
+                        ..RunImage::default()
+                    });
+                }
+                FloatingObjectKind::TextBox => {
+                    run.text_box = Some(RunTextBox {
+                        width_px: Some(48.0),
+                        height_px: Some(32.0),
+                        layout,
+                        ..RunTextBox::default()
+                    });
+                }
+            }
+            run.text_controls = Some(Box::new(crate::document::RunTextControls {
+                object_offsets: vec![2],
+                ..Default::default()
+            }));
+
+            let renderer = render_mode_15_document(&document);
+            let lines = renderer.layout_debug_lines();
+            let text: Vec<_> = lines
+                .iter()
+                .filter(|line| line.paragraph == 0)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(text, ["ABCD"], "{kind:?}");
+        }
     }
 
     #[test]
