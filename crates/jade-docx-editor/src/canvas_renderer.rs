@@ -2392,7 +2392,12 @@ struct NumberingTextContext<'a> {
 struct TextBoxBlockLayout {
     height: f64,
     line_count: usize,
-    math_plans: Vec<math::OwnedMathPlan>,
+    math_plans: Vec<TextBoxMathPlan>,
+}
+
+struct TextBoxMathPlan {
+    plan: math::OwnedMathPlan,
+    line_box: jade_docx_layout::math_layout::MathBlockLineBox,
 }
 
 /// Paragraph-level formatting of one text box paragraph: the style the wrap
@@ -20930,10 +20935,31 @@ where
         }
     }
 
-    /// Sizes a display-math line by the paragraph's rules (line spacing and
-    /// the document grid), applies its spacing before, and returns the line
-    /// box with the spacing after. Word for Mac gives the `math` fixture's
-    /// equations two 18pt grid lines each.
+    fn display_math_line_box(
+        &self,
+        plan: &jade_docx_layout::math_layout::styled::StyledMathLayout<'_>,
+        style: jade_docx_layout::math_layout::styled::MathTextStyle<'_>,
+        properties: &ParagraphProperties,
+    ) -> jade_docx_layout::math_layout::MathBlockLineBox {
+        let grid = self.current_doc_grid.as_ref();
+        let metrics = math::display_math_line_metrics(
+            plan,
+            style,
+            properties,
+            grid,
+            self.document_snap_to_grid_default,
+        );
+        jade_docx_layout::math_layout::math_block_line_box(
+            metrics,
+            (style.size_px * 72.0 / 96.0) as f32,
+            Some(properties),
+            grid,
+            self.document_snap_to_grid_default,
+            Some(((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0) as f32),
+        )
+    }
+
+    /// Places a display-math line and its paragraph spacing in the body story.
     fn place_math_block(
         &mut self,
         math: &MathParagraph,
@@ -20942,22 +20968,7 @@ where
     ) -> Result<Option<(jade_docx_layout::math_layout::MathBlockLineBox, f64)>, JsValue> {
         let properties =
             math::DisplayMathStyle::line_properties(self.display_math_style().styles, math);
-        let grid = self.current_doc_grid.as_ref();
-        let metrics = math::display_math_line_metrics(
-            plan,
-            style,
-            &properties,
-            grid,
-            self.document_snap_to_grid_default,
-        );
-        let line_box = jade_docx_layout::math_layout::math_block_line_box(
-            metrics,
-            (style.size_px * 72.0 / 96.0) as f32,
-            Some(&properties),
-            grid,
-            self.document_snap_to_grid_default,
-            Some(((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0) as f32),
-        );
+        let line_box = self.display_math_line_box(plan, style, &properties);
         let spacing = properties.spacing.as_ref();
         let before = spacing
             .and_then(jade_docx_layout::text_extract::paragraph_spacing_before)
@@ -37341,15 +37352,17 @@ where
                         ),
                         ..Default::default()
                     };
-                    let plan = self.math_plan(
-                        &math.elements,
-                        self.display_math_style()
-                            .body_math_style(math, &math_family),
-                        &options,
-                    )?;
-                    height += plan.metrics.ascent + plan.metrics.descent;
+                    let style = self
+                        .display_math_style()
+                        .body_math_style(math, &math_family);
+                    let plan = self.math_plan(&math.elements, style, &options)?;
+                    let line_box = self.text_box_math_line_box(math, &plan, style);
+                    height += line_box.height;
                     line_count += 1;
-                    math_plans.push(math::OwnedMathPlan::from_plan(&plan));
+                    math_plans.push(TextBoxMathPlan {
+                        plan: math::OwnedMathPlan::from_plan(&plan),
+                        line_box,
+                    });
                 }
             }
         }
@@ -37607,7 +37620,7 @@ where
         numbering_counter: &mut NumberingCounter,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
-        math_plans: &mut std::slice::Iter<'_, math::OwnedMathPlan>,
+        math_plans: &mut std::slice::Iter<'_, TextBoxMathPlan>,
     ) -> Result<bool, JsValue> {
         let mut rendered = false;
         let mut preceding_after = 0.0;
@@ -37705,10 +37718,39 @@ where
         self.math_settings.display_content_box(left, width)
     }
 
+    fn text_box_math_line_box(
+        &self,
+        math: &MathParagraph,
+        plan: &jade_docx_layout::math_layout::styled::StyledMathLayout<'_>,
+        style: jade_docx_layout::math_layout::styled::MathTextStyle<'_>,
+    ) -> jade_docx_layout::math_layout::MathBlockLineBox {
+        use jade_docx_layout::line_metrics::{
+            doc_grid_has_active_line_grid, resolve_effective_snap_to_grid, word_layout_platform,
+            WordLayoutPlatform,
+        };
+        let grid = self.current_doc_grid.as_ref();
+        if word_layout_platform() == WordLayoutPlatform::Mac && doc_grid_has_active_line_grid(grid)
+        {
+            let properties =
+                math::DisplayMathStyle::line_properties(self.display_math_style().styles, math);
+            if resolve_effective_snap_to_grid(
+                properties.snap_to_grid,
+                self.document_snap_to_grid_default,
+                grid,
+            ) {
+                return self.display_math_line_box(plan, style, &properties);
+            }
+        }
+        jade_docx_layout::math_layout::MathBlockLineBox {
+            height: plan.metrics.ascent + plan.metrics.descent,
+            baseline: plan.metrics.ascent,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_boxed_math(
         &mut self,
-        plan: &math::OwnedMathPlan,
+        math: &TextBoxMathPlan,
         content_left: f64,
         content_right: f64,
         cursor_y: &mut f64,
@@ -37717,8 +37759,9 @@ where
         remaining_line_gaps: &mut usize,
     ) -> Result<(), JsValue> {
         let painter = self.host.painter();
-        let height = plan.metrics.ascent + plan.metrics.descent;
-        let baseline = *cursor_y + plan.metrics.ascent;
+        let plan = &math.plan;
+        let height = math.line_box.height;
+        let baseline = *cursor_y + math.line_box.baseline;
         let paragraph_index = self.paragraph_counter;
         self.paragraph_counter += 1;
         self.selection.reset_paragraph_registration(paragraph_index);
@@ -37755,9 +37798,9 @@ where
                 start_x: x,
                 cursor_end_x: x + plan.metrics.width,
                 allowed_trailing_overflow_width: 0.0,
-                content_top: *cursor_y,
-                absolute_content_top: self.page_offset_y + *cursor_y,
-                content_height: height,
+                content_top: baseline - plan.metrics.ascent,
+                absolute_content_top: self.page_offset_y + baseline - plan.metrics.ascent,
+                content_height: plan.metrics.ascent + plan.metrics.descent,
                 fragments: fragments.into(),
                 break_range: None,
                 tab_leaders: Rc::from([]),
@@ -59828,7 +59871,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(measured.math_plans.len(), 1);
-            check(&measured.math_plans[0]);
+            check(&measured.math_plans[0].plan);
         }
     }
 
@@ -59889,8 +59932,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(measured.math_plans.len(), 2);
-            check(&measured.math_plans[0], expected);
-            check(&measured.math_plans[1], "Cambria");
+            check(&measured.math_plans[0].plan, expected);
+            check(&measured.math_plans[1].plan, "Cambria");
         }
     }
 
@@ -59922,6 +59965,7 @@ mod tests {
             .unwrap();
         assert_eq!(measured.math_plans.len(), 1);
         assert!(measured.math_plans[0]
+            .plan
             .glyphs
             .iter()
             .all(|g| g.family == "Host Math"));
@@ -59963,7 +60007,7 @@ mod tests {
         let measured = renderer
             .measure_text_box_blocks(&blocks, 0.0, 400.0, &mut NumberingCounter::new())
             .unwrap();
-        let glyphs = &measured.math_plans[0].glyphs;
+        let glyphs = &measured.math_plans[0].plan.glyphs;
         assert_eq!(glyphs.len(), 2);
         assert_eq!(glyphs[0].family, "Host Math");
         assert!((glyphs[0].size_px - 20.0).abs() < 1e-9);
@@ -60007,8 +60051,8 @@ mod tests {
         let narrow = renderer
             .measure_text_box_blocks(&blocks, 10.0, 410.0, &mut NumberingCounter::new())
             .unwrap();
-        assert_eq!(wide.math_plans[0].lines.len(), 1);
-        assert!(narrow.math_plans[0].lines.len() > 1);
+        assert_eq!(wide.math_plans[0].plan.lines.len(), 1);
+        assert!(narrow.math_plans[0].plan.lines.len() > 1);
         assert!(narrow.height > wide.height);
         painter.clear();
         let mut y = 100.0;
@@ -60161,7 +60205,7 @@ mod tests {
                         .measure_text_box_blocks(blocks, 10.0, 210.0, &mut NumberingCounter::new())
                         .unwrap();
                     assert_eq!(
-                        measured.math_plans[0].alignment, expected,
+                        measured.math_plans[0].plan.alignment, expected,
                         "{platform:?}/{paragraph_alignment}/bidi={bidi}/{math_alignment:?}"
                     );
                     renderer.current_y = 100.0;
@@ -60229,7 +60273,7 @@ mod tests {
             let measured = renderer
                 .measure_text_box_blocks(&blocks, 10.0, 210.0, &mut NumberingCounter::new())
                 .unwrap();
-            assert_eq!(measured.math_plans[0].alignment, expected);
+            assert_eq!(measured.math_plans[0].plan.alignment, expected);
         }
     }
 
@@ -60252,7 +60296,7 @@ mod tests {
         let measured = renderer
             .measure_text_box_blocks(&blocks, 10.0, 74.0, &mut NumberingCounter::new())
             .unwrap();
-        let lines = &measured.math_plans[0].lines;
+        let lines = &measured.math_plans[0].plan.lines;
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.x.abs() < 1e-9));
         assert!(lines.iter().all(|line| line.width <= 64.0));
