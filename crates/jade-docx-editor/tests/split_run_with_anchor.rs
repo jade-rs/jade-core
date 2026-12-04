@@ -365,6 +365,62 @@ fn enter_in_the_run_keeps_the_drawing_once() {
 }
 
 #[test]
+fn enter_between_float_anchors_keeps_the_second_with_the_following_text() {
+    let second = alternate().replace("rId10", "rId11");
+    let bytes = common::package(
+        &body(&[t("AB"), floating(1), t("CD"), second, t("GH")]),
+        &[
+            ("a.png", common::png()),
+            (
+                "b.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="2" height="1" fill="#080"/></svg>"##.to_vec(),
+            ),
+        ],
+    );
+    let mut session = common::Session::new(common::load(&bytes));
+    let assert_images = |document: &WordDocument| {
+        for (index, id, relationship, mime) in [
+            (0, 1, "rId10", "data:image/png;"),
+            (1, 7, "rId11", "data:image/svg+xml;"),
+        ] {
+            let images: Vec<_> = document
+                .paragraph(index)
+                .unwrap()
+                .runs
+                .iter()
+                .filter_map(|run| run.image.as_ref())
+                .collect();
+            assert_eq!(images.len(), 1);
+            let image = images[0];
+            assert_eq!(image.relationship_id.as_deref(), Some(relationship));
+            assert_eq!(image.layout.relative_height, Some(251659264 + id * 1024));
+            assert!(image.data_uri.as_deref().unwrap().starts_with(mime));
+        }
+    };
+    let before = export(&session.document);
+    apply(&mut session, enter(3));
+    assert_images(&session.document);
+    let after = export(&session.document);
+    assert_eq!(layout(&after), ["AB|1C", "D|7<F>{V}GHEF"]);
+    assert_images(&common::load(&after));
+    session.undo();
+    assert_eq!(export(&session.document), before);
+    session.redo();
+    assert_images(&session.document);
+    assert_eq!(export(&session.document), after);
+}
+
+#[test]
+fn enter_at_a_run_boundary_keeps_its_trailing_anchor() {
+    check(
+        "Enter after a run ending in a floating anchor",
+        &body(&[t("AB"), floating(1), t("CD"), floating(2)]),
+        enter(4),
+        gives(&["AB|1CD|2", "EF"]),
+    );
+}
+
+#[test]
 fn deleting_part_of_the_run_keeps_the_drawing_once() {
     for (from, to, expected) in [(0, 1, "B|1CDEF"), (3, 4, "AB|1CEF"), (0, 5, "|1F")] {
         check(
@@ -544,15 +600,14 @@ fn two_drawings_in_one_run_keep_their_places() {
                 gives(&expected),
             );
         }
-        // The run's one XML element holds both drawings and goes to one
-        // piece: a split between them keeps the second once, in order, at
-        // the end of the first piece.
-        check(
-            &format!("{name}: Enter at 3"),
-            &seed,
-            enter(3),
-            gives(&["AB|1C|2", "DGHEF"]),
-        );
+        for (offset, expected) in [(3, ["AB|1C", "D|2GHEF"]), (4, ["AB|1CD", "|2GHEF"])] {
+            check(
+                &format!("{name}: Enter at {offset}"),
+                &seed,
+                enter(offset),
+                gives(&expected),
+            );
+        }
         check(
             &format!("{name}: tracked typing at 5"),
             &seed,

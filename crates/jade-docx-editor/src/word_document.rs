@@ -36316,11 +36316,6 @@ impl WordDocument {
             })
     }
 
-    /// Gives each drawing of a run holding a floating one a run of its own
-    /// at its source position. Text revision splits can then move or mark
-    /// that run once and preserve the original DrawingML, including any
-    /// compatibility fallback. The model holds one drawing per run, so each
-    /// of those runs holds that one until the document is read again.
     fn separate_mixed_floating_drawings(
         &mut self,
         paragraph_index: usize,
@@ -36331,95 +36326,197 @@ impl WordDocument {
             .mixed_floating_drawings_in_range(paragraph_index, start, end)
             .collect();
         for (index, drawings) in mixed.into_iter().rev() {
-            let run = self
-                .paragraph(paragraph_index)
-                .expect("bound paragraph")
-                .runs[index]
-                .clone();
-            let id = run.node_id.expect("bound run");
-            let raw = self.raw_document.as_mut().expect("bound source document");
-            let Some((parent, position)) = raw.parent_with_child_position(id) else {
+            self.separate_drawing_run(paragraph_index, index, &drawings, Vec::new());
+        }
+    }
+
+    /// Isolates each drawing at its source position, retaining its entire
+    /// DrawingML subtree and any compatibility fallback.
+    fn separate_drawing_run(
+        &mut self,
+        paragraph_index: usize,
+        index: usize,
+        drawings: &[(usize, usize)],
+        models: Vec<Run>,
+    ) {
+        let mut models = models.into_iter();
+        let run = self
+            .paragraph(paragraph_index)
+            .expect("bound paragraph")
+            .runs[index]
+            .clone();
+        let id = run.node_id.expect("bound run");
+        let raw = self.raw_document.as_mut().expect("bound source document");
+        let Some((parent, position)) = raw.parent_with_child_position(id) else {
+            return;
+        };
+        let parent_id = parent.id;
+        let XmlNode::Element(source) = &parent.children[position] else {
+            return;
+        };
+        let mut source = source.clone();
+        // Each drawing with the children after it, up to the next one.
+        let mut tails = Vec::with_capacity(drawings.len());
+        for &(child, _) in drawings.iter().rev() {
+            let after = source.children.split_off(child + 1);
+            let drawing = source.children.pop().expect("source drawing");
+            tails.push((drawing, after));
+        }
+        tails.reverse();
+        let properties = source.children.iter().find_map(|node| match node {
+            XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
+            _ => None,
+        });
+        source
+            .children
+            .retain(|node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"));
+        // The text before the first drawing, then each drawing and the
+        // text after it.
+        let mut pieces = vec![(0..drawings[0].1, source.children, false)];
+        for (index, (drawing, after)) in tails.into_iter().enumerate() {
+            let offset = drawings[index].1;
+            let next = drawings
+                .get(index + 1)
+                .map_or(run.text.len(), |&(_, next)| next);
+            pieces.push((offset..offset, vec![drawing], true));
+            pieces.push((offset..next, after, false));
+        }
+        let mut elements = Vec::with_capacity(pieces.len());
+        let mut runs = Vec::with_capacity(pieces.len());
+        for (range, children, is_drawing) in pieces {
+            if range.is_empty() && !is_drawing {
                 continue;
-            };
-            let parent_id = parent.id;
-            let XmlNode::Element(source) = &parent.children[position] else {
-                continue;
-            };
-            let mut source = source.clone();
-            // Each drawing with the children after it, up to the next one.
-            let mut tails = Vec::with_capacity(drawings.len());
-            for &(child, _) in drawings.iter().rev() {
-                let after = source.children.split_off(child + 1);
-                let drawing = source.children.pop().expect("source drawing");
-                tails.push((drawing, after));
             }
-            tails.reverse();
-            let properties = source.children.iter().find_map(|node| match node {
-                XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
-                _ => None,
-            });
-            source.children.retain(
-                |node| !matches!(node, XmlNode::Element(element) if element.name == "w:rPr"),
-            );
-            // The text before the first drawing, then each drawing and the
-            // text after it.
-            let mut pieces = vec![(0..drawings[0].1, source.children, false)];
-            for (index, (drawing, after)) in tails.into_iter().enumerate() {
-                let offset = drawings[index].1;
-                let next = drawings
-                    .get(index + 1)
-                    .map_or(run.text.len(), |&(_, next)| next);
-                pieces.push((offset..offset, vec![drawing], true));
-                pieces.push((offset..next, after, false));
-            }
-            let mut elements = Vec::with_capacity(pieces.len());
-            let mut runs = Vec::with_capacity(pieces.len());
-            for (range, children, is_drawing) in pieces {
-                if range.is_empty() && !is_drawing {
-                    continue;
-                }
-                let mut piece = run.with_text_range(range);
-                let mut element = raw.create_element_preserving_child_ids(
-                    "w:r",
-                    source.attributes.clone(),
-                    children,
+            let mut piece = run.with_text_range(range);
+            let mut element =
+                raw.create_element_preserving_child_ids("w:r", source.attributes.clone(), children);
+            if let Some(properties) = &properties {
+                element.children.insert(
+                    0,
+                    XmlNode::Element(Self::clone_element_fresh(raw, properties)),
                 );
-                if let Some(properties) = &properties {
-                    element.children.insert(
-                        0,
-                        XmlNode::Element(Self::clone_element_fresh(raw, properties)),
-                    );
-                }
-                // The drawing has its own run now, so no piece places it
-                // among text.
-                piece.clear_object_offsets();
-                if is_drawing {
+            }
+            // The drawing has its own run now, so no piece places it
+            // among text.
+            piece.clear_object_offsets();
+            if is_drawing {
+                if let Some(drawing) = models.next() {
+                    piece.image = drawing.image;
+                    piece.text_box = drawing.text_box;
+                } else {
                     piece.image = run.image.clone();
                     piece.text_box = run.text_box.clone();
-                } else {
-                    piece.image = None;
-                    piece.text_box = None;
                 }
-                piece.node_id = Some(element.id);
-                piece.text_node_id = element.children.iter().find_map(|node| match node {
-                    XmlNode::Element(element)
-                        if matches!(element.name.as_str(), "w:t" | "w:delText") =>
-                    {
-                        Some(element.id)
-                    }
-                    _ => None,
-                });
-                elements.push(XmlNode::Element(element));
-                runs.push(piece);
+            } else {
+                piece.image = None;
+                piece.text_box = None;
             }
-            let parent = raw.element_mut(parent_id).expect("source run parent");
-            parent.children.splice(position..=position, elements);
-            raw.rebuild_index_for_subtree(parent_id);
-            self.paragraph_mut(paragraph_index)
-                .expect("bound paragraph")
-                .runs
-                .splice(index..=index, runs);
+            piece.node_id = Some(element.id);
+            piece.text_node_id = element.children.iter().find_map(|node| match node {
+                XmlNode::Element(element)
+                    if matches!(element.name.as_str(), "w:t" | "w:delText") =>
+                {
+                    Some(element.id)
+                }
+                _ => None,
+            });
+            elements.push(XmlNode::Element(element));
+            runs.push(piece);
         }
+        let parent = raw.element_mut(parent_id).expect("source run parent");
+        parent.children.splice(position..=position, elements);
+        raw.rebuild_index_for_subtree(parent_id);
+        self.paragraph_mut(paragraph_index)
+            .expect("bound paragraph")
+            .runs
+            .splice(index..=index, runs);
+    }
+
+    /// Before splitting between drawings, give them distinct source runs so
+    /// each anchor follows its own text into the new paragraph. A loaded run
+    /// models only one image, so recover each image from its own source XML.
+    fn separate_drawings_at_paragraph_split(&mut self, paragraph_index: usize, offset: usize) {
+        let Some(paragraph) = self.paragraph(paragraph_index) else {
+            return;
+        };
+        if offset == 0 {
+            return;
+        }
+        let mut end = 0;
+        let candidate = paragraph.runs.iter().enumerate().find(|(_, run)| {
+            end += run.text.len();
+            offset <= end
+        });
+        let Some((index, run)) = candidate else {
+            return;
+        };
+        // A run ending at the split keeps its trailing anchors with it.
+        if offset == end || run.object_offsets().len() < 2 {
+            return;
+        }
+        let Some(drawings) = Self::mixed_floating_drawings(self.raw_document.as_ref(), run) else {
+            return;
+        };
+        let split = offset - (end - run.text.len());
+        if drawings[0].1 >= split || drawings.last().is_none_or(|&(_, pos)| pos < split) {
+            return;
+        }
+        if let Some(models) = self.read_split_drawing_runs(run, &drawings) {
+            self.separate_drawing_run(paragraph_index, index, &drawings, models);
+        }
+    }
+
+    fn read_split_drawing_runs(&self, run: &Run, drawings: &[(usize, usize)]) -> Option<Vec<Run>> {
+        let source = self.raw_document.as_ref()?;
+        let run = source.element(run.node_id?)?;
+        let mut fragment =
+            DocxXmlDocument::parse("<w:document><w:body><w:p/></w:body></w:document>").ok()?;
+        let root_id = fragment.root().id;
+        fragment.element_mut(root_id)?.attributes = source.root().attributes.clone();
+        let [XmlNode::Element(body)] = fragment.root().children.as_slice() else {
+            return None;
+        };
+        let [XmlNode::Element(paragraph)] = body.children.as_slice() else {
+            return None;
+        };
+        let paragraph_id = paragraph.id;
+        for (index, &(child, _)) in drawings.iter().enumerate() {
+            let element = fragment.create_element(
+                "w:r",
+                run.attributes.clone(),
+                vec![run.children[child].clone()],
+            );
+            fragment
+                .insert_node_preserving_ids(paragraph_id, index, XmlNode::Element(element))
+                .ok()?;
+        }
+
+        let settings = self.loaded_document_settings();
+        let theme = self.loaded_theme_part();
+        let _theme_colors = jade_docx_reader::theme::ThemeColorScope::enter_with_mapping(
+            theme.as_ref(),
+            &settings.color_scheme_mapping,
+        );
+        let mut parsed = DocumentParser::new()
+            .parse_document_xml(&fragment.to_string().ok()?)
+            .ok()?;
+        if let (Some(part), Some(package)) = (&self.document_part, &self.package) {
+            Self::resolve_images(&mut parsed, part, package);
+            Self::resolve_charts(&mut parsed, part, package);
+            Self::resolve_diagrams(&mut parsed, part, package);
+        }
+        if let Some(theme) = theme.as_ref() {
+            Self::apply_theme_to_document(&mut parsed, theme, &settings.color_scheme_mapping);
+        }
+        let BodyElement::Paragraph(paragraph) = parsed.body?.elements.into_iter().next()? else {
+            return None;
+        };
+        (paragraph.runs.len() == drawings.len()
+            && paragraph
+                .runs
+                .iter()
+                .all(|run| run.image.is_some() && run.text_box.is_none()))
+        .then_some(paragraph.runs)
     }
 
     /// Notes the pictures, shapes and text boxes inside `range` (rendered
@@ -39538,6 +39635,7 @@ impl WordDocument {
                     return false;
                 };
                 self.expand_simple_field_cut_at(index, offset);
+                self.separate_drawings_at_paragraph_split(index, offset);
                 let (surface_index, original_path) = match self
                     .surface_index_for_body(body_index)
                     .and_then(|idx| self.paragraph_surfaces.get(idx).cloned().map(|s| (idx, s)))
