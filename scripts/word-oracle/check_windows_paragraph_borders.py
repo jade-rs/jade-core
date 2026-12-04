@@ -1067,3 +1067,11 @@ if __name__ == '__main__':
                   {case[0] for case in zero_page_story_variants()}, args.output_directory.resolve(),
                   args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
                   page_size_tolerance=.05, independent_print_layout=True)
+
+    from generate_windows_mirrored_indent_cases import mirrored_indent_variants
+
+    capture = CAPTURE_ROOT / 'paragraph-mirrored-indent-flow' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, 'ec62718bb0ff8eaf40a5b3ad192a747d0d22c9c8819ba670da9c066315b407cc',
+                  {name for name, *_ in mirrored_indent_variants()}, args.output_directory.resolve(),
+                  args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
+                  page_size_tolerance=.05, independent_print_layout=True)
