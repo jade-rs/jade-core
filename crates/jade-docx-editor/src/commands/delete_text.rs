@@ -679,6 +679,8 @@ impl DeleteTextCommand {
 
         // Offsets arrive in rendered space; the model has no bytes for the
         // note marks a body paragraph renders.
+        let rendered_start = start;
+        let rendered_span = start != end;
         let start = ctx.document.rendered_to_model_text_position(start);
         let end = ctx.document.rendered_to_model_text_position(end);
 
@@ -710,6 +712,33 @@ impl DeleteTextCommand {
                 };
                 (text, runs_snapshot)
             };
+            // A selection of only pictures, shapes or text boxes has no text
+            // in the model: it is not a caret, and only they are marked.
+            if recording
+                && rendered_span
+                && start_offset == end_offset
+                && ctx.document.covers_objects_in(start.paragraph)
+            {
+                self.previous_anchors = ctx
+                    .document
+                    .paragraph(start.paragraph)
+                    .map(CommentAnchors::of);
+                // Their runs keep their elements, now inside a `w:del`;
+                // re-syncing the restored runs left that `w:del` in place.
+                let anchored = Some(ParagraphRangeUndo::begin(
+                    ctx,
+                    Some((start.paragraph, start.paragraph)),
+                )?);
+                // Ones already deleted stay as they are.
+                self.no_op = !ctx.document.mark_covered_objects_deleted(start.paragraph);
+                ctx.document
+                    .sync_paragraph_text_preserving_drawings(start.paragraph);
+                self.previous_runs = recorded_runs;
+                self.keep_anchored_undo(ctx, anchored);
+                self.previous_selection = previous_selection;
+                *ctx.selection = Some(SelectionRange::collapsed(rendered_start));
+                return Ok(());
+            }
             let (delete_start, delete_end, caret_offset) =
                 self.compute_deletion(&paragraph_text, start_offset, end_offset);
 
@@ -1003,6 +1032,11 @@ impl DeleteTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -1099,6 +1133,11 @@ impl DeleteTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -1164,6 +1203,12 @@ impl DeleteTextCommand {
                     (0, len)
                 };
                 if from == to {
+                    // Its pictures, shapes and text boxes in the range are
+                    // marked even when it has no text there.
+                    if ctx.document.mark_covered_objects_deleted(paragraph_index) {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(paragraph_index);
+                    }
                     continue;
                 }
                 let spans = ctx

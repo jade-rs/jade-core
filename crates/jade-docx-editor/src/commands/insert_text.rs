@@ -112,6 +112,7 @@ impl InsertTextCommand {
         } else {
             0
         };
+        let rendered_span = start != end;
         let start = ctx.document.rendered_to_model_text_position(start);
         let end = ctx.document.rendered_to_model_text_position(end);
 
@@ -194,6 +195,11 @@ impl InsertTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -435,6 +441,9 @@ impl InsertTextCommand {
                                 ));
                             }
                         }
+                        // And its objects in the range, when it has no text
+                        // there.
+                        ctx.document.mark_covered_objects_deleted(index);
                     } else {
                         let zero_width = ctx.document.zero_width_runs(index);
                         for (span_start, span_end) in spans.iter().rev() {
@@ -565,7 +574,12 @@ impl InsertTextCommand {
                     .is_some_and(|paragraph| {
                         range_contains_deleted_revision(&paragraph.runs, start_offset, end_offset)
                     });
-            let tracked_replacement = start_offset < end_offset
+            // A selection of only pictures, shapes or text boxes has no text
+            // in the model; tracked, they are marked deleted all the same.
+            let objects_only = rendered_span
+                && start_offset == end_offset
+                && ctx.document.covers_objects_in(start.paragraph);
+            let tracked_replacement = (start_offset < end_offset || objects_only)
                 && !selected_deleted_revision
                 && !mixed_deleted_revision
                 && ctx.document.revision_session().is_some();
@@ -589,6 +603,7 @@ impl InsertTextCommand {
             // re-sync.
             let needs_original_xml = !ctx.document.is_note_paragraph_surface(start.paragraph)
                 && (start_offset < end_offset
+                    || objects_only
                     || (start_offset == 0
                         && ctx
                             .document
@@ -851,6 +866,12 @@ impl InsertTextCommand {
                         (0, len)
                     };
                     if from == to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(paragraph_index) {
+                            ctx.document
+                                .sync_paragraph_text_preserving_drawings(paragraph_index);
+                        }
                         continue;
                     }
                     let spans = ctx
