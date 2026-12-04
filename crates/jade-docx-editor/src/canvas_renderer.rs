@@ -5782,6 +5782,8 @@ where
     /// Whether justified lines ending in a manual break are spread (no
     /// `doNotExpandShiftReturn`).
     document_expands_shift_return: bool,
+    /// Whether Windows Word swaps the two vertical paragraph borders on facing odd pages.
+    document_swaps_facing_paragraph_borders: bool,
     /// `ulTrailSpace`: spaces at a line's end are underlined.
     document_underlines_trailing_spaces: bool,
     /// Auto paragraph spacing follows HTML's margins (no
@@ -11786,6 +11788,7 @@ where
             document_no_tab_hanging_indent: false,
             document_hyphenation: jade_docx_reader::HyphenationSettings::default(),
             document_expands_shift_return: false,
+            document_swaps_facing_paragraph_borders: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
             document_aligns_tables_row_by_row: false,
@@ -18888,7 +18891,10 @@ where
         // Word for Windows derives row alignment from the layout mode when
         // opening a DOCX. On Mac the authored compatibility option applies.
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-        self.document_aligns_tables_row_by_row = match word_layout_platform() {
+        let word_platform = word_layout_platform();
+        self.document_swaps_facing_paragraph_borders = word_platform == WordLayoutPlatform::Windows
+            && document.compat.option("swapBordersFacingPages");
+        self.document_aligns_tables_row_by_row = match word_platform {
             WordLayoutPlatform::Windows => document
                 .east_asian_line_breaking
                 .compatibility_mode
@@ -28069,10 +28075,21 @@ where
         incoming: Option<ParagraphBorderContinuation>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
-        let left_w = borders.left.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let right_w = borders.right.as_ref().map(|e| e.width_px).unwrap_or(0.0);
-        let left_space = borders.left.as_ref().map(|e| e.space_px).unwrap_or(0.0);
-        let right_space = borders.right.as_ref().map(|e| e.space_px).unwrap_or(0.0);
+        let (left, right) = if self.document_swaps_facing_paragraph_borders
+            && (self.mirror_margins || self.even_and_odd_headers)
+            && !self.pageless_mode
+            && !self
+                .page_number_value(self.current_page_number)
+                .is_multiple_of(2)
+        {
+            (borders.right.as_ref(), borders.left.as_ref())
+        } else {
+            (borders.left.as_ref(), borders.right.as_ref())
+        };
+        let left_w = left.map(|e| e.width_px).unwrap_or(0.0);
+        let right_w = right.map(|e| e.width_px).unwrap_or(0.0);
+        let left_space = left.map(|e| e.space_px).unwrap_or(0.0);
+        let right_space = right.map(|e| e.space_px).unwrap_or(0.0);
         // Horizontal rules span the full outer box so the corners meet.
         let box_left = base_x - left_space - left_w;
         let box_right = right_limit + right_space + right_w;
@@ -28092,10 +28109,7 @@ where
             edge.filter(|edge| edge.kind == BorderKind::Double)
                 .map_or(0.0, |edge| edge.width_px)
         };
-        let horizontal_corners = [
-            double_width(borders.left.as_ref()),
-            double_width(borders.right.as_ref()),
-        ];
+        let horizontal_corners = [double_width(left), double_width(right)];
         let bar_outer = borders
             .bar
             .as_ref()
@@ -28146,9 +28160,9 @@ where
             ]
         });
         for (edge, side, outer) in [
-            (borders.left.as_ref(), BorderSide::Left, box_left),
+            (left, BorderSide::Left, box_left),
             (borders.bar.as_ref(), BorderSide::Left, bar_outer),
-            (borders.right.as_ref(), BorderSide::Right, box_right),
+            (right, BorderSide::Right, box_right),
         ] {
             let Some(edge) = edge else { continue };
             let double = windows_box && edge.kind == BorderKind::Double;
@@ -28258,7 +28272,7 @@ where
                 commands_out,
             );
         }
-        let side_edges = [borders.left.as_ref(), borders.right.as_ref()];
+        let side_edges = [left, right];
         for (edge, side) in [
             (top_edge, BorderSide::Top),
             (bottom_edge, BorderSide::Bottom),
