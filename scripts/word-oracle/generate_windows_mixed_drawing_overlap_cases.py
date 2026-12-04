@@ -15,11 +15,35 @@ def mixed_overlap_control_variants():
         ('picture-shape', 'shape-picture', 'shape-shape'), ('none', 'square'), ('same', 'separate'),
     ):
         name = f'word-windows-edge-mixed-overlap-{pair}-{wrap}-{paragraphs}-flags11'
-        yield name, pair, wrap, paragraphs, '11', (117, 72, 134, 85), 14
+        yield name, pair, wrap, paragraphs, '11', (117, 72, 134, 85), 14, (42, 42)
+
+
+def mixed_overlap_collision_variants():
+    locations = (('left', (117, 72, 134, 85)), ('right', (548, 72, 565, 85)))
+    for pair, flags, (location, positions), mode in product(
+        ('picture-shape', 'shape-picture', 'shape-shape'), ('00', '01', '10'), locations, (14, 15),
+    ):
+        name = f'word-windows-edge-mixed-collision-{pair}-{location}-flags{flags}-compat{mode}'
+        yield name, pair, 'none', 'same', flags, positions, mode, (42, 42)
+    for pair, mode in product(('picture-shape', 'shape-picture'), (14, 15)):
+        name = f'word-windows-edge-mixed-collision-{pair}-none-separate-flags00-compat{mode}'
+        yield name, pair, 'none', 'separate', '00', (117, 72, 134, 85), mode, (42, 42)
+
+
+def overlap_page_edge_variants():
+    locations = (
+        ('right', (548, 72, 565, 85), (42, 42)),
+        ('both-sides-blocked', (4, 72, 20, 85), (550, 85)),
+    )
+    for pair, (location, positions, widths), mode in product(
+        ('picture-picture', 'picture-shape', 'shape-picture', 'shape-shape'), locations, (14, 15),
+    ):
+        name = f'word-windows-edge-drawing-overlap-{pair}-{location}-compat{mode}'
+        yield name, pair, 'none', 'same', '00', positions, mode, widths
 
 
 def generate_mixed_overlap_cases(output, variants, fixtures=FIXTURES):
-    for name, pair, wrap, paragraphs, flags, positions, mode in variants():
+    for name, pair, wrap, paragraphs, flags, positions, mode, widths in variants():
         seed = f'word-windows-edge-picture-stack-behind0-tie-fixed-first-{paragraphs}'
         parts = read_seed(fixtures, seed)
         xml = parts['word/document.xml'].decode()
@@ -40,6 +64,7 @@ def generate_mixed_overlap_cases(output, variants, fixtures=FIXTURES):
                     graphic = graphic.replace('62BFA2', 'B96343')
                 anchor, count = re.subn(r'<a:graphic\b[^>]*>.*?</a:graphic>', graphic, anchor)
                 assert count == 1
+            anchor = anchor.replace('cx="533400" cy="533400"', f'cx="{widths[index] * 12700}" cy="533400"')
             xml = xml[:item.start()] + anchor + xml[item.end():]
         parts['word/document.xml'] = xml.encode()
         if mode == 15:
