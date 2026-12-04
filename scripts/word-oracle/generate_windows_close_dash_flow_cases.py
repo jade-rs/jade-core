@@ -402,11 +402,19 @@ def generate_close_auto_column_fit(output, fixtures=FIXTURES):
 def close_narrow_column_variants():
     for width, padding, height in product((6, 12), (0, 4), (3420, 3500)):
         base = f'{PREFIX}hairline-join-close-side-double-size'
-        yield f'{base}8-space{padding}-column', f'{base}{width}-space{padding}-column-paper{height}', width, height
+        yield f'{base}8-space{padding}-column', f'{base}{width}-space{padding}-column-paper{height}', width, height, None
 
 
-def generate_close_narrow_columns(output, fixtures=FIXTURES):
-    for seed, name, width, height in close_narrow_column_variants():
+def close_narrow_column_origin_variants():
+    base = f'{PREFIX}hairline-join-close-side-double-size'
+    for width, padding, origin in product((6, 12), (0, 4), (991, 1001, 1015, 1025)):
+        seed = f'{base}8-space{padding}-column'
+        name = f'{base}{width}-space{padding}-column-origin{origin}'
+        yield seed, name, width, 3500 + origin - 1008, origin
+
+
+def generate_close_narrow_columns(output, fixtures=FIXTURES, *, variants=close_narrow_column_variants):
+    for seed, name, width, height, origin in variants():
         with ZipFile(fixtures / f'{seed}.docx') as archive:
             parts = {member: archive.read(member) for member in archive.namelist()}
         xml = parts['word/document.xml'].decode()
@@ -414,7 +422,12 @@ def generate_close_narrow_columns(output, fixtures=FIXTURES):
                              lambda match: f'{match[1]}"{width}"', xml)
         if count != 6 or xml.count('w:h="3900"') != 1:
             raise ValueError(f'Expected six side edges and one original page height in {seed}')
-        parts['word/document.xml'] = xml.replace('w:h="3900"', f'w:h="{height}"').encode()
+        xml = xml.replace('w:h="3900"', f'w:h="{height}"')
+        if origin is not None:
+            if xml.count('w:top="1008"') != 1:
+                raise ValueError(f'Expected the original top margin in {seed}')
+            xml = xml.replace('w:top="1008"', f'w:top="{origin}"')
+        parts['word/document.xml'] = xml.encode()
         write(output / f'{name}.docx', parts)
         yield name
 
@@ -509,3 +522,5 @@ if __name__ == '__main__':
     for variants in (close_auto_stroke_fit_variants, close_auto_leading_fit_variants):
         for fixture in generate_close_auto_fit_controls(FIXTURES, variants()):
             print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES, variants=close_narrow_column_origin_variants):
+        print(fixture)
