@@ -529,7 +529,7 @@ class NativeMacosWorkflowTest < Minitest::Test
     {
       "Install Rust toolchain" => 10,
       "Cargo test" => 90,
-      "Audit edited DOCX fixture corpus" => 15
+      "Audit edited DOCX fixture corpus" => 30
     }.each do |name, minutes|
       step = steps.find { |item| item["name"] == name }
       refute_nil step, name

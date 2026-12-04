@@ -147,7 +147,8 @@ jobs:
         run: python3 -m unittest discover -s tests/word-oracle/mac-probes-20261019/generators -p test_object_spaces_probe.py
 
       - name: Audit edited DOCX fixture corpus
-        timeout-minutes: 15
+        # The corpus now contains over 13,000 DOCX files, all edited and reopened.
+        timeout-minutes: 30
         run: |
           python3 -m unittest discover -s scripts -p test_audit_mac_release_corpus.py
           python3 scripts/audit-mac-release-corpus.py
