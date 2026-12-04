@@ -47,13 +47,13 @@ impl FloatLookahead {
         self.anchor_element
     }
 
-    pub(super) fn needs_windows_picture_measurement(&self) -> bool {
+    pub(super) fn needs_windows_drawing_measurement(&self) -> bool {
         jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && self.objects.len() > 1
             && self.objects.iter().any(|object| {
-                object.kind == FloatingObjectKind::Image
-                    && (object.layout.options().allow_overlap == Some(false)
+                object.allow_overlap.is_some()
+                    && (object.allow_overlap == Some(false)
                         || (object.layout.simple_position.is_none()
                             && object.layout.position_v.as_ref().is_some_and(|position| {
                                 position.relative_from.as_deref() == Some("line")
@@ -365,12 +365,12 @@ where
         resolved
     }
 
-    /// Resolve the next paragraph's square pictures against their anchor
+    /// Resolve the next paragraph's square drawings against their anchor
     /// lines and apply collision placement before wrapping the text above
     /// them. The unadjusted anchors can give the previous paragraph a
     /// different wrap band.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn measure_windows_picture_lookahead(
+    pub(super) fn measure_windows_drawing_lookahead(
         &mut self,
         lookahead: &FloatLookahead,
         natural_height: f64,

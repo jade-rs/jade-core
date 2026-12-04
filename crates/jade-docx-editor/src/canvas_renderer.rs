@@ -26177,8 +26177,8 @@ where
             });
             let mut exclusions = current_float_exclusions.clone();
             if let Some(lookahead) = lookahead {
-                let lookahead_exclusions = if lookahead.needs_windows_picture_measurement() {
-                    self.measure_windows_picture_lookahead(
+                let lookahead_exclusions = if lookahead.needs_windows_drawing_measurement() {
+                    self.measure_windows_drawing_lookahead(
                         &lookahead,
                         natural_height,
                         bottom_border,
@@ -47212,10 +47212,22 @@ where
                                 if let Some(offset) = pos.offset_px {
                                     return top + offset;
                                 }
+                                let line_extent = if self
+                                    .document_east_asian_rules
+                                    .compatibility_mode
+                                    .unwrap_or(15)
+                                    >= 15
+                                    && jade_docx_layout::line_metrics::word_layout_platform()
+                                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                                {
+                                    line_height
+                                } else {
+                                    0.0
+                                };
                                 match pos.align.as_deref() {
                                     Some("top") => return top,
-                                    Some("center") => return top - position_height * 0.5,
-                                    Some("bottom") => return top - position_height,
+                                    Some("center") => return top + (line_extent - position_height) * 0.5,
+                                    Some("bottom") => return top + line_extent - position_height,
                                     _ => {}
                                 }
                             }
