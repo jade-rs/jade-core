@@ -10073,7 +10073,8 @@ where
         self.switch_host_page(|host| host.start_new_page(page_width, page_height, margin_top))?;
         self.invalidate_context_state_tracking();
         let next_page = self.current_page_number + 1;
-        self.clear_current_page_for_render(next_page)?;
+        let story_number = self.header_footer_selection_number(self.current_page_number) + 1;
+        self.clear_current_page_for_render(next_page, Some(story_number))?;
         self.draw_content_crop_marks_for_page(next_page);
         self.current_page_number += 1;
         self.current_page_started_this_pass = true;
