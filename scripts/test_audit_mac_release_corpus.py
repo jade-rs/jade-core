@@ -210,6 +210,32 @@ class CorpusAuditTests(unittest.TestCase):
         finally:
             audit.FIXTURES = original
 
+    def test_full_export_diagnostics_include_the_normalized_insertion(self) -> None:
+        content_types = (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '</Types>'
+        )
+        original = '<w:r><w:t>A</w:t></w:r>'
+        insertion = '<w:ins w:id="5"><w:r w:rsidR="00000001"><w:t>Z</w:t></w:r></w:ins>'
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.docx"
+            edited = Path(directory) / "edited.docx"
+            for path, body in ((source, original), (edited, insertion + original + '<w:ins w:id="5"/>')):
+                with ZipFile(path, "w") as package:
+                    package.writestr("[Content_Types].xml", content_types)
+                    package.writestr(
+                        "word/document.xml",
+                        f'<w:document xmlns:w="{audit.WORD[1:-1]}">'
+                        f"<w:body><w:p>{body}</w:p></w:body></w:document>",
+                    )
+            self.assertEqual(audit.audit(source, edited), [
+                "changed non-text document structure or attributes",
+                "changed non-text document order outside run properties",
+                "repeated revision IDs",
+                "changed rsidR run attributes",
+            ])
+
     def test_missing_internal_relationship_target_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             package_path = Path(directory) / "edited.docx"

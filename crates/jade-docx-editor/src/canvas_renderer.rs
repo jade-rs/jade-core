@@ -2304,6 +2304,12 @@ struct ColumnWrapRestart {
     first_line_positioned: bool,
 }
 
+struct FacingParagraphIndent {
+    reference_even: bool,
+    x_shift: f64,
+    right_indent_shift: f64,
+}
+
 #[derive(Clone, Debug)]
 struct PendingNumberingRender {
     paragraph_index: usize,
@@ -23836,6 +23842,7 @@ where
             );
         paragraph_style.expand_lines_ending_in_breaks = self.document_expands_shift_return;
         let mut indent_char_unit_pt = jade_docx_layout::line_wrap::DEFAULT_INDENT_CHAR_UNIT_PT;
+        let mut facing_indent = None;
         if let Some(props) = &paragraph.properties {
             paragraph_style.bidi = props.bidi.unwrap_or(false);
             if let Some(alignment) = &props.alignment {
@@ -23867,12 +23874,17 @@ where
                     .as_ref()
                     .and_then(Numbering::list_id)
                     .is_some();
-                // Honor `w:mirrorIndents`: swap start/end indents on verso
-                // (even) pages. The swap is keyed on the page where the
-                // paragraph begins, an approximation for paragraphs that span a
-                // page boundary (see §17.3.1.18 limitations).
                 let mirror_indents = props.mirror_indents.unwrap_or(false);
-                let page_is_even = self.current_page_number.is_multiple_of(2);
+                let facing_pages = mirror_indents
+                    && !self.pageless_mode
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                let page_number = if facing_pages {
+                    self.page_number_value(self.current_page_number)
+                } else {
+                    self.current_page_number
+                };
+                let page_is_even = page_number.is_multiple_of(2);
                 let effective_indent = mirror_indent_for_page(
                     indent,
                     paragraph_style.bidi,
@@ -23895,6 +23907,8 @@ where
                         indent_snap_to_grid,
                     );
                 indent_char_unit_pt = char_unit_pt;
+                let x_before_indent = x;
+                let unindented_style = facing_pages.then(|| paragraph_style.clone());
                 apply_paragraph_indent_with_char_unit(
                     &mut x,
                     &mut paragraph_style,
@@ -23902,6 +23916,27 @@ where
                     has_numbering,
                     char_unit_pt,
                 );
+                if let Some(mut style) = unindented_style {
+                    let alternate =
+                        mirror_indent_for_page(indent, paragraph_style.bidi, true, !page_is_even);
+                    let mut alternate_x = x_before_indent;
+                    apply_paragraph_indent_with_char_unit(
+                        &mut alternate_x,
+                        &mut style,
+                        &alternate,
+                        has_numbering,
+                        char_unit_pt,
+                    );
+                    let x_shift = alternate_x - x;
+                    let right_indent_shift = style.right_indent - paragraph_style.right_indent;
+                    if x_shift != 0.0 || right_indent_shift != 0.0 {
+                        facing_indent = Some(FacingParagraphIndent {
+                            reference_even: page_is_even,
+                            x_shift,
+                            right_indent_shift,
+                        });
+                    }
+                }
                 let offsets = Self::word_oracle_non_numbered_left_indent_report_offsets(
                     &self.document_east_asian_rules,
                     props,
@@ -25904,16 +25939,21 @@ where
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
+            let leading_break_bytes =
+                paragraph_style.leading_page_breaks * PAGE_BREAK_CHAR.len_utf8();
             loop {
                 let resuming = resume_from > paragraph_offset;
+                let after_leading_breaks =
+                    facing_indent.is_some() && resuming && resume_from == leading_break_bytes;
                 if resuming {
                     paragraph_style.leading_page_breaks = 0;
                 }
-                paragraph_style.first_line_indent = if first_line_consumed || resuming {
-                    0.0
-                } else {
-                    initial_first_line_indent
-                };
+                paragraph_style.first_line_indent =
+                    if first_line_consumed || (resuming && !after_leading_breaks) {
+                        0.0
+                    } else {
+                        initial_first_line_indent
+                    };
                 let (text, styles): (&str, Cow<'_, [RunStyle]>) = if resuming {
                     (
                         &layout_text[resume_from..],
@@ -25926,14 +25966,30 @@ where
                 } else {
                     (&layout_text, Cow::Borrowed(&run_styles))
                 };
-                let column_continuation_style;
-                let wrap_style = if continuing_in_column {
-                    column_continuation_style =
+                let alternate_indent = facing_indent.as_ref().filter(|indent| {
+                    indent.reference_even
+                        != self
+                            .page_number_value(self.current_page_number)
+                            .is_multiple_of(2)
+                });
+                let mut adjusted_style = continuing_in_column.then(|| {
+                    let mut style =
                         paragraph_style.continuation_after_break(&layout_text[..resume_from]);
-                    &column_continuation_style
-                } else {
-                    &paragraph_style
-                };
+                    if after_leading_breaks {
+                        style.first_line_indent = initial_first_line_indent;
+                        style.first_line_available_adjustment =
+                            paragraph_style.first_line_available_adjustment;
+                    }
+                    style
+                });
+                let mut wrap_x = x;
+                if let Some(indent) = alternate_indent {
+                    let style = adjusted_style.get_or_insert_with(|| paragraph_style.clone());
+                    wrap_x += indent.x_shift;
+                    style.right_indent += indent.right_indent_shift;
+                    style.tab_origin_offset -= indent.x_shift;
+                }
+                let wrap_style = adjusted_style.as_ref().unwrap_or(&paragraph_style);
                 self.pending_change_marks = (paragraph_index, Vec::new());
                 self.pending_model_decoration_text = model_decoration_text.clone();
                 if revision_view.change_bar.is_some() {
@@ -25972,8 +26028,9 @@ where
                         paragraph_offset
                     },
                     text,
-                    x,
+                    wrap_x,
                     wrap_style,
+                    facing_indent.is_some(),
                     paragraph_mark_font_box,
                     object_line_extra_px,
                     minimum_picture_line,
@@ -26005,7 +26062,7 @@ where
                     spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
-                    if numbering_consumed || resuming {
+                    if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
                     } else {
                         pending_numbering.as_ref()
@@ -28985,6 +29042,7 @@ where
         text: &str,
         base_x: f64,
         paragraph_style: &ParagraphStyle,
+        reapply_facing_indent: bool,
         paragraph_mark_font_box: Option<(f64, f64)>,
         object_line_extra_px: Option<f64>,
         minimum_picture_line: bool,
@@ -29033,6 +29091,17 @@ where
         // whole, its indents with it.
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
+        let facing_entry_even = reapply_facing_indent.then(|| {
+            self.page_number_value(self.current_page_number)
+                .is_multiple_of(2)
+        });
+        let facing_indent_changed = |renderer: &Self| {
+            facing_entry_even.is_some_and(|even| {
+                even != renderer
+                    .page_number_value(renderer.current_page_number)
+                    .is_multiple_of(2)
+            })
+        };
         let column_origin_can_change = self.column_layout.count() > 1
             || (self.mirror_margins && self.view_geometry.is_none() && !self.pageless_mode);
         let rewrap_after_column_move = column_origin_can_change
@@ -29120,6 +29189,7 @@ where
             )
         };
         let plan_break_columns = self.column_layout.count() > 1
+            && !reapply_facing_indent
             && !self.pageless_mode
             && !self.measuring_keep_next
             && !self.rendering_header_footer_story
@@ -29128,6 +29198,7 @@ where
             && paragraph_style.float_line_segments.is_empty()
             && text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR]);
         let can_measure_column_flow = self.column_layout.count() > 1
+            && !reapply_facing_indent
             && rewrap_after_column_move
             && !self.rendering_page_footnotes
             && !keep_lines_enabled
@@ -30318,6 +30389,25 @@ where
             if leading_page_breaks != 0 && line_index == leading_page_breaks {
                 self.current_y += spacing_after_leading_breaks;
             }
+            let resume_offset = || {
+                let offset = if line_index == 0 {
+                    base_offset
+                } else {
+                    wrapped_line.first_source_offset()?
+                };
+                (offset < base_offset + text.len()).then_some(offset)
+            };
+            // An authored break can put the unpainted suffix on a facing page
+            // even when the column origin and width both stay the same.
+            if line_index >= leading_page_breaks && facing_indent_changed(self) {
+                if let Some(offset) = resume_offset() {
+                    self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                    return Ok(Some(ColumnWrapRestart {
+                        offset,
+                        first_line_positioned: line_index == 0,
+                    }));
+                }
+            }
 
             // Where this line starts in the paragraph's layout text: a note
             // continued on the next page, or a paragraph renumbered after its
@@ -30887,6 +30977,15 @@ where
                 // the page. The natural advance also satisfies the break.
                 spacing_after_leading_breaks = spacing_before;
                 continue;
+            }
+            if line_index >= leading_page_breaks && facing_indent_changed(self) {
+                if let Some(offset) = resume_offset() {
+                    self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                    return Ok(Some(ColumnWrapRestart {
+                        offset,
+                        first_line_positioned: true,
+                    }));
+                }
             }
             // Keep rules or natural overflow can move an unpainted line.
             // Wrap its logical suffix in the frame that will actually paint it.
