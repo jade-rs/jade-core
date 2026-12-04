@@ -4856,22 +4856,28 @@ pub(crate) fn lays_out_text_box_at_fitted_height(
     windows_word_text_box_fits_when_opened(text_box) || refits_to_text()
 }
 
-/// Word for Mac swaps the inline extents of pictures at a quarter-turn.
-fn mac_inline_picture_swaps_extents(image: &RunImage) -> bool {
+/// Word for Windows sizes picture frames using the nearest quarter turn.
+fn windows_picture_frame_swaps_extents(rotation_deg: f64) -> bool {
+    (45.0..135.0).contains(&rotation_deg.rem_euclid(180.0))
+}
+
+fn inline_picture_swaps_extents(image: &RunImage) -> bool {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 
-    word_layout_platform() == WordLayoutPlatform::Mac
-        && image.data_uri.is_some()
+    image.data_uri.is_some()
         && image
             .layout
             .rotation_deg
-            .is_some_and(|angle| angle.rem_euclid(180.0) == 90.0)
+            .is_some_and(|angle| match word_layout_platform() {
+                WordLayoutPlatform::Windows => windows_picture_frame_swaps_extents(angle),
+                WordLayoutPlatform::Mac => angle.rem_euclid(180.0) == 90.0,
+            })
 }
 
-/// Word for Windows sizes the floating picture frame using the nearest
-/// quarter turn. This frame is used for alignment and rectangular wrapping.
+/// The frame used for Word for Windows floating picture alignment and
+/// rectangular wrapping.
 fn windows_floating_picture_frame_size(width: f64, height: f64, rotation_deg: f64) -> (f64, f64) {
-    if (45.0..135.0).contains(&rotation_deg.rem_euclid(180.0)) {
+    if windows_picture_frame_swaps_extents(rotation_deg) {
         (height, width)
     } else {
         (width, height)
@@ -4898,13 +4904,13 @@ fn inline_picture_insets(image: &RunImage) -> (f64, f64, f64, f64) {
     })
 }
 
-/// The box an inline picture reserves in its line: its extent (swapped at
-/// a Word for Mac quarter turn) grown by its effect insets.
+/// The box an inline picture reserves in its line: its layout frame
+/// grown by its effect insets.
 fn inline_picture_size(image: &RunImage, fallback: f64) -> (f64, f64) {
     let width = image.width_px.unwrap_or(fallback).max(1.0);
     let height = image.height_px.unwrap_or(fallback).max(1.0);
     let (left, top, right, bottom) = inline_picture_insets(image);
-    if mac_inline_picture_swaps_extents(image) {
+    if inline_picture_swaps_extents(image) {
         (height + left + right, width + top + bottom)
     } else {
         (
@@ -4915,8 +4921,8 @@ fn inline_picture_size(image: &RunImage, fallback: f64) -> (f64, f64) {
 }
 
 /// Where an inline picture that reserves the `width` by `height` box at
-/// `(x, y)` ([`inline_picture_size`]) draws its extent: inset by its effects,
-/// and centred in a Word for Mac quarter turn's swapped box.
+/// `(x, y)` ([`inline_picture_size`]) draws its extent: inset by its effects
+/// and centred in the layout frame.
 fn inline_picture_draw_rect(
     image: &RunImage,
     x: f64,
@@ -4927,7 +4933,7 @@ fn inline_picture_draw_rect(
     let (left, top, right, bottom) = inline_picture_insets(image);
     let (x, y) = (x + left, y + top);
     let (width, height) = (width - left - right, height - top - bottom);
-    if mac_inline_picture_swaps_extents(image) {
+    if inline_picture_swaps_extents(image) {
         (
             x + (width - height) / 2.0,
             y + (height - width) / 2.0,

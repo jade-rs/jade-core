@@ -988,6 +988,23 @@ def check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     )
 
 
+
+def check_inline_picture_rotation(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_inline_rotation_cases import inline_rotation_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'inline-picture-rotation' / f'word-{WORD_VERSION}.zip',
+        'adcbe748f961fa9b94590ffdcfcd8e67263fba1da81199034a5eb746787a1dfc',
+        {name for name, *_ in inline_rotation_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      allow_transparent_padding=True),
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1089,6 +1106,7 @@ def check(output_dir, native_executable, system_fonts):
     check_rotated_picture_contours(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
+    check_inline_picture_rotation(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
