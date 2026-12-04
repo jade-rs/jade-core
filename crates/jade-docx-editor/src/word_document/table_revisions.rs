@@ -221,19 +221,22 @@ impl WordDocument {
     /// Every row inserted or deleted with changes tracked, in document
     /// order.
     pub fn table_row_revisions(&self) -> Vec<RowRevision> {
-        let index_of: HashMap<XmlNodeId, usize> = (0..self.paragraph_count())
-            .filter_map(|index| Some((self.paragraph(index)?.node_id?, index)))
-            .collect();
+        let mut index_of = None;
         let mut out = Vec::new();
         let mut order = 0;
-        while let Some(table) = self.table_by_order(order) {
+        let _: ControlFlow<()> = self.visit_body_tables(|table| {
             for (row_index, row) in table.rows.iter().enumerate() {
                 let Some(mark) = row.revision.as_deref() else {
                     continue;
                 };
+                let index_of = index_of.get_or_insert_with(|| {
+                    (0..self.paragraph_count())
+                        .filter_map(|index| Some((self.paragraph(index)?.node_id?, index)))
+                        .collect()
+                });
                 let mut paragraphs = Vec::new();
                 for cell in &row.cells {
-                    collect_row_paragraphs(&cell.blocks, &index_of, &mut paragraphs);
+                    collect_row_paragraphs(&cell.blocks, index_of, &mut paragraphs);
                 }
                 for layer in mark
                     .insertion
@@ -252,7 +255,8 @@ impl WordDocument {
                 }
             }
             order += 1;
-        }
+            ControlFlow::Continue(())
+        });
         out
     }
 
