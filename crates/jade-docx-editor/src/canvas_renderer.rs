@@ -3319,7 +3319,21 @@ struct ParagraphBorderContinuation {
 struct ParagraphBorderAfter {
     spacing: f64,
     separator: Option<(f64, f64)>,
+    invisible_divider_padding: f64,
     extends_open_bottom: bool,
+}
+
+impl ParagraphBorderAfter {
+    fn divider_fit_extent(self) -> Option<f64> {
+        self.separator
+            .map(|(width, padding)| width + padding)
+            .or((self.invisible_divider_padding > 0.0).then_some(self.invisible_divider_padding))
+    }
+
+    fn divider_padding(self) -> f64 {
+        self.separator
+            .map_or(self.invisible_divider_padding, |(_, padding)| padding)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3365,6 +3379,14 @@ impl ResolvedParagraphBorders {
         self.incoming.is_some_and(|join| join.flow != flow)
     }
 
+    fn incoming_divider_extent(&self) -> f64 {
+        self.top
+            .as_ref()
+            .map_or(self.invisible_top_padding_px, |edge| {
+                edge.space_px + edge.width_px
+            })
+    }
+
     fn incoming_in_flow(
         &self,
         flow: (usize, usize),
@@ -3374,10 +3396,13 @@ impl ResolvedParagraphBorders {
         if incoming.flow == flow {
             return Some(incoming);
         }
-        let separator = self.top.as_ref()?;
+        let extent = self.incoming_divider_extent();
+        if extent == 0.0 && self.top.is_none() {
+            return None;
+        }
         Some(ParagraphBorderContinuation {
             flow,
-            previous_line_bottom: text_top - separator.space_px - separator.width_px,
+            previous_line_bottom: text_top - extent,
             separator_text_top: text_top,
             preserve_subdot_end: true,
         })
@@ -23993,9 +24018,19 @@ where
                             points_to_px(separator.space.unwrap_or_default() as f32),
                         )
                     });
+                let invisible_divider_padding = if windows_border_continues {
+                    points_to_px(
+                        jade_docx_layout::line_metrics::word_paragraph_invisible_border_padding_pt(
+                            borders.between.as_ref(),
+                        ),
+                    )
+                } else {
+                    0.0
+                };
                 ParagraphBorderAfter {
                     spacing,
                     separator,
+                    invisible_divider_padding,
                     extends_open_bottom: windows_open_bottom,
                 }
             });
@@ -28294,18 +28329,15 @@ where
                     top_gap = top_gap.max(top - join.previous_line_bottom);
                 }
             }
-            if let Some(outgoing) = borders.outgoing.filter(|outgoing| {
-                windows_box
-                    && is_last_line
-                    && (patterned || outgoing.separator.is_some() || outgoing.extends_open_bottom)
-            }) {
+            if let Some(outgoing) = borders.outgoing.filter(|_| windows_box && is_last_line) {
                 let line_bottom = top + line_box_height;
                 let body_space = (self.effective_body_bottom() - line_bottom).max(0.0);
                 let page_space = (self.page_height - line_bottom).max(0.0);
-                let separator_space = outgoing.separator.map_or(0.0, |(_, space)| space);
+                let separator_space = outgoing.divider_padding();
                 // Solid open sides paint through the authored space after,
                 // even when paragraph layout advances at the body foot.
-                let spacing_limit = if outgoing.extends_open_bottom
+                let spacing_limit = if (outgoing.extends_open_bottom
+                    || outgoing.invisible_divider_padding > 0.0)
                     && outgoing.separator.is_none()
                     && matches!(edge.kind, BorderKind::Single | BorderKind::Double)
                 {
@@ -29413,8 +29445,8 @@ where
                     })
             })
             .and_then(|multiple| {
-                let separator = paragraph_borders.as_ref()?.outgoing?.separator?;
-                Some((multiple, separator.0 + separator.1))
+                let divider = paragraph_borders.as_ref()?.outgoing?.divider_fit_extent()?;
+                Some((multiple, divider))
             });
 
         let kept_auto_height = kept_auto_separator.map(|(multiple, divider)| {
@@ -30818,8 +30850,7 @@ where
                         // Fit the separator with the last line of a continuing box.
                         borders
                             .outgoing
-                            .and_then(|outgoing| outgoing.separator)
-                            .map(|(width, padding)| width + padding)
+                            .and_then(ParagraphBorderAfter::divider_fit_extent)
                             .or_else(|| {
                                 borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
                                     // A closing border fits beside the single-spaced
@@ -30840,10 +30871,7 @@ where
                     {
                         // Word prints a group's incoming separator at the
                         // top of the new column or page, before its first line.
-                        let extent = borders
-                            .top
-                            .as_ref()
-                            .map_or(0.0, |edge| edge.width_px + edge.space_px);
+                        let extent = borders.incoming_divider_extent();
                         self.current_y = self.current_column_top();
                         if extent > 0.0
                             && fit_height + extent <= self.effective_body_bottom() - self.current_y

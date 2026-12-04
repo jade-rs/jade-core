@@ -14,6 +14,7 @@ from check_platform_coordinates import (
     extract_fonts, pdf_origins, require,
 )
 from check_windows_font_coordinates import require_original_font_programs_registered
+from generate_windows_mirrored_table_page_cases import mirrored_table_page_variants
 from generate_windows_floating_tab_stop_cases import (
     PREFIX as FLOATING_TAB_STOP_PREFIX, cases as floating_tab_stop_cases,
 )
@@ -648,6 +649,15 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
           f'{glyphs} glyphs from Word {WORD_VERSION}')
 
 
+def check_mirrored_table_page_flow(output_dir, native_executable, system_fonts):
+    capture = CAPTURE_ROOT / 'mirrored-table-page-flow' / f'word-{WORD_VERSION}.zip'
+    check_capture(capture, '8a34cbf3152b973ecdbab1900e73b605f869c74a4c456c46f76f93ef7f04d533',
+                  {case[0] for case in mirrored_table_page_variants()},
+                  output_dir, native_executable, system_fonts, ('--without-page-image',),
+                  page_size_tolerance=.05, independent_print_layout=True,
+                  compare_vector_shapes=assert_original_vector_borders)
+
+
 def check(output_dir, native_executable, system_fonts):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
@@ -659,6 +669,7 @@ def check(output_dir, native_executable, system_fonts):
             CAPTURE_ROOT / cohort / f'word-{WORD_VERSION}.zip', digest, expected,
             output_dir, native_executable, system_fonts, native_options,
         )
+    check_mirrored_table_page_flow(output_dir, native_executable, system_fonts)
 
 
 if __name__ == '__main__':
