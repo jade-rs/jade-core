@@ -1603,6 +1603,14 @@ pub struct FloatingObjectTransform {
     pub rotation_deg: f64,
 }
 
+/// Body paragraphs merged from right to left in one edit. Their model and
+/// XML slots stay in place until all joins have finished.
+pub(crate) struct DeferredBodyParagraphRemovals {
+    raw_parent: XmlNodeId,
+    // Direct child positions in the body model and its round-trip XML.
+    entries: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParagraphSurface {
     Body {
@@ -37929,6 +37937,89 @@ impl WordDocument {
         }
 
         removed_any
+    }
+
+    /// Detach the XML content before the join reuses its node IDs. Keeping the
+    /// empty paragraph in its original slot lets the next join use the same
+    /// indices without shifting the body model, XML paths or paragraph surfaces.
+    pub(crate) fn defer_body_paragraph_removal(
+        &mut self,
+        surface: usize,
+        deferred: &mut DeferredBodyParagraphRemovals,
+    ) -> Result<(), String> {
+        let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(surface) else {
+            return Err("a paragraph to remove has no body surface".into());
+        };
+        let &[PathEntry::Element(body_index)] = path.as_slice() else {
+            return Err("a paragraph to remove is not a direct body element".into());
+        };
+        if deferred
+            .entries
+            .last()
+            .is_some_and(|&(previous, _)| previous <= body_index)
+        {
+            return Err("paragraphs must be joined from right to left".into());
+        }
+        let id = self
+            .paragraph(surface)
+            .and_then(|paragraph| paragraph.node_id)
+            .ok_or("a paragraph to remove has no XML ID")?;
+        let raw = self
+            .raw_document
+            .as_mut()
+            .ok_or("the document has no XML")?;
+        if raw.parent_id(id) != Some(deferred.raw_parent) {
+            return Err("a paragraph to remove has a different XML parent".into());
+        }
+        let position = raw
+            .path(id)
+            .and_then(|path| path.as_slice().last().copied())
+            .ok_or("a paragraph to remove has no XML position")?;
+        let count = raw
+            .element(id)
+            .ok_or("a paragraph to remove has no XML element")?
+            .children
+            .len();
+        raw.remove_child_nodes(id, &(0..count).collect::<Vec<_>>())
+            .map_err(|error| error.to_string())?;
+        deferred.entries.push((body_index, position));
+        Ok(())
+    }
+
+    fn finish_deferred_body_paragraph_removals(
+        &mut self,
+        deferred: DeferredBodyParagraphRemovals,
+    ) -> Result<(), String> {
+        if deferred.entries.is_empty() {
+            return Ok(());
+        }
+        let positions: Vec<_> = deferred
+            .entries
+            .iter()
+            .map(|&(_, position)| position)
+            .collect();
+        self.raw_document
+            .as_mut()
+            .ok_or("the document has no XML")?
+            .remove_child_nodes(deferred.raw_parent, &positions)
+            .map_err(|error| error.to_string())?;
+        let doc = self.document_mut().ok_or("the document is unavailable")?;
+        let body = doc.body.as_mut().ok_or("the document has no body")?;
+        let mut positions = deferred
+            .entries
+            .into_iter()
+            .rev()
+            .map(|(index, _)| index)
+            .peekable();
+        let mut index = 0;
+        body.elements.retain(|_| {
+            let keep = positions.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+        Self::rebuild_section_ranges(doc);
+        self.rebuild_paragraph_surfaces();
+        Ok(())
     }
 
     /// 分割位置で段落を 2 つに分け、新しい段落を元の段落と同じプロパティで複製する。

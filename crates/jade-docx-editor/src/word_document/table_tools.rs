@@ -793,22 +793,75 @@ impl WordDocument {
         let Separator::Text(separator) = separator else {
             return Ok(());
         };
-        let mut row_start = body_index + counts.iter().flatten().sum::<usize>();
-        for row in counts.iter().rev() {
-            row_start -= row.iter().sum::<usize>();
-            let mut boundary = row_start;
-            let mut boundaries = Vec::new();
-            for count in &row[..row.len().saturating_sub(1)] {
-                boundary += count;
-                // The last paragraph of this cell, joined to the next one's
-                // first. An empty cell has one empty paragraph.
-                boundaries.push(boundary - 1);
+        let end = body_index + counts.iter().flatten().sum::<usize>();
+        let mut deferred = counts
+            .iter()
+            .flatten()
+            .all(|&count| count > 0)
+            .then(|| self.defer_table_join_removals(body_index, end))
+            .flatten();
+        let result = (|| {
+            let mut row_start = end;
+            for row in counts.iter().rev() {
+                row_start -= row.iter().sum::<usize>();
+                let mut boundary = row_start;
+                let mut boundaries = Vec::new();
+                for count in &row[..row.len().saturating_sub(1)] {
+                    boundary += count;
+                    // The last paragraph of this cell, joined to the next one's
+                    // first. An empty cell has one empty paragraph.
+                    boundaries.push(boundary - 1);
+                }
+                for &last in boundaries.iter().rev() {
+                    self.join_body_paragraphs_with(last, &separator, deferred.as_mut())?;
+                }
             }
-            for &last in boundaries.iter().rev() {
-                self.join_body_paragraphs_with(last, &separator)?;
+            Ok(())
+        })();
+        if let Some(deferred) = deferred {
+            self.finish_deferred_body_paragraph_removals(deferred)?;
+        }
+        result
+    }
+
+    /// These joins touch only adjacent body paragraphs under one XML parent.
+    /// Sections, nested surfaces and note references can change other surfaces
+    /// during a join, so materialize their removals immediately.
+    fn defer_table_join_removals(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<DeferredBodyParagraphRemovals> {
+        if start >= end || self.revision_session().is_some() {
+            return None;
+        }
+        let first = self.surface_of_top_level_element(start)?;
+        let last = self.surface_of_top_level_element(end - 1)?;
+        if last - first != end - start - 1 {
+            return None;
+        }
+        let raw = self.raw_document.as_ref()?;
+        let raw_parent = raw.parent_id(self.paragraph(first)?.node_id?)?;
+        for index in first..=last {
+            let paragraph = self.paragraph(index)?;
+            if raw.parent_id(paragraph.node_id?) != Some(raw_parent)
+                || paragraph
+                    .properties
+                    .as_ref()
+                    .is_some_and(|props| props.section.is_some())
+                || paragraph.runs.iter().any(|run| {
+                    run.text_box.is_some()
+                        || !run.footnote_reference_ids.is_empty()
+                        || !run.endnote_reference_ids.is_empty()
+                })
+            {
+                return None;
             }
         }
-        Ok(())
+        Some(DeferredBodyParagraphRemovals {
+            raw_parent,
+            entries: Vec::new(),
+        })
     }
 
     /// The index in the body's elements of the top-level body paragraph at
@@ -914,7 +967,12 @@ impl WordDocument {
 
     /// Appends `text` to the body paragraph at `body_index` and joins the next
     /// one onto it.
-    fn join_body_paragraphs_with(&mut self, body_index: usize, text: &str) -> Result<(), String> {
+    fn join_body_paragraphs_with(
+        &mut self,
+        body_index: usize,
+        text: &str,
+        deferred: Option<&mut DeferredBodyParagraphRemovals>,
+    ) -> Result<(), String> {
         let surface = self
             .surface_of_top_level_element(body_index)
             .ok_or("a paragraph to join has no surface")?;
@@ -938,7 +996,7 @@ impl WordDocument {
         let mut selection = Some(range);
         let mut ctx = CommandContext::new(self, &mut selection);
         DeleteTextCommand::new(range, DeleteDirection::Forward)
-            .apply(&mut ctx)
+            .apply_with_body_removals(&mut ctx, deferred)
             .map_err(|error| format!("{error:?}"))
     }
 
@@ -2777,6 +2835,60 @@ mod tests {
             .chain(tail.iter().cloned())
             .collect();
         assert_eq!(texts(&document), expected);
+    }
+
+    #[test]
+    fn batched_table_joins_match_individual_joins_with_inline_markup() {
+        let table = table(&[&["Title", "field", "bold"], &["日本語", "", "link"]])
+            .replace(
+                r#"<w:r><w:t xml:space="preserve">field</w:t></w:r>"#,
+                r#"<w:bookmarkStart w:id="21" w:name="Target"/><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="21"/>"#,
+            )
+            .replace(
+                r#"<w:r><w:t xml:space="preserve">bold</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            )
+            .replace(
+                r#"<w:r><w:t xml:space="preserve">link</w:t></w:r>"#,
+                r#"<w:hyperlink w:anchor="Target"><w:r><w:t>link</w:t></w:r></w:hyperlink>"#,
+            );
+        let source = package(
+            &format!(
+                "<w:p/><!---->{table}<!-- after table --><w:p><w:r><w:t>Tail</w:t></w:r></w:p>"
+            ),
+            None,
+        );
+        let mut sequential = load(&source);
+        sequential.convert_table_to_text(0, "paragraph").unwrap();
+        assert!(sequential.defer_table_join_removals(1, 7).is_some());
+        for last in [5, 4, 2, 1] {
+            sequential
+                .join_body_paragraphs_with(last, "\t", None)
+                .unwrap();
+        }
+        let expected = sequential.export_docx().unwrap();
+
+        let mut batched = load(&source);
+        let original = batched.export_docx().unwrap();
+        let mut executor = CommandExecutor::new();
+        apply_headless_commands_with_executor_to_document(
+            &mut batched,
+            &mut executor,
+            None,
+            &HeadlessEditRequest {
+                commands: vec![convert_first_table_with_tabs()],
+            },
+        )
+        .unwrap();
+        assert_eq!(batched.export_docx().unwrap(), expected);
+        assert_eq!(texts(&batched), texts(&sequential));
+        assert_eq!(texts(&batched), texts(&load(&expected)));
+        let mut selection = None;
+        let mut context = CommandContext::new(&mut batched, &mut selection);
+        assert!(executor.undo(&mut context).unwrap());
+        assert_eq!(context.document.export_docx().unwrap(), original);
+        assert!(executor.redo(&mut context).unwrap());
+        assert_eq!(context.document.export_docx().unwrap(), expected);
     }
 
     /// Neither moving paragraphs out of a table nor joining ordinary body
