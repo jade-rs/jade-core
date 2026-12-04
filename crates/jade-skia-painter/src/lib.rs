@@ -27,9 +27,9 @@ use skia_safe::RoundOut;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 mod clipped_pdf_text;
-mod contextual_text;
 #[cfg(target_os = "macos")]
-mod joined_emoji;
+mod color_emoji;
+mod contextual_text;
 mod pdf_text;
 #[cfg(target_os = "windows")]
 mod windows_pdf_metrics;
@@ -216,11 +216,11 @@ struct RegisteredTypeface {
 struct TextSegment<'a> {
     font: Font,
     text: &'a str,
-    joined_glyph: Option<JoinedGlyph>,
+    color_glyph: Option<ColorGlyph>,
 }
 
 #[derive(Clone, Copy)]
-struct JoinedGlyph {
+struct ColorGlyph {
     id: u16,
     advance: f32,
     baseline_shift: f32,
@@ -959,10 +959,10 @@ impl SkiaPainter {
         font: &Font,
         origin: (f32, f32),
         paint: &Paint,
-        joined_glyph: Option<JoinedGlyph>,
+        color_glyph: Option<ColorGlyph>,
     ) {
         let (x, baseline) = origin;
-        let y = baseline - joined_glyph.map_or(0.0, |glyph| glyph.baseline_shift);
+        let y = baseline - color_glyph.map_or(0.0, |glyph| glyph.baseline_shift);
         let mut builder = skia_safe::TextBlobBuilder::new();
         if matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_)) {
             builder
@@ -1013,7 +1013,7 @@ impl SkiaPainter {
         };
         let path_text = vector_pdf
             && (contour_path.is_some()
-                || joined_glyph.is_some()
+                || color_glyph.is_some()
                 || glyphs.contains(&0)
                 // Skia's PDF cmap can map a substituted glyph back to its
                 // presentation character instead of the original Unicode.
@@ -1089,7 +1089,7 @@ impl SkiaPainter {
             let mut widths = vec![0.0; glyphs.len()];
             font.get_widths(glyphs, &mut widths);
             if !decorative {
-                let recorded_widths = if let Some(glyph) = joined_glyph {
+                let recorded_widths = if let Some(glyph) = color_glyph {
                     pdf_text::Widths::Cluster(glyph.advance)
                 } else if glyphs.len() == 1 && text.chars().count() > 1 {
                     let mut scalar_widths = vec![0.0; text.chars().count()];
@@ -1111,7 +1111,7 @@ impl SkiaPainter {
                 canvas.draw_text_blob(&blob, (x, y), paint);
                 return;
             }
-            if joined_glyph.is_some() || paint.style() == skia_safe::paint::Style::Stroke {
+            if color_glyph.is_some() || paint.style() == skia_safe::paint::Style::Stroke {
                 // Bitmap emoji have no outline. Sample their visible ink and
                 // stroke effects through the rasterizer; the searchable text
                 // was recorded separately above.
@@ -1788,17 +1788,27 @@ impl SkiaPainter {
     /// Splits text at shaping boundaries and retains composed colour glyphs.
     fn segments<'t>(&self, text: &'t str) -> Vec<TextSegment<'t>> {
         #[cfg(target_os = "macos")]
-        if text.contains('\u{200d}') {
+        if !text.is_ascii()
+            && (text.as_bytes().contains(&0xf0)
+                || text.contains('\u{200d}')
+                || text.contains('\u{fe0f}'))
+        {
             let size = self.shared.style.borrow().font_size_px;
             let mut start = 0;
             let mut segments = Vec::new();
             for (offset, cluster) in text.grapheme_indices(true) {
-                if let Some((font, glyph)) = joined_emoji::shape(cluster, size) {
+                let shaped = color_emoji::shape(cluster, size, |ch| {
+                    self.font_covering(cluster)
+                        .typeface()
+                        .unichar_to_glyph(ch as i32)
+                        != 0
+                });
+                if let Some((font, glyph)) = shaped {
                     segments.extend(self.plain_segments(&text[start..offset]));
                     segments.push(TextSegment {
                         font,
                         text: cluster,
-                        joined_glyph: Some(glyph),
+                        color_glyph: Some(glyph),
                     });
                     start = offset + cluster.len();
                 }
@@ -1838,7 +1848,7 @@ impl SkiaPainter {
                     segments.push(TextSegment {
                         font,
                         text: &text[at..end],
-                        joined_glyph: None,
+                        color_glyph: None,
                     });
                     script = next;
                 }
@@ -1860,10 +1870,10 @@ impl SkiaPainter {
         for TextSegment {
             font,
             text: run,
-            joined_glyph,
+            color_glyph,
         } in segments
         {
-            if let Some(glyph) = joined_glyph {
+            if let Some(glyph) = color_glyph {
                 self.draw_glyphs(
                     run,
                     &[glyph.id],
@@ -2622,9 +2632,9 @@ impl Painter for SkiaPainter {
                 |TextSegment {
                      font,
                      text,
-                     joined_glyph,
+                     color_glyph,
                  }| {
-                    f64::from(if let Some(glyph) = joined_glyph {
+                    f64::from(if let Some(glyph) = color_glyph {
                         glyph.advance
                     } else {
                         contextual_text::shape(&font, text).map_or_else(
@@ -2673,10 +2683,10 @@ impl Painter for SkiaPainter {
         for TextSegment {
             font: segment_font,
             text: run,
-            joined_glyph,
+            color_glyph,
         } in text.iter().flat_map(|run| self.segments(run))
         {
-            let (advance, ink) = if let Some(glyph) = joined_glyph {
+            let (advance, ink) = if let Some(glyph) = color_glyph {
                 let ink = segment_font.measure_text(&[glyph.id][..], Some(&paint)).1;
                 (glyph.advance, ink.with_offset((0.0, -glyph.baseline_shift)))
             } else if let Some(shaped) = contextual_text::shape(&segment_font, run) {
@@ -3102,6 +3112,32 @@ mod print_target_tests {
             .unwrap()
             .set_pdf_page_size_points(Some((6.0, 6.0)))
             .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_emoji_uses_the_native_color_glyph() {
+        let painter = SkiaPainter::new(80, 80).unwrap();
+        let font = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        painter
+            .register_font_bytes("Math Fixture", 400, font)
+            .unwrap();
+        painter.set_font("32px 'Math Fixture'");
+        assert_eq!(
+            painter
+                .font_covering("😇")
+                .typeface()
+                .unichar_to_glyph('😇' as i32),
+            0
+        );
+
+        painter.fill_text("😇", 16.0, 56.0).unwrap();
+        let (pixels, _, _) = painter.read_bgra_premultiplied().unwrap();
+        let contains_color = pixels.chunks_exact(4).any(|pixel| {
+            let [blue, green, red, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            alpha > 200 && red.max(green).max(blue) - red.min(green).min(blue) > 30
+        });
+        assert!(contains_color, "the system emoji glyph was not painted");
     }
 
     #[cfg(target_os = "windows")]
