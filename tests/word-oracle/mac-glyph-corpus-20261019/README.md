@@ -107,4 +107,15 @@ The other five have pending comparisons:
 The five archived-reference results and five pending comparisons are tracked
 in [issue #222].
 
+## Arabic in the nested table
+
+`table-object-edge-cases` now checks both the layout coordinates and a freshly
+exported Jade PDF against the original Word PDF. The comparator translates the
+four single-letter Arabic presentation forms in this pinned Word capture to
+their base letters in the source DOCX. The full comparison retains the original
+page, character count, coordinates and 0.375 pt per-axis tolerance for all 280
+non-whitespace glyphs. It reads the exported PDF text positions independently
+of the layout report, including the searchable Arabic glyph positions fixed in
+[#1329](https://github.com/jade-rs/jade-core/pull/1329).
+
 [issue #222]: https://github.com/jade-rs/jade-core/issues/222
