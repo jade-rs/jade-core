@@ -28100,7 +28100,7 @@ where
                         };
                         self.paint_paragraph_border_edge(
                             edge, side, separator_inner - separator.width_px, width, outer,
-                            edge.width_px, None, true, false, commands_out,
+                            edge.width_px, None, true, 0.0, false, commands_out,
                         );
                         separator_inner + if solid_hairline_separator { width } else { 0.0 }
                     });
@@ -28137,6 +28137,7 @@ where
                     }),
                 }),
                 windows_box,
+                0.0,
                 trim_subdot_end,
                 commands_out,
             );
@@ -28189,6 +28190,8 @@ where
                     inner_gap: None,
                 }),
                 windows_box,
+                // Word positions the divider's close dashes on its PDF tile grid.
+                if separator.is_some() { points_to_px(0.375) } else { 0.0 },
                 false,
                 commands_out,
             );
@@ -28243,13 +28246,13 @@ where
             left
         };
         self.paint_paragraph_border_edge(
-            edge, side, start, right_corner - start, outer, edge.width_px, None, true, false, commands_out,
+            edge, side, start, right_corner - start, outer, edge.width_px, None, true, 0.0, false, commands_out,
         );
         if right_matches {
             fill(self, right_corner, top, right_print_width, edge.width_px, &edge.color, commands_out);
         } else {
             self.paint_paragraph_border_edge(
-                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, false,
+                edge, side, right_corner, right_print_width, outer, edge.width_px, None, true, 0.0, false,
                 commands_out,
             );
         }
@@ -28270,6 +28273,7 @@ where
         thickness: f64,
         double_join: Option<DoubleParagraphBorderJoin>,
         windows_pattern: bool,
+        dash_origin: f64,
         trim_subdot_end: bool,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) {
@@ -28308,7 +28312,7 @@ where
             // clips the tiles to the paragraph rule's span.
             let pattern_start = if edge.kind == BorderKind::DashSmallGap {
                 let period = width * pattern.iter().sum::<f64>();
-                (start / period).floor() * period
+                dash_origin + ((start - dash_origin) / period).floor() * period
             } else {
                 start
             };
@@ -42958,6 +42962,7 @@ where
                     thickness,
                     None,
                     false,
+                    0.0,
                     false,
                     &mut commands_out,
                 );
