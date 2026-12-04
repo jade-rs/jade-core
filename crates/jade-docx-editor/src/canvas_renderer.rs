@@ -28686,6 +28686,15 @@ where
                     return;
                 }
             }
+            // On the leading printed side, the bitmap starts at the first
+            // whole dot inside the band. A dash ending on that boundary
+            // leaves no visible fragment beside the top border.
+            let clip_start = if side_pdf_shift > 0.0 && self.word_pdf_close_dashes.is_none() {
+                let dots = (start / device_dot * 100.0).round() / 100.0;
+                dots.ceil() * device_dot
+            } else {
+                clip(start)
+            };
             for (offset, run) in
                 border_styles::pattern_runs(pattern, (end - pattern_start) / width, 1.0)
             {
@@ -28698,7 +28707,7 @@ where
                 } else {
                     0.0
                 };
-                let visible_start = clip(start.max(mark + shift));
+                let visible_start = clip(mark + shift).max(clip_start);
                 let visible_end = clip((mark_end + shift).min(end));
                 let span = visible_end - visible_start;
                 if span <= 0.0 {
