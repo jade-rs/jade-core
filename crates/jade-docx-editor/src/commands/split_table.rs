@@ -86,6 +86,7 @@ mod tests {
     use crate::commands::CommandExecutor;
     use crate::word_document::WordDocument;
     use crate::Options;
+    use jade_docx_reader::docx_xml::DocxXmlDocument;
 
     fn fixture() -> WordDocument {
         let data = std::fs::read(concat!(
@@ -143,12 +144,14 @@ mod tests {
             offset: 0,
         }));
         let mut executor = CommandExecutor::new();
+        let rebuilds_before = DocxXmlDocument::full_index_rebuilds();
         {
             let mut ctx = CommandContext::new(&mut doc, &mut selection);
             executor
                 .execute(Box::new(SplitTableCommand::new(0, 1)), &mut ctx)
                 .expect("split table");
         }
+        assert_eq!(DocxXmlDocument::full_index_rebuilds(), rebuilds_before);
         assert_eq!(
             selection.map(|range| range.focus.paragraph),
             Some(row_1_paragraph + 1),

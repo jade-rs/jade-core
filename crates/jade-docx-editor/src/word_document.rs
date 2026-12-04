@@ -12109,46 +12109,42 @@ impl WordDocument {
                     .ok_or_else(|| "table XML is not indexed".to_string())?;
                 let paragraph = raw.create_element("w:p", Vec::new(), Vec::new());
                 if split {
-                    let (attributes, head, tail) = {
+                    let (attributes, properties, tail_indices) = {
                         let table = raw
-                            .element_mut(table_id)
+                            .element(table_id)
                             .ok_or_else(|| "table XML is unavailable".to_string())?;
-                        let mut seen_rows = 0usize;
-                        let mut split_at = table.children.len();
-                        for (index, child) in table.children.iter().enumerate() {
-                            if matches!(child, XmlNode::Element(element) if element.name == "w:tr")
-                            {
-                                if seen_rows == row {
-                                    split_at = index;
-                                    break;
-                                }
-                                seen_rows += 1;
-                            }
-                        }
-                        let tail = table.children.split_off(split_at);
-                        let head: Vec<XmlNode> = table
+                        let split_at = table
                             .children
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, child)| {
+                                matches!(child, XmlNode::Element(element) if element.name == "w:tr")
+                            })
+                            .nth(row)
+                            .map_or(table.children.len(), |(index, _)| index);
+                        let properties = table.children[..split_at]
                             .iter()
                             .filter(|child| {
                                 matches!(child, XmlNode::Element(element)
                                     if element.name == "w:tblPr" || element.name == "w:tblGrid")
                             })
                             .cloned()
-                            .collect();
-                        (table.attributes.clone(), head, tail)
+                            .collect::<Vec<_>>();
+                        let tail_indices = (split_at..table.children.len()).collect::<Vec<_>>();
+                        (table.attributes.clone(), properties, tail_indices)
                     };
-                    // The detached rows are still in the id index; drop them
-                    // from it so their ids can be re-inserted unchanged.
-                    raw.rebuild_index();
+                    let tail = raw
+                        .remove_child_nodes(table_id, &tail_indices)
+                        .map_err(|error| error.to_string())?;
                     // Property copies need fresh ids; the moved rows keep theirs
                     // so the model's row/cell/paragraph bindings stay valid.
-                    let mut children = Vec::with_capacity(head.len() + tail.len());
-                    for node in head {
+                    let mut children = Vec::with_capacity(properties.len() + tail.len());
+                    for node in properties {
                         if let XmlNode::Element(element) = node {
                             let copy = raw.create_element(
-                                element.name.clone(),
-                                element.attributes.clone(),
-                                element.children.clone(),
+                                element.name,
+                                element.attributes,
+                                element.children,
                             );
                             children.push(XmlNode::Element(copy));
                         }
@@ -12177,7 +12173,6 @@ impl WordDocument {
                         .insert_node(parent_id, table_child_index, XmlNode::Element(paragraph))
                         .map_err(|error| error.to_string())?;
                 }
-                raw.rebuild_index();
                 Ok::<(), String>(())
             })();
             self.raw_document = Some(raw);
@@ -12208,13 +12203,22 @@ impl WordDocument {
             let break_body_index = if split {
                 let tail = match body.elements.get_mut(body_index) {
                     Some(BodyElement::Table(table)) => {
-                        let tail_rows = table.rows.split_off(row);
+                        let mut rows = std::mem::take(&mut table.rows);
                         let mut tail = table.as_ref().clone();
-                        tail.rows = tail_rows;
+                        tail.rows = rows.split_off(row);
+                        table.rows = rows;
                         tail.node_id = new_table_node_id;
                         // A vertical merge cut by the split ends in the first
                         // half and restarts at the top of the second.
                         for half in [table.as_mut(), &mut tail] {
+                            if !half
+                                .rows
+                                .iter()
+                                .flat_map(|row| &row.cells)
+                                .any(|cell| cell.vertical_merge.is_some())
+                            {
+                                continue;
+                            }
                             let before: Vec<Vec<Option<String>>> = half
                                 .rows
                                 .iter()
@@ -12248,7 +12252,11 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
             break_body_index
         };
-        if let Some(raw) = self.raw_document.as_mut() {
+        if let Some(raw) = self
+            .raw_document
+            .as_mut()
+            .filter(|_| !merge_fixes.is_empty())
+        {
             for (cell_id, merge) in merge_fixes {
                 Self::set_raw_cell_vertical_merge(raw, cell_id, merge.as_deref());
             }
