@@ -411,6 +411,16 @@ fn enter_between_float_anchors_keeps_the_second_with_the_following_text() {
 }
 
 #[test]
+fn enter_at_a_run_boundary_keeps_its_trailing_anchor() {
+    check(
+        "Enter after a run ending in a floating anchor",
+        &body(&[t("AB"), floating(1), t("CD"), floating(2)]),
+        enter(4),
+        gives(&["AB|1CD|2", "EF"]),
+    );
+}
+
+#[test]
 fn deleting_part_of_the_run_keeps_the_drawing_once() {
     for (from, to, expected) in [(0, 1, "B|1CDEF"), (3, 4, "AB|1CEF"), (0, 5, "|1F")] {
         check(

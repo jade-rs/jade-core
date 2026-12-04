@@ -36439,25 +36439,25 @@ impl WordDocument {
         let Some(paragraph) = self.paragraph(paragraph_index) else {
             return;
         };
-        let mut start = 0;
+        if offset == 0 {
+            return;
+        }
+        let mut end = 0;
         let candidate = paragraph.runs.iter().enumerate().find(|(_, run)| {
-            let end = start + run.text.len();
-            if start < offset && offset <= end {
-                return true;
-            }
-            start = end;
-            false
+            end += run.text.len();
+            offset <= end
         });
         let Some((index, run)) = candidate else {
             return;
         };
-        if run.object_offsets().len() < 2 {
+        // A run ending at the split keeps its trailing anchors with it.
+        if offset == end || run.object_offsets().len() < 2 {
             return;
         }
         let Some(drawings) = Self::mixed_floating_drawings(self.raw_document.as_ref(), run) else {
             return;
         };
-        let split = offset - start;
+        let split = offset - (end - run.text.len());
         if drawings[0].1 >= split || drawings.last().is_none_or(|&(_, pos)| pos < split) {
             return;
         }
