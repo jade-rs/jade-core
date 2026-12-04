@@ -3125,7 +3125,12 @@ impl OffscreenDocumentView {
             renderer.is_first_page_of_section_for_zero_based_page(zero_based_page);
         if title_page && first_page_of_section && first_present {
             HfVariant::First
-        } else if word_doc.even_and_odd_headers && one_based.is_multiple_of(2) && even_present {
+        } else if word_doc.even_and_odd_headers
+            && renderer
+                .header_footer_selection_number(one_based)
+                .is_multiple_of(2)
+            && even_present
+        {
             HfVariant::Even
         } else {
             HfVariant::Default

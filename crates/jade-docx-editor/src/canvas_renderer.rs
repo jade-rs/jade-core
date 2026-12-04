@@ -13855,7 +13855,7 @@ where
         if !self.current_page_started_this_pass || self.rendering_header_footer_story {
             return Ok(());
         }
-        self.clear_current_page_for_render(page)?;
+        self.clear_current_page_for_render(page, None)?;
         self.draw_content_crop_marks_for_page(page);
         // The header was laid out but not drawn while the page was undrawable.
         // Drawing it resets the walk position to the body top, so restore it.
@@ -13868,7 +13868,11 @@ where
         Ok(())
     }
 
-    fn clear_current_page_for_render(&mut self, page: usize) -> Result<(), JsValue> {
+    fn clear_current_page_for_render(
+        &mut self,
+        page: usize,
+        displayed_number: Option<usize>,
+    ) -> Result<(), JsValue> {
         // A page drawn afresh draws its column rules afresh.
         self.column_separators_drawn = None;
         self.current_page_cleared_whole = false;
@@ -13916,7 +13920,7 @@ where
                     }
                 }
                 self.draw_page_fill()?;
-                self.draw_watermark(page)?;
+                self.draw_watermark(page, displayed_number)?;
                 self.draw_manuscript_grid(page);
                 self.draw_page_border_frame(PageBorderLayer::Back);
                 self.invalidate_context_state_tracking();
@@ -13959,7 +13963,7 @@ where
             }
         }
         self.draw_page_fill()?;
-        self.draw_watermark(page)?;
+        self.draw_watermark(page, displayed_number)?;
         self.draw_manuscript_grid(page);
         self.draw_page_border_frame(PageBorderLayer::Back);
         Ok(())
@@ -14081,6 +14085,7 @@ where
     fn watermark_for_page(
         &self,
         page: usize,
+        displayed_number: Option<usize>,
     ) -> Option<(&str, Option<&jade_docx_reader::document::WatermarkStyle>)> {
         if self.section_header_footers.is_empty() {
             return self
@@ -14095,7 +14100,7 @@ where
         // recorded then, as `is_first_page_of_section` does once it has.
         let first_page_of_section = self.page_starts_border_section(page, section_index);
         select_header_footer_variant_for_page(
-            page,
+            displayed_number.unwrap_or_else(|| self.header_footer_selection_number(page)),
             first_page_of_section,
             section.title_page,
             self.even_and_odd_headers,
@@ -14110,11 +14115,11 @@ where
     /// The operation intentionally redraws the whole shape even during a band
     /// repaint: the active canvas clip limits it to the erased band, restoring
     /// exactly the watermark pixels that the band clear removed.
-    fn draw_watermark(&self, page: usize) -> Result<(), JsValue> {
+    fn draw_watermark(&self, page: usize, displayed_number: Option<usize>) -> Result<(), JsValue> {
         if self.pageless_mode || self.parity_filler_pages.contains(&page) {
             return Ok(());
         }
-        let Some((text, style)) = self.watermark_for_page(page) else {
+        let Some((text, style)) = self.watermark_for_page(page, displayed_number) else {
             return Ok(());
         };
         if text.is_empty() {
@@ -19428,7 +19433,7 @@ where
                     (y - (self.effective_body_top() + self.current_page_valign_offset())).abs()
                         < 0.5
                 });
-                self.clear_current_page_for_render(self.current_page_number)?;
+                self.clear_current_page_for_render(self.current_page_number, None)?;
                 self.draw_content_crop_marks();
                 self.render_header_simple()?;
                 if let Some(y) = resume_current_y {
@@ -21978,7 +21983,7 @@ where
         // Page chrome is painted while the backing is created, so activate the
         // target section first. The outgoing page's vAlign measurement was
         // captured above against its own geometry and section state.
-        let displayed_number = (self.mirror_margins
+        let displayed_number = ((self.mirror_margins || self.even_and_odd_headers)
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             .then(|| {
@@ -43941,6 +43946,12 @@ where
         // page must not inherit this page's answers.
         self.current_page_cleared_whole = false;
         self.current_page_border_frame = None;
+        let displayed_number = displayed_number.or_else(|| {
+            (self.even_and_odd_headers
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+                .then(|| self.page_number_value(self.current_page_number) + 1)
+        });
         self.apply_mirrored_margins_for_page(next_page, displayed_number);
         self.current_page_started_this_pass = true;
         if self.drawing_uncached_paragraph {
@@ -43964,7 +43975,7 @@ where
         if !skipped_existing && !skipped_placeholder {
             self.switch_host_page(|host| host.start_new_page(page_width, page_height, margin_top))?;
             self.invalidate_context_state_tracking();
-            self.clear_current_page_for_render(next_page)?;
+            self.clear_current_page_for_render(next_page, displayed_number)?;
             self.draw_content_crop_marks_for_page(next_page);
         }
         Ok(())
@@ -44396,7 +44407,7 @@ where
                     let lines = if self.section_header_footers.is_empty() {
                         match role {
                             HeaderFooterRole::Header => select_header_footer_variant_for_page(
-                                page,
+                                self.header_footer_selection_number(page),
                                 self.is_first_page_of_section(page),
                                 self.title_page,
                                 self.even_and_odd_headers,
@@ -44405,7 +44416,7 @@ where
                                 self.header_lines_even.as_deref(),
                             ),
                             HeaderFooterRole::Footer => select_header_footer_variant_for_page(
-                                page,
+                                self.header_footer_selection_number(page),
                                 self.is_first_page_of_section(page),
                                 self.title_page,
                                 self.even_and_odd_headers,
@@ -44420,7 +44431,7 @@ where
                     let body = if self.section_header_footers.is_empty() {
                         match role {
                             HeaderFooterRole::Header => select_header_footer_variant_for_page(
-                                page,
+                                self.header_footer_selection_number(page),
                                 self.is_first_page_of_section(page),
                                 self.title_page,
                                 self.even_and_odd_headers,
@@ -44429,7 +44440,7 @@ where
                                 self.header_body_even.as_ref(),
                             ),
                             HeaderFooterRole::Footer => select_header_footer_variant_for_page(
-                                page,
+                                self.header_footer_selection_number(page),
                                 self.is_first_page_of_section(page),
                                 self.title_page,
                                 self.even_and_odd_headers,
@@ -46867,6 +46878,36 @@ where
             .flatten()
     }
 
+    /// The number whose parity selects the default or even story.
+    pub(crate) fn header_footer_selection_number(&self, page: usize) -> usize {
+        if self.even_and_odd_headers
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.page_number_value(page)
+        } else {
+            page
+        }
+    }
+
+    fn select_document_header_footer_variant<'a, T: ?Sized>(
+        &self,
+        page: usize,
+        default_story: Option<&'a T>,
+        first_story: Option<&'a T>,
+        even_story: Option<&'a T>,
+    ) -> Option<&'a T> {
+        select_header_footer_variant_for_page(
+            self.header_footer_selection_number(page),
+            page.max(1) == 1,
+            self.title_page,
+            self.even_and_odd_headers,
+            default_story,
+            first_story,
+            even_story,
+        )
+    }
+
     fn has_any_line_numbering(&self) -> bool {
         self.line_numbering.is_some() || self.section_line_numbering.iter().any(Option::is_some)
     }
@@ -46908,7 +46949,7 @@ where
             ),
         };
         select_header_footer_variant_for_page(
-            page,
+            self.header_footer_selection_number(page),
             self.is_first_page_of_section(page),
             section.title_page,
             self.even_and_odd_headers,
@@ -46935,7 +46976,7 @@ where
             ),
         };
         select_header_footer_variant_for_page(
-            page,
+            self.header_footer_selection_number(page),
             self.is_first_page_of_section(page),
             section.title_page,
             self.even_and_odd_headers,
@@ -46985,10 +47026,8 @@ where
             return self
                 .section_hf_body_for_page(self.current_page_number, HeaderFooterRole::Header);
         }
-        select_header_footer_variant(
+        self.select_document_header_footer_variant(
             self.current_page_number,
-            self.title_page,
-            self.even_and_odd_headers,
             self.header_body.as_ref(),
             self.header_body_first.as_ref(),
             self.header_body_even.as_ref(),
@@ -47000,10 +47039,8 @@ where
             return self
                 .section_hf_body_for_page(self.current_page_number, HeaderFooterRole::Footer);
         }
-        select_header_footer_variant(
+        self.select_document_header_footer_variant(
             self.current_page_number,
-            self.title_page,
-            self.even_and_odd_headers,
             self.footer_body.as_ref(),
             self.footer_body_first.as_ref(),
             self.footer_body_even.as_ref(),
@@ -47016,10 +47053,8 @@ where
         first_lines: Option<&'a [HeaderLine]>,
         even_lines: Option<&'a [HeaderLine]>,
     ) -> Option<&'a [HeaderLine]> {
-        select_header_footer_variant(
+        self.select_document_header_footer_variant(
             self.current_page_number,
-            self.title_page,
-            self.even_and_odd_headers,
             default_lines,
             first_lines,
             even_lines,
@@ -47164,10 +47199,8 @@ where
         let content_height = measured.unwrap_or_else(|| {
             let page = zero_based_page.saturating_add(1);
             let lines = if self.section_header_footers.is_empty() {
-                select_header_footer_variant(
+                self.select_document_header_footer_variant(
                     page,
-                    self.title_page,
-                    self.even_and_odd_headers,
                     self.header_lines.as_deref(),
                     self.header_lines_first.as_deref(),
                     self.header_lines_even.as_deref(),
@@ -50925,6 +50958,7 @@ fn select_header_footer_variant_for_page<'a, T: ?Sized>(
     default_lines
 }
 
+#[cfg(test)]
 fn select_header_footer_variant<'a, T: ?Sized>(
     current_page: usize,
     title_page: bool,
@@ -52086,7 +52120,7 @@ mod tests {
             paint_bottom: 140.0,
         });
         renderer
-            .clear_current_page_for_render(1)
+            .clear_current_page_for_render(1, None)
             .expect("band clear on page 1");
         assert!(renderer.band_redraw_clip_active);
         assert_eq!(
@@ -52139,7 +52173,7 @@ mod tests {
                 paint_bottom: 140.0,
             });
             renderer
-                .clear_current_page_for_render(1)
+                .clear_current_page_for_render(1, None)
                 .expect("band clear on page 1");
             assert!(renderer.band_redraw_clip_active, "{z_order:?}: a band pass");
             assert!(!renderer.current_page_cleared_whole);
@@ -79728,7 +79762,9 @@ mod tests {
                 ..Default::default()
             });
             painter.clear();
-            renderer.draw_watermark(1).expect("draw fixed watermark");
+            renderer
+                .draw_watermark(1, None)
+                .expect("draw fixed watermark");
             let ops = painter.ops();
             let font = ops
                 .iter()
@@ -79775,7 +79811,9 @@ mod tests {
             ..Default::default()
         });
         painter.clear();
-        renderer.draw_watermark(1).expect("draw fitted watermark");
+        renderer
+            .draw_watermark(1, None)
+            .expect("draw fitted watermark");
         let ops = painter.ops();
         assert!(ops.iter().any(|op| matches!(op, Op::Scale(x, y) if (*x * 40.0 - 200.0 * 96.0 / 72.0).abs() < 1e-9 && *y == 1.0)), "{ops:?}");
         assert_eq!(
