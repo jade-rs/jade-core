@@ -29761,16 +29761,8 @@ impl WordDocument {
             // Word gives the inserted row the formatting of the row it was
             // invoked from: shading and margins of the cells, the row height,
             // the paragraph formatting of the end-of-cell marks.
-            let template = template_row
-                .and_then(|index| table.rows.get(index))
-                .cloned();
-            let template_cell_at = |grid_column: usize| -> Option<&crate::document::TableCell> {
-                let template = template.as_ref()?;
-                Self::row_cell_boundaries(template)
-                    .into_iter()
-                    .find(|boundary| boundary.start <= grid_column && grid_column < boundary.end)
-                    .and_then(|boundary| template.cells.get(boundary.cell_index))
-            };
+            let template = template_row.and_then(|index| table.rows.get(index));
+            let template_boundaries = template.map(Self::row_cell_boundaries).unwrap_or_default();
             // The new cells cover the grid columns between the template's
             // gridBefore and gridAfter — and every merge the row continues,
             // which a template away from the insertion point may skip.
@@ -29790,29 +29782,46 @@ impl WordDocument {
                 });
             let grid_after = column_count.saturating_sub(cell_columns);
             let mut cells = Vec::new();
+            let mut continuation_ranges = continuation_ranges.into_iter().peekable();
             let mut col = grid_before.min(cell_columns);
             while col < cell_columns {
-                if let Some(source) = template_cell_at(col) {
+                let template_boundary = template_boundaries
+                    .get(template_boundaries.partition_point(|boundary| boundary.end <= col))
+                    .filter(|boundary| boundary.start <= col);
+                let source =
+                    template_boundary.and_then(|boundary| template?.cells.get(boundary.cell_index));
+                if let Some(source) = source {
                     templates.push(Self::cell_template(insert_at, cells.len(), source));
                 }
-                let mut cell = match template_cell_at(col) {
-                    Some(source) => Self::empty_cell_formatted_like(source),
-                    None => Self::new_empty_table_cell(),
-                };
-                if let Some((start, end)) = continuation_ranges
-                    .iter()
-                    .find(|(start, _)| *start == col)
-                    .copied()
+                let mut cell =
+                    source.map_or_else(Self::new_empty_table_cell, Self::empty_cell_formatted_like);
+
+                // A vertical merge that passes through the insertion keeps
+                // its exact grid interval. Otherwise copy the template's
+                // horizontal span up to the next vertical merge.
+                let end = if let Some((_, end)) =
+                    continuation_ranges.next_if(|&(start, _)| start == col)
                 {
-                    let span = end.saturating_sub(start).max(1);
-                    cell.span = if span > 1 { Some(span as u32) } else { None };
                     cell.vertical_merge = Some("continue".to_string());
-                    cells.push(cell);
-                    col = end;
+                    end
                 } else {
-                    cells.push(cell);
-                    col = col.saturating_add(1);
+                    let template_end = template_boundary.map_or(col + 1, |boundary| boundary.end);
+                    let next_merge = continuation_ranges
+                        .peek()
+                        .map_or(cell_columns, |&(start, _)| start);
+                    template_end.min(next_merge).min(cell_columns)
+                };
+                let span = end - col;
+                cell.span = (span > 1).then_some(span as u32);
+                if template_boundary
+                    .is_some_and(|boundary| (boundary.start, boundary.end) != (col, end))
+                {
+                    if let Some(width) = Self::summed_column_width(&table.columns, col, end) {
+                        cell.style.insert("width".to_string(), width);
+                    }
                 }
+                cells.push(cell);
+                col = end;
             }
 
             let mut row = TableRow {
