@@ -25784,7 +25784,7 @@ where
                 }))
                 .filter(|bounds| {
                     bounds.square_drawing
-                        && bounds.wrap_text == WrapTextSide::BothSides
+                        && (!legacy || bounds.wrap_text == WrapTextSide::BothSides)
                         && bounds.left < content_right
                         && bounds.right > x
                         && (!legacy || (bounds.left > x && bounds.right < content_right))

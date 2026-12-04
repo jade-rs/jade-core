@@ -6141,6 +6141,7 @@ pub fn line_available_segment(
         content_left,
         content_right,
         exclusions,
+        None,
     )
 }
 
@@ -6151,6 +6152,7 @@ fn line_available_segment_with_contour_bottom(
     content_left: f64,
     content_right: f64,
     exclusions: &[FloatExclusion],
+    word_compatibility: Option<u32>,
 ) -> (f64, f64) {
     if content_right <= content_left {
         return (content_left, 0.0);
@@ -6177,7 +6179,36 @@ fn line_available_segment_with_contour_bottom(
         if intervals.is_empty() {
             continue;
         }
-        let interval = match excl.wrap_text {
+        let mut wrap_text = excl.wrap_text;
+        if let Some(mode) = word_compatibility.filter(|_| {
+            excl.square_drawing
+                && excl.polygon.is_none()
+                && excl.wrap_text != WrapTextSide::BothSides
+        }) {
+            let left = excl.left.min(content_right) - content_left;
+            let right = content_right - excl.right.max(content_left);
+            let minimum = WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX - 1.0e-6;
+            // Windows Word 12 and 14 fall back to the right of a picture
+            // whose requested left lane is too narrow. For equal largest
+            // lanes, legacy Word chooses the right and modern Word the left.
+            wrap_text = match wrap_text {
+                WrapTextSide::Left if mode < 15 && left < minimum => WrapTextSide::Right,
+                WrapTextSide::Largest
+                    if left - right > 1.0e-7 || ((left - right).abs() <= 1.0e-7 && mode >= 15) =>
+                {
+                    WrapTextSide::Left
+                }
+                WrapTextSide::Largest => WrapTextSide::Right,
+                side => side,
+            };
+            if (wrap_text == WrapTextSide::Left && left < minimum)
+                || (wrap_text == WrapTextSide::Right && right < minimum)
+            {
+                occupied.push((content_left, content_right));
+                continue;
+            }
+        }
+        let interval = match wrap_text {
             WrapTextSide::Left => Some((
                 intervals
                     .iter()
@@ -6282,7 +6313,7 @@ pub fn line_available_segments(
         content_left,
         content_right,
         exclusions,
-        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
+        None,
     )
     .0
 }
@@ -6294,8 +6325,11 @@ fn line_available_segments_with_contour_bottom(
     content_left: f64,
     content_right: f64,
     exclusions: &[FloatExclusion],
-    windows_contour_minimum: f64,
+    compatibility_mode: Option<u32>,
 ) -> (smallvec::SmallVec<[(f64, f64); 2]>, bool) {
+    let windows = crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows;
+    let word_compatibility = compatibility_mode.filter(|_| windows);
     let single = || {
         smallvec::smallvec![line_available_segment_with_contour_bottom(
             line_top,
@@ -6304,14 +6338,14 @@ fn line_available_segments_with_contour_bottom(
             content_left,
             content_right,
             exclusions,
+            word_compatibility,
         )]
     };
     if content_right <= content_left {
         return (single(), false);
     }
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
-    let mut windows_square_drawing = crate::line_metrics::word_layout_platform()
-        == crate::line_metrics::WordLayoutPlatform::Windows;
+    let mut windows_square_drawing = windows;
     let mut windows_contour_drawing = windows_square_drawing;
     for exclusion in exclusions.iter().filter(|exclusion| {
         exclusion.overlaps_line(
@@ -6324,7 +6358,10 @@ fn line_available_segments_with_contour_bottom(
         )
     }) {
         if exclusion.wrap_text != WrapTextSide::BothSides {
-            return (single(), false);
+            let keep_whole_words = word_compatibility.is_some_and(|mode| mode >= 15)
+                && exclusion.square_drawing
+                && exclusion.polygon.is_none();
+            return (single(), keep_whole_words);
         }
         if exclusion.polygon.is_some() {
             windows_square_drawing = false;
@@ -6352,8 +6389,10 @@ fn line_available_segments_with_contour_bottom(
     }
     let minimum_width = if windows_square_drawing {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
+    } else if windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15) {
+        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
     } else if windows_contour_drawing {
-        windows_contour_minimum
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
     } else {
         BOTH_SIDES_MIN_SEGMENT_PX
     };
@@ -6442,7 +6481,7 @@ pub fn plan_usable_line_segments_around_floats(
         content_left,
         content_right,
         exclusions,
-        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
+        None,
     )
 }
 
@@ -6466,7 +6505,7 @@ pub fn plan_usable_line_segments_around_floats_with_exact_clearance(
         content_left,
         content_right,
         exclusions,
-        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
+        None,
     )
 }
 
@@ -6511,11 +6550,6 @@ pub fn plan_usable_line_segments_for_word(
     exact_clearance: bool,
     compatibility_mode: u32,
 ) -> Vec<FloatLineSegment> {
-    let windows_contour_minimum = if compatibility_mode >= 15 {
-        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
-    } else {
-        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
-    };
     if exact_clearance {
         plan_usable_line_segments_around_floats_impl::<true>(
             first_line_top,
@@ -6525,7 +6559,7 @@ pub fn plan_usable_line_segments_for_word(
             content_left,
             content_right,
             exclusions,
-            windows_contour_minimum,
+            Some(compatibility_mode),
         )
     } else {
         plan_usable_line_segments_around_floats_impl::<false>(
@@ -6536,7 +6570,7 @@ pub fn plan_usable_line_segments_for_word(
             content_left,
             content_right,
             exclusions,
-            windows_contour_minimum,
+            Some(compatibility_mode),
         )
     }
 }
@@ -6550,7 +6584,7 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
     content_left: f64,
     content_right: f64,
     exclusions: &[FloatExclusion],
-    windows_contour_minimum: f64,
+    compatibility_mode: Option<u32>,
 ) -> Vec<FloatLineSegment> {
     let mut skipped = 0usize;
     let mut skipped_height = 0.0;
@@ -6573,7 +6607,7 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
             content_left,
             content_right,
             exclusions,
-            windows_contour_minimum,
+            compatibility_mode,
         );
         let mut band_used = false;
         for (start_x, width) in segments {
