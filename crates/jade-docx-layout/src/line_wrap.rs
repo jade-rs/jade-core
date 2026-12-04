@@ -6282,6 +6282,7 @@ pub fn line_available_segments(
         content_left,
         content_right,
         exclusions,
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
     )
     .0
 }
@@ -6293,6 +6294,7 @@ fn line_available_segments_with_contour_bottom(
     content_left: f64,
     content_right: f64,
     exclusions: &[FloatExclusion],
+    windows_contour_minimum: f64,
 ) -> (smallvec::SmallVec<[(f64, f64); 2]>, bool) {
     let single = || {
         smallvec::smallvec![line_available_segment_with_contour_bottom(
@@ -6351,7 +6353,7 @@ fn line_available_segments_with_contour_bottom(
     let minimum_width = if windows_square_drawing {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
     } else if windows_contour_drawing {
-        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
+        windows_contour_minimum
     } else {
         BOTH_SIDES_MIN_SEGMENT_PX
     };
@@ -6440,6 +6442,7 @@ pub fn plan_usable_line_segments_around_floats(
         content_left,
         content_right,
         exclusions,
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
     )
 }
 
@@ -6463,6 +6466,7 @@ pub fn plan_usable_line_segments_around_floats_with_exact_clearance(
         content_left,
         content_right,
         exclusions,
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX,
     )
 }
 
@@ -6481,6 +6485,37 @@ pub fn plan_usable_line_segments_with_contour_font_box(
     exclusions: &[FloatExclusion],
     exact_clearance: bool,
 ) -> Vec<FloatLineSegment> {
+    plan_usable_line_segments_for_word(
+        first_line_top,
+        line_height,
+        contour_height,
+        physical_line_count,
+        content_left,
+        content_right,
+        exclusions,
+        exact_clearance,
+        14,
+    )
+}
+
+/// Plan physical bands with the document's Word contour-wrap compatibility.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_usable_line_segments_for_word(
+    first_line_top: f64,
+    line_height: f64,
+    contour_height: Option<f64>,
+    physical_line_count: usize,
+    content_left: f64,
+    content_right: f64,
+    exclusions: &[FloatExclusion],
+    exact_clearance: bool,
+    compatibility_mode: u32,
+) -> Vec<FloatLineSegment> {
+    let windows_contour_minimum = if compatibility_mode >= 15 {
+        WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
+    } else {
+        WINDOWS_CONTOUR_WRAP_MINIMUM_WIDTH_PX
+    };
     if exact_clearance {
         plan_usable_line_segments_around_floats_impl::<true>(
             first_line_top,
@@ -6490,6 +6525,7 @@ pub fn plan_usable_line_segments_with_contour_font_box(
             content_left,
             content_right,
             exclusions,
+            windows_contour_minimum,
         )
     } else {
         plan_usable_line_segments_around_floats_impl::<false>(
@@ -6500,10 +6536,12 @@ pub fn plan_usable_line_segments_with_contour_font_box(
             content_left,
             content_right,
             exclusions,
+            windows_contour_minimum,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
     first_line_top: f64,
     line_height: f64,
@@ -6512,6 +6550,7 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
     content_left: f64,
     content_right: f64,
     exclusions: &[FloatExclusion],
+    windows_contour_minimum: f64,
 ) -> Vec<FloatLineSegment> {
     let mut skipped = 0usize;
     let mut skipped_height = 0.0;
@@ -6534,6 +6573,7 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
             content_left,
             content_right,
             exclusions,
+            windows_contour_minimum,
         );
         let mut band_used = false;
         for (start_x, width) in segments {
