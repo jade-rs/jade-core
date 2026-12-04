@@ -196,14 +196,9 @@ pub(super) fn delete_range_with_tables(
     }
     let mut tables = Vec::new();
     let mut covered = HashSet::new();
-    for order in 0.. {
-        let Some(table) = ctx.document.table_by_order(order) else {
-            break;
-        };
-        let Some(id) = table.node_id else { continue };
-        let paragraphs = ctx.document.table_paragraphs(order);
+    ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
-            continue;
+            return;
         }
         if paragraphs.iter().all(|p| {
             *p >= start.paragraph
@@ -215,10 +210,10 @@ pub(super) fn delete_range_with_tables(
                     || (end.offset > 0
                         && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
         }) {
-            covered.extend(paragraphs);
+            covered.extend(paragraphs.iter().copied());
             tables.push(id);
         }
-    }
+    });
     if tables.is_empty() {
         return Ok(None);
     }

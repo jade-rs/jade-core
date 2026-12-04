@@ -115,21 +115,31 @@ impl WordDocument {
         None
     }
 
-    pub(crate) fn table_paragraphs(&self, table: usize) -> Vec<usize> {
-        let indices: HashMap<_, _> = (0..self.paragraph_count())
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+    /// Visits each bound table's paragraphs in document order. All tables
+    /// use the same index of editable surfaces, including nested stories.
+    pub(crate) fn visit_table_paragraphs(&self, mut visit: impl FnMut(XmlNodeId, &[usize])) {
+        let mut indices = None;
         let mut paragraphs = Vec::new();
-        if let Some(table) = self.table_by_order(table) {
+        let _: ControlFlow<()> = self.visit_body_tables(|table| {
+            let Some(id) = table.node_id else {
+                return ControlFlow::Continue(());
+            };
+            let indices = indices.get_or_insert_with(|| {
+                (0..self.paragraph_count())
+                    .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
+                    .collect::<HashMap<_, _>>()
+            });
+            paragraphs.clear();
             for row in &table.rows {
                 for cell in &row.cells {
-                    collect_row_paragraphs(&cell.blocks, &indices, &mut paragraphs);
+                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs);
                 }
             }
-        }
-        paragraphs.sort_unstable();
-        paragraphs.dedup();
-        paragraphs
+            paragraphs.sort_unstable();
+            paragraphs.dedup();
+            visit(id, &paragraphs);
+            ControlFlow::Continue(())
+        });
     }
 
     /// Cancelling our inserted row must not discard another author's later edits.
