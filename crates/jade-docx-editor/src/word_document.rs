@@ -30833,6 +30833,9 @@ impl WordDocument {
                 Ok(Some(id)) => id,
                 // Put the table back as it was rather than lose it.
                 failed => {
+                    // `create_table_element` gave the model the id of the
+                    // table that was never inserted.
+                    table.node_id = Some(table_node_id);
                     raw.insert_node_preserving_ids(parent_id, insert_index, removed)
                         .map_err(|err| err.to_string())?;
                     return Err(match failed {
@@ -31493,22 +31496,24 @@ impl WordDocument {
             .partition(|node| is_unit(node, "w:tr"));
         table.children = rest;
 
-        // The bookmark ends the edited document keeps: the rest of the
-        // document's, and the rebuilt table's. Read only once a deleted row
-        // or cell turns out to hold one.
+        // The range ends the edited document keeps: the rest of the
+        // document's, the rebuilt rows', and the old table's between the
+        // rows and cells that stay. Read only once a deleted row or cell
+        // turns out to hold one.
         let mut found = Vec::new();
         for row in &rows {
-            table_wrappers::bookmark_markers(row, &mut found);
+            table_wrappers::range_markers(row, &mut found);
         }
-        let in_table: HashSet<(bool, String)> = found
+        let in_rows: Vec<table_wrappers::RangeKey> = found
             .into_iter()
-            .filter_map(table_wrappers::bookmark_key)
+            .filter_map(table_wrappers::range_key)
             .collect();
-        let mut kept: Option<HashSet<(bool, String)>> = None;
+        let surviving_rows: HashSet<XmlNodeId> = old_ids.iter().filter_map(|(id, _)| *id).collect();
+        let mut kept: Option<HashSet<table_wrappers::RangeKey>> = None;
         let mut rescue = |deleted: &XmlElement| -> Vec<XmlNode> {
             let mut markers = Vec::new();
             for child in &deleted.children {
-                table_wrappers::bookmark_markers(child, &mut markers);
+                table_wrappers::range_markers(child, &mut markers);
             }
             if markers.is_empty() {
                 return Vec::new();
@@ -31516,19 +31521,23 @@ impl WordDocument {
             let kept = kept.get_or_insert_with(|| {
                 let mut found = Vec::new();
                 for child in &document_root.children {
-                    table_wrappers::bookmark_markers(child, &mut found);
+                    table_wrappers::range_markers(child, &mut found);
+                }
+                for child in &old_table.children {
+                    table_wrappers::between_unit_markers(child, &surviving_rows, &mut found);
                 }
                 found
                     .into_iter()
-                    .filter_map(table_wrappers::bookmark_key)
-                    .chain(in_table.iter().cloned())
+                    .filter_map(table_wrappers::range_key)
+                    .chain(in_rows.iter().cloned())
                     .collect()
             });
             markers
                 .into_iter()
                 .filter(|marker| {
-                    table_wrappers::bookmark_key(marker).is_some_and(|(start, id)| {
-                        kept.contains(&(!start, id.clone())) && !kept.contains(&(start, id))
+                    table_wrappers::range_key(marker).is_some_and(|(kind, start, id)| {
+                        kept.contains(&(kind, !start, id.clone()))
+                            && !kept.contains(&(kind, start, id))
                     })
                 })
                 .map(|marker| XmlNode::Element(marker.clone()))
