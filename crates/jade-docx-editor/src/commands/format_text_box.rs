@@ -1,8 +1,8 @@
 use crate::commands::format_image::ImageLayoutPreset;
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
-    ImagePosition, Run, RunImageKind, TextBoxBorderStyle, TextBoxVerticalAlignment, WrapMode,
-    WrapTextSide,
+    AnchorWrapDistances, ImagePosition, Run, RunImageKind, TextBoxBorderStyle,
+    TextBoxVerticalAlignment, WrapMode, WrapTextSide,
 };
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -269,16 +269,12 @@ impl Command for FormatTextBoxCommand {
                 align: Some(align.clone()),
             });
         }
-        for (destination, value) in [
-            (&mut text_box.layout.dist_top, self.spec.dist_top),
-            (&mut text_box.layout.dist_bottom, self.spec.dist_bottom),
-            (&mut text_box.layout.dist_left, self.spec.dist_left),
-            (&mut text_box.layout.dist_right, self.spec.dist_right),
-        ] {
-            if let Some(value) = value {
-                *destination = Some(value);
-            }
-        }
+        text_box.layout.set_wrap_distances(AnchorWrapDistances {
+            top: self.spec.dist_top,
+            bottom: self.spec.dist_bottom,
+            left: self.spec.dist_left,
+            right: self.spec.dist_right,
+        });
         for (destination, value) in [
             (&mut text_box.insets.left_px, self.spec.inset_left),
             (&mut text_box.insets.top_px, self.spec.inset_top),

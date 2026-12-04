@@ -47151,11 +47151,11 @@ where
         let radians = transform.rotation_deg.to_radians();
         let center_x = transform.x + transform.width / 2.0;
         let center_y = transform.y + transform.height / 2.0;
-        let windows_picture = kind == FloatingObjectKind::Image
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_layout = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_picture = windows_layout && kind == FloatingObjectKind::Image;
         let mut distances = layout.wrap_distances();
-        if let Some(anchor) = layout.options().wrap_distances.filter(|_| windows_picture) {
+        if let Some(anchor) = layout.options().wrap_distances.filter(|_| windows_layout) {
             // Word uses the anchor clearances, with a 9 pt horizontal default
             // when an attribute is omitted.
             distances = anchor;
@@ -47210,7 +47210,7 @@ where
                 polygon: None,
             });
         }
-        let legacy_contour = windows_picture
+        let legacy_contour = windows_layout
             && self
                 .document_east_asian_rules
                 .compatibility_mode
@@ -47242,9 +47242,9 @@ where
                         })
                         .collect::<Vec<_>>()
                         .into();
-                    // Legacy Word ignores vertical distances on picture
-                    // contours. Mode 15 applies both and keeps a line that
-                    // touches the padded lower edge in the wrap band.
+                    // Legacy Word ignores vertical distances on contours.
+                    // Modern Word applies both. On pictures it keeps a line
+                    // that touches the padded lower edge in the wrap band.
                     let (distance_top, distance_bottom) = if legacy_contour {
                         (0.0, 0.0)
                     } else {
