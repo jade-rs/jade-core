@@ -771,6 +771,21 @@ def check_picture_layers(output_dir, native_executable, system_fonts):
     )
 
 
+def check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_behind_picture_cases import behind_text_picture_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'behind-text-anchor-pictures' / f'word-{WORD_VERSION}.zip',
+        '3411a61da55ff237ec7aa07f39ba92a9da84ab5cd6cc7d823548c491608e8916',
+        {name for name, *_ in behind_text_picture_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True),
+    )
+
+
 def check_picture_reference_areas(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -861,6 +876,7 @@ def check(output_dir, native_executable, system_fonts):
     check_facing_drawings(output_dir, native_executable, system_fonts)
     check_picture_reference_areas(output_dir, native_executable, system_fonts)
     check_picture_layers(output_dir, native_executable, system_fonts)
+    check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_facing_cell_pictures_and_math(output_dir, native_executable, system_fonts)
     check_display_math_style_size(output_dir, native_executable, system_fonts)
 
