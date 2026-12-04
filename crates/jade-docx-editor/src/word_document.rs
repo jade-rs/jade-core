@@ -46218,12 +46218,46 @@ impl WordDocument {
             RunElement(XmlElement),
         }
 
-        fn flatten_node(node: XmlNode, out: &mut VecDeque<ChildToken>) {
+        fn retains_nested_insertion(container: &XmlElement, runs: &[Run]) -> bool {
+            if container.name != "w:ins"
+                || !container.children.iter().any(|child| {
+                    matches!(child, XmlNode::Element(element)
+                        if is_transparent_run_container(&element.name))
+                })
+            {
+                return false;
+            }
+            let mut members = runs.iter().enumerate().filter(|(_, run)| {
+                run.node_id
+                    .is_some_and(|id| WordDocument::element_contains_run_id(container, id))
+            });
+            let Some((first_index, first)) = members.next() else {
+                return false;
+            };
+            let Some(mark) = first.revision.as_ref() else {
+                return false;
+            };
+            // An unrelated edit leaves the wrapper's runs together and still
+            // marked as its insertion. A decision or a split keeps using the
+            // individual run marks to rebuild the affected part.
+            first.revision_node_id == Some(container.id)
+                && mark.kind == RevisionKind::Inserted
+                && members.enumerate().all(|(offset, (index, run))| {
+                    index == first_index + offset + 1
+                        && run.revision_node_id == Some(container.id)
+                        && run.revision.as_ref() == Some(mark)
+                })
+        }
+
+        fn flatten_node(node: XmlNode, runs: &[Run], out: &mut VecDeque<ChildToken>) {
             match node {
                 // A run holding a `w:ruby` is not a model run: it contains the
                 // base runs the model edits (see `rebuild_ruby_run`).
                 XmlNode::Element(element) if element.name == "w:r" && !is_ruby_run(&element) => {
                     out.push_back(ChildToken::RunElement(element));
+                }
+                XmlNode::Element(element) if retains_nested_insertion(&element, runs) => {
+                    out.push_back(ChildToken::NonRun(XmlNode::Element(element)));
                 }
                 // Revision wrappers come back from each run's own mark
                 // (`wrap_run_element`); keeping a move's wrapper as written
@@ -46235,7 +46269,7 @@ impl WordDocument {
                     ) =>
                 {
                     for child in element.children {
-                        flatten_node(child, out);
+                        flatten_node(child, runs, out);
                     }
                 }
                 // Preservation bridge only: non-revision run containers stay
@@ -46292,7 +46326,7 @@ impl WordDocument {
         let result_codes = Self::result_field_codes(&old_children, runs, open_at_start);
         let mut tokens = VecDeque::new();
         for node in old_children {
-            flatten_node(node, &mut tokens);
+            flatten_node(node, runs, &mut tokens);
         }
 
         let mut new_children = Vec::new();
@@ -46563,6 +46597,7 @@ impl WordDocument {
                 {
                     match tokens.pop_front().expect("front token should exist") {
                         ChildToken::NonRun(XmlNode::Element(mut container)) => {
+                            let insertion = (container.name == "w:ins").then_some(container.id);
                             let mut updated = 0usize;
                             // One pass in run order: a run already in the
                             // container is updated in place, and a new one (a
@@ -46574,6 +46609,11 @@ impl WordDocument {
                             // doubled its text in the file.
                             let mut previous_run_id = None;
                             while run_index < runs.len() {
+                                if insertion.is_some()
+                                    && runs[run_index].revision_node_id != insertion
+                                {
+                                    break;
+                                }
                                 if let Some(run_id) = runs[run_index].node_id {
                                     if !Self::element_contains_run_id(&container, run_id) {
                                         let elsewhere = tokens.iter().any(|token| match token {
@@ -46608,7 +46648,7 @@ impl WordDocument {
                                     container = updated_container;
                                     runs[run_index].node_id = Some(updated_run_id);
                                     runs[run_index].text_node_id = text_id;
-                                    runs[run_index].revision_node_id = None;
+                                    runs[run_index].revision_node_id = insertion;
                                     previous_run_id = Some(updated_run_id);
                                     updated += 1;
                                     run_index += 1;
@@ -50823,6 +50863,70 @@ mod tests {
             paragraph,
             r#"<w:p><w:smartTag w:uri="u" w:element="e"><w:r><w:t>A</w:t></w:r></w:smartTag><w:r><w:t>C</w:t></w:r></w:p>"#
         );
+    }
+
+    #[test]
+    fn editing_beside_a_smart_tag_keeps_its_insertion_revision() {
+        use crate::commands::insert_text::InsertTextCommand;
+
+        let inserted = concat!(
+            r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:smartTag w:uri="u" w:element="e"><w:r><w:t>a</w:t></w:r>"#,
+            "<w:r><w:t>b</w:t></w:r></w:smartTag></w:ins>"
+        );
+        let source =
+            format!("<w:p><w:r><w:t>AB</w:t></w:r>{inserted}<w:r><w:t>CD</w:t></w:r></w:p>");
+        for tracked in [false, true] {
+            let mut document = load_single_paragraph_document(&source);
+            if tracked {
+                document.set_revision_session(Some(RevisionSession {
+                    author: Some("Reviewer".into()),
+                    ..RevisionSession::default()
+                }));
+            }
+            let mut selection = None;
+            let mut executor = CommandExecutor::new();
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            for text in ["Z", "Y"] {
+                executor
+                    .execute(
+                        Box::new(InsertTextCommand::new(
+                            SelectionRange::collapsed(TextPosition::new(0, 1)),
+                            text.into(),
+                            None,
+                        )),
+                        &mut ctx,
+                    )
+                    .unwrap();
+                let xml = exported_body_xml(ctx.document);
+                assert!(xml.contains(inserted), "tracked={tracked}: {xml}");
+            }
+            let xml = exported_body_xml(ctx.document);
+            let reopened = load_single_paragraph_document(&xml);
+            let runs = &reopened.paragraph(0).unwrap().runs;
+            for text in ["a", "b"] {
+                let run = runs.iter().find(|run| run.text == text).unwrap();
+                let revision = run.revision.as_ref().unwrap();
+                assert_eq!(revision.id.as_deref(), Some("7"));
+                assert_eq!(revision.author.as_deref(), Some("Other"));
+            }
+
+            let mut accepted = load_single_paragraph_document(&xml);
+            accepted
+                .accept_revisions(None, None, None, Some("7"))
+                .unwrap();
+            let accepted_xml = exported_body_xml(&accepted);
+            assert!(accepted_xml.contains("<w:smartTag"), "{accepted_xml}");
+            assert!(!accepted_xml.contains(r#"w:id="7""#), "{accepted_xml}");
+
+            let mut rejected = load_single_paragraph_document(&xml);
+            rejected
+                .reject_revisions(None, None, None, Some("7"))
+                .unwrap();
+            let rejected_xml = exported_body_xml(&rejected);
+            assert!(!rejected_xml.contains("<w:smartTag"), "{rejected_xml}");
+            assert!(!rejected_xml.contains(r#"w:id="7""#), "{rejected_xml}");
+        }
     }
 
     #[test]
