@@ -30433,18 +30433,22 @@ where
                         && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
                     .and_then(|borders| {
                         // Word fits the divider with the last line of a
-                        // continuing box. A closing edge also reserves space
-                        // when an exact or minimum height sets the line spacing.
+                        // continuing box. An automatic line reserves the
+                        // closing padding; a fixed-height line also needs
+                        // room for the closing stroke.
                         borders.outgoing.and_then(|outgoing| outgoing.separator)
                             .map(|(width, padding)| width + padding)
                             .or_else(|| {
-                                if paragraph_style.exact_line_spacing || windows_minimum_leading > 0.0 {
-                                    borders.incoming
-                                        .and(borders.bottom.as_ref())
-                                        .map(|edge| edge.width_px + edge.space_px)
-                                } else {
-                                    None
-                                }
+                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
+                                    let stroke = if paragraph_style.exact_line_spacing
+                                        || windows_minimum_leading > 0.0
+                                    {
+                                        edge.width_px
+                                    } else {
+                                        0.0
+                                    };
+                                    edge.space_px + stroke
+                                })
                             })
                     })
                     .unwrap_or(0.0);

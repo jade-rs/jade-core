@@ -370,6 +370,55 @@ def generate_close_leading_width_controls(output, fixtures=FIXTURES):
         yield name
 
 
+def close_auto_column_fit_variants():
+    seed = f'{PREFIX}hairline-join-close-side-double-size8-space0-column'
+    for kind, padding, columns in product(('close', 'dash'), (0, 2, 4), (1, 2)):
+        yield seed, f'{seed}-auto-fit-{kind}-bottom{padding}-cols{columns}', kind, padding, columns
+
+
+def generate_close_auto_column_fit(output, fixtures=FIXTURES):
+    for seed, name, kind, padding, columns in close_auto_column_fit_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        if kind == 'dash':
+            if xml.count('w:val="dashSmallGap"') != 6:
+                raise ValueError(f'Expected six close-dash sides in {seed}')
+            xml = xml.replace('w:val="dashSmallGap"', 'w:val="dashed"')
+        xml, count = re.subn(r'(<w:bottom\b[^>]* w:space=)"4"',
+                             lambda match: f'{match[1]}"{padding}"', xml)
+        old_height = 'w:h="3900"'
+        old_columns = '<w:cols w:space="720" w:num="2"/>'
+        if count != 3 or xml.count(old_height) != 1 or xml.count(old_columns) != 1:
+            raise ValueError(f'Expected three box borders in a two-column section in {seed}')
+        xml = xml.replace(old_height, 'w:h="3500"')
+        if columns == 1:
+            xml = xml.replace(old_columns, '<w:cols w:space="720"/>')
+        parts['word/document.xml'] = xml.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def close_narrow_column_variants():
+    for width, padding, height in product((6, 12), (0, 4), (3420, 3500)):
+        base = f'{PREFIX}hairline-join-close-side-double-size'
+        yield f'{base}8-space{padding}-column', f'{base}{width}-space{padding}-column-paper{height}', width, height
+
+
+def generate_close_narrow_columns(output, fixtures=FIXTURES):
+    for seed, name, width, height in close_narrow_column_variants():
+        with ZipFile(fixtures / f'{seed}.docx') as archive:
+            parts = {member: archive.read(member) for member in archive.namelist()}
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:(?:left|right)\b[^>]* w:sz=)"8"',
+                             lambda match: f'{match[1]}"{width}"', xml)
+        if count != 6 or xml.count('w:h="3900"') != 1:
+            raise ValueError(f'Expected six side edges and one original page height in {seed}')
+        parts['word/document.xml'] = xml.replace('w:h="3900"', f'w:h="{height}"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 if __name__ == '__main__':
     for fixture in generate_close_divider_spacing(FIXTURES):
         print(fixture)
@@ -410,4 +459,8 @@ if __name__ == '__main__':
     for fixture in generate_close_interior_tile_origins(FIXTURES):
         print(fixture)
     for fixture in generate_close_leading_width_controls(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_auto_column_fit(FIXTURES):
+        print(fixture)
+    for fixture in generate_close_narrow_columns(FIXTURES):
         print(fixture)
