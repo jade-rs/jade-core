@@ -25855,6 +25855,7 @@ where
                     &inline_maths,
                     column_right,
                     line_height,
+                    jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref),
                     options.shown_formatting_marks().paragraph_marks,
                     render_changes,
                     comment_ranges,
@@ -28697,6 +28698,7 @@ where
         inline_maths: &InlineMaths,
         column_right_edge: f64,
         line_height: f64,
+        auto_line_multiple: Option<f64>,
         show_formatting_marks: bool,
         render_changes: bool,
         comment_ranges: &[CommentRange],
@@ -30432,22 +30434,24 @@ where
                     .filter(|_| line_index + 1 == lines_len
                         && !matches!(wrapped_line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
                     .and_then(|borders| {
-                        // Word fits the divider with the last line of a
-                        // continuing box. An automatic line reserves the
-                        // closing padding; a fixed-height line also needs
-                        // room for the closing stroke.
+                        // Fit the separator with the last line of a continuing box.
                         borders.outgoing.and_then(|outgoing| outgoing.separator)
                             .map(|(width, padding)| width + padding)
                             .or_else(|| {
                                 borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
-                                    let stroke = if paragraph_style.exact_line_spacing
-                                        || windows_minimum_leading > 0.0
-                                    {
-                                        edge.width_px
-                                    } else {
-                                        0.0
-                                    };
-                                    edge.space_px + stroke
+                                    // A closing border fits beside the single-spaced
+                                    // band. Added automatic leading can extend past
+                                    // the body limit once the line has been placed.
+                                    let single_line_fit = auto_line_multiple
+                                        .filter(|&multiple| multiple > 1.0
+                                            && !has_inline_object
+                                            && paragraph_style.word_grid_line_sizing.is_none())
+                                        .map_or(fit_height, |multiple| {
+                                            (line_height / multiple)
+                                                .max(top_leading + content_height)
+                                                .min(fit_height)
+                                        });
+                                    edge.space_px + edge.width_px + single_line_fit - fit_height
                                 })
                             })
                     })
