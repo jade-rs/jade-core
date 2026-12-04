@@ -1746,6 +1746,7 @@ enum FloatingPaintObject<'a> {
     Image {
         run_index: usize,
         image: &'a RunImage,
+        anchor_offset: usize,
     },
     TextBox {
         run_index: usize,
@@ -24537,7 +24538,7 @@ where
         let numbering_consumed = pending_numbering.is_none();
         let mut floating_text_boxes: Vec<(usize, &RunTextBox)> = Vec::new();
         // Keep image metadata (including potentially large data URIs) in the runs.
-        let mut floating_images: Vec<(usize, &RunImage)> = Vec::new();
+        let mut floating_images: Vec<(usize, &RunImage, usize)> = Vec::new();
         let mut inline_images: HashMap<usize, (usize, &RunImage)> = HashMap::new();
         let mut inline_maths: InlineMaths = HashMap::new();
         let mut inline_text_boxes: HashMap<usize, (usize, RunTextBox)> = HashMap::new();
@@ -24839,7 +24840,7 @@ where
 
             if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
                 if matches!(image.layout.kind, RunImageKind::Floating) {
-                    floating_images.push((run_index, image));
+                    floating_images.push((run_index, image, current_pos));
                     continue;
                 }
 
@@ -25281,7 +25282,7 @@ where
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
         let mut paragraph_float_exclusions = Vec::new();
-        for (run_index, image) in &floating_images {
+        for (run_index, image, _) in &floating_images {
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
@@ -25847,7 +25848,13 @@ where
         // order when producers reuse the same layer value.
         let mut floating_paint_objects = floating_images
             .into_iter()
-            .map(|(run_index, image)| FloatingPaintObject::Image { run_index, image })
+            .map(
+                |(run_index, image, anchor_offset)| FloatingPaintObject::Image {
+                    run_index,
+                    image,
+                    anchor_offset,
+                },
+            )
             .chain(
                 floating_text_boxes
                     .into_iter()
@@ -25883,7 +25890,9 @@ where
         {
             let layer = self.begin_float_layer(object.layout());
             match object {
-                FloatingPaintObject::Image { run_index, image } => {
+                FloatingPaintObject::Image {
+                    run_index, image, ..
+                } => {
                     let _ = self.render_floating_image(
                         image,
                         paragraph_index,
@@ -25892,6 +25901,7 @@ where
                         line_height,
                         Some(&mut cache_hyperlink_regions),
                         float_anchor_column,
+                        None,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -26453,7 +26463,16 @@ where
         {
             let layer = self.begin_float_layer(object.layout());
             match object {
-                FloatingPaintObject::Image { run_index, image } => {
+                FloatingPaintObject::Image {
+                    run_index,
+                    image,
+                    anchor_offset,
+                } => {
+                    let text_anchor = self.floating_picture_text_anchor(
+                        paragraph_index,
+                        anchor_offset,
+                        &image.layout,
+                    );
                     let _ = self.render_floating_image(
                         image,
                         paragraph_index,
@@ -26462,6 +26481,7 @@ where
                         line_height,
                         Some(&mut cache_hyperlink_regions),
                         float_anchor_column,
+                        text_anchor,
                     )?;
                 }
                 FloatingPaintObject::TextBox {
@@ -32956,6 +32976,7 @@ where
         line_height: f64,
         hyperlink_regions_out: Option<&mut Vec<CachedHyperlinkRegion>>,
         anchor_column: Option<(f64, f64)>,
+        text_anchor: Option<(f64, f64)>,
     ) -> Result<Option<f64>, JsValue> {
         if !matches!(image.layout.kind, RunImageKind::Floating) {
             return Ok(None);
@@ -32974,6 +32995,7 @@ where
             paragraph_start_y,
             line_height,
             anchor_column,
+            text_anchor,
         );
 
         // Always record the object region for hit-testing and selection
@@ -35861,6 +35883,7 @@ where
             paragraph_start_y,
             line_height,
             anchor_column,
+            None,
         );
         let result = self.render_floating_text_box_inner(
             text_box,
@@ -46136,6 +46159,34 @@ where
         self.selection.clamp_position(position)
     }
 
+    fn floating_picture_text_anchor(
+        &self,
+        paragraph_index: usize,
+        offset: usize,
+        layout: &RunImageLayout,
+    ) -> Option<(f64, f64)> {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        if word_layout_platform() != WordLayoutPlatform::Windows
+            || layout.wrap != WrapMode::None
+            || !layout.position_h.as_ref().is_some_and(|position| {
+                position.relative_from.as_deref() == Some("character")
+                    && position.offset_px.is_some()
+            }) && !layout
+                .position_v
+                .as_ref()
+                .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
+        {
+            return None;
+        }
+        let (x, line) = self.selection.floating_anchor_at_position(TextPosition {
+            paragraph: paragraph_index,
+            offset,
+        })?;
+        // A paragraph may finish on another page. Its earlier lines cannot
+        // be painted into the current page as if they were local coordinates.
+        ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_floating_object_transform(
         &self,
@@ -46146,6 +46197,7 @@ where
         paragraph_start_y: f64,
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
+        text_anchor: Option<(f64, f64)>,
     ) -> FloatingObjectTransform {
         if let Some(preview) = self.object_transform_preview.as_ref() {
             if preview.target == target {
@@ -46163,12 +46215,32 @@ where
                 layout
                     .position_h
                     .as_ref()
-                    .map(|pos| self.resolve_horizontal_position(pos, width, anchor_column))
+                    .map(|pos| {
+                        if let (Some((x, _)), Some(offset)) = (text_anchor, pos.offset_px) {
+                            if pos.relative_from.as_deref() == Some("character") {
+                                return x + offset;
+                            }
+                        }
+                        self.resolve_horizontal_position(pos, width, anchor_column)
+                    })
                     .unwrap_or(self.margin_left),
                 layout
                     .position_v
                     .as_ref()
                     .map(|pos| {
+                        if let Some((_, top)) = text_anchor {
+                            if pos.relative_from.as_deref() == Some("line") {
+                                if let Some(offset) = pos.offset_px {
+                                    return top + offset;
+                                }
+                                match pos.align.as_deref() {
+                                    Some("top") => return top,
+                                    Some("center") => return top - height * 0.5,
+                                    Some("bottom") => return top - height,
+                                    _ => {}
+                                }
+                            }
+                        }
                         self.resolve_vertical_position(pos, paragraph_start_y, line_height, height)
                     })
                     .unwrap_or(paragraph_start_y),
@@ -46235,6 +46307,7 @@ where
             paragraph_start_y,
             line_height,
             anchor_column,
+            None,
         );
         let radians = transform.rotation_deg.to_radians();
         let rotated_width =
@@ -86903,6 +86976,7 @@ mod tests {
             &layout,
             120.0,
             20.0,
+            None,
             None,
         );
 
