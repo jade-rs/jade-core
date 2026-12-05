@@ -8,6 +8,7 @@
 //! result leaves the field, and undo gives a note's field back.
 
 use jade_docx_editor::commands::delete_text::{DeleteDirection, DeleteTextCommand};
+use jade_docx_editor::commands::insert_text::InsertTextCommand;
 use jade_docx_editor::word_document::{RevisionSession, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::io::Write as _;
@@ -1265,6 +1266,167 @@ fn a_deletion_across_paragraphs_takes_a_computed_field() {
 
     session.undo();
     assert!(export(&session.document) == before, "undo");
+}
+
+#[test]
+fn a_whole_complex_field_across_paragraphs_is_deleted_with_its_code() {
+    use jade_docx_editor::commands::CommandExecutor;
+    use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
+    use jade_docx_headless_api::HeadlessEditRequest;
+
+    let body = concat!(
+        r#"<w:p><w:r><w:t>Xa</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> REF Target </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>01</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>23</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>bY</w:t></w:r></w:p>"#,
+    );
+    let source = common::package(body, &[]);
+    for replacement in ["", "New"] {
+        let mut session = common::Session::new(tracking(&source));
+        let before = export(&session.document);
+        let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(1, 3));
+        if replacement.is_empty() {
+            session.run(Box::new(DeleteTextCommand::new(
+                range,
+                DeleteDirection::Backward,
+            )));
+        } else {
+            session.run(Box::new(InsertTextCommand::new(
+                range,
+                replacement.into(),
+                None,
+            )));
+        }
+        let tracked = export(&session.document);
+        let saved = common::part(&tracked, "word/document.xml");
+        let xml = roxmltree::Document::parse(&saved).unwrap();
+        let field: Vec<_> = xml.descendants().filter(is_field_part).collect();
+        assert_eq!(field.len(), 4, "{saved}");
+        assert!(saved.contains("<w:delInstrText"), "{saved}");
+        assert!(
+            field.iter().all(|&node| deletion_id(node).is_some()),
+            "{saved}"
+        );
+        if replacement.is_empty() {
+            let end_id = deletion_id(*field.last().unwrap()).unwrap();
+            for (command, accept) in [("accept_revisions", true), ("reject_revisions", false)] {
+                let by_id = decided(&tracked, accept, Some(&end_id));
+                check_cross_paragraph_field_decision(&by_id, accept);
+
+                let result_id = xml
+                    .descendants()
+                    .find(|node| node.has_tag_name("delText") && node.text() == Some("23"))
+                    .and_then(deletion_id)
+                    .unwrap();
+                let request: HeadlessEditRequest = serde_json::from_value(serde_json::json!({
+                    "commands": [{
+                        "type": command,
+                        "revision_targets": [
+                            { "paragraph": 1, "start_offset": 0, "end_offset": 2, "id": result_id }
+                        ]
+                    }]
+                }))
+                .unwrap();
+                let mut document = common::load(&tracked);
+                apply_headless_commands_with_executor_to_document(
+                    &mut document,
+                    &mut CommandExecutor::new(),
+                    None,
+                    &request,
+                )
+                .unwrap();
+                check_cross_paragraph_field_decision(&common::document_xml(&document), accept);
+            }
+        }
+
+        let accepted = decided(&tracked, true, None);
+        let xml = roxmltree::Document::parse(&accepted).unwrap();
+        assert!(
+            !xml.descendants().any(|node| is_field_part(&node)),
+            "{accepted}"
+        );
+        assert_eq!(shown_text(&xml), format!("X{replacement}Y"), "{accepted}");
+
+        let rejected = decided(&tracked, false, None);
+        let xml = roxmltree::Document::parse(&rejected).unwrap();
+        assert_eq!(shown_text(&xml), "Xa0123bY", "{rejected}");
+        assert_eq!(
+            xml.descendants().filter(is_field_part).count(),
+            4,
+            "{rejected}"
+        );
+        assert!(rejected.contains(" REF Target "), "{rejected}");
+        assert!(!rejected.contains("<w:del"), "{rejected}");
+
+        session.undo();
+        assert_eq!(export(&session.document), before);
+        session.redo();
+        assert_eq!(export(&session.document), tracked);
+    }
+}
+
+fn check_cross_paragraph_field_decision(saved: &str, accept: bool) {
+    let xml = roxmltree::Document::parse(saved).unwrap();
+    let parts: Vec<_> = xml.descendants().filter(is_field_part).collect();
+    if accept {
+        assert!(parts.is_empty(), "{saved}");
+    } else {
+        assert_eq!(parts.len(), 4, "{saved}");
+        assert!(
+            parts.iter().all(|&node| deletion_id(node).is_none()),
+            "{saved}"
+        );
+        assert!(shown_text(&xml).contains("0123"), "{saved}");
+    }
+}
+
+#[test]
+fn a_cross_paragraph_field_at_the_selection_edges_is_deleted_only_when_whole() {
+    let body = concat!(
+        r#"<w:p><w:r><w:t>X</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> REF Target </w:instrText></w:r></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>23</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>Y</w:t></w:r></w:p>"#,
+    );
+    let source = common::package(body, &[]);
+    for (start, whole, surviving) in [
+        (TextPosition::new(0, 1), true, "XY"),
+        (TextPosition::new(1, 1), false, "X2Y"),
+    ] {
+        let mut session = common::Session::new(tracking(&source));
+        session.run(Box::new(DeleteTextCommand::new(
+            SelectionRange::new(start, TextPosition::new(2, 0)),
+            DeleteDirection::Forward,
+        )));
+        let tracked = export(&session.document);
+        let saved = common::part(&tracked, "word/document.xml");
+        let xml = roxmltree::Document::parse(&saved).unwrap();
+        let parts: Vec<_> = xml.descendants().filter(is_field_part).collect();
+        assert_eq!(parts.len(), 4, "{saved}");
+        assert!(
+            parts
+                .iter()
+                .all(|&node| deletion_id(node).is_some() == whole),
+            "{saved}"
+        );
+
+        let accepted = decided(&tracked, true, None);
+        let xml = roxmltree::Document::parse(&accepted).unwrap();
+        assert_eq!(
+            xml.descendants().filter(is_field_part).count(),
+            if whole { 0 } else { 4 },
+            "{accepted}"
+        );
+        assert_eq!(shown_text(&xml), surviving, "{accepted}");
+        let rejected = decided(&tracked, false, None);
+        let xml = roxmltree::Document::parse(&rejected).unwrap();
+        assert_eq!(shown_text(&xml), "X23Y", "{rejected}");
+        assert_eq!(
+            xml.descendants().filter(is_field_part).count(),
+            4,
+            "{rejected}"
+        );
+    }
 }
 
 /// A tracked deletion takes a field Word computes (PAGE) that sits next to

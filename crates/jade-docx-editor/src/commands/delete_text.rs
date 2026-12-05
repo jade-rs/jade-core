@@ -15,8 +15,8 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result, joined_spans,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    split_runs_at_preserving_source, unprotected_spans, CommentAnchors, DeletedFields,
-    ZeroWidthRuns,
+    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
+    CommentAnchors, DeletedFields, ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 
@@ -1173,6 +1173,11 @@ impl DeleteTextCommand {
                     (Some(ParagraphRangeUndo::begin(ctx, range)?), None)
                 };
             let result = (|| -> Result<(), String> {
+                let field_code = ctx.document.cross_paragraph_field_code(
+                    start.paragraph..=end.paragraph,
+                    TextPosition::new(start.paragraph, start_offset),
+                    TextPosition::new(end.paragraph, end_offset),
+                );
                 for index in start.paragraph..=end.paragraph {
                     let (from, to) = if index == start.paragraph {
                         (start_offset, start_len)
@@ -1186,31 +1191,7 @@ impl DeleteTextCommand {
                             .ok_or("selected paragraph is unavailable")?;
                         (0, len)
                     };
-                    if from >= to {
-                        // Its pictures, shapes and text boxes in the range are
-                        // marked even when it has no text there.
-                        if ctx.document.mark_covered_objects_deleted(index) {
-                            ctx.document.sync_paragraph_text_preserving_drawings(index);
-                        }
-                        continue;
-                    }
-                    let spans = ctx
-                        .document
-                        .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
-                        .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
-                        if !ctx.document.apply_deletion_revision(
-                            index,
-                            *span_start,
-                            span_end - span_start,
-                        ) {
-                            return Err("could not record cross-paragraph deletion".into());
-                        }
-                    }
-                    if !spans.is_empty() {
-                        ctx.document.sync_paragraph_text_preserving_drawings(index);
-                    }
+                    record_cross_paragraph_deletion(ctx.document, index, from, to, &field_code)?;
                 }
                 for index in (start.paragraph..end.paragraph).rev() {
                     ctx.document.mark_deleted_paragraph_break(index)?;
