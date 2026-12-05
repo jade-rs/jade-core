@@ -1382,6 +1382,22 @@ def check_fixed_picture_break_sequences(output_dir, native_executable, system_fo
         )
 
 
+def check_fixed_picture_page_then_column(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_page_then_column_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-page-then-column' / f'word-{WORD_VERSION}.zip',
+        '27bf1252698aa7a5b984100e79723dfddf27ff779375a9235fdbb0914186c9f2',
+        {name for name, *_ in fixed_picture_page_then_column_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1894,6 +1910,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts)
     check_fixed_picture_break_anchor_order(output_dir, native_executable, system_fonts)
     check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts)
+    check_fixed_picture_page_then_column(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

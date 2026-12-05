@@ -172,3 +172,29 @@ def generate_fixed_picture_combined_break_run_cases(output, fixtures=FIXTURES):
 
 def generate_fixed_picture_consecutive_page_break_cases(output, fixtures=FIXTURES):
     yield from generate_fixed_picture_break_sequences(output, fixed_picture_consecutive_page_break_variants, fixtures)
+
+
+def fixed_picture_page_then_column_variants():
+    for position, mode in product(range(3), (14, 15)):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-column-leading-compat{mode}'
+        yield f'{seed}-page-column-anchor{position}', seed, ('page', 'column'), position
+
+
+def generate_fixed_picture_leading_flow_cases(output, variants, fixtures):
+    for name, seed, sequence, position in variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        drawing = re.search(DRAWING_RUN, text)
+        hard_break = re.search(r'<w:r><w:br w:type="column"/></w:r>', text)
+        assert hard_break is not None and drawing is not None and hard_break.end() < drawing.start(), name
+        runs = [f'<w:r><w:br w:type="{kind}"/></w:r>' for kind in sequence]
+        runs.insert(position, drawing[0])
+        parts['word/document.xml'] = (
+            text[:hard_break.start()] + ''.join(runs) + text[hard_break.end():drawing.start()] + text[drawing.end():]
+        ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_fixed_picture_page_then_column_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(output, fixed_picture_page_then_column_variants, fixtures)
