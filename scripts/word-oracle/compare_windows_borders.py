@@ -49,11 +49,11 @@ def matches_ink(color, ink):
         abs(component - target) < tolerance for component, target in zip(color, ink))
 
 
-def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False, dash_rectangles=None):
+def rectangles(path, *, ink=(0., 0., 0.), visible_ink_only=False, dash_rectangles=None, allow_raster=False):
     result = []
     with pymupdf.open(path) as document:
         for page in document:
-            if page.get_images():
+            if page.get_images() and (not allow_raster or visible_ink_only):
                 raise ValueError('Raster content cannot serve as a vector border reference')
             clips = []
             groups = []
@@ -138,15 +138,15 @@ def uncovered(source, target, tolerance=TOLERANCE_PT):
     return failures
 
 
-def compare(word_path, native_path, *, ink=(0., 0., 0.), visible_ink_only=False):
+def compare(word_path, native_path, *, ink=(0., 0., 0.), visible_ink_only=False, allow_raster=False):
     with pymupdf.open(word_path) as word_document, pymupdf.open(native_path) as native_document:
         if len(word_document) != len(native_document):
             raise ValueError('Page count differs')
         for a, b in zip(word_document, native_document):
             if any(abs(x - y) > TOLERANCE_PT for x, y in zip(a.rect, b.rect)):
                 raise ValueError('Unscaled page geometry differs')
-    word = rectangles(word_path, ink=ink, visible_ink_only=visible_ink_only)
-    native = rectangles(native_path, ink=ink, visible_ink_only=visible_ink_only)
+    word = rectangles(word_path, ink=ink, visible_ink_only=visible_ink_only, allow_raster=allow_raster)
+    native = rectangles(native_path, ink=ink, visible_ink_only=visible_ink_only, allow_raster=allow_raster)
     if len(word) != len(native):
         raise ValueError('Page count differs')
     result = []
