@@ -3,6 +3,7 @@ from itertools import product
 
 from generate_windows_fixed_float_flow_cases import DRAWING_RUN
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_picture_stack_cases import set_offset
 from generate_windows_script_cases import write
 
 def boundary_variants():
@@ -85,5 +86,39 @@ def generate_paired_fixed_anchor_overlap_order(output, fixtures=FIXTURES):
         parts = read_seed(fixtures, seed)
         xml = parts['word/document.xml'].decode()
         parts['word/document.xml'] = without_drawing_overlap(xml, name, 1, end).encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+def horizontal_reference_variants(markers=('column', 'page', 'column-column'), heights=(182, 196)):
+    for marker, reference, height in product(markers, ('page', 'margin'), heights):
+        stem = f'word-windows-paired-fixed-anchor-no-overlap-{marker}-equal'
+        seed = stem if height == 182 else f'{stem}-196'
+        name = f'word-windows-paired-fixed-anchor-{marker}-horizontal-{reference}-{height}'
+        yield name, seed, reference, 80 if reference == 'page' else 20, height
+
+
+def horizontal_boundary_variants():
+    return horizontal_reference_variants(('column',), (194, 195, 204))
+
+
+def horizontal_span_variants():
+    seed = 'word-windows-paired-fixed-anchor-no-overlap-page-equal'
+    for offset in (180, 188, 195, 213, 226):
+        name = f'word-windows-paired-fixed-anchor-page-horizontal-span-{offset}'
+        yield name, seed, 'page', offset, 182
+
+
+def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=FIXTURES):
+    for name, seed, reference, offset, height in cases:
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        if height not in (182, 196):
+            assert xml.count('w:h="3920"') == 2, name
+            xml = xml.replace('w:h="3920"', f'w:h="{height*20}"')
+        drawings = list(re.finditer(DRAWING_RUN, xml))
+        assert len(drawings) == 3, name
+        picture = drawings[-1]
+        updated = set_offset('H', reference, offset, picture[0])
+        parts['word/document.xml'] = (xml[:picture.start()] + updated + xml[picture.end():]).encode()
         write(output / (name + '.docx'), parts)
         yield name

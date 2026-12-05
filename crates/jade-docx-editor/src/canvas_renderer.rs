@@ -25597,10 +25597,35 @@ where
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
         {
-            layout_text.len()
+            let leading_columns = layout_text.len()
                 - layout_text
                     .trim_start_matches(jade_docx_reader::COLUMN_BREAK_CHAR)
-                    .len()
+                    .len();
+            let mut fixed_after_breaks = floating_images
+                .iter()
+                .map(|(_, image, offset)| (&image.layout, *offset))
+                .chain(
+                    floating_text_boxes
+                        .iter()
+                        .map(|(_, text_box, offset)| (&text_box.layout, *offset)),
+                )
+                .filter(|(layout, offset)| {
+                    *offset >= leading_columns && float_lookahead::page_top_bottom_drawing(layout)
+                })
+                .map(|(layout, _)| layout);
+            // Once the first break moves past the last column, the later
+            // ones can use the new page's columns if the drawings are
+            // positioned independently of those columns.
+            if leading_columns > 1
+                && fixed_after_breaks
+                    .next()
+                    .is_some_and(float_lookahead::page_relative_top_bottom_drawing)
+                && fixed_after_breaks.all(float_lookahead::page_relative_top_bottom_drawing)
+            {
+                1
+            } else {
+                leading_columns
+            }
         } else {
             0
         };
@@ -26743,6 +26768,14 @@ where
             && leading_fixed_page_breaks > 0
             && owns_fixed_clearance)
             .then_some(float_anchor_page + leading_fixed_page_breaks);
+        let page_relative_clearance = pinned_clearance_page.is_some()
+            && floating_paint_objects
+                .iter()
+                .filter(|object| {
+                    float_lookahead::page_top_bottom_drawing(object.layout())
+                        && earlier_page_offset(object.anchor_offset(), object.layout()).is_none()
+                })
+                .all(|object| float_lookahead::page_relative_top_bottom_drawing(object.layout()));
         let split_widow_at_authored_breaks = destination_page_lookahead.is_some()
             && layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
         let replan_fixed_breaks = owns_fixed_clearance
@@ -27038,14 +27071,82 @@ where
                         float_line_bottom_leading,
                     );
                 }
-                // The next paragraph's drawing wraps the suffix in the
-                // destination column, after its authored page and column breaks.
-                let destination_lookahead = destination_page_lookahead
-                    .take_if(|(offset, _)| {
-                        *offset == resume_from && self.current_page_number != lines_start.0
+                if page_relative_clearance
+                    && pinned_clearance_page == Some(self.current_page_number)
+                    && after_leading_breaks
+                    && self.column_index + 1 < self.column_layout.count()
+                    && adjusted_style.as_ref().is_some_and(|style| {
+                        let skipped = style.skipped_float_height_before(0, line_height);
+                        skipped > 0.0
+                            && self.current_y + skipped + line_height
+                                > self.effective_body_bottom()
+                                    + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
                     })
-                    .and_then(|(_, mut lookahead)| {
-                        self.position_after_page_break_lookahead(&mut lookahead)
+                {
+                    // A page-relative drawing remains where it was placed
+                    // when its anchor text can flow into a free column.
+                    let top = self.current_column_top();
+                    let free_column = (self.column_index + 1..self.column_layout.count()).find(|&column| {
+                        let left = self.column_layout.start_x(column);
+                        let right = left + self.column_layout.width(column);
+                        self.active_float_exclusions.iter().all(|entry| {
+                            let bounds = &entry.bounds;
+                            entry.page_number != self.current_page_number
+                                || bounds.top >= top + line_height
+                                || bounds.bottom <= top
+                                || bounds.fixed_wrap_span.is_some_and(|(start, end)| {
+                                    left >= end || right <= start
+                                })
+                        })
+                    });
+                    if let Some(column) = free_column {
+                        while self.column_index < column {
+                            self.advance_to_next_column()?;
+                        }
+                        self.sync_column_state(
+                            &mut x,
+                            &mut column_x,
+                            &mut column_width,
+                            &mut column_right,
+                        );
+                        continue;
+                    }
+                }
+                // A horizontally page-relative drawing can also wrap the
+                // text before the last column break on the destination page.
+                let earlier_column = destination_page_lookahead.as_ref().and_then(|(end, lookahead)| {
+                    if resume_from >= *end
+                        || self.current_page_number == lines_start.0
+                        || !lookahead.has_page_horizontal_wrap()
+                    {
+                        return None;
+                    }
+                    let mut column = self.column_index;
+                    for ch in layout_text[resume_from..*end].chars() {
+                        if float_lookahead::advance_leading_break(
+                            ch,
+                            &mut column,
+                            self.column_layout.count(),
+                        ) == Some(true)
+                        {
+                            return None;
+                        }
+                    }
+                    (column > self.column_index).then_some(column)
+                });
+                let mut last_fragment = destination_page_lookahead.take_if(|(offset, _)| {
+                    *offset == resume_from && self.current_page_number != lines_start.0
+                });
+                let destination_lookahead = last_fragment
+                    .as_mut()
+                    .map(|(_, lookahead)| (lookahead, self.column_index))
+                    .or_else(|| {
+                        let column = earlier_column?;
+                        let (_, lookahead) = destination_page_lookahead.as_mut()?;
+                        Some((lookahead, column))
+                    })
+                    .and_then(|(lookahead, column)| {
+                        self.position_after_page_break_lookahead(lookahead, column)
                             .then_some(lookahead)
                     });
                 if let Some(lookahead) = destination_lookahead {
@@ -27128,78 +27229,98 @@ where
                         let next_column = self.column_index + 1;
                         let bottom = self.effective_body_bottom();
                         let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
-                        if next_column < self.column_layout.count()
-                            && cleared.skipped_float_height_before(0, line_height) > 0.0
-                            && lines.get(..1).is_some_and(|first| {
-                                self.current_y + height_of(first, &cleared) > bottom + epsilon
-                            })
-                            && natural.get(..1).is_some_and(|first| {
-                                self.current_column_top() + height_of(first, style)
-                                    <= bottom + epsilon
-                            })
-                            && (lookahead.anchor_drawings_follow_leading_columns((
-                                self.current_column_x(),
-                                self.current_column_width(),
-                            )) || bounds.iter().all(|exclusion| {
-                                    let x = self.column_layout.start_x(next_column);
-                                    let width = self.column_layout.width(next_column);
-                                    exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
-                                        x >= right || x + width <= left
-                                    })
-                                }))
-                        {
-                            // The suffix can use the free column while the
-                            // following drawing retains its original column.
-                            self.advance_preserving_fixed_drawing_column(lookahead.anchor_element())?;
-                            self.sync_column_state(
-                                &mut x,
-                                &mut column_x,
-                                &mut column_width,
-                                &mut column_right,
-                            );
-                            continue;
-                        }
-                        let cleared_height = height_of(&lines, &cleared);
-                        if let Some(anchor_column) = self.lookahead_anchor_flow_column(
-                            &lookahead,
-                            cleared_height,
-                            bottom_border,
-                            options,
-                            numbering_part,
-                            numbering_counter,
-                            deleted_numbering_offsets,
-                            section_index,
-                        )? {
-                            if anchor_column != self.column_index {
-                                fixed_anchor_next_column = Some((
-                                    self.current_page_number,
-                                    self.column_index,
-                                    lookahead.anchor_element(),
-                                ));
-                            } else {
-                                destination_page_exclusions =
-                                    Some((self.current_page_number, bounds));
-                                if lookahead.keep_anchor_leading_columns() {
-                                    fixed_leading_column_pin =
-                                        Some(float_lookahead::FloatLookaheadPin {
-                                            element: lookahead.anchor_element(),
-                                            page_number: self.current_page_number,
-                                            column_index: self.column_index,
-                                            shift: 0.0,
-                                            fixed_drawing_column: None,
-                                            keep_leading_columns: true,
-                                        });
-                                }
+                        if earlier_column.is_some() {
+                            // Leave the lookahead pending for the final text
+                            // fragment. Use it here only when the cleared
+                            // lines and the anchor band can share this page.
+                            if lines
+                                .iter()
+                                .position(|line| line.break_kind == LineBreakKind::Column)
+                                .is_some_and(|end| {
+                                    self.current_y + height_of(&lines[..=end], &cleared)
+                                        <= bottom + epsilon
+                                })
+                                && bounds.iter().all(|exclusion| {
+                                    exclusion.fixed_wrap_span.is_some()
+                                        && exclusion.bottom + line_height <= bottom + epsilon
+                                })
+                            {
+                                *style = cleared;
                             }
-                            *style = cleared;
-                        } else if self.column_index > 0
-                            && next_column == self.column_layout.count()
-                            && self.current_y + natural_height + bottom_border <= bottom + epsilon
-                            && cleared_height > natural_height + epsilon
-                        {
-                            // There is no further column on this page. Keep
-                            // the suffix and move the drawing with its anchor.
-                            defer_fixed_anchor_from_page = Some(self.current_page_number);
+                        } else {
+                            if next_column < self.column_layout.count()
+                                && cleared.skipped_float_height_before(0, line_height) > 0.0
+                                && lines.get(..1).is_some_and(|first| {
+                                    self.current_y + height_of(first, &cleared) > bottom + epsilon
+                                })
+                                && natural.get(..1).is_some_and(|first| {
+                                    self.current_column_top() + height_of(first, style)
+                                        <= bottom + epsilon
+                                })
+                                && (lookahead.anchor_drawings_follow_leading_columns((
+                                    self.current_column_x(),
+                                    self.current_column_width(),
+                                )) || bounds.iter().all(|exclusion| {
+                                        let x = self.column_layout.start_x(next_column);
+                                        let width = self.column_layout.width(next_column);
+                                        exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
+                                            x >= right || x + width <= left
+                                        })
+                                    }))
+                            {
+                                // The suffix can use the free column while the
+                                // following drawing retains its original column.
+                                self.advance_preserving_fixed_drawing_column(lookahead.anchor_element())?;
+                                self.sync_column_state(
+                                    &mut x,
+                                    &mut column_x,
+                                    &mut column_width,
+                                    &mut column_right,
+                                );
+                                continue;
+                            }
+                            let cleared_height = height_of(&lines, &cleared);
+                            if let Some(anchor_column) = self.lookahead_anchor_flow_column(
+                                &lookahead,
+                                cleared_height,
+                                bottom_border,
+                                options,
+                                numbering_part,
+                                numbering_counter,
+                                deleted_numbering_offsets,
+                                section_index,
+                            )? {
+                                if anchor_column != self.column_index {
+                                    fixed_anchor_next_column = Some((
+                                        self.current_page_number,
+                                        self.column_index,
+                                        lookahead.anchor_element(),
+                                    ));
+                                } else {
+                                    destination_page_exclusions =
+                                        Some((self.current_page_number, bounds));
+                                    if lookahead.keep_anchor_leading_columns() {
+                                        fixed_leading_column_pin =
+                                            Some(float_lookahead::FloatLookaheadPin {
+                                                element: lookahead.anchor_element(),
+                                                page_number: self.current_page_number,
+                                                column_index: self.column_index,
+                                                shift: 0.0,
+                                                fixed_drawing_column: None,
+                                                keep_leading_columns: true,
+                                            });
+                                    }
+                                }
+                                *style = cleared;
+                            } else if self.column_index > 0
+                                && next_column == self.column_layout.count()
+                                && self.current_y + natural_height + bottom_border <= bottom + epsilon
+                                && cleared_height > natural_height + epsilon
+                            {
+                                // There is no further column on this page. Keep
+                                // the suffix and move the drawing with its anchor.
+                                defer_fixed_anchor_from_page = Some(self.current_page_number);
+                            }
                         }
                     }
                 }
@@ -48394,7 +48515,13 @@ where
                 wrap_text: WrapTextSide::BothSides,
                 fixed_wrap_span: (windows_layout
                     && float_lookahead::page_top_bottom_drawing(layout))
-                .then_some((box_left, box_right)),
+                .then(|| {
+                    if float_lookahead::page_relative_top_bottom_drawing(layout) {
+                        (box_left - distance_left, box_right + distance_right)
+                    } else {
+                        (box_left, box_right)
+                    }
+                }),
                 square_drawing: false,
                 polygon: None,
             });
