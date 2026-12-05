@@ -8380,8 +8380,14 @@ fn revision_groups(
 
     let mut revisions: Vec<(HeadlessRevisionSnapshot, Vec<Option<String>>)> = Vec::new();
     // A table row inserted or deleted is listed at its first paragraph.
+    let rows = word_doc.table_row_revisions();
+    let row_content = word_doc.row_content_deletion_ids(
+        rows.iter()
+            .filter(|row| row.mark.is_deletion())
+            .map(|row| (row.table, row.row)),
+    );
     let mut rows_by_paragraph: HashMap<_, Vec<_>> = HashMap::new();
-    for row in word_doc.table_row_revisions() {
+    for row in rows {
         if let Some(&paragraph) = row.paragraphs.first() {
             rows_by_paragraph.entry(paragraph).or_default().push(row);
         }
@@ -8434,7 +8440,13 @@ fn revision_groups(
             let run_start = offset;
             let run_end = run_start.saturating_add(run.text.len());
             offset = run_end;
-            let Some(mark) = run.revision.as_ref() else {
+            let Some(mark) = run.revision.as_ref().and_then(|mark| {
+                if mark.id.as_ref().is_some_and(|id| row_content.contains(id)) {
+                    mark.insertion.as_deref()
+                } else {
+                    Some(mark)
+                }
+            }) else {
                 continue;
             };
             let kind = match mark.kind {
@@ -8490,6 +8502,9 @@ fn revision_groups(
             revisions.extend(
                 paragraph_mark_revision_snapshots(element, paragraph_index, offset)
                     .into_iter()
+                    .filter(|snapshot| {
+                        snapshot.id.as_ref().is_none_or(|id| !row_content.contains(id))
+                    })
                     .map(|snapshot| {
                         let ids = vec![snapshot.id.clone()];
                         (snapshot, ids)
