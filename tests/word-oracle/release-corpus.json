@@ -68142,6 +68142,30 @@
     {
       "fixture": "word-windows-picture-join-before-4-leading-column-breaks",
       "docx_sha256": "64edadee4db3dbad5e9e95a196b0d49eac5e2d7f8e019b69f8d32883a423e0d3"
+    },
+    {
+      "fixture": "word-windows-picture-bottom-leading-2-columns-page-188",
+      "docx_sha256": "e30fc77284cc546131e9c71b0a30d478f2b41a736d8f600c87617e47980ff216"
+    },
+    {
+      "fixture": "word-windows-picture-bottom-leading-3-columns-page-188",
+      "docx_sha256": "392e9fff752036e123aa17f0a3770f6e69a852b79af90a88876ea016bd8edc68"
+    },
+    {
+      "fixture": "word-windows-picture-bottom-leading-4-columns-page-188",
+      "docx_sha256": "0679e30adbb4579a1417acb85843ed578830a3fce8d0a0b239ae59951f17d396"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-leading-2-columns-page-188",
+      "docx_sha256": "c2a48f6ec550b7b58af5df61e686fb61e1b5c703ad13e16cd52823802c2ebb13"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-leading-3-columns-page-188",
+      "docx_sha256": "b81453c50ea904caf99e41557bd26a0b84ffe67e16d772f716c9c489a1d27afb"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-leading-4-columns-page-188",
+      "docx_sha256": "eb8f93b0353d27600598a9901e4a86ae05318fd2aaabe06891c6fd058cf8d02f"
     }
   ]
 }
