@@ -32845,6 +32845,7 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && !column_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
+            let mut closing_fit_height = None;
             if !already_positioned && needs_vertical_space {
                 let single_spaced_fit = || {
                     auto_line_multiple
@@ -32907,6 +32908,14 @@ where
                     })
                     .unwrap_or(0.0);
                 let fit_height = fit_height + outgoing_extent;
+                if keep_next_tail_bands.is_some()
+                    && outgoing_extent > 0.0
+                    && paragraph_borders.as_ref().is_some_and(|borders| {
+                        borders.incoming.is_some() && borders.bottom.is_some()
+                    })
+                {
+                    closing_fit_height = Some(fit_height);
+                }
                 if !keeps_fixed_anchor_line {
                     self.ensure_space(fit_height)?;
                 }
@@ -33006,7 +33015,12 @@ where
                 let band_end = band_starts.get(required).copied().unwrap_or(lines.len());
                 if line_index + 1 == band_end && self.keep_next_tail_pending.is_some() {
                     self.keep_next_tail_pending = None;
-                    self.keep_next_tail_bottom = Some(self.current_y);
+                    // Measure the closing edge that the placement pass needs
+                    // with this line before deciding if the group fits.
+                    self.keep_next_tail_bottom = Some(closing_fit_height.map_or(
+                        self.current_y,
+                        |height| self.current_y.max(top + height),
+                    ));
                 }
             }
             if self.rendering_page_footnotes {
