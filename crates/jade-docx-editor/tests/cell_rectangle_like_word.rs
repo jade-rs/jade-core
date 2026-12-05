@@ -369,6 +369,58 @@ fn cut_copies_and_deletes_the_rectangle() {
     );
 }
 
+/// Entering a table copies all the cells Cut will remove.
+#[test]
+fn cut_entering_a_table_copies_every_cell_it_removes() {
+    let session = Session {
+        document: common::load(&common::package(&body(), &[])),
+        selection: Some(SelectionRange::new(
+            TextPosition::new(0, 2),
+            TextPosition::new(5, 1),
+        )),
+    };
+    let clip = session.copy_rich().unwrap();
+    let after = edit_xml(&body(), false, replace((0, 2), (5, 1), ""));
+    assert_eq!(cells(&after), grid(&[&["a3", "b3", "c3"]]));
+    assert_eq!(clip.plain_text(), "fore\na1\nb1\nc1\na2\nb2\nc2");
+}
+
+#[test]
+fn cut_leaving_a_table_copies_every_cell_it_removes() {
+    let session = Session {
+        document: common::load(&common::package(&body(), &[])),
+        selection: Some(SelectionRange::new(
+            TextPosition::new(10, 2),
+            TextPosition::new(8, 1),
+        )),
+    };
+    let clip = session.copy_rich().unwrap();
+    let after = edit_xml(&body(), false, replace((8, 1), (10, 2), ""));
+    assert_eq!(
+        cells(&after),
+        grid(&[&["a1", "b1", "c1"], &["a2", "b2", "c2"]])
+    );
+    assert_eq!(clip.plain_text(), "a3\nb3\nc3\naf");
+}
+
+#[test]
+fn cut_ending_at_a_row_start_keeps_that_row_out_of_the_copy() {
+    let session = Session {
+        document: common::load(&common::package(&body(), &[])),
+        selection: Some(SelectionRange::new(
+            TextPosition::new(0, 2),
+            TextPosition::new(4, 0),
+        )),
+    };
+    let clip = session.copy_rich().unwrap();
+    let after = edit_xml(&body(), false, replace((0, 2), (4, 0), ""));
+    assert_eq!(
+        cells(&after),
+        grid(&[&["a2", "b2", "c2"], &["a3", "b3", "c3"]])
+    );
+    assert_eq!(clip.plain_text(), "fore\na1\nb1\nc1");
+}
+
 /// The body paragraphs around the table, with deleted text in brackets.
 fn outside(xml: &str) -> (String, String) {
     let body = &xml[xml.find("<w:body>").unwrap()..];

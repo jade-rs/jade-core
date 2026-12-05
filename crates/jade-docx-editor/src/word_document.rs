@@ -923,6 +923,7 @@ mod section_revisions;
 mod signature_lines;
 #[path = "word_document/table_breaks.rs"]
 mod table_breaks;
+#[path = "word_document/table_clipboard.rs"]
 mod table_clipboard;
 pub use table_clipboard::NestedTableClipboard;
 #[path = "word_document/table_revisions.rs"]
@@ -1988,6 +1989,26 @@ impl CommentAnchorIds {
         removed.dedup();
         removed
     }
+}
+
+/// The paragraph and table structure of a selection crossing a table edge.
+pub struct ExpandedTableRowSelection {
+    /// Paragraph indices in document order and whether each is selected whole.
+    pub paragraphs: BTreeMap<usize, bool>,
+    /// The whole row ranges selected at the table edges.
+    pub tables: Vec<SelectedTableRows>,
+}
+
+/// Consecutive rows from a table entered or left by a selection.
+pub struct SelectedTableRows {
+    /// The table's XML identity, once the round-trip tree has been loaded.
+    pub table_node_id: Option<XmlNodeId>,
+    /// The table's depth-first order in the document.
+    pub table_order: usize,
+    /// The selected physical rows, excluding the end bound.
+    pub rows: std::ops::Range<usize>,
+    /// The selected paragraphs in those rows in clipboard order.
+    pub paragraphs: Vec<usize>,
 }
 
 /// A selection of whole cells within one body table. Paths stay valid when

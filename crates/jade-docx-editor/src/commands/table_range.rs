@@ -207,33 +207,6 @@ fn index_of(document: &WordDocument, id: XmlNodeId) -> Option<usize> {
         .find(|index| document.paragraph(*index).and_then(|p| p.node_id) == Some(id))
 }
 
-// The accepted-view coordinates used by server clients stop before trailing
-// deletions and start after leading deletions. Those invisible bytes do not
-// make a fully selected cell partial. Insertions and moved-to text still do.
-fn only_deleted_text(document: &WordDocument, paragraph: usize, from: usize, to: usize) -> bool {
-    let Some(paragraph) = document.paragraph(paragraph) else {
-        return false;
-    };
-    let mut offset = 0;
-    for run in &paragraph.runs {
-        let end = offset + run.text.len();
-        if offset < to
-            && end > from
-            && !run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
-        {
-            return false;
-        }
-        offset = end;
-    }
-    to <= offset
-}
-
-fn order_of(document: &WordDocument, id: XmlNodeId) -> Option<usize> {
-    (0..)
-        .take_while(|order| document.table_by_order(*order).is_some())
-        .find(|order| document.table_by_order(*order).and_then(|t| t.node_id) == Some(id))
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum TableDeletion {
     Range,
@@ -292,12 +265,12 @@ pub(super) fn delete_range_with_tables(
             TableDeletion::Range => paragraphs.iter().all(|p| {
                 *p >= start.paragraph
                 && *p <= end.paragraph
-                && (*p != start.paragraph || only_deleted_text(ctx.document, *p, 0, start.offset))
+                && (*p != start.paragraph || ctx.document.has_only_deleted_text(*p, 0, start.offset))
                 // The range end is exclusive. Reaching an empty cell at offset
                 // zero does not select that cell or its enclosing table.
                 && (*p != end.paragraph
                     || (end.offset > 0
-                        && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
+                        && ctx.document.has_only_deleted_text(*p, end.offset, len(ctx.document, *p))))
             }),
         };
         if selected {
@@ -323,36 +296,12 @@ pub(super) fn delete_range_with_tables(
             return;
         }
         row_tables.extend(paragraphs.iter().copied());
-        let Some(order) = order_of(ctx.document, id) else {
+        let Some(order) = ctx.document.table_order_for_node(id) else {
             return;
         };
         let rows = ctx.document.table_row_paragraphs(order);
-        let inside = if end_inside {
-            end.paragraph
-        } else {
-            start.paragraph
-        };
-        let Some(row) = rows.iter().position(|row| row.contains(&inside)) else {
+        let Some(selected) = ctx.document.rows_in_crossing_range(&rows, start, end) else {
             return;
-        };
-        let selected = if end_inside {
-            let at_row_start = rows[row].first() == Some(&end.paragraph)
-                && only_deleted_text(ctx.document, end.paragraph, 0, end.offset);
-            0..row + usize::from(!at_row_start)
-        } else {
-            // A text box in the row's last paragraph comes after it.
-            let last = rows[row]
-                .iter()
-                .rev()
-                .find(|p| ctx.document.is_body_paragraph_surface(**p));
-            let at_row_end = last == Some(&start.paragraph)
-                && only_deleted_text(
-                    ctx.document,
-                    start.paragraph,
-                    start.offset,
-                    len(ctx.document, start.paragraph),
-                );
-            row + usize::from(at_row_end)..rows.len()
         };
         if selected.is_empty() {
             return;
@@ -422,7 +371,9 @@ pub(super) fn delete_range_with_tables(
             .into_iter()
             .map(|(id, rows)| {
                 Ok((
-                    order_of(ctx.document, id).ok_or(CommandError::DocumentUnavailable)?,
+                    ctx.document
+                        .table_order_for_node(id)
+                        .ok_or(CommandError::DocumentUnavailable)?,
                     rows,
                 ))
             })
