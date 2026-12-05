@@ -1162,3 +1162,155 @@ fn an_inline_picture_among_other_run_children_leaves_the_text_to_the_run() {
         );
     }
 }
+
+/// The source of the first `mc:AlternateContent` block, if any.
+fn alternate_source(bytes: &[u8]) -> Option<String> {
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let found = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((MC, "AlternateContent")));
+    found.map(|node| xml[node.range()].to_string())
+}
+
+/// Moving one picture writes its paragraph again; a picture Word wrote with
+/// a VML fallback elsewhere in it keeps the fallback, which still describes
+/// it.
+#[test]
+fn moving_another_picture_keeps_a_vml_fallback() {
+    for (name, children, expected) in [
+        (
+            "in text",
+            vec![t("AB"), alternate(), t("CD")],
+            "AB|7<F>{V}CD|3",
+        ),
+        ("own run", vec![alternate()], "|7<F>{V}|3"),
+    ] {
+        let seed = common::package(
+            &format!(
+                "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+                children.concat(),
+                floating(3)
+            ),
+            &[("a.png", common::png())],
+        );
+        let (_, before, after) = check_move(&seed, 1, &[expected]);
+        assert_eq!(
+            alternate_source(&after),
+            alternate_source(&before),
+            "{name}"
+        );
+        assert!(
+            drawing_source(&after, 3).unwrap().contains(MOVED_EXTENT),
+            "{name}"
+        );
+    }
+}
+
+/// A text box and a picture in one run with text: moving the picture
+/// patches it where it is and leaves the text box to the run.
+#[test]
+fn moving_a_picture_beside_a_text_box_keeps_both() {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let seed = body(&[t("AB"), text_box(&t("in")), t("CD"), floating(1), t("GH")]);
+    let mut session = common::Session::new(load(&seed));
+    let before = export(&session.document);
+    // The reader holds the picture and the text after it as a run of their
+    // own.
+    let run_index = session
+        .document
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .position(|run| run.image.is_some())
+        .unwrap();
+    session.run(Box::new(TransformObjectCommand::new(
+        FloatingObjectTarget {
+            paragraph_index: 0,
+            run_index,
+            kind: FloatingObjectKind::Image,
+        },
+        FloatingObjectTransform {
+            x: 40.0,
+            y: 30.0,
+            width: 200.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+        },
+    )));
+    let after = export(&session.document);
+    for bytes in [after.clone(), export(&common::load(&after))] {
+        let body = &layout(&bytes)[0];
+        assert!(body.starts_with("AB|9in"), "{body}");
+        assert!(body.ends_with("CD|1GHEF"), "{body}");
+        assert!(drawing_source(&bytes, 9).is_some());
+        assert!(drawing_source(&bytes, 1).unwrap().contains(MOVED_EXTENT));
+    }
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+    apply(&mut session, typing(1));
+    let typed = &layout(&export(&session.document))[0];
+    assert!(typed.starts_with("AxB|9in"), "{typed}");
+    assert!(typed.ends_with("CD|1GHEF"), "{typed}");
+}
+
+/// A picture in both branches of an `mc:AlternateContent` block, the fallback
+/// a DrawingML drawing too.
+fn alternate_both() -> String {
+    format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(1),
+        floating(2)
+    )
+}
+
+/// A block holding a drawing in both branches is one object at one offset:
+/// after a move, typing before it leaves it after the text it followed.
+#[test]
+fn a_drawing_in_both_alternate_branches_keeps_its_offset() {
+    let seed = common::package(
+        &body(&[t("AB"), alternate_both(), t("CD")]),
+        &[("a.png", common::png())],
+    );
+    let document = common::load(&seed);
+    let run = &document.paragraph(0).unwrap().runs[0];
+    assert_eq!(run.object_offsets(), [2]);
+    let (mut session, _, _) = check_move(&seed, 0, &["AB|1CDEF"]);
+    apply(&mut session, typing(1));
+    assert_eq!(layout(&export(&session.document)), ["AxB|1CDEF"]);
+}
+
+/// Undoing a deletion before such a block in a run of its own text gives
+/// the package back byte for byte.
+#[test]
+fn undoing_backspace_before_a_drawing_in_both_alternate_branches() {
+    let seed = format!(
+        "<w:p><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+        [t("AB"), alternate_both()].concat(),
+        inline(3),
+        t("CD"),
+        t("EF")
+    );
+    check("backspace", &seed, backspace(1), gives(&["B|1<F>|2|3CDEF"]));
+}
+
+/// A floating wps text box (docPr 9) whose content is `inner`, with a VML
+/// fallback text box.
+fn text_box(inner: &str) -> String {
+    let choice = format!(
+        r#"<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251670000" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="9" name="Text Box 9"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r>{inner}</w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+    );
+    let fallback = format!(
+        r##"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="tb9" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:251670000"><v:textbox><w:txbxContent><w:p><w:r>{inner}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"##
+    );
+    format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
+    )
+}

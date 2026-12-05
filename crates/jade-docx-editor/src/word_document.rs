@@ -44174,30 +44174,18 @@ impl WordDocument {
             .as_ref()
             .filter(|_| !preserved_text_box_drawing)
         {
+            let original = existing_text_box_drawing.clone();
             let drawing = Self::create_text_box_drawing_element(
                 doc,
                 text_box,
                 existing_text_box_drawing.take(),
                 vml_text_box_content.take(),
             );
-            Some(match text_box_alternate_content.take() {
-                Some((mut alternate, choice_index, drawing_index)) => {
-                    if let XmlNode::Element(choice) = &mut alternate.children[choice_index] {
-                        let at = drawing_index.min(choice.children.len());
-                        choice.children.insert(at, XmlNode::Element(drawing));
-                    }
-                    // The VML fallback described the box before this edit
-                    // and would be read back in preference to the rebuilt
-                    // choice (the reader takes whichever comes last), so a
-                    // moved or re-wrapped box would reopen at its old
-                    // frame. Word 2010 and later read the choice only.
-                    alternate.children.retain(|child| {
-                            !matches!(child, XmlNode::Element(element) if element.name == "mc:Fallback")
-                        });
-                    XmlNode::Element(alternate)
-                }
-                None => XmlNode::Element(drawing),
-            })
+            Some(Self::wrap_rebuilt_drawing(
+                drawing,
+                original,
+                text_box_alternate_content.take(),
+            ))
         } else {
             None
         };
@@ -44232,10 +44220,12 @@ impl WordDocument {
             }
             run_element.children.extend(reference_nodes);
             if let Some(image) = run.image.as_ref().filter(|_| !preserved_image_drawing) {
+                let original = existing_image_drawing.clone();
                 let drawing =
                     Self::create_image_drawing_element(doc, image, existing_image_drawing.take());
-                run_element.children.push(Self::wrap_rebuilt_image(
+                run_element.children.push(Self::wrap_rebuilt_drawing(
                     drawing,
+                    original,
                     image_alternate_content.take(),
                 ));
             }
@@ -44288,28 +44278,48 @@ impl WordDocument {
         let XmlNode::Element(drawing) = choice.children.remove(drawing_index) else {
             unreachable!("the choice's drawing is an element");
         };
+        let original = drawing.clone();
         let drawing = Self::create_image_drawing_element(doc, image, Some(drawing));
-        Self::wrap_rebuilt_image(drawing, Some((element, choice_index, drawing_index)))
+        Self::wrap_rebuilt_drawing(
+            drawing,
+            Some(original),
+            Some((element, choice_index, drawing_index)),
+        )
     }
 
-    /// A rebuilt picture's `w:drawing`, put back in the
-    /// `mc:AlternateContent` choice it was taken out of, if any.
-    fn wrap_rebuilt_image(
+    /// A rebuilt text box's or picture's `w:drawing`, put back in the
+    /// `mc:AlternateContent` choice it was taken out of, if any. `original`
+    /// is the drawing as it was before.
+    fn wrap_rebuilt_drawing(
         drawing: XmlElement,
+        original: Option<XmlElement>,
         alternate_content: Option<(XmlElement, usize, usize)>,
     ) -> XmlNode {
         let Some((mut alternate, choice_index, drawing_index)) = alternate_content else {
             return XmlNode::Element(drawing);
         };
+        // A drawing the edit left as it was (another object in the
+        // paragraph moved) goes back as it was, and its fallback, which
+        // still describes it, stays.
+        let unchanged =
+            original.filter(|original| section_revisions::same_markup(original, &drawing));
+        let changed = unchanged.is_none();
         if let XmlNode::Element(choice) = &mut alternate.children[choice_index] {
             let at = drawing_index.min(choice.children.len());
-            choice.children.insert(at, XmlNode::Element(drawing));
+            choice
+                .children
+                .insert(at, XmlNode::Element(unchanged.unwrap_or(drawing)));
         }
-        // As for a text box: the fallback describes the object before this
-        // edit and would be read instead.
-        alternate.children.retain(
-            |child| !matches!(child, XmlNode::Element(element) if element.name == "mc:Fallback"),
-        );
+        if changed {
+            // The VML fallback described the object before this edit and
+            // would be read back in preference to the rebuilt choice (the
+            // reader takes whichever comes last), so a moved or re-wrapped
+            // object would reopen at its old frame. Word 2010 and later
+            // read the choice only.
+            alternate.children.retain(|child| {
+                !matches!(child, XmlNode::Element(element) if element.name == "mc:Fallback")
+            });
+        }
         XmlNode::Element(alternate)
     }
 

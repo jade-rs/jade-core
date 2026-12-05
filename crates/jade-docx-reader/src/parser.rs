@@ -431,6 +431,12 @@ impl DocumentParser {
         // Where each of the run's drawings came among its text, and
         // whether one of them floats.
         let mut current_run_object_offsets: Vec<usize> = Vec::new();
+        // For each open `mc:AlternateContent`, how many objects the run had
+        // before it; for each open `mc:Fallback`, whether its block's choice
+        // already gave one. A fallback object is that object again and takes
+        // no place of its own among the run's text.
+        let mut alternate_content_offsets: Vec<usize> = Vec::new();
+        let mut fallback_repeats_choice: Vec<bool> = Vec::new();
         let mut current_run_has_floating_object = false;
         let mut current_run_text_box: Option<RunTextBox> = None;
         let mut current_text = String::new();
@@ -1957,9 +1963,21 @@ impl DocumentParser {
                                         .unwrap_or(false)
                             });
                         }
+                        b"mc:AlternateContent" => {
+                            alternate_content_offsets.push(current_run_object_offsets.len());
+                        }
+                        b"mc:Fallback" => {
+                            fallback_repeats_choice.push(
+                                alternate_content_offsets.last().is_some_and(|&before| {
+                                    current_run_object_offsets.len() > before
+                                }),
+                            );
+                        }
                         b"w:drawing" => {
-                            current_run_object_offsets
-                                .extend(current_run.as_ref().map(|run| run.text.len()));
+                            if fallback_repeats_choice.last() != Some(&true) {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                            }
                             if let Some(drawing) = self.parse_drawing(reader)? {
                                 current_run_has_floating_object |= drawing.is_floating();
                                 match drawing {
@@ -2030,8 +2048,10 @@ impl DocumentParser {
                                     _ => {}
                                 }
                             }
-                            current_run_object_offsets
-                                .extend(current_run.as_ref().map(|run| run.text.len()));
+                            if fallback_repeats_choice.last() != Some(&true) {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                            }
                             if let Some(image) =
                                 self.parse_vml_ole_object(reader, width_hint_px, height_hint_px)?
                             {
@@ -3715,6 +3735,12 @@ impl DocumentParser {
                 },
                 Ok(Event::End(ref e)) => match e.name().as_ref() {
                     b"w:background" => in_page_background = false,
+                    b"mc:AlternateContent" => {
+                        alternate_content_offsets.pop();
+                    }
+                    b"mc:Fallback" => {
+                        fallback_repeats_choice.pop();
+                    }
                     b"w:t" | b"w:delText" => {
                         in_text = false;
                         let text_to_push = Self::line_feeds_as_spaces(if current_text_preserve {
