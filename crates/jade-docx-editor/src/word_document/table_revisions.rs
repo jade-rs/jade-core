@@ -654,22 +654,12 @@ impl WordDocument {
     ) -> Result<bool, String> {
         let row_id = row_mark.id.as_deref().ok_or("row deletion has no ID")?;
         let mut paragraphs = Vec::new();
-        if let Some(table) = self.table_by_order(table) {
-            // A merge the row starts keeps its content: accepting the
-            // deletion moves it down to the next row.
-            let carried: Vec<usize> = Self::merges_carried_down(table, row)
-                .into_iter()
-                .map(|(cell, _, _)| cell)
-                .collect();
-            for (index, cell) in table
-                .rows
-                .get(row)
-                .into_iter()
-                .flat_map(|row| row.cells.iter().enumerate())
-            {
-                if !carried.contains(&index) {
-                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
-                }
+        if let Some(row) = self
+            .table_by_order(table)
+            .and_then(|table| table.rows.get(row))
+        {
+            for cell in &row.cells {
+                collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
             }
         }
 
