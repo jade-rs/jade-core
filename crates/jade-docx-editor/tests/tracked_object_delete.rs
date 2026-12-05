@@ -681,6 +681,41 @@ fn a_decided_revision_in_a_hyperlink_lets_go_of_its_runs() {
     assert!(text.starts_with("linkgonenew"), "{text:?}");
 }
 
+#[test]
+fn rejecting_a_multi_run_deletion_keeps_the_word_hyperlink() {
+    let body = concat!(
+        r#"<w:p><w:r><w:t>X</w:t></w:r><w:hyperlink w:anchor="Target"><w:del w:id="2" w:author="Me" w:date="2026-12-05T00:00:00Z">"#,
+        r#"<w:r><w:delText>0</w:delText></w:r><w:r><w:delText>1</w:delText></w:r>"#,
+        r#"</w:del></w:hyperlink><w:r><w:t>Y</w:t></w:r></w:p>"#,
+    );
+    let mut document = common::load(&common::package(body, &[]));
+    assert!(document.reject_revisions(None, None, None, None).unwrap() > 0);
+    let saved = export(&document);
+    let xml = document_xml(&saved);
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let hyperlink = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((W, "hyperlink")))
+        .unwrap();
+    assert_eq!(hyperlink.attribute((W, "anchor")), Some("Target"));
+    let text: String = hyperlink
+        .descendants()
+        .filter(|node| node.has_tag_name((W, "t")))
+        .filter_map(|node| node.text())
+        .collect();
+    assert_eq!(text, "01", "{xml}");
+    assert!(
+        !parsed.descendants().any(|node| node.has_tag_name((W, "del"))),
+        "{xml}"
+    );
+    let read_back = reopened_marks(&saved);
+    assert!(read_back.iter().all(|(_, mark, _)| mark.is_none()));
+    assert_eq!(
+        read_back.iter().map(|(text, _, _)| text.as_str()).collect::<String>(),
+        "X01Y"
+    );
+}
+
 mod grouping {
     use super::*;
     use jade_docx_editor::commands::Command;
