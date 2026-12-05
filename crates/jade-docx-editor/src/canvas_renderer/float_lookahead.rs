@@ -100,20 +100,23 @@ pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {
         && line_positioned(layout)
 }
 
-pub(super) fn has_single_floating_drawing(paragraph: &Paragraph) -> bool {
+pub(super) fn supports_line_pin(layout: &RunImageLayout, is_shape: bool) -> bool {
+    matches!(layout.wrap, WrapMode::Square | WrapMode::None)
+        || (is_shape && line_top_bottom_shape(layout))
+}
+
+pub(super) fn supports_grouped_line_wrap(paragraph: &Paragraph) -> bool {
     paragraph
         .runs
         .iter()
         .flat_map(|run| {
             run.image
                 .iter()
-                .map(|image| &image.layout)
-                .chain(run.text_box.iter().map(|text_box| &text_box.layout))
+                .map(|image| (&image.layout, false))
+                .chain(run.text_box.iter().map(|text_box| (&text_box.layout, true)))
         })
-        .filter(|layout| layout.kind == RunImageKind::Floating && !layout.hidden())
-        .take(2)
-        .count()
-        == 1
+        .filter(|(layout, _)| layout.kind == RunImageKind::Floating && !layout.hidden())
+        .all(|(layout, is_shape)| supports_line_pin(layout, is_shape))
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -190,7 +193,7 @@ where
             lookahead_layout(layout)
                 || (windows_modern
                     && line_top_bottom_shape(layout)
-                    && has_single_floating_drawing(anchor))
+                    && supports_grouped_line_wrap(anchor))
         };
         if !anchor.runs.iter().any(|run| {
             run.image
