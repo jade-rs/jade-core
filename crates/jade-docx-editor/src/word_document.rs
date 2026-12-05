@@ -38237,16 +38237,16 @@ impl WordDocument {
         write: bool,
     ) -> Result<(), String> {
         let result = if write {
-            let paragraph = self
+            let runs = self
                 .paragraph(index)
-                .cloned()
+                .map(|paragraph| paragraph.runs.clone())
                 .ok_or_else(|| "note paragraph XML is missing".to_string());
-            paragraph.and_then(|paragraph| {
+            runs.and_then(|runs| {
                 self.write_note_paragraph_xml(
                     &note.part,
                     &mut note.raw,
                     note.paragraph,
-                    &paragraph,
+                    runs,
                     DrawingsToUpdate::None,
                 )
             })
@@ -43666,8 +43666,8 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
-                let paragraph = match self.paragraph(paragraph_index) {
-                    Some(paragraph) => paragraph.clone(),
+                let runs = match self.paragraph(paragraph_index) {
+                    Some(paragraph) => paragraph.runs.clone(),
                     None => return,
                 };
                 let paragraph_ordinal = match self
@@ -43683,7 +43683,7 @@ impl WordDocument {
                     kind,
                     &note_id,
                     paragraph_ordinal,
-                    &paragraph,
+                    runs,
                     drawings,
                 );
             }
@@ -43852,7 +43852,7 @@ impl WordDocument {
         kind: NoteKind,
         note_id: &str,
         paragraph_ordinal: usize,
-        paragraph: &Paragraph,
+        runs: Vec<Run>,
         drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
@@ -43893,13 +43893,7 @@ impl WordDocument {
                 )
             })?;
 
-        self.write_note_paragraph_xml(
-            &part_path,
-            &mut notes_doc,
-            paragraph_id,
-            paragraph,
-            drawings,
-        )
+        self.write_note_paragraph_xml(&part_path, &mut notes_doc, paragraph_id, runs, drawings)
     }
 
     fn write_note_paragraph_xml(
@@ -43907,7 +43901,7 @@ impl WordDocument {
         part_path: &str,
         notes_doc: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
-        paragraph: &Paragraph,
+        mut runs: Vec<Run>,
         drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
         let old_children = {
@@ -43916,7 +43910,6 @@ impl WordDocument {
                 .ok_or_else(|| "failed to locate note paragraph".to_string())?;
             std::mem::take(&mut paragraph_element.children)
         };
-        let mut runs = paragraph.runs.clone();
         let mut new_children =
             Self::build_paragraph_children_in(notes_doc, old_children, &mut runs, drawings, &[]);
         // The generic writer prunes contentless runs. An empty text run in
