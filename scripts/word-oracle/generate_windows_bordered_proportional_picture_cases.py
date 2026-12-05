@@ -55,9 +55,9 @@ def small_picture_border_variants():
         yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
 
 
-def column_picture_border_variants(layout):
+def column_picture_border_variants(layout, heights=(147, 153, 163, 173, 190)):
     seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
-    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), (147, 153, 163, 173, 190)):
+    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), heights):
         yield f'{seed}-border-{mode}-{layout}-page-{height}', seed, mode, height
 
 
@@ -89,10 +89,12 @@ def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2
         if column_layout is not None:
             columns = '<w:cols w:space="720"/>'
             assert xml.count(columns) == 1, name
-            xml = xml.replace(columns, '<w:cols w:space="720" w:num="2"/>')
-            if column_layout == 'wide-columns':
-                xml = xml.replace('<w:pgSz w:w="12240"', '<w:pgSz w:w="18400"', 1)
-            elif column_layout == 'split-columns':
+            count = 3 if column_layout == 'three-columns' else 2
+            xml = xml.replace(columns, f'<w:cols w:space="720" w:num="{count}"/>')
+            page_width = {'wide-columns': 18400, 'three-columns': 17400}.get(column_layout)
+            if page_width is not None:
+                xml = xml.replace('<w:pgSz w:w="12240"', f'<w:pgSz w:w="{page_width}"', 1)
+            if column_layout == 'split-columns':
                 picture_text = xml.index('Paint order sample line 2')
                 properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
                 xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
