@@ -448,6 +448,49 @@ fn a_deletion_inside_the_result_keeps_the_field() {
     }
 }
 
+#[test]
+fn a_tracked_deletion_entering_a_simple_field_keeps_it_reviewable() {
+    for wrap in [Wrap::None, Wrap::Hyperlink, Wrap::Sdt] {
+        let source = common::package(&body(SIMPLE, wrap), &[]);
+        let mut session = common::Session::new(tracking(&source));
+        let before = export(&session.document);
+        let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 4));
+        session.run(Box::new(DeleteTextCommand::new(
+            range,
+            DeleteDirection::Backward,
+        )));
+        let tracked = export(&session.document);
+        let saved = first_paragraph(&common::part(&tracked, "word/document.xml"));
+        let xml = parse(&saved);
+        let deleted: Vec<_> = xml
+            .descendants()
+            .filter(|node| node.has_tag_name("delText"))
+            .collect();
+        let deleted_text: String = deleted.iter().filter_map(|node| node.text()).collect();
+        assert_eq!(deleted_text, "a01", "{wrap:?}: {saved}");
+        assert!(
+            deleted.iter().all(|&node| deletion_id(node).is_some()),
+            "{wrap:?}: {saved}"
+        );
+        assert!(!saved.contains("delInstrText"), "{wrap:?}: {saved}");
+        for (accept, visible) in [(true, "X23bY"), (false, "Xa0123bY")] {
+            let decided = first_paragraph(&decided(&tracked, accept, None));
+            let xml = parse(&decided);
+            assert_eq!(shown_text(&xml), visible, "{wrap:?}: {decided}");
+            let fields = xml.descendants().filter(|node| {
+                node.attribute((W, "instr")) == Some(" REF Target ")
+                    || (node.has_tag_name("instrText") && node.text() == Some(" REF Target "))
+            });
+            assert_eq!(fields.count(), 1, "{wrap:?}: {decided}");
+            assert!(!decided.contains("<w:del"), "{wrap:?}: {decided}");
+        }
+        session.undo();
+        assert_eq!(export(&session.document), before, "{wrap:?}");
+        session.redo();
+        assert_eq!(export(&session.document), tracked, "{wrap:?}");
+    }
+}
+
 /// Another author's tracked insertion holds the whole result: deleting it
 /// keeps that insertion around the deletion, and accepting every change
 /// leaves neither the field nor its text.
@@ -522,12 +565,7 @@ fn note_package(kind: &str, field: &str) -> Vec<u8> {
     cursor.into_inner()
 }
 
-/// The footnote's paragraph, from the saved package. An edit of a field's
-/// result marks the field to update (`w:dirty`), which undo leaves.
-fn footnote_paragraph(bytes: &[u8]) -> String {
-    note_paragraph(bytes, "footnote")
-}
-
+/// The note paragraph without the field's update flag for content checks.
 fn note_paragraph(bytes: &[u8], kind: &str) -> String {
     let xml = common::part(bytes, &format!("word/{kind}s.xml"));
     let start = xml.find(&format!(r#"<w:{kind} w:id="1">"#)).unwrap();
@@ -729,16 +767,9 @@ fn a_whole_note_field_is_deleted_with_its_code() {
 #[test]
 fn undo_restores_a_footnotes_field() {
     let mut failures = Vec::new();
-    // A complex field in a note comes back as a simple one, whatever the
-    // edit (#1424).
-    for field in [SIMPLE] {
+    for field in [SIMPLE, COMPLEX] {
         for tracked in [false, true] {
             for whole in [false, true] {
-                if whole && !tracked {
-                    // Untracked, undo of the whole field adds an empty
-                    // simple field to the note (#1424).
-                    continue;
-                }
                 let context = format!("tracked {tracked}, whole {whole}: {field}");
                 let mut document = common::load(&footnote_package(field));
                 if tracked {
@@ -746,7 +777,7 @@ fn undo_restores_a_footnotes_field() {
                 }
                 let index = document.footnote_paragraph_index("1").unwrap();
                 let mut session = common::Session::new(document);
-                let before = footnote_paragraph(&export(&session.document));
+                let before = common::part(&export(&session.document), "word/footnotes.xml");
                 let range = if whole {
                     whole_field_range(&session.document, index)
                 } else {
@@ -771,15 +802,15 @@ fn undo_restores_a_footnotes_field() {
                     range,
                     DeleteDirection::Backward,
                 )));
-                let after = footnote_paragraph(&export(&session.document));
+                let after = common::part(&export(&session.document), "word/footnotes.xml");
                 assert_ne!(after, before, "{context}");
                 session.undo();
-                let undone = footnote_paragraph(&export(&session.document));
+                let undone = common::part(&export(&session.document), "word/footnotes.xml");
                 if undone != before {
                     failures.push(format!("{context}: undo\n{undone}\n{before}"));
                 }
                 session.redo();
-                let redone = footnote_paragraph(&export(&session.document));
+                let redone = common::part(&export(&session.document), "word/footnotes.xml");
                 if redone != after {
                     failures.push(format!("{context}: redo\n{redone}\n{after}"));
                 }
