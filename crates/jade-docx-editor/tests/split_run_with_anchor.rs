@@ -1343,3 +1343,34 @@ fn text_box(inner: &str) -> String {
         r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
     )
 }
+
+#[test]
+fn undo_restores_the_ordered_controls_of_a_mixed_drawing_run() {
+    let symbol = r#"<w:sym w:font="Symbol" w:char="F041"/>"#;
+    let rendered_break = "<w:lastRenderedPageBreak/>";
+    for (control, command) in [
+        (symbol, typing(1)),
+        (symbol, backspace(1)),
+        (rendered_break, backspace(1)),
+        (rendered_break, bold(1, 3)),
+    ] {
+        let seed = body(&[t("AB"), control.into(), floating(1), t("CD")]);
+        let mut session = common::Session::new(load(&seed));
+        let before = export(&session.document);
+        apply(&mut session, command.clone());
+        let after = export(&session.document);
+        session.undo();
+        let restored = export(&session.document);
+        assert_eq!(
+            common::part(&restored, "word/document.xml"),
+            common::part(&before, "word/document.xml"),
+            "{control} {command}",
+        );
+        assert!(restored == before, "{control} {command}: original package");
+        session.redo();
+        assert!(
+            export(&session.document) == after,
+            "{control} {command}: redo"
+        );
+    }
+}

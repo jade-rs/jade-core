@@ -1,13 +1,20 @@
 use crate::document::Run;
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 
+use super::paragraph_undo::needs_full_run_xml;
 use super::{CommandContext, CommandError, CommandResult};
 
 #[derive(Clone)]
 pub(crate) struct ParagraphRunsBackup {
     pub paragraph_index: usize,
     pub runs: Vec<Run>,
-    run_properties_xml: Vec<(XmlNodeId, Option<XmlElement>)>,
+    run_xml: Vec<(XmlNodeId, RunXmlBackup)>,
+}
+
+#[derive(Clone)]
+enum RunXmlBackup {
+    Properties(Option<XmlElement>),
+    WholeRun(XmlElement),
 }
 
 pub(crate) fn capture_paragraph_runs(
@@ -30,22 +37,22 @@ pub(crate) fn capture_paragraph_runs(
             .document
             .paragraph(paragraph_index)
             .ok_or(CommandError::ParagraphUnavailable)?;
-        let run_properties_xml = if ctx.document.is_note_paragraph_surface(paragraph_index) {
+        let run_xml = if ctx.document.is_note_paragraph_surface(paragraph_index) {
             ctx.document
                 .note_paragraph_xml(paragraph_index)
-                .map(|(_, raw, _)| capture_run_properties_xml(&raw, &paragraph.runs))
+                .map(|(_, raw, _)| capture_run_xml(&raw, &paragraph.runs))
                 .unwrap_or_default()
         } else {
             ctx.document
                 .raw_document
                 .as_ref()
-                .map(|raw| capture_run_properties_xml(raw, &paragraph.runs))
+                .map(|raw| capture_run_xml(raw, &paragraph.runs))
                 .unwrap_or_default()
         };
         backups.push(ParagraphRunsBackup {
             paragraph_index,
             runs: paragraph.runs.clone(),
-            run_properties_xml,
+            run_xml,
         });
     }
     Ok(backups)
@@ -87,44 +94,47 @@ pub(crate) fn restore_paragraph_runs(
             let _ = ctx
                 .document
                 .update_note_paragraph_xml(backup.paragraph_index, |raw, _| {
-                    restore_run_properties_xml(raw, &backup.run_properties_xml);
+                    restore_run_xml(raw, &backup.run_xml);
                 });
         } else if let Some(raw) = ctx.document.raw_document.as_mut() {
-            restore_run_properties_xml(raw, &backup.run_properties_xml);
+            restore_run_xml(raw, &backup.run_xml);
         }
     }
     Ok(())
 }
 
-fn capture_run_properties_xml(
-    raw: &DocxXmlDocument,
-    runs: &[Run],
-) -> Vec<(XmlNodeId, Option<XmlElement>)> {
+fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXmlBackup)> {
     runs.iter()
         .filter_map(|run| {
             let id = run.node_id?;
             let element = raw.element(id)?;
+            if needs_full_run_xml(run, element) {
+                return Some((id, RunXmlBackup::WholeRun(element.clone())));
+            }
             let properties = element.children.iter().find_map(|child| match child {
                 XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
                 _ => None,
             });
-            Some((id, properties))
+            Some((id, RunXmlBackup::Properties(properties)))
         })
         .collect()
 }
 
-fn restore_run_properties_xml(
-    raw: &mut DocxXmlDocument,
-    snapshots: &[(XmlNodeId, Option<XmlElement>)],
-) {
-    for (id, properties) in snapshots {
+fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: &[(XmlNodeId, RunXmlBackup)]) {
+    for (id, backup) in snapshots {
         let Some(run) = raw.element_mut(*id) else {
             continue;
         };
-        run.children
-            .retain(|child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"));
-        if let Some(properties) = properties {
-            run.children.insert(0, XmlNode::Element(properties.clone()));
+        match backup {
+            RunXmlBackup::WholeRun(source) => *run = source.clone(),
+            RunXmlBackup::Properties(properties) => {
+                run.children.retain(
+                    |child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"),
+                );
+                if let Some(properties) = properties {
+                    run.children.insert(0, XmlNode::Element(properties.clone()));
+                }
+            }
         }
         raw.rebuild_index_for_subtree(*id);
     }

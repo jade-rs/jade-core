@@ -3,7 +3,9 @@ use super::delete_text::{
     range_tail_inline_xml, remove_whole_paragraphs, restore_multi_paragraph_edit, DeleteDirection,
     DeleteTextCommand, FoldedSelection,
 };
-use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
+use super::paragraph_undo::{
+    commented_body_paragraph, has_ordered_run_controls, ParagraphRangeUndo,
+};
 use super::raw_xml_undo::RawXmlUndo;
 use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
@@ -595,6 +597,7 @@ impl InsertTextCommand {
             let needs_original_xml = !ctx.document.is_note_paragraph_surface(start.paragraph)
                 && (start_offset < end_offset
                     || objects_only
+                    || has_ordered_run_controls(ctx, start.paragraph)
                     || (start_offset == 0
                         && ctx
                             .document

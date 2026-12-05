@@ -10,7 +10,8 @@
 
 use super::raw_xml_undo::RawXmlUndo;
 use super::{CommandContext, CommandError, CommandResult};
-use crate::document::Paragraph;
+use crate::document::{Paragraph, Run};
+use crate::docx_xml::{XmlElement, XmlNode};
 use crate::word_document::PackageStateSnapshot;
 
 /// What an in-place edit of a run of paragraphs can change.
@@ -135,4 +136,34 @@ pub(crate) fn commented_body_paragraph(ctx: &CommandContext<'_>, index: usize) -
         && ctx.document.paragraph(index).is_some_and(|paragraph| {
             !paragraph.comment_ranges.is_empty() || !paragraph.comment_markers.is_empty()
         })
+}
+
+/// A mixed run stores some text and placement information only in its XML.
+/// Re-syncing its model cannot reconstruct those authored children in order.
+pub(super) fn needs_full_run_xml(run: &Run, source: &XmlElement) -> bool {
+    !run.object_offsets().is_empty()
+        && source.children.iter().any(|child| {
+            matches!(child, XmlNode::Element(element)
+                if matches!(element.name.as_str(), "w:sym" | "w:lastRenderedPageBreak"))
+        })
+}
+
+pub(super) fn has_ordered_run_controls(ctx: &CommandContext<'_>, index: usize) -> bool {
+    let Some(raw) = ctx
+        .document
+        .raw_document
+        .as_ref()
+        .filter(|_| !ctx.document.is_note_paragraph_surface(index))
+    else {
+        return false;
+    };
+    ctx.document.paragraph(index).is_some_and(|paragraph| {
+        paragraph.runs.iter().any(|run| {
+            !run.object_offsets().is_empty()
+                && run
+                    .node_id
+                    .and_then(|id| raw.element(id))
+                    .is_some_and(|source| needs_full_run_xml(run, source))
+        })
+    })
 }
