@@ -241,3 +241,27 @@ fn a_nested_choice_resolves_names_from_the_enclosing_branch() {
     session.undo();
     assert_eq!(session.document.export_docx().unwrap(), before);
 }
+
+#[test]
+fn a_text_alternate_inside_a_run_keeps_its_style_scope_and_fallback() {
+    let body = format!(
+        r#"<w:p><w:r xmlns:local="{W14}"><w:rPr><w:i/></w:rPr><w:t>AB</w:t><mc:AlternateContent><mc:Choice Requires="local"><w:t>Choice text</w:t></mc:Choice><mc:Fallback><w:t>Fallback text</w:t></mc:Fallback></mc:AlternateContent><w:t>CD</w:t></w:r></w:p>"#
+    );
+    let mut session = common::Session::open(&body, &[]);
+    assert_eq!(paragraphs(&session.document), ["ABChoice textCD"]);
+    let before = session.document.export_docx().unwrap();
+    apply(
+        &mut session,
+        json!({ "type": "insert_text", "paragraph": 0, "offset": 5, "text": "x" }),
+    );
+    let after = session.document.export_docx().unwrap();
+    assert_eq!(paragraphs(&session.reopened()), ["ABChoxice textCD"]);
+    let xml = session.xml();
+    assert_eq!(branch_text(&xml, "Choice"), ["Choxice text"]);
+    assert_eq!(branch_text(&xml, "Fallback"), ["Fallback text"]);
+    assert_eq!(xml.matches("<w:i/>").count(), 4, "{xml}");
+    session.undo();
+    assert_eq!(session.document.export_docx().unwrap(), before);
+    session.redo();
+    assert_eq!(session.document.export_docx().unwrap(), after);
+}
