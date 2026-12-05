@@ -5,7 +5,7 @@ from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
 from generate_windows_script_cases import write
 
 BORDER_INK = '174D81'
-BORDER = '<w:{0} w:val="single" w:sz="8" w:space="2" w:color="{1}"/>'
+BORDER = '<w:{0} w:val="single" w:sz="8" w:space="{1}" w:color="{2}"/>'
 
 
 def bordered_picture_variants():
@@ -16,8 +16,25 @@ def bordered_picture_variants():
         yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
 
 
-def generate_bordered_pictures(output, fixtures=FIXTURES):
-    for name, seed, mode, height in bordered_picture_variants():
+def aligned_picture_border_variants():
+    for (pitch, alignment), mode, height in product(
+        ((180, 'bottom'), (276, 'baseline'), (360, 'center'), (480, 'top')),
+        ('bottom', 'box', 'join-after'), (147, 161, 178),
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{alignment}-28'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
+def picture_border_padding_variants(space):
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), (151, 156, 172)):
+        yield f'{seed}-border-{mode}-space-{space}-page-{height}', seed, mode, height
+
+
+def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2):
+    if cases is None:
+        cases = bordered_picture_variants()
+    for name, seed, mode, height in cases:
         parts = read_seed(fixtures, seed)
         xml = parts['word/document.xml'].decode()
         paragraphs = tuple(re.finditer(r'<w:p>.*?</w:p>', xml, re.S))
@@ -25,7 +42,7 @@ def generate_bordered_pictures(output, fixtures=FIXTURES):
         assert all(f'Paint order sample line {i}' in p[0] for i, p in enumerate(paragraphs, 1))
         targets = {'bottom': (1,), 'box': (1,), 'join-before': (0, 1), 'join-after': (1, 2)}
         edges = ('bottom',) if mode == 'bottom' else ('top', 'left', 'bottom', 'right', 'between')
-        borders = '<w:pBdr>' + ''.join(BORDER.format(edge, BORDER_INK) for edge in edges) + '</w:pBdr>'
+        borders = '<w:pBdr>' + ''.join(BORDER.format(edge, space, BORDER_INK) for edge in edges) + '</w:pBdr>'
         for index in reversed(targets[mode]):
             paragraph = paragraphs[index]
             changed = paragraph[0].replace('<w:pPr>', '<w:pPr>' + borders, 1)
