@@ -397,7 +397,7 @@ where
         outgoing: &jade_docx_reader::SectionRange,
         incoming: &jade_docx_reader::SectionRange,
         section: usize,
-    ) -> Option<Rc<ContinuousSectionFloats>> {
+    ) -> Option<Vec<Rc<ContinuousSectionFloats>>> {
         if jade_docx_layout::line_metrics::word_layout_platform()
             != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             || self.pageless_mode
@@ -419,8 +419,14 @@ where
             return None;
         }
         let elements = &document.body.as_ref()?.elements;
+        let mut anchors = Vec::new();
+        let mut exact_opening_height = 0.0;
+        let opening_limit =
+            (self.effective_body_bottom() - self.effective_body_top()).max(0.0) * count as f64;
         for anchor in incoming.start..incoming.end.min(elements.len()) {
-            let paragraph = elements[anchor].as_paragraph()?;
+            let Some(paragraph) = elements[anchor].as_paragraph() else {
+                break;
+            };
             if paragraph.properties.as_ref().is_some_and(|props| {
                 props.frame.is_some()
                     || props.section.is_some()
@@ -504,7 +510,7 @@ where
                 } else {
                     None
                 };
-                return Some(Rc::new(ContinuousSectionFloats {
+                anchors.push(Rc::new(ContinuousSectionFloats {
                     opening: incoming.start,
                     section,
                     section_end: incoming.end,
@@ -514,7 +520,7 @@ where
                     deferred_advance,
                     deferred_page: Cell::new(None),
                     shared_page: Cell::new(None),
-                    columns,
+                    columns: columns.clone(),
                     objects,
                 }));
             }
@@ -526,8 +532,25 @@ where
             }) {
                 break;
             }
+            // Exact line spacing gives a lower bound on the opening's
+            // height. Once even that cannot fit in the physical page's
+            // columns, later paragraphs cannot contribute wrap here.
+            if let Some(spacing) = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.spacing.as_ref())
+            {
+                if spacing.line_rule.as_deref() == Some("exact") {
+                    if let Ok(height) = self.resolve_paragraph_line_height_points(paragraph) {
+                        exact_opening_height += points_to_px(height);
+                    }
+                    if exact_opening_height > opening_limit {
+                        break;
+                    }
+                }
+            }
         }
-        None
+        (!anchors.is_empty()).then_some(anchors)
     }
 
     pub(super) fn float_lookahead_into_continuous_section(
@@ -1287,6 +1310,39 @@ where
                 object.height = Some(height);
             }
         }
+    }
+
+    pub(super) fn float_lookahead_wrap_top(
+        &self,
+        lookahead: &FloatLookahead,
+        paragraph_index: usize,
+    ) -> f64 {
+        if !lookahead.crosses_section() {
+            // Ordinary within-section lookahead keeps its existing priority.
+            return f64::NEG_INFINITY;
+        }
+        let anchor_index = paragraph_index + (lookahead.anchor_element - lookahead.source_element);
+        lookahead
+            .objects
+            .iter()
+            .filter_map(|object| {
+                self.floating_object_wrap_exclusion_in_column(
+                    FloatingObjectTarget {
+                        paragraph_index: anchor_index,
+                        run_index: object.run_index,
+                        kind: object.kind,
+                    },
+                    object.width.unwrap_or(lookahead.anchor_line_height),
+                    object.height.unwrap_or(lookahead.anchor_line_height),
+                    &object.layout,
+                    self.current_y,
+                    lookahead.anchor_line_height,
+                    object.anchor_column,
+                    None,
+                )
+                .map(|bounds| bounds.top)
+            })
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Wrap exclusions for the next paragraph's objects that this paragraph

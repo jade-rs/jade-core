@@ -1550,6 +1550,27 @@ def check_continuous_picture_pairs(output_dir, native_executable, system_fonts):
     )
 
 
+def check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import chained_band_variants, separate_anchors_variants
+
+    groups = (
+        ('continuous-picture-pair-separate-anchors', 'd4ea9e87888daedcf4255785367165f20fa5b1ff975d51608b254bfe1e108b0b',
+         separate_anchors_variants()),
+        ('continuous-picture-pair-chained-bands', '648ed7de02c13255c3e30995ae497d794f89de68d3238e753d725e4f4f8240f7', chained_band_variants()),
+    )
+    for group, digest, cases in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=2,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2071,6 +2092,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts)
     check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts)
     check_continuous_picture_pairs(output_dir, native_executable, system_fonts)
+    check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
