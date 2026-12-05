@@ -39582,11 +39582,20 @@ impl WordDocument {
     }
 
     pub fn paragraph(&self, index: usize) -> Option<&Paragraph> {
-        let surface = self.paragraph_surfaces.get(index)?;
+        Self::paragraph_on_surface(
+            self.document.as_deref()?,
+            self.paragraph_surfaces.get(index)?,
+        )
+    }
+
+    /// Resolves a captured surface against a live model or an undo snapshot.
+    fn paragraph_on_surface<'a>(
+        doc: &'a Document,
+        surface: &ParagraphSurface,
+    ) -> Option<&'a Paragraph> {
         match surface {
             ParagraphSurface::Math { .. } => None,
             ParagraphSurface::Body { path } => {
-                let doc = self.document.as_ref()?;
                 let body = doc.body.as_ref()?;
                 Self::locate_paragraph(&body.elements, path)
             }
@@ -39595,7 +39604,6 @@ impl WordDocument {
                 run_index,
                 block_path,
             } => {
-                let doc = self.document.as_ref()?;
                 let text_box = Self::locate_text_box(doc, host_path, *run_index)?;
                 Self::locate_paragraph(&text_box.blocks, block_path)
             }
@@ -39604,7 +39612,6 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
-                let doc = self.document.as_ref()?;
                 let note = kind.notes(doc).get(note_id)?;
                 Self::locate_paragraph(&note.body, path)
             }

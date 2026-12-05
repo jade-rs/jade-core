@@ -426,7 +426,7 @@ impl CommandExecutor {
         if let Some((before, paragraphs, selection_before)) = before {
             if let Some(raw) = before.raw_document.as_ref() {
                 ctx.document
-                    .record_formatting_changes(&paragraphs, raw)
+                    .record_formatting_changes(&paragraphs, &before.document, raw)
                     .map_err(CommandError::Custom)?;
             }
             if let Some(after) = ctx.document.snapshot_including_package() {

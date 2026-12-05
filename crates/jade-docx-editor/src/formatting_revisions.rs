@@ -63,12 +63,50 @@ fn signature(element: Option<&XmlElement>) -> String {
     result
 }
 
+/// Avoid building signatures for unchanged property trees. If the tree changed
+/// order, fall back to the signature's formatting-specific comparison.
+fn formatting_changed(before: Option<&XmlElement>, after: Option<&XmlElement>) -> bool {
+    fn equal(left: &XmlElement, right: &XmlElement) -> bool {
+        left.name == right.name
+            && left.attributes.len() == right.attributes.len()
+            && left
+                .attributes
+                .iter()
+                .zip(&right.attributes)
+                .all(|(left, right)| left.name == right.name && left.value == right.value)
+            && left.children.len() == right.children.len()
+            && left
+                .children
+                .iter()
+                .zip(&right.children)
+                .all(|(left, right)| match (left, right) {
+                    (XmlNode::Element(left), XmlNode::Element(right)) => equal(left, right),
+                    (XmlNode::Text(left), XmlNode::Text(right))
+                    | (XmlNode::CData(left), XmlNode::CData(right))
+                    | (XmlNode::Comment(left), XmlNode::Comment(right)) => left == right,
+                    _ => false,
+                })
+    }
+    match (before, after) {
+        (None, None) => false,
+        (Some(before), Some(after)) if equal(before, after) => false,
+        _ => signature(before) != signature(after),
+    }
+}
+
 type RunChanges = HashMap<XmlNodeId, (Box<crate::document::RunPropertiesChange>, XmlElement)>;
 
-/// The paragraph model and note parts before a tracked formatting command.
+/// The locations and note bindings before a tracked formatting command.
 pub(crate) struct FormattingBefore {
-    paragraphs: Vec<(usize, Paragraph, Option<NoteKind>)>,
+    paragraphs: Vec<(usize, OriginalParagraph)>,
     notes: NoteParts,
+}
+
+enum OriginalParagraph {
+    /// Body and text-box paragraphs already live in the command's undo snapshot.
+    Surface(ParagraphSurface),
+    /// Notes need a temporary model bound to the old notes part.
+    Note(NoteKind, Box<Paragraph>),
 }
 
 /// Note XML is reparsed on each edit. Bind only a temporary paragraph clone:
@@ -101,7 +139,7 @@ fn record_paragraph_changes(
         .node_id
         .and_then(|id| old_raw.element(id))
         .and_then(|element| child(element, "w:pPr"));
-    if signature(old_ppr) != signature(child(parent, "w:pPr")) {
+    if formatting_changed(old_ppr, child(parent, "w:pPr")) {
         pending.push((parent.id, "w:pPr", "w:pPrChange", old_ppr.cloned(), None));
     }
     // Paragraph-mark character formatting has its own rPrChange, separate
@@ -110,7 +148,7 @@ fn record_paragraph_changes(
     if let Some(mark_parent) = mark_parent {
         let old_mark = old_ppr.and_then(|p| child(p, "w:rPr"));
         let current_mark = raw.element(mark_parent).and_then(|p| child(p, "w:rPr"));
-        if signature(old_mark) != signature(current_mark) {
+        if formatting_changed(old_mark, current_mark) {
             let mut original = old
                 .properties
                 .as_ref()
@@ -166,7 +204,7 @@ fn record_paragraph_changes(
             .node_id
             .and_then(|id| old_raw.element(id))
             .and_then(|element| child(element, "w:rPr"));
-        if signature(old_rpr) != signature(child(parent, "w:rPr")) {
+        if formatting_changed(old_rpr, child(parent, "w:rPr")) {
             let mut original = source.properties.clone().unwrap_or_default();
             if let Some(change) = original.change.take() {
                 original = change.previous;
@@ -336,17 +374,19 @@ fn record_paragraph_changes(
 impl WordDocument {
     pub(crate) fn formatting_before(&self) -> FormattingBefore {
         let mut notes = NoteParts::default();
-        let paragraphs = (0..self.paragraph_count())
-            .filter_map(|index| {
-                let paragraph = self.paragraph(index)?;
-                if let Some(ParagraphSurface::Note { kind, .. }) =
-                    self.paragraph_surfaces.get(index)
-                {
+        let paragraphs = self
+            .paragraph_surfaces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, surface)| match surface {
+                ParagraphSurface::Note { kind, .. } => {
+                    let paragraph = self.paragraph(index)?;
                     let (raw, id) = self.note_paragraph_xml_in(index, &mut notes)?;
-                    Some((index, bind_note_paragraph(paragraph, raw, id), Some(*kind)))
-                } else {
-                    Some((index, paragraph.clone(), None))
+                    let bound = Box::new(bind_note_paragraph(paragraph, raw, id));
+                    Some((index, OriginalParagraph::Note(*kind, bound)))
                 }
+                ParagraphSurface::Math { .. } => None,
+                _ => Some((index, OriginalParagraph::Surface(surface.clone()))),
             })
             .collect();
         FormattingBefore { paragraphs, notes }
@@ -355,6 +395,7 @@ impl WordDocument {
     pub(crate) fn record_formatting_changes(
         &mut self,
         before: &FormattingBefore,
+        old_document: &Document,
         old_raw: &DocxXmlDocument,
     ) -> Result<(), String> {
         let Some(session) = self.recording_revision_session() else {
@@ -362,7 +403,16 @@ impl WordDocument {
         };
         let mut seen_ids = std::collections::HashSet::new();
         let mut notes = NoteParts::default();
-        for (index, old, kind) in &before.paragraphs {
+        for (index, original) in &before.paragraphs {
+            let (old, kind) = match original {
+                OriginalParagraph::Surface(surface) => {
+                    let Some(old) = Self::paragraph_on_surface(old_document, surface) else {
+                        continue;
+                    };
+                    (old, None)
+                }
+                OriginalParagraph::Note(kind, bound) => (bound.as_ref(), Some(kind)),
+            };
             let Some(mut current) = self.paragraph(*index).cloned() else {
                 continue;
             };
@@ -817,16 +867,18 @@ impl WordDocument {
 mod signature_tests {
     use super::*;
 
-    fn from_xml(xml: &str) -> String {
-        signature(Some(DocxXmlDocument::parse(xml).unwrap().root()))
+    fn changed(before: &str, after: &str) -> bool {
+        let before = DocxXmlDocument::parse(before).unwrap();
+        let after = DocxXmlDocument::parse(after).unwrap();
+        formatting_changed(Some(before.root()), Some(after.root()))
     }
 
     #[test]
     fn property_signature_ignores_top_level_property_order() {
-        assert_eq!(
-            from_xml("<w:rPr><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"),
-            from_xml("<w:rPr><w:szCs w:val=\"24\"/><w:sz w:val=\"24\"/></w:rPr>"),
-        );
+        assert!(!changed(
+            "<w:rPr><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>",
+            "<w:rPr><w:szCs w:val=\"24\"/><w:sz w:val=\"24\"/></w:rPr>",
+        ));
     }
 
     #[test]
@@ -835,7 +887,8 @@ mod signature_tests {
         // selected formatting, even though the same child elements remain.
         let before = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
         let after = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
-        assert_ne!(from_xml(before), from_xml(after));
+        assert!(!changed(before, before));
+        assert!(changed(before, after));
     }
 
     #[test]
