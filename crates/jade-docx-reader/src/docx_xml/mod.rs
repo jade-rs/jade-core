@@ -356,6 +356,84 @@ impl DocxXmlDocument {
         Self::element_by_path_mut(&mut self.root, path.as_slice())
     }
 
+    /// Edits existing subtrees in the supplied order and updates each index
+    /// before the next edit. The callback must keep the edited root's id.
+    /// Missing roots are skipped. A later edit can see children restored by
+    /// an earlier edit in the batch.
+    pub fn edit_subtrees<T>(
+        &mut self,
+        edits: Vec<(XmlNodeId, T)>,
+        mut edit: impl FnMut(&mut XmlElement, T),
+    ) {
+        // Formatting sync may replace many of the saved run IDs. After the
+        // first lookup miss, check which remaining roots are absent in one
+        // walk. Always consult the index first: a preceding edit can have
+        // put a formerly absent element back and indexed it.
+        let mut absent = None;
+        let mut edits = edits.into_iter();
+        while let Some((id, change)) = edits.next() {
+            let path = self.validated_indexed_path(id).or_else(|| {
+                if absent.is_none() && edits.len() >= 8 {
+                    let mut pending: HashSet<_, BuildHasherDefault<NodeIdHasher>> =
+                        edits.as_slice().iter().map(|(id, _)| *id).collect();
+                    pending.insert(id);
+                    Self::retain_absent_ids(&self.root, &mut pending);
+                    absent = Some(pending);
+                }
+                if absent.as_ref().is_some_and(|absent| absent.contains(&id)) {
+                    return None;
+                }
+                let mut path = Vec::new();
+                if !Self::find_path(&self.root, id, &mut path) {
+                    return None;
+                }
+                // Re-index this route as well as the edited descendants, so
+                // restored children can be found even under a moved parent.
+                self.index_elements_at_path(&path);
+                Some(XmlNodePath::from(path))
+            });
+            let Some(path) = path else { continue };
+            self.record_modification(id, path.as_slice());
+            if let Some(element) = Self::element_by_path_mut(&mut self.root, path.as_slice()) {
+                edit(element, change);
+                debug_assert_eq!(element.id, id);
+            }
+            self.rebuild_index_at_path(path.as_slice());
+        }
+    }
+
+    fn retain_absent_ids(
+        element: &XmlElement,
+        pending: &mut HashSet<XmlNodeId, BuildHasherDefault<NodeIdHasher>>,
+    ) {
+        pending.remove(&element.id);
+        for child in &element.children {
+            if pending.is_empty() {
+                break;
+            }
+            if let XmlNode::Element(child) = child {
+                Self::retain_absent_ids(child, pending);
+            }
+        }
+    }
+
+    fn index_elements_at_path(&mut self, path: &[usize]) {
+        let mut parent = &self.root;
+        for &position in path {
+            let XmlNode::Element(child) = &parent.children[position] else {
+                unreachable!("an element path contains only element positions");
+            };
+            self.index.insert(
+                child.id,
+                IndexEntry {
+                    parent: Some(parent.id),
+                    position,
+                },
+            );
+            parent = child;
+        }
+    }
+
     /// Starts recording how the tree changes, replacing any journal already
     /// being recorded. Finish with [`Self::finish_edit_journal`].
     pub fn begin_edit_journal(&mut self) {
@@ -466,15 +544,18 @@ impl DocxXmlDocument {
     /// through [`Self::element_mut`] without re-indexing — the element is
     /// searched for instead, so a lookup never returns another element.
     pub fn path(&self, id: XmlNodeId) -> Option<XmlNodePath> {
-        if let Some(path) = self.indexed_path(id) {
-            if Self::element_by_path(&self.root, path.as_slice())
-                .is_some_and(|element| element.id == id)
-            {
-                return Some(path);
-            }
+        if let Some(path) = self.validated_indexed_path(id) {
+            return Some(path);
         }
         let mut path = Vec::new();
         Self::find_path(&self.root, id, &mut path).then(|| XmlNodePath::from(path))
+    }
+
+    fn validated_indexed_path(&self, id: XmlNodeId) -> Option<XmlNodePath> {
+        self.indexed_path(id).filter(|path| {
+            Self::element_by_path(&self.root, path.as_slice())
+                .is_some_and(|element| element.id == id)
+        })
     }
 
     /// 親要素の ID を返す。ルートの場合は `None`。
@@ -934,16 +1015,20 @@ impl DocxXmlDocument {
         let Some(element_path) = self.path(element_id) else {
             return;
         };
+        self.rebuild_index_at_path(element_path.as_slice());
+    }
+
+    fn rebuild_index_at_path(&mut self, path: &[usize]) {
         // `next_id` already covers every unchanged subtree. Only the subtree
         // being rebuilt can contain caller-supplied IDs that it has not seen,
         // so avoid walking the entire document on every local edit.
         let mut next_id = self.next_id;
-        if let Some(max_id) = Self::element_by_path(&self.root, element_path.as_slice())
-            .and_then(XmlElement::max_node_id)
+        if let Some(max_id) =
+            Self::element_by_path(&self.root, path).and_then(XmlElement::max_node_id)
         {
             next_id = next_id.max(max_id.raw().saturating_add(1));
         }
-        if let Some(element) = Self::element_by_path_mut(&mut self.root, element_path.as_slice()) {
+        if let Some(element) = Self::element_by_path_mut(&mut self.root, path) {
             Self::assign_and_index_descendants(element, &mut self.index, &mut next_id);
         }
         self.next_id = next_id;
@@ -2695,6 +2780,51 @@ pub(crate) mod tests {
 
         document.element_mut(b).unwrap().children.pop();
         assert_eq!(document.parent_id(target), None);
+    }
+
+    #[test]
+    fn subtree_batch_skips_missing_ids_and_finds_a_restored_child_under_a_moved_parent() {
+        let mut document = DocxXmlDocument::parse(
+            "<root><left><destination/></left><right><restored/></right></root>",
+        )
+        .unwrap();
+        let XmlNode::Element(left) = &document.root.children[0] else {
+            panic!("expected left parent");
+        };
+        let XmlNode::Element(destination) = &left.children[0] else {
+            panic!("expected destination");
+        };
+        let destination_id = destination.id;
+        let body_before = document.to_string().unwrap();
+        let XmlNode::Element(right) = &mut document.root.children[1] else {
+            panic!("expected right parent");
+        };
+        let moved_child = right.children.pop().unwrap();
+        let XmlNode::Element(restored) = &moved_child else {
+            panic!("expected child");
+        };
+        let restored_id = restored.id;
+        document.root.children.swap(0, 1);
+        let before_edit = document.to_string().unwrap();
+        assert_ne!(before_edit, body_before);
+
+        let missing = XmlNodeId::new(u32::MAX);
+        let mut edits = vec![(missing, ""), (restored_id, ""), (destination_id, "attach")];
+        edits.extend(std::iter::repeat_n((missing, ""), 8));
+        edits.push((restored_id, "updated"));
+        edits.push((restored_id, " again"));
+        let mut child = Some(moved_child);
+        document.begin_edit_journal();
+        document.edit_subtrees(edits, |element, text| match text {
+            "attach" => element.children.push(child.take().unwrap()),
+            "" => panic!("a missing element was edited"),
+            _ => element.children.push(XmlNode::Text(text.to_owned())),
+        });
+        assert_eq!(document.parent_id(restored_id), Some(destination_id));
+        assert!(document.to_string().unwrap().contains("updated again"));
+        let journal = document.finish_edit_journal().unwrap();
+        document.roll_back(journal).unwrap();
+        assert_eq!(document.to_string().unwrap(), before_edit);
     }
 
     #[test]
