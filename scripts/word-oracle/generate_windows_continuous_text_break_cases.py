@@ -42,3 +42,22 @@ def page_control_variants():
 
 def generate_text_page_control_cases(output, fixtures=FIXTURES):
     yield from generate(output, 'page', page_control_variants(), fixtures)
+
+
+def generate_text_column_cases(output, fixtures=FIXTURES):
+    yield from generate(output, 'column', variants('column'), fixtures)
+
+
+def short_text_column_variants():
+    for height in (210, 216, 234, 250):
+        yield f'word-windows-continuous-text-column-short-{height}', height
+
+
+def generate_short_text_column_cases(output, fixtures=FIXTURES):
+    for name, height in short_text_column_variants():
+        parts = read_seed(fixtures, 'word-windows-continuous-text-column-leading-low-first-equal')
+        text = parts['word/document.xml'].decode()
+        assert text.count('w:h="15840"') == 2, name
+        parts['word/document.xml'] = text.replace('w:h="15840"', f'w:h="{height * 20}"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name

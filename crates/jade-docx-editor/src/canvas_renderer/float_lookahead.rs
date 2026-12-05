@@ -39,7 +39,7 @@ pub(super) struct ContinuousSectionFloats {
     anchor: usize,
     anchor_before_page_end: bool,
     leading_columns: usize,
-    opening_column_breaks: Vec<(usize, usize)>,
+    opening_column_breaks: Vec<OpeningColumnBreak>,
     deferred_advance: Option<ContinuousAnchorAdvance>,
     deferred_page: Cell<Option<usize>>,
     shared_page: Cell<Option<usize>>,
@@ -47,10 +47,19 @@ pub(super) struct ContinuousSectionFloats {
     objects: Vec<LookaheadObject>,
 }
 
+#[derive(Clone, Copy)]
+struct OpeningColumnBreak {
+    element: usize,
+    destination: usize,
+    text_split: Option<(usize, usize)>,
+    keeps_text_after: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContinuousAnchorAdvance {
     BeforeParagraph,
     AtLeadingColumnBreak,
+    AtOpeningColumnBreak,
     KeepColumnBreak,
     KeepOpeningColumnBreak,
 }
@@ -61,19 +70,26 @@ impl ContinuousSectionFloats {
         element: usize,
         page: usize,
     ) -> Option<ContinuousAnchorAdvance> {
-        if self.deferred_page.get() == Some(page)
-            && self
+        if self.deferred_page.get() == Some(page) {
+            if let Some(marker) = self
                 .opening_column_breaks
                 .last()
-                .is_some_and(|&(marker, _)| marker == element)
-        {
-            return Some(ContinuousAnchorAdvance::AtLeadingColumnBreak);
+                .filter(|marker| marker.element == element)
+            {
+                return Some(if marker.keeps_text_after {
+                    ContinuousAnchorAdvance::KeepOpeningColumnBreak
+                } else if marker.text_split.is_some() {
+                    ContinuousAnchorAdvance::AtOpeningColumnBreak
+                } else {
+                    ContinuousAnchorAdvance::AtLeadingColumnBreak
+                });
+            }
         }
         if self.shared_page.get() == Some(page)
             && self
                 .opening_column_breaks
                 .iter()
-                .any(|&(marker, _)| marker == element)
+                .any(|marker| marker.element == element)
         {
             return Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak);
         }
@@ -440,7 +456,7 @@ where
         let elements = &document.body.as_ref()?.elements;
         let mut anchors = Vec::new();
         let mut column = 0;
-        let mut opening_column_breaks = Vec::new();
+        let mut opening_column_breaks: Vec<OpeningColumnBreak> = Vec::new();
         let mut exact_opening_height = 0.0;
         let opening_limit =
             (self.effective_body_bottom() - self.effective_body_top()).max(0.0) * count as f64;
@@ -525,7 +541,15 @@ where
                     .flat_map(|run| run.text.chars())
                     .take_while(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
                     .count();
-                let deferred_advance = if first_break.is_none() && leading_columns == 1 {
+                let deferred_advance = if leading_columns == 0
+                    && opening_column_breaks
+                        .last()
+                        .is_some_and(|marker| marker.keeps_text_after)
+                {
+                    // The authored break still places the visible suffix.
+                    // Only the drawing in the following paragraph moves.
+                    Some(ContinuousAnchorAdvance::BeforeParagraph)
+                } else if first_break.is_none() && leading_columns == 1 {
                     let first = &objects[0];
                     if first.anchor_column == Some((columns.start_x(column), columns.width(column)))
                     {
@@ -551,9 +575,9 @@ where
                     objects,
                 }));
             }
-            // A standalone column break starts another column on the
-            // same physical page. Its trailing empty line belongs there.
-            // Hard page breaks and mixed-content breaks end this scan.
+            // Only a break that reaches another physical page stops the
+            // search. For an ordinary text paragraph, retain the split so
+            // its two pieces can be fitted in their actual columns.
             if first_break.is_some()
                 || paragraph
                     .runs
@@ -562,33 +586,50 @@ where
             {
                 break;
             }
-            if paragraph
-                .runs
-                .iter()
-                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
-            {
-                let stand_alone = paragraph.runs.iter().all(|run| {
-                    run.revision.is_none()
-                        && run.image.is_none()
-                        && run.text_box.is_none()
-                        && run.math.is_none()
-                        && run.field.is_none()
-                        && run.footnote_reference_ids.is_empty()
-                        && run.endnote_reference_ids.is_empty()
-                        && run
-                            .text
-                            .chars()
-                            .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
-                });
-                if !stand_alone {
+            let mut markers = paragraph.runs.iter().enumerate().flat_map(|(run, part)| {
+                part.text
+                    .match_indices(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    .map(move |(offset, _)| (run, offset))
+            });
+            if let Some((run, offset)) = markers.next() {
+                let count_in_paragraph = 1 + markers.count();
+                if column + count_in_paragraph >= count
+                    || paragraph
+                        .properties
+                        .as_ref()
+                        .is_some_and(|props| props.numbering.is_some())
+                    || paragraph.runs.iter().any(|run| {
+                        run.revision.is_some()
+                            || run.image.is_some()
+                            || run.text_box.is_some()
+                            || run.math.is_some()
+                            || run.field.is_some()
+                            || !run.footnote_reference_ids.is_empty()
+                            || !run.endnote_reference_ids.is_empty()
+                    })
+                {
                     break;
                 }
-                column += paragraph
-                    .runs
-                    .iter()
-                    .map(|run| run.text.len())
-                    .sum::<usize>();
-                opening_column_breaks.push((anchor, column));
+                let standalone = paragraph.runs.iter().all(|run| {
+                    run.text
+                        .chars()
+                        .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                });
+                if !standalone && count_in_paragraph != 1 {
+                    break;
+                }
+                column += count_in_paragraph;
+                let keeps_text_after = !standalone
+                    && (!paragraph.runs[run].text[offset + 1..].is_empty()
+                        || paragraph.runs[run + 1..]
+                            .iter()
+                            .any(|run| !run.text.is_empty()));
+                opening_column_breaks.push(OpeningColumnBreak {
+                    element: anchor,
+                    destination: column,
+                    text_split: (!standalone).then_some((run, offset)),
+                    keeps_text_after,
+                });
             }
             // Exact line spacing gives a lower bound on the opening's
             // height. Once even that cannot fit in the physical page's
@@ -1258,10 +1299,10 @@ where
             self.trailing_spacing_after = None;
             let fits = (|| {
                 let mut prefix_start = continuous.opening;
-                for &(marker, destination) in &continuous.opening_column_breaks {
+                for marker in &continuous.opening_column_breaks {
                     let available = bottom - self.current_y;
                     let before = self.measure_elements_height(
-                        &body.elements[prefix_start..marker],
+                        &body.elements[prefix_start..marker.element],
                         options,
                         numbering_part,
                         counter,
@@ -1273,31 +1314,74 @@ where
                     if before > available + epsilon {
                         return Ok(false);
                     }
-                    self.current_y = start;
-                    self.column_index = destination;
-                    self.trailing_spacing_after = None;
-                    let Some(paragraph) = body.elements[marker].as_paragraph() else {
+                    let Some(paragraph) = body.elements[marker.element].as_paragraph() else {
                         return Ok(false);
                     };
-                    let mut empty = paragraph.clone();
-                    for run in &mut empty.runs {
-                        run.replace_text_range(0..run.text.len(), "");
+                    self.current_y += before;
+                    let mut tail = paragraph.clone();
+                    if let Some((run_index, offset)) = marker.text_split {
+                        let mut prefix = paragraph.clone();
+                        prefix.runs.truncate(run_index + 1);
+                        let penultimate = &mut prefix.runs[run_index];
+                        penultimate.replace_text_range(offset..penultimate.text.len(), "");
+                        if prefix.runs.iter().any(|run| !run.text.is_empty()) {
+                            let spacing = prefix
+                                .properties
+                                .get_or_insert_with(Default::default)
+                                .spacing
+                                .get_or_insert_with(Default::default);
+                            spacing.after = Some(0.0);
+                            spacing.after_lines = None;
+                            spacing.after_auto_setting = Some(false);
+                            let before_break = BodyElement::from_paragraph(prefix);
+                            let available = bottom - self.current_y;
+                            let used = self.measure_elements_height(
+                                std::slice::from_ref(&before_break),
+                                options,
+                                numbering_part,
+                                counter,
+                                deleted,
+                                marker.element,
+                                continuous.section,
+                                keep_next::Measure::Whole { past: available },
+                            )?;
+                            if used > available + epsilon {
+                                return Ok(false);
+                            }
+                        }
+                        tail.runs.drain(..run_index);
+                        tail.runs[0].replace_text_range(0..offset + 1, "");
+                    } else {
+                        for run in &mut tail.runs {
+                            run.replace_text_range(0..run.text.len(), "");
+                        }
                     }
-                    let tail = BodyElement::from_paragraph(empty);
+                    let spacing = tail
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .spacing
+                        .get_or_insert_with(Default::default);
+                    spacing.before = Some(0.0);
+                    spacing.before_lines = None;
+                    spacing.before_auto_setting = Some(false);
+                    self.current_y = start;
+                    self.column_index = marker.destination;
+                    self.trailing_spacing_after = None;
+                    let tail = BodyElement::from_paragraph(tail);
                     let marker_height = self.measure_elements_height(
                         std::slice::from_ref(&tail),
                         options,
                         numbering_part,
                         counter,
                         deleted,
-                        marker,
+                        marker.element,
                         continuous.section,
                         keep_next::Measure::Whole {
                             past: bottom - start,
                         },
                     )?;
                     self.current_y += marker_height;
-                    prefix_start = marker + 1;
+                    prefix_start = marker.element + 1;
                 }
                 let available = bottom - self.current_y;
                 let opening_height = if prefix_start == continuous.anchor {
