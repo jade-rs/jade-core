@@ -355,6 +355,23 @@ fn a_whole_field_with_proofing_marks_and_bookmarks_is_deleted_with_its_code() {
 #[test]
 fn a_whole_simple_field_with_a_linked_result_is_deleted_with_its_code() {
     check_whole_field(SIMPLE_LINK, Wrap::None, " REF Target ", "0123");
+
+    let after = delete_whole_field(SIMPLE_LINK);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    let rejected = first_paragraph(&decided(&after, false, None));
+    for (xml, tag) in [(&saved, "delText"), (&rejected, "t")] {
+        let parsed = parse(xml);
+        let result = parsed
+            .descendants()
+            .find(|node| node.has_tag_name(tag) && node.text() == Some("0123"))
+            .expect("field result");
+        assert!(
+            result.ancestors().any(|node| {
+                node.has_tag_name("hyperlink") && node.attribute((W, "anchor")) == Some("Target")
+            }),
+            "{xml}"
+        );
+    }
 }
 
 /// Deleting inside the result leaves the field's code alone.

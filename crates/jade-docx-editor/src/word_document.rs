@@ -36892,10 +36892,10 @@ impl WordDocument {
         changed
     }
 
-    /// Instructions and field delimiters that fall inside the deletion.
+    /// Source runs belonging to fields that fall inside the deletion.
     /// Only complete fields are eligible, since an edit of the result can
     /// leave the field in place to be updated later.
-    fn covered_complex_field_code(
+    fn covered_complex_field_runs(
         &self,
         paragraph_index: usize,
         start: usize,
@@ -37010,7 +37010,7 @@ impl WordDocument {
                         .is_some_and(|nodes| nodes.iter().all(goes_with_field_deletion))
             })
             .flat_map(|span| paragraph.runs[span].iter())
-            .filter_map(|run| run.node_id.filter(|_| zero_width.protects_field_code(run)))
+            .filter_map(|run| run.node_id)
             .collect()
     }
 
@@ -37030,21 +37030,18 @@ impl WordDocument {
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
         self.expand_simple_fields_within(paragraph_index, start, start.saturating_add(length));
         let zero_width = self.zero_width_runs(paragraph_index);
-        let covered_code = self.covered_complex_field_code(
+        let covered_field_runs = self.covered_complex_field_runs(
             paragraph_index,
             start,
             start.saturating_add(length),
             &zero_width,
         );
-        let covers_field_code =
-            |run: &Run| run.node_id.is_some_and(|id| covered_code.contains(&id));
         // Keep unmodeled drawings bound to the source when marking their
         // runs deleted, so rejecting the change can restore them.
-        // A computed field's result (PAGE) has no text in the model, only in
-        // its source run: rebuilt without it, the run became a new field
-        // outside the deletion.
+        // Keep a whole field's result bound too, so its hyperlink and the
+        // cached text of a computed field stay in their source containers.
         let preserves_source = |run: &Run| {
-            covers_field_code(run)
+            run.node_id.is_some_and(|id| covered_field_runs.contains(&id))
                 || zero_width.holds_opaque_drawing(run)
                 || (run.text.is_empty() && run.field.is_some() && run.node_id.is_some())
         };
@@ -39731,7 +39728,7 @@ impl WordDocument {
                 position = to;
             }
             // Only a field the deletion will then take whole, as
-            // `covered_complex_field_code` decides: a computed field (PAGE)
+            // `covered_complex_field_runs` decides: a computed field (PAGE)
             // has no text in the model and is inside the range, not at its
             // edge.
             let Some((source, first, last)) =
