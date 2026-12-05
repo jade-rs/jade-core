@@ -151,6 +151,17 @@ def authored_picture_column_variants(*, controls):
             yield (name, seed, mode, height), AUTHORED_PICTURE_COLUMN_WIDTHS[layout], where
 
 
+def authored_picture_column_flow_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for layout, widths, heights in (
+        ('wide-start', (7440, 4440, 4560), (168, 205)),
+        ('stepped', AUTHORED_PICTURE_COLUMN_WIDTHS['stepped'], (156, 188)),
+    ):
+        for where, mode, height in product(('leading', 'between', 'closing'), ('box', 'join-after'), heights):
+            name = f'{seed}-border-{mode}-{layout}-column-break-{where}-page-{height}'
+            yield (name, seed, mode, height), widths, where
+
+
 def insert_picture_column_break(xml, where):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
