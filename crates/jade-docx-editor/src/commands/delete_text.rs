@@ -246,7 +246,7 @@ impl DeleteTextCommand {
             prev.runs.extend(moved_runs);
             append_rebased_tail_comment_anchors(prev, tail_anchors, 0, prev_len);
             ctx.document
-                .restyle_runs_from(prev_index, moved, tail_style.as_deref());
+                .restyle_joined_runs_from(prev_index, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
@@ -337,7 +337,7 @@ impl DeleteTextCommand {
             current.runs.extend(moved_runs);
             append_rebased_tail_comment_anchors(current, tail_anchors, 0, caret_offset);
             ctx.document
-                .restyle_runs_from(paragraph_index, moved, tail_style.as_deref());
+                .restyle_joined_runs_from(paragraph_index, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(paragraph_index);
         }
@@ -1400,7 +1400,7 @@ impl DeleteTextCommand {
                 start_offset + retained_len,
             );
             ctx.document
-                .restyle_runs_from(start.paragraph, moved, tail_style.as_deref());
+                .restyle_joined_runs_from(start.paragraph, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
         }
