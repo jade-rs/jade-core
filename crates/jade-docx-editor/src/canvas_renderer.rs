@@ -30504,6 +30504,59 @@ where
         }
     }
 
+    /// Word offsets Latin text by its external leading when same-size
+    /// Latin and MS monospace East Asian text share an unsnapped line.
+    fn windows_mixed_monospace_leading(&self, line: &WrappedLine) -> Option<f64> {
+        let mut cursor = 0;
+        let mut font_size = None;
+        let mut latin_leading: Option<f64> = None;
+        let mut east_asian = false;
+        for segment in &line.segments {
+            let clusters = Self::line_clusters_for_segment(segment, &line.clusters, &mut cursor);
+            if segment_text_is_whitespace(&segment.text) {
+                continue;
+            }
+            let style = self.resolve_applied_run_style_cached_rc(segment.properties.as_ref());
+            if style.baseline_shift_px != 0.0
+                || font_size.is_some_and(|size| size != style.font_size_pt)
+            {
+                return None;
+            }
+            font_size = Some(style.font_size_pt);
+            let mut previous_slot = None;
+            for cluster in clusters {
+                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace) else {
+                    continue;
+                };
+                let slot = layout.font_slot;
+                if previous_slot == Some(slot) {
+                    continue;
+                }
+                previous_slot = Some(slot);
+                let descriptor = style.resolved.descriptor_for_slot(slot);
+                match slot {
+                    ResolvedFontSlot::EastAsia => {
+                        jade_docx_layout::line_metrics::word_monospace_em_px(descriptor)?;
+                        east_asian = true;
+                    }
+                    ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi => {
+                        let (_, _, leading) =
+                            jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
+                                descriptor,
+                            )?;
+                        if latin_leading.is_some_and(|existing| existing != leading) {
+                            return None;
+                        }
+                        latin_leading = Some(leading);
+                    }
+                    ResolvedFontSlot::Complex => return None,
+                }
+            }
+            previous_slot?;
+        }
+        east_asian.then_some(latin_leading).flatten()
+    }
+
     fn windows_flexible_line(
         &self,
         line: &WrappedLine,
@@ -30523,7 +30576,7 @@ where
                 picture_height = picture_height.max(-top);
             }
         }
-        if picture_height <= 0.0 && multiple == 1.0 {
+        if picture_height <= 0.0 && multiple == 1.0 && alignment != Some(0.0) {
             return None;
         }
 
@@ -31067,11 +31120,22 @@ where
             && ((proportional && (alignment_share.is_some() || !inline_images.is_empty()
                 || multiple.is_some_and(|value| value < 1.0)))
                 || (!inline_images.is_empty()
-                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))))
+                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
+                || (alignment_share == Some(0.0) && (single_spacing || minimum_spacing.is_some()))))
         .then(|| {
             lines
                 .iter()
                 .map(|line| {
+                    if !proportional
+                        && !line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                        && !line.segments.iter().any(|segment| {
+                            segment.properties.as_deref()
+                                .and_then(|props| props.text_position)
+                                .is_some_and(|position| position > 0.0)
+                        })
+                    {
+                        return None;
+                    }
                     let alignment = alignment_share.or_else(|| {
                         // A picture-only single line uses the bottom of the
                         // paragraph mark's line box as its default baseline.
@@ -32456,12 +32520,33 @@ where
                 && (has_inline_object || !prepared_segments.is_empty());
             let uses_word_alignment_anchor =
                 windows_exact_text_alignment || flexible_word_line.is_some();
+            let mixed_monospace_shift = alignment_share
+                .filter(|_| {
+                    !has_inline_object
+                        && !paragraph_style.exact_line_spacing
+                        && paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && paragraph_style.word_grid_line_sizing.is_none()
+                        && (single_spacing || minimum_spacing.is_some())
+                })
+                .and_then(|alignment| {
+                    let leading = self.windows_mixed_monospace_leading(wrapped_line)?;
+                    Some(if alignment == 0.0 {
+                        leading
+                    } else if alignment == 0.5 {
+                        -0.5 * leading
+                    } else {
+                        0.0
+                    })
+                });
             // Word aligns the selected box edge or center to the line anchor.
             let alignment_shift = |top: f64, bottom: f64| {
                 alignment_share
                     .filter(|_| top.is_finite() && bottom.is_finite())
                     .map_or(0.0, |share| {
-                        if uses_word_alignment_anchor {
+                        if mixed_monospace_shift.is_some() {
+                            0.0
+                        } else if uses_word_alignment_anchor {
                             -top * (1.0 - share) - bottom * share
                         } else {
                             (min_top_offset - top) * (1.0 - share)
@@ -32472,7 +32557,15 @@ where
             for prepared in &mut prepared_segments {
                 let top = prepared.top_offset - prepared.style.baseline_shift_px;
                 let bottom = prepared.bottom_offset - prepared.style.baseline_shift_px;
-                let shift = if let Some(share) = alignment_share.filter(|_| uses_word_alignment_anchor) {
+                let shift = if let Some(latin_shift) = mixed_monospace_shift {
+                    if prepared.glyph_steps.first().is_some_and(|glyph| {
+                        matches!(glyph.font_slot, ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi)
+                    }) {
+                        latin_shift
+                    } else {
+                        0.0
+                    }
+                } else if let Some(share) = alignment_share.filter(|_| uses_word_alignment_anchor) {
                     let descriptor = prepared.glyph_steps.first().map_or_else(
                         || prepared.style.descriptor_for(ScriptCategory::Latin),
                         |glyph| prepared.style.resolved.descriptor_for_slot(glyph.font_slot).as_ref(),
@@ -70603,11 +70696,30 @@ mod tests {
                 let latin_y = y_for("A");
                 let japanese_y = y_for("日");
                 if let Some(share) = share {
-                    let anchor = |y: f64, (a, d): (f64, f64)| y - a * (1.0 - share) + d * share;
-                    assert!(
-                        (anchor(latin_y, latin) - anchor(japanese_y, japanese)).abs() < 1e-6,
-                        "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
-                    );
+                    if jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    {
+                        let (_, _, leading) =
+                            jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
+                                "18.00pt Arial",
+                            )
+                            .unwrap();
+                        let expected = match alignment {
+                            "top" => leading,
+                            "center" => -leading * 0.5,
+                            _ => 0.0,
+                        };
+                        assert!(
+                            (latin_y - japanese_y - expected).abs() < 1e-6,
+                            "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
+                        );
+                    } else {
+                        let anchor = |y: f64, (a, d): (f64, f64)| y - a * (1.0 - share) + d * share;
+                        assert!(
+                            (anchor(latin_y, latin) - anchor(japanese_y, japanese)).abs() < 1e-6,
+                            "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
+                        );
+                    }
                     let line = &renderer.selection.paragraphs()[0].lines[0];
                     assert_eq!(line.fragments.len(), 3, "same-box bb must remain together");
                     for (offset, y) in [(0, latin_y), (1, japanese_y), (4, latin_y)] {
@@ -70639,6 +70751,8 @@ mod tests {
         };
         let (large_a, large_d) = metrics(18);
         let (small_a, small_d) = metrics(9);
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         for (alignment, share) in [
             ("top", Some(0.0)),
             ("center", Some(0.5)),
@@ -70691,11 +70805,23 @@ mod tests {
                 let large_y = y_for("A");
                 let small_y = y_for("b");
                 if let Some(share) = share {
-                    let anchor = |baseline: f64, ascent: f64, descent: f64| {
-                        baseline - ascent * (1.0 - share) + descent * share
+                    let anchor = |baseline: f64, ascent: f64, descent: f64, size| {
+                        if windows && alignment == "top" {
+                            let descriptor = format!("{size}.00pt Arial");
+                            let (ink_ascent, _) =
+                                jade_docx_layout::line_metrics::word_windows_exact_alignment_font_box_px(
+                                    &descriptor,
+                                )
+                                .unwrap();
+                            baseline - ink_ascent
+                        } else if windows && alignment == "bottom" {
+                            baseline + descent * 0.5
+                        } else {
+                            baseline - ascent * (1.0 - share) + descent * share
+                        }
                     };
                     assert!(
-                        (anchor(large_y, large_a, large_d) - anchor(small_y, small_a, small_d))
+                        (anchor(large_y, large_a, large_d, 18) - anchor(small_y, small_a, small_d, 9))
                             .abs()
                             < 1e-6,
                         "{alignment}, pass {pass}: {large_y}, {small_y}"
