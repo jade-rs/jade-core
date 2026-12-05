@@ -43969,16 +43969,16 @@ impl WordDocument {
                     // rebuild it at the same logical character offset.
                 }
                 XmlNode::Element(element) if element.name == "w:sym" => {
-                    // `w:sym` is decoded into one logical Unicode character by
-                    // the reader. Retain the original font/char attributes as
-                    // a template, but mark the element as consuming that model
-                    // character so run rebuilding cannot emit both forms.
                     let consumed_text = Self::symbol_char_from_element(&element);
-                    preserved_inline_children.push(PreservedRunChild {
-                        offset: logical_offset,
-                        node: XmlNode::Element(element),
-                        consumed_text,
-                    });
+                    // Editable symbols travel with the model text. A field
+                    // result kept as cached text still uses its XML template.
+                    if consumed_text.is_none() || (run.text.is_empty() && run.field.is_some()) {
+                        preserved_inline_children.push(PreservedRunChild {
+                            offset: logical_offset,
+                            node: XmlNode::Element(element),
+                            consumed_text,
+                        });
+                    }
                     if consumed_text.is_some() {
                         logical_offset += 1;
                     }
@@ -47151,6 +47151,7 @@ impl WordDocument {
         // than growing a temporary buffer one character at a time. Inline
         // markers and Word's special characters still use the templated path.
         if preserved_inline_children.is_none_or(|children| children.is_empty())
+            && run.symbols().is_empty()
             && !text.chars().any(|ch| {
                 matches!(
                     ch,
@@ -47225,6 +47226,7 @@ impl WordDocument {
         let mut page_break_index = 0usize;
         let mut tab_index = 0usize;
         let mut logical_offset = 0usize;
+        let mut symbols = run.symbols().iter().peekable();
         for (byte_offset, ch) in text.char_indices() {
             let consumed_by_preserved = push_preserved_at_offset(
                 doc,
@@ -47234,7 +47236,28 @@ impl WordDocument {
                 logical_offset,
                 Some(ch),
             );
+            let symbol = symbols.next_if(|symbol| symbol.offset <= byte_offset);
             if consumed_by_preserved {
+                logical_offset += 1;
+                continue;
+            }
+            if let Some(symbol) =
+                symbol.filter(|symbol| symbol.offset == byte_offset && symbol.character == ch)
+            {
+                push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                let attributes = symbol
+                    .attributes
+                    .iter()
+                    .map(|(name, value)| XmlAttribute {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                nodes.push(XmlNode::Element(doc.create_element(
+                    "w:sym",
+                    attributes,
+                    Vec::new(),
+                )));
                 logical_offset += 1;
                 continue;
             }
@@ -49040,6 +49063,7 @@ impl WordDocument {
         // into optional controls when the edited document is reopened.
         let mut literal_offsets = Vec::new();
         let mut break_clears = Vec::new();
+        let mut symbols = Vec::new();
         let mut start = 0;
         for run in &runs[..pieces.len()] {
             for (offset, _) in run.text.match_indices('\u{ad}') {
@@ -49053,17 +49077,28 @@ impl WordDocument {
                     break_clears.push((start + offset, clear));
                 }
             }
+            symbols.extend(
+                run.symbols()
+                    .iter()
+                    .map(|symbol| crate::document::RunSymbol {
+                        offset: start + symbol.offset,
+                        ..symbol.clone()
+                    }),
+            );
             start += run.text.len();
         }
-        combined.text_controls =
-            (!literal_offsets.is_empty() || !break_clears.is_empty()).then(|| {
-                Box::new(crate::document::RunTextControls {
-                    literal_soft_hyphens: literal_offsets,
-                    break_clears,
-                    object_offsets: Vec::new(),
-                    trailing_floating_drawing: false,
-                })
-            });
+        combined.text_controls = (!literal_offsets.is_empty()
+            || !break_clears.is_empty()
+            || !symbols.is_empty())
+        .then(|| {
+            Box::new(crate::document::RunTextControls {
+                literal_soft_hyphens: literal_offsets,
+                break_clears,
+                object_offsets: Vec::new(),
+                trailing_floating_drawing: false,
+                symbols,
+            })
+        });
         Some((combined, pieces.len()))
     }
 

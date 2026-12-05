@@ -129,8 +129,7 @@ fn transform_run_range(
     let mut transformed_len = 0;
 
     for run in &mut middle {
-        let replacement = state.transform(&run.text);
-        run.replace_text_preserving_control_order(replacement);
+        state.transform_run(run);
         transformed_len += run.text.len();
     }
 
@@ -153,6 +152,43 @@ impl CaseState {
             capitalize_next_word: true,
             capitalize_next_sentence: true,
         }
+    }
+
+    fn transform_run(&mut self, run: &mut Run) {
+        if run.symbols().is_empty() {
+            let replacement = self.transform(&run.text);
+            run.replace_text_preserving_control_order(replacement);
+            return;
+        }
+
+        let mut replacement = String::with_capacity(run.text.len());
+        let mut symbols = Vec::with_capacity(run.symbols().len());
+        let mut start = 0;
+        for symbol in run.symbols() {
+            let Some(prefix) = run.text.get(start..symbol.offset) else {
+                continue;
+            };
+            let end = symbol.offset.saturating_add(symbol.character.len_utf8());
+            if run
+                .text
+                .get(symbol.offset..end)
+                .and_then(|text| text.chars().next())
+                != Some(symbol.character)
+            {
+                continue;
+            }
+            replacement.push_str(&self.transform(prefix));
+            let offset = replacement.len();
+            replacement.push(symbol.character);
+            symbols.push(crate::document::RunSymbol {
+                offset,
+                ..symbol.clone()
+            });
+            start = end;
+        }
+        replacement.push_str(&self.transform(&run.text[start..]));
+        run.replace_text_preserving_control_order(replacement);
+        run.set_symbols(symbols);
     }
 
     pub(crate) fn transform(&mut self, text: &str) -> String {
