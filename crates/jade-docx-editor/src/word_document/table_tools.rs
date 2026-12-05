@@ -871,8 +871,8 @@ impl WordDocument {
                     continue;
                 }
                 if defer_by_row {
-                    // A row whose joins move hosted stories needs its own
-                    // surface rebuilds. Other rows can defer removals together.
+                    // Rows with section breaks or text boxes may need their
+                    // own surface rebuilds. Keep batching the other rows.
                     let row_batch = row
                         .iter()
                         .all(|&count| count > 0)
@@ -909,8 +909,8 @@ impl WordDocument {
     }
 
     /// These joins touch only adjacent body paragraphs under one XML parent.
-    /// Sections and moved hosted stories require immediate removals. Note
-    /// references in the first paragraph of the range stay with their host.
+    /// Sections and text boxes require immediate removals. Footnote surfaces
+    /// can follow their new hosts without renumbering the body surfaces.
     fn defer_table_join_removals(
         &self,
         start: usize,
@@ -921,13 +921,14 @@ impl WordDocument {
         }
         let first = self.surface_of_top_level_element(start)?;
         let last = self.surface_of_top_level_element(end - 1)?;
-        let second = self.story_neighbor(first, true)?;
-        if last.checked_sub(second)? != end - start - 2 {
+        let first_body = self.body_surface_indices.binary_search(&first).ok()?;
+        let last_body = self.body_surface_indices.binary_search(&last).ok()?;
+        if last_body.checked_sub(first_body)? != end - start - 1 {
             return None;
         }
         let raw = self.raw_document.as_ref()?;
         let raw_parent = raw.parent_id(self.paragraph(first)?.node_id?)?;
-        for index in std::iter::once(first).chain(second..=last) {
+        for &index in &self.body_surface_indices[first_body..=last_body] {
             let paragraph = self.paragraph(index)?;
             if raw.parent_id(paragraph.node_id?) != Some(raw_parent)
                 || paragraph
@@ -936,9 +937,6 @@ impl WordDocument {
                     .is_some_and(|props| props.section.is_some())
                 || paragraph.runs.iter().any(|run| {
                     run.text_box.is_some()
-                        || (index != first
-                            && (!run.footnote_reference_ids.is_empty()
-                                || !run.endnote_reference_ids.is_empty()))
                 })
             {
                 return None;
@@ -948,6 +946,41 @@ impl WordDocument {
             raw_parent,
             entries: Vec::new(),
         })
+    }
+
+    /// The next paragraph's footnotes now follow the surviving paragraph,
+    /// before the empty source slot. Keep all other body indices stable for
+    /// the remaining joins. Unreferenced notes can follow the last body
+    /// paragraph too, so move only notes the source paragraph referenced.
+    fn move_joined_footnote_surfaces(&mut self, source: usize, notes: &[String]) {
+        let hosted = self.paragraph_surfaces[source + 1..]
+            .iter()
+            .take_while(|surface| match surface {
+                ParagraphSurface::Note {
+                    kind: NoteKind::Footnote,
+                    note_id,
+                    ..
+                }
+                | ParagraphSurface::Math {
+                    note:
+                        Some(NoteMathLocation {
+                            kind: NoteKind::Footnote,
+                            note_id,
+                            ..
+                        }),
+                    ..
+                } => notes.contains(note_id),
+                _ => false,
+            })
+            .count();
+        if hosted > 0 {
+            let body = self
+                .body_surface_indices
+                .binary_search(&source)
+                .expect("the joined paragraph has a body surface until its removal");
+            self.paragraph_surfaces[source..=source + hosted].rotate_left(1);
+            self.body_surface_indices[body] = source + hosted;
+        }
     }
 
     /// The index in the body's elements of the top-level body paragraph at
@@ -1065,6 +1098,13 @@ impl WordDocument {
         let next = self
             .surface_of_top_level_element(body_index + 1)
             .ok_or("the paragraph after it has no surface")?;
+        let moved_footnotes = if deferred.is_some() {
+            self.paragraph(next)
+                .map(Self::paragraph_footnote_reference_ids)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let length = self
             .paragraph(surface)
             .map(paragraph_plain_text)
@@ -1102,7 +1142,11 @@ impl WordDocument {
         let mut ctx = CommandContext::new(self, &mut selection);
         DeleteTextCommand::new(range, direction)
             .apply_with_body_removals(&mut ctx, deferred)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| format!("{error:?}"))?;
+        if !moved_footnotes.is_empty() {
+            self.move_joined_footnote_surfaces(next, &moved_footnotes);
+        }
+        Ok(())
     }
 
     /// Deletes model text in one paragraph, through the editor's own delete.
@@ -3167,14 +3211,16 @@ mod tests {
     }
 
     #[test]
-    fn rows_that_keep_their_note_hosts_batch_without_rebuilding_each_row() {
-        let qualify = |rows| {
+    fn table_rows_with_notes_batch_without_rebuilding_each_row() {
+        let qualify = |rows, note_column| {
             let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
             let notes: Vec<_> = (0..rows)
                 .rev()
                 .map(|row| {
                     let text = format!("Note for row {row}");
-                    let id = document.insert_footnote_at(1 + 3 * row, 1, &text).unwrap();
+                    let surface = 1 + 3 * row + note_column;
+                    let offset = document.paragraph_text_len_at(surface).unwrap().min(1);
+                    let id = document.insert_footnote_at(surface, offset, &text).unwrap();
                     (id, text)
                 })
                 .collect();
@@ -3219,7 +3265,9 @@ mod tests {
             }
             walks
         };
-        assert_eq!(qualify(12), qualify(36));
+        for note_column in [0, 1, 2] {
+            assert_eq!(qualify(12, note_column), qualify(36, note_column));
+        }
     }
 
     #[test]
