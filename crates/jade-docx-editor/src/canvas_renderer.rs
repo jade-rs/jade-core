@@ -11143,6 +11143,19 @@ where
         Ok(())
     }
 
+    fn advance_preserving_fixed_drawing_column(&mut self, anchor: usize) -> Result<(), JsValue> {
+        let drawing_column = self.column_index;
+        self.advance_to_next_column()?;
+        self.float_lookahead_pin = Some(float_lookahead::FloatLookaheadPin {
+            element: anchor,
+            page_number: self.current_page_number,
+            column_index: self.column_index,
+            shift: 0.0,
+            fixed_drawing_column: Some(drawing_column),
+        });
+        Ok(())
+    }
+
     /// Reserves the area for a note carried onto the page that just began.
     fn reserve_carried_footnote_on_new_page(&mut self) -> Result<(), JsValue> {
         if !std::mem::take(&mut self.carried_footnote_reserve_pending) {
@@ -25622,6 +25635,20 @@ where
         // anchor is in: the one this paragraph starts in, even when its lines
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
+        let fixed_drawing_column = self
+            .float_lookahead_pin
+            .filter(|pin| {
+                pin.element == body_element_index
+                    && pin.page_number == self.current_page_number
+                    && pin.column_index == self.column_index
+            })
+            .and_then(|pin| pin.fixed_drawing_column)
+            .map(|column| {
+                (
+                    self.column_layout.start_x(column),
+                    self.column_layout.width(column),
+                )
+            });
         let float_anchor_page = self.current_page_number;
         let mut floating_paint_objects = floating_images
             .iter()
@@ -25697,6 +25724,7 @@ where
                 text: None,
                 resolved: None,
             },
+            fixed_drawing_column,
             pin_line_anchors,
             |anchor_offset, preceding_vertical_exclusions| {
                 if self.active_float_exclusions.is_empty()
@@ -25801,6 +25829,7 @@ where
                 {
                     return Some((columns.start_x(column), columns.width(column)));
                 }
+                return fixed_drawing_column.or(float_anchor_column);
             }
             float_anchor_column
         };
@@ -26245,6 +26274,7 @@ where
         let mut float_lookahead_applied = None;
         let mut fixed_column_lookahead = Vec::new();
         let mut defer_fixed_anchor_from_page = None;
+        let mut fixed_anchor_next_column = None;
         let spacing_eligible = !layout_text.is_empty()
             && note_resume_from == 0
             && paragraph_style.drop_cap.is_none()
@@ -26607,16 +26637,18 @@ where
                     natural_height
                 };
                 let same_flow = lookahead_exclusions.is_some()
-                    && self.lookahead_anchor_stays_in_flow(
-                        &lookahead,
-                        preceding_height,
-                        bottom_border,
-                        options,
-                        numbering_part,
-                        numbering_counter,
-                        deleted_numbering_offsets,
-                        section_index,
-                    )?;
+                    && self
+                        .lookahead_anchor_flow_column(
+                            &lookahead,
+                            preceding_height,
+                            bottom_border,
+                            options,
+                            numbering_part,
+                            numbering_counter,
+                            deleted_numbering_offsets,
+                            section_index,
+                        )?
+                        .is_some();
                 if fixed_page_clearance {
                     if lookahead.crosses_section() {
                         lookahead.record_continuous_fit(self.current_page_number, same_flow);
@@ -27029,7 +27061,39 @@ where
                             resume_from,
                             column_right,
                         )?;
-                        if self.lookahead_anchor_stays_in_flow(
+                        let next_column = self.column_index + 1;
+                        let bottom = self.effective_body_bottom();
+                        let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+                        if next_column < self.column_layout.count()
+                            && !text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                            && cleared.skipped_float_height_before(0, line_height) > 0.0
+                            && lines.get(..1).is_some_and(|first| {
+                                self.current_y + height_of(first, &cleared) > bottom + epsilon
+                            })
+                            && natural.get(..1).is_some_and(|first| {
+                                self.current_column_top() + height_of(first, style)
+                                    <= bottom + epsilon
+                            })
+                            && bounds.iter().all(|exclusion| {
+                                let x = self.column_layout.start_x(next_column);
+                                let width = self.column_layout.width(next_column);
+                                exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
+                                    x >= right || x + width <= left
+                                })
+                            })
+                        {
+                            // The suffix can use the free column while the
+                            // following drawing retains its original column.
+                            self.advance_preserving_fixed_drawing_column(lookahead.anchor_element())?;
+                            self.sync_column_state(
+                                &mut x,
+                                &mut column_x,
+                                &mut column_width,
+                                &mut column_right,
+                            );
+                            continue;
+                        }
+                        if let Some(anchor_column) = self.lookahead_anchor_flow_column(
                             &lookahead,
                             height_of(&lines, &cleared),
                             bottom_border,
@@ -27039,8 +27103,20 @@ where
                             deleted_numbering_offsets,
                             section_index,
                         )? {
-                            *style = cleared;
-                            destination_page_exclusions = Some((self.current_page_number, bounds));
+                            if anchor_column != self.column_index {
+                                if !text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
+                                    fixed_anchor_next_column = Some((
+                                        self.current_page_number,
+                                        self.column_index,
+                                        lookahead.anchor_element(),
+                                    ));
+                                    *style = cleared;
+                                }
+                            } else {
+                                *style = cleared;
+                                destination_page_exclusions =
+                                    Some((self.current_page_number, bounds));
+                            }
                         }
                     }
                 }
@@ -27223,6 +27299,7 @@ where
                         page_number: self.current_page_number,
                         column_index: self.column_index,
                         shift: growth,
+                        fixed_drawing_column: None,
                     });
                 }
             }
@@ -28004,6 +28081,11 @@ where
             self.register_styled_paragraph(paragraph, paragraph_index, start_page, style);
         }
         self.place_remaining_footnote_references(paragraph_index)?;
+        if let Some((_, _, anchor)) = fixed_anchor_next_column.filter(|&(page, column, _)| {
+            (page, column) == (self.current_page_number, self.column_index)
+        }) {
+            self.advance_preserving_fixed_drawing_column(anchor)?;
+        }
         if defer_fixed_anchor_from_page == Some(self.current_page_number)
             || (self.continuous_anchor_advance
                 == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
@@ -47790,6 +47872,7 @@ where
         drawings: &[FloatingPaintObject<'_>],
         fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
+        fixed_drawing_column: Option<(f64, f64)>,
         pin_line_anchors: bool,
         natural_anchor: impl Fn(
             usize,
@@ -47849,6 +47932,12 @@ where
                 } else {
                     (anchors.line_height, None)
                 };
+            let column = if float_lookahead::column_relative_page_top_bottom_drawing(drawing.layout())
+            {
+                fixed_drawing_column.or(anchors.column)
+            } else {
+                anchors.column
+            };
             let mut transform = match drawing {
                 FloatingPaintObject::Image { image, .. } => self.resolve_floating_object_transform(
                     FloatingObjectTarget {
@@ -47861,7 +47950,7 @@ where
                     &image.layout,
                     anchors.paragraph_top,
                     line_height,
-                    anchors.column,
+                    column,
                     text_anchor,
                 ),
                 FloatingPaintObject::TextBox { text_box, .. } => self.floating_text_box_transform(
@@ -47873,7 +47962,7 @@ where
                     },
                     anchors.paragraph_top,
                     line_height,
-                    anchors.column,
+                    column,
                     fitted_shape_heights.get(&run_index).copied(),
                     text_anchor,
                 ),
@@ -47894,7 +47983,7 @@ where
                     drawing.kind(),
                     drawing.layout(),
                     frame.transform,
-                    anchors.column,
+                    column,
                 ) {
                     vertical_exclusions.push(bounds);
                 }
@@ -82491,6 +82580,7 @@ mod tests {
             page_number: page,
             column_index: column,
             shift: 24.0,
+            fixed_drawing_column: None,
         });
         assert_eq!(renderer.float_anchor_top(1, 100.0), 76.0);
         assert_eq!(renderer.float_anchor_top(2, 100.0), 100.0);

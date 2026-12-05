@@ -123,14 +123,15 @@ def generate_text_page_then_column_cases(output, fixtures=FIXTURES):
         yield name
 
 
-def short_text_page_variants(heights):
+def short_text_page_variants(heights, widths='equal'):
     for location, height in product(('leading', 'embedded'), heights):
-        source = f'word-windows-continuous-text-page-{location}-low-first-equal'
-        yield f'word-windows-continuous-text-page-short-{location}-{height}', source, height
+        source = f'word-windows-continuous-text-page-{location}-low-first-{widths}'
+        suffix = f'-{widths}' if widths != 'equal' else ''
+        yield f'word-windows-continuous-text-page-short-{location}{suffix}-{height}', source, height
 
 
-def generate_short_text_page(output, heights, fixtures):
-    for name, source, height in short_text_page_variants(heights):
+def generate_short_text_page(output, heights, fixtures, widths='equal'):
+    for name, source, height in short_text_page_variants(heights, widths):
         parts = read_seed(fixtures, source)
         xml = parts['word/document.xml']
         assert xml.count(b'w:h="15840"') == 2, name
@@ -141,3 +142,15 @@ def generate_short_text_page(output, heights, fixtures):
 
 def generate_short_text_page_controls(output, fixtures=FIXTURES):
     yield from generate_short_text_page(output, (216, 238), fixtures)
+
+
+def generate_short_text_page_column_flow(output, fixtures=FIXTURES):
+    yield from generate_short_text_page(output, (196, 204, 210), fixtures)
+
+
+def generate_short_text_page_overflow(output, fixtures=FIXTURES):
+    yield from generate_short_text_page(output, (182,), fixtures)
+
+
+def generate_short_text_page_overflow_unequal(output, fixtures=FIXTURES):
+    yield from generate_short_text_page(output, (182,), fixtures, widths='unequal')

@@ -1600,7 +1600,9 @@ def check_continuous_picture_bridges(output_dir, native_executable, system_fonts
         )
 
 
-def check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts):
+def check_continuous_text_break_capture(
+    group, digest, cases, output_dir, native_executable, system_fonts, *, total_pictures=2,
+):
     from functools import partial
 
     check_capture(
@@ -1609,7 +1611,7 @@ def check_continuous_text_break_capture(group, digest, cases, output_dir, native
         output_dir, native_executable, system_fonts, ('--without-page-image',),
         page_size_tolerance=.05, independent_print_layout=True,
         compare_vector_shapes=partial(
-            compare_facing_picture_bounds, raster_grid=True, pictures_per_page=None, total_pictures=2,
+            compare_facing_picture_bounds, raster_grid=True, pictures_per_page=None, total_pictures=total_pictures,
             allow_transparent_padding=True, grid_edge_tolerance=.06,
         ),
     )
@@ -1655,6 +1657,28 @@ def check_continuous_short_page_controls(output_dir, native_executable, system_f
         'continuous-text-page-short-controls', 'ea96e2e3db772f0d4a091fa12b5e8bae09291a0b01b125f36534c095113aa936',
         short_text_page_variants((216, 238)), output_dir, native_executable, system_fonts,
     )
+
+
+def check_continuous_short_page_column_flow(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-short-column-flow', '9af721ea1ea2db287a5602fa724a95c418aa7f92b19398b1609b476c8b812b7c',
+        short_text_page_variants((196, 204, 210)), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_continuous_short_page_column_overflow(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    for group, digest, widths in (
+        ('continuous-text-page-short-column-overflow', '1c036fdb2b5864ce22ad06f37c9c2a2d0163b3e631fccac21049c3d873a7e131', 'equal'),
+        ('continuous-text-page-short-column-overflow-unequal', '2c669ecc4aba533b63e4a7299c5741df2d6aa44c69f8e8eb650d0939e0cb3a34', 'unequal'),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, short_text_page_variants((182,), widths),
+            output_dir, native_executable, system_fonts, total_pictures=1,
+        )
 
 
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
@@ -2184,6 +2208,8 @@ def check(output_dir, native_executable, system_fonts):
     check_continuous_text_column_breaks(output_dir, native_executable, system_fonts)
     check_continuous_text_page_wrap(output_dir, native_executable, system_fonts)
     check_continuous_short_page_controls(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_column_flow(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_column_overflow(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
