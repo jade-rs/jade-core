@@ -64638,6 +64638,18 @@
     {
       "fixture": "word-windows-raster-paper-edge-top-partial",
       "docx_sha256": "b6d2b66554e65654e3a6fc3a9fb282563becefe9a53f9a270ed56ccde95eba73"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-left-touch",
+      "docx_sha256": "fe9b6efef00052dea8bdf9159c399c92a3a92839551c2658fc8d1e3fe883f390"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-right-touch",
+      "docx_sha256": "79fa2c1d59736b5cbafe5dc5031d2a3cdc14715dccd56fd73de8889c5682721a"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-top-touch",
+      "docx_sha256": "5ad806d27fac3cf0cc16f1a313afefe85b8750b1910d3e0a744a3a6a612a0c5e"
     }
   ]
 }

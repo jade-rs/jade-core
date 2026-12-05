@@ -25,6 +25,13 @@ def paper_edge_controls():
     )
 
 
+def paper_edge_contacts():
+    return (
+        case for case in paper_edge_variants()
+        if case[0].endswith('-touch') and not case[0].endswith('-bottom-touch')
+    )
+
+
 def generate_raster_paper_edges(output, cases, fixtures=FIXTURES):
     seed = 'word-windows-edge-picture-overlap-none-fixed-first-page-flags11'
     for name, axis, offset in cases:
