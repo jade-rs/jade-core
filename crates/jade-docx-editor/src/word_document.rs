@@ -48519,24 +48519,26 @@ impl WordDocument {
             }
         }
 
-        Self::join_deleted_field_runs(new_children, runs)
+        Self::join_field_revision_runs(new_children, runs)
     }
 
-    /// Persist the runs of a complete field deletion under one review ID.
-    /// Saving consecutive wrappers separately gives them independent IDs,
-    /// so reviewing one of those wrappers could split the field.
-    fn join_deleted_field_runs(children: Vec<XmlNode>, runs: &mut [Run]) -> Vec<XmlNode> {
-        fn deletion(node: &XmlNode) -> Option<&XmlElement> {
+    /// Preserve one insertion or deletion around a complex field's runs.
+    /// Consecutive wrappers of the same revision would otherwise be given
+    /// separate IDs on export, so reviewing one could split the field.
+    fn join_field_revision_runs(children: Vec<XmlNode>, runs: &mut [Run]) -> Vec<XmlNode> {
+        fn revision(node: &XmlNode) -> Option<&XmlElement> {
             match node {
-                XmlNode::Element(element) if element.name == "w:del" => Some(element),
+                XmlNode::Element(element) if matches!(element.name.as_str(), "w:ins" | "w:del") => {
+                    Some(element)
+                }
                 _ => None,
             }
         }
         let contains_code = |node| {
-            deletion(node).is_some_and(|wrapper| {
+            revision(node).is_some_and(|wrapper| {
                 wrapper.children.iter().any(|child| {
                     matches!(child, XmlNode::Element(run) if run.name == "w:r" && run.children.iter().any(
-                        |part| matches!(part, XmlNode::Element(part) if matches!(part.name.as_str(), "w:delInstrText" | "w:fldChar"))
+                        |part| matches!(part, XmlNode::Element(part) if matches!(part.name.as_str(), "w:instrText" | "w:delInstrText" | "w:fldChar"))
                     ))
                 })
             })
@@ -48546,16 +48548,17 @@ impl WordDocument {
         }
         let groups: Vec<_> = children
             .chunk_by(|left, right| {
-                deletion(left)
-                    .zip(deletion(right))
+                revision(left)
+                    .zip(revision(right))
                     .is_some_and(|(left, right)| {
-                        left.attributes
-                            .iter()
-                            .map(|attribute| (&attribute.name, &attribute.value))
-                            .eq(right
-                                .attributes
+                        left.name == right.name
+                            && left.attributes
                                 .iter()
-                                .map(|attribute| (&attribute.name, &attribute.value)))
+                                .map(|attribute| (&attribute.name, &attribute.value))
+                                .eq(right
+                                    .attributes
+                                    .iter()
+                                    .map(|attribute| (&attribute.name, &attribute.value)))
                     })
             })
             .map(|group| {
@@ -48575,11 +48578,11 @@ impl WordDocument {
                 continue;
             }
             let Some(XmlNode::Element(mut first)) = group.next() else {
-                unreachable!("group of deletion wrappers");
+                unreachable!("group of field revision wrappers");
             };
             for node in group {
                 let XmlNode::Element(mut wrapper) = node else {
-                    unreachable!("group of deletion wrappers");
+                    unreachable!("group of field revision wrappers");
                 };
                 wrapper_ids.insert(wrapper.id, first.id);
                 first.children.append(&mut wrapper.children);
