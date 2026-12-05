@@ -27096,9 +27096,9 @@ where
                                 entry.page_number != self.current_page_number
                                     || bounds.top >= top + line_height
                                     || bounds.bottom <= top
-                                    || bounds
-                                        .fixed_wrap_span
-                                        .is_some_and(|(start, end)| left >= end || right <= start)
+                                    || bounds.fixed_wrap_span.is_some_and(|span| {
+                                        !Self::fixed_wrap_intersects_column(span, left, right)
+                                    })
                             })
                         });
                     if let Some(column) = free_column {
@@ -27268,8 +27268,8 @@ where
                                 )) || bounds.iter().all(|exclusion| {
                                     let x = self.column_layout.start_x(next_column);
                                     let width = self.column_layout.width(next_column);
-                                    exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
-                                        x >= right || x + width <= left
+                                    exclusion.fixed_wrap_span.is_some_and(|span| {
+                                        !Self::fixed_wrap_intersects_column(span, x, x + width)
                                     })
                                 }))
                             {
@@ -48794,11 +48794,22 @@ where
         )
     }
 
+    fn fixed_wrap_intersects_column(
+        (left, right): (f64, f64),
+        column_left: f64,
+        column_right: f64,
+    ) -> bool {
+        // The drawing span and the column edges reach pixels through
+        // separate calculations. Ignore numeric noise at exact contact.
+        const ROUNDING_PX: f64 = 1.0e-7;
+        right.min(column_right) - left.max(column_left) > ROUNDING_PX
+    }
+
     fn float_affects_current_column(&self, bounds: &FloatExclusion) -> bool {
         self.column_layout.count() <= 1
-            || bounds.fixed_wrap_span.is_none_or(|(left, right)| {
+            || bounds.fixed_wrap_span.is_none_or(|span| {
                 let x = self.current_column_x();
-                x < right && x + self.current_column_width() > left
+                Self::fixed_wrap_intersects_column(span, x, x + self.current_column_width())
             })
     }
 

@@ -64810,6 +64810,58 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-221",
       "docx_sha256": "865ba49b8d01a8a7f3c9d80be6cf34ddd3ca96da0a917d52f327867d605d57df"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-220",
+      "docx_sha256": "184900b119cc0f12b9b8624f203eb486ee5c7af81dabfd384052dd3a8701b623"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-left-127emu",
+      "docx_sha256": "a0abd899a771794aff6741139585dd5639c55a8e7219c99282ec2451cde6ccc8"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-left-318emu",
+      "docx_sha256": "503c68b13a0ac9dbeff9292fc7e2c2f4b26cb032495c1e17d8c7d678eb820893"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-left-635emu",
+      "docx_sha256": "b9437e449cd61ac061bf7105f22a2ab82afe59f50fccbd5a3a1e56ade7e6f72c"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-right-127emu",
+      "docx_sha256": "5256471840d30f545e98a14525cd02f8a7a6dc6e7e3368bf1219ff580a6bf936"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-right-318emu",
+      "docx_sha256": "9716975887ce7546499cb5f5de4c572e4e06088370823c63a93f3c16d35a136b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-right-635emu",
+      "docx_sha256": "6963b6491a14163d73566e9f0a4b80588401d6a0e1c8248a6a7211c84a197ed4"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-left-127emu",
+      "docx_sha256": "728361f7bb4b0fa57b5903c01c29feeb1336daa296de9a63a209a797fec5f5a3"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-left-318emu",
+      "docx_sha256": "d85c5bb60de1fa0c6dff1cad73841cb1f1a5e37c7668347329e5656f8232cecb"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-left-635emu",
+      "docx_sha256": "32a21fd693b0953c1a69d6cc0e9f168823896eb0553b51ffb56b41afc129d317"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-right-127emu",
+      "docx_sha256": "870f2db484fe97897be15195474c85992af7e406a36ff35557f8b06419037cb8"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-right-318emu",
+      "docx_sha256": "9592aed94ec681b280ef4fc39b9d0f3c0d8a3844ca58796a8031f32d985192f3"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-right-635emu",
+      "docx_sha256": "b676739e78dea7cc1a59fe3f0a07f8f43bc8b7208c22ddf9d379e1979b79832b"
     }
   ]
 }
