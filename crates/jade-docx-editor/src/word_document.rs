@@ -2581,6 +2581,41 @@ impl ParagraphXmlCopy {
 /// A run's `w:r` and its `w:t`, as a model run is bound to them.
 type RunBinding = (Option<XmlNodeId>, Option<XmlNodeId>);
 
+/// The drawings a paragraph sync writes from the model.
+#[derive(Clone, Copy)]
+enum DrawingsToUpdate {
+    All,
+    None,
+    Run(usize),
+}
+
+impl DrawingsToUpdate {
+    fn preserve(self, run_index: usize) -> bool {
+        match self {
+            Self::All => false,
+            Self::None => true,
+            Self::Run(target) => run_index != target,
+        }
+    }
+
+    fn after_prefix(self, len: usize) -> Self {
+        match self {
+            Self::Run(target) => target.checked_sub(len).map_or(Self::None, Self::Run),
+            other => other,
+        }
+    }
+
+    fn in_text_box_copy(self, bindings: &[Option<RunBinding>]) -> Self {
+        match self {
+            Self::Run(target) if bindings.get(target).is_some_and(Option::is_some) => {
+                Self::Run(bindings[..target].iter().flatten().count())
+            }
+            Self::Run(_) => Self::None,
+            other => other,
+        }
+    }
+}
+
 /// What [`WordDocument::split_paragraph_element`] copied into the new
 /// paragraph: each moved XML element mapped to its copy.
 #[derive(Default)]
@@ -6603,7 +6638,7 @@ impl WordDocument {
         run: &mut Run,
         path: &[PathEntry],
         paragraph: &mut Paragraph,
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) {
         let Some(run_id) = run.node_id else {
             return;
@@ -6693,6 +6728,7 @@ impl WordDocument {
             // exported DOCX files display the edited content in all Word versions.
             match override_bindings {
                 Some(bindings) if bindings.iter().any(Option::is_none) => {
+                    let drawings = drawings.in_text_box_copy(&bindings);
                     let mut kept = paragraph.clone();
                     let mut kept_bindings = Vec::new();
                     kept.runs = std::mem::take(&mut kept.runs)
@@ -6709,7 +6745,7 @@ impl WordDocument {
                         path,
                         &mut kept,
                         Some(&kept_bindings),
-                        preserve_drawings,
+                        drawings,
                     );
                 }
                 bindings => {
@@ -6721,7 +6757,7 @@ impl WordDocument {
                         path,
                         paragraph,
                         bindings.as_deref(),
-                        preserve_drawings,
+                        drawings,
                     );
                 }
             }
@@ -6755,7 +6791,7 @@ impl WordDocument {
         path: &[PathEntry],
         paragraph: &mut Paragraph,
         override_run_ids: Option<&[RunBinding]>,
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) {
         if let Some(bindings) = override_run_ids {
             for (run, (node_id, text_id)) in paragraph.runs.iter_mut().zip(bindings.iter().copied())
@@ -6778,11 +6814,12 @@ impl WordDocument {
         };
 
         let old_children = unsafe { std::mem::take(&mut (*paragraph_ptr).children) };
-        let new_children = Self::build_paragraph_children(
+        let new_children = Self::build_paragraph_children_in(
             raw,
             old_children,
             &mut paragraph.runs,
-            preserve_drawings,
+            drawings,
+            &[],
         );
         unsafe {
             (*paragraph_ptr).children = new_children;
@@ -38199,7 +38236,7 @@ impl WordDocument {
                     &mut note.raw,
                     note.paragraph,
                     &paragraph,
-                    true,
+                    DrawingsToUpdate::None,
                 )
             })
         } else {
@@ -42341,7 +42378,7 @@ impl WordDocument {
         tracing::instrument(skip_all, fields(paragraph_index))
     )]
     pub fn sync_paragraph_text(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, false);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::All);
     }
 
     /// Synchronizes a text-only edit without rewriting modeled drawing XML.
@@ -42350,7 +42387,12 @@ impl WordDocument {
     /// inserting beside an existing drawing use this path to keep the drawing
     /// subtree byte-for-byte equivalent apart from XML serialization.
     pub(crate) fn sync_paragraph_text_preserving_drawings(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, true);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
+    }
+
+    /// Synchronizes an object edit while keeping the other drawings as authored.
+    pub(crate) fn sync_object_run(&mut self, paragraph_index: usize, run_index: usize) {
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::Run(run_index));
     }
 
     /// Synchronizes a character-formatting edit made with
@@ -42410,7 +42452,7 @@ impl WordDocument {
                 }
             }
         }
-        self.sync_paragraph_text_with_options(paragraph_index, true);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
         if !tc_fields.is_empty() {
             if let Some(paragraph_id) = tc_paragraph_id {
                 if let Some(raw) = self.raw_document.as_mut() {
@@ -43174,12 +43216,12 @@ impl WordDocument {
     fn sync_paragraph_text_with_options(
         &mut self,
         paragraph_index: usize,
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             crate::commands::text_edit::normalize_ruby_bases(&mut paragraph.runs);
         }
-        self.sync_paragraph_xml(paragraph_index, preserve_drawings);
+        self.sync_paragraph_xml(paragraph_index, drawings);
         // After the XML sync: it prunes emptied runs, which moves run indices
         // too.
         self.repoint_hosted_text_box_surfaces(paragraph_index);
@@ -43322,7 +43364,7 @@ impl WordDocument {
         }
     }
 
-    fn sync_paragraph_xml(&mut self, paragraph_index: usize, preserve_drawings: bool) {
+    fn sync_paragraph_xml(&mut self, paragraph_index: usize, drawings: DrawingsToUpdate) {
         if self.paragraph(paragraph_index).is_some_and(|paragraph| {
             paragraph
                 .runs
@@ -43381,7 +43423,7 @@ impl WordDocument {
                         doc,
                         old_children,
                         &mut paragraph.runs,
-                        preserve_drawings,
+                        drawings,
                         &open_at_start,
                     );
                     Self::reanchor_comment_markers(
@@ -43454,7 +43496,7 @@ impl WordDocument {
                             run,
                             &block_path,
                             &mut *paragraph_ptr,
-                            preserve_drawings,
+                            drawings,
                         );
                     }
 
@@ -43485,7 +43527,7 @@ impl WordDocument {
                     &note_id,
                     paragraph_ordinal,
                     &paragraph,
-                    preserve_drawings,
+                    drawings,
                 );
             }
         }
@@ -43649,7 +43691,7 @@ impl WordDocument {
         note_id: &str,
         paragraph_ordinal: usize,
         paragraph: &Paragraph,
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
         let existing = self
@@ -43694,7 +43736,7 @@ impl WordDocument {
             &mut notes_doc,
             paragraph_id,
             paragraph,
-            preserve_drawings,
+            drawings,
         )
     }
 
@@ -43704,7 +43746,7 @@ impl WordDocument {
         notes_doc: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
         paragraph: &Paragraph,
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
         let old_children = {
             let paragraph_element = notes_doc
@@ -43714,7 +43756,7 @@ impl WordDocument {
         };
         let mut runs = paragraph.runs.clone();
         let mut new_children =
-            Self::build_paragraph_children(notes_doc, old_children, &mut runs, preserve_drawings);
+            Self::build_paragraph_children_in(notes_doc, old_children, &mut runs, drawings, &[]);
         // The generic writer prunes contentless runs. An empty text run in
         // a styled note still carries the paragraph's inherited font metrics;
         // retain it so saving/reopening agrees with the in-memory paragraph.
@@ -47778,7 +47820,12 @@ impl WordDocument {
         runs: &mut [Run],
         preserve_drawings: bool,
     ) -> Vec<XmlNode> {
-        Self::build_paragraph_children_in(doc, old_children, runs, preserve_drawings, &[])
+        let drawings = if preserve_drawings {
+            DrawingsToUpdate::None
+        } else {
+            DrawingsToUpdate::All
+        };
+        Self::build_paragraph_children_in(doc, old_children, runs, drawings, &[])
     }
 
     /// [`Self::build_paragraph_children`] for a paragraph that starts inside
@@ -47788,7 +47835,7 @@ impl WordDocument {
         doc: &mut DocxXmlDocument,
         old_children: Vec<XmlNode>,
         runs: &mut [Run],
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
         open_at_start: &[String],
     ) -> Vec<XmlNode> {
         use std::collections::VecDeque;
@@ -48158,7 +48205,7 @@ impl WordDocument {
                     doc,
                     ruby_run,
                     &mut runs[run_index..end],
-                    preserve_drawings,
+                    drawings.after_prefix(run_index),
                 );
                 new_children.push(XmlNode::Element(ruby_run));
                 run_index += consumed;
@@ -48272,7 +48319,7 @@ impl WordDocument {
                                             container.clone(),
                                             &runs[run_index],
                                             runs,
-                                            preserve_drawings,
+                                            drawings.preserve(run_index),
                                             in_field_instruction(&runs[run_index]),
                                         )
                                     else {
@@ -48745,9 +48792,14 @@ impl WordDocument {
                 let Some(ChildToken::RunElement(existing)) = tokens.pop_front() else {
                     unreachable!("matched source run");
                 };
-                let (element, text_id) =
-                    Self::update_run_element(doc, existing, &combined, preserve_drawings, false)
-                        .expect("a plain run containing a soft break has content");
+                let (element, text_id) = Self::update_run_element(
+                    doc,
+                    existing,
+                    &combined,
+                    drawings.preserve(run_index),
+                    false,
+                )
+                .expect("a plain run containing a soft break has content");
                 runs[run_index].node_id = Some(element.id);
                 runs[run_index].text_node_id = text_id;
                 new_children.push(XmlNode::Element(element));
@@ -48777,6 +48829,7 @@ impl WordDocument {
                 None if is_piece => piece_budget - run.text.chars().count(),
                 _ => 0,
             };
+            let preserve_drawings = drawings.preserve(run_index);
             let refresh_stacking = !preserve_drawings || existing_run_element.is_none();
             let element_result = existing_run_element
                 .and_then(|element| {
@@ -49664,7 +49717,7 @@ impl WordDocument {
         doc: &mut DocxXmlDocument,
         mut ruby_run: XmlElement,
         runs: &mut [Run],
-        preserve_drawings: bool,
+        drawings: DrawingsToUpdate,
     ) -> (XmlElement, usize) {
         let ruby_count = ruby_run
             .children
@@ -49700,11 +49753,12 @@ impl WordDocument {
                 continue;
             };
             let old_children = std::mem::take(&mut base.children);
-            base.children = Self::build_paragraph_children(
+            base.children = Self::build_paragraph_children_in(
                 doc,
                 old_children,
                 &mut runs[written..end],
-                preserve_drawings,
+                drawings.after_prefix(written),
+                &[],
             );
             written = end;
         }

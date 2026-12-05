@@ -271,7 +271,8 @@ impl Command for TransformObjectCommand {
                 }
                 return Err(error);
             }
-            ctx.document.sync_paragraph_text(paragraph_index);
+            ctx.document
+                .sync_object_run(paragraph_index, self.target.run_index);
             ctx.document.rebuild_paragraph_surfaces();
             if let Some(undo) = in_place.as_mut() {
                 undo.finish(ctx);
@@ -335,8 +336,9 @@ impl Command for TransformObjectCommand {
         };
 
         ctx.document
-            .sync_paragraph_text(self.target.paragraph_index);
-        ctx.document.sync_paragraph_text(destination);
+            .sync_paragraph_text_preserving_drawings(self.target.paragraph_index);
+        ctx.document
+            .sync_object_run(destination, destination_run_index);
         ctx.document.rebuild_paragraph_surfaces();
         let destination_surface = ctx
             .document
@@ -395,9 +397,11 @@ impl Command for TransformObjectCommand {
                 .runs = destination_backup.clone();
         }
 
-        ctx.document.sync_paragraph_text(source_surface);
+        ctx.document
+            .sync_object_run(source_surface, self.target.run_index);
         if let Some(destination_surface) = destination_surface {
-            ctx.document.sync_paragraph_text(destination_surface);
+            ctx.document
+                .sync_paragraph_text_preserving_drawings(destination_surface);
         }
         ctx.document.rebuild_paragraph_surfaces();
         *ctx.selection = self.previous_selection;
