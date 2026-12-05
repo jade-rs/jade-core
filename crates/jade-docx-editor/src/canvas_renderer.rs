@@ -33450,8 +33450,11 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             let bare_raster_column_break = raster_leading_column_break && column_break_marker;
+            let border_spans_empty_column =
+                bare_raster_column_break && after_leading_picture_column_break;
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
                 !bare_raster_column_break
+                    || border_spans_empty_column
                     || borders.top.is_some() && borders.incoming.is_some_and(|join| {
                         join.flow == (self.current_page_number, self.column_index)
                     })
@@ -33500,7 +33503,9 @@ where
                 let flow = (self.current_page_number, self.column_index);
                 // Rewrapping a suffix in another column resets its line index.
                 // The opening edge belongs to the paragraph's first painted band.
-                let first_border_band = line_index == 0 && (!windows_box || first_border_flow.is_none());
+                let first_border_band = line_index == 0
+                    && !border_spans_empty_column
+                    && (!windows_box || first_border_flow.is_none());
                 if windows_box && !bare_raster_column_break {
                     first_border_flow.get_or_insert(flow);
                 }
@@ -33519,7 +33524,11 @@ where
                     } else {
                         0.0
                     };
-                let (border_top, border_height) = if bare_raster_column_break {
+                let (border_top, border_height) = if border_spans_empty_column {
+                    // Consecutive breaks leave the box sides on the empty band.
+                    // Its opening rule still goes with the first visible line.
+                    (self.current_column_top(), line_box_height)
+                } else if bare_raster_column_break {
                     // End the old column at its between rule. The visible
                     // paragraph band and its opening rule go in the next one.
                     (incoming.zip(borders.top.as_ref()).map_or(top, |(join, edge)| {
@@ -33536,7 +33545,7 @@ where
                     border_top,
                     border_height,
                     first_border_band && (borders.incoming.is_none() || incoming.is_some()),
-                    line_index + 1 == lines_len,
+                    !border_spans_empty_column && line_index + 1 == lines_len,
                     windows_box,
                     incoming,
                     &mut commands_out,
