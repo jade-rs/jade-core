@@ -129,6 +129,7 @@ pub(super) struct FloatLookahead {
     preceding_column_break: bool,
     after_page_break: bool,
     anchor_starts_with_page_break: bool,
+    keep_anchor_leading_columns: bool,
     objects: Vec<LookaheadObject>,
 }
 
@@ -139,6 +140,10 @@ impl FloatLookahead {
 
     pub(super) fn after_page_break(&self) -> bool {
         self.after_page_break
+    }
+
+    pub(super) fn keep_anchor_leading_columns(&self) -> bool {
+        self.keep_anchor_leading_columns
     }
 
     pub(super) fn crosses_section(&self) -> bool {
@@ -190,6 +195,7 @@ pub(super) struct FloatLookaheadPin {
     pub(super) column_index: usize,
     pub(super) shift: f64,
     pub(super) fixed_drawing_column: Option<usize>,
+    pub(super) keep_leading_columns: bool,
 }
 
 /// What the earlier paragraph needs to pin its successor's objects once its
@@ -705,6 +711,7 @@ where
             preceding_column_break: false,
             after_page_break: false,
             anchor_starts_with_page_break: continuous.anchor_before_page_end,
+            keep_anchor_leading_columns: false,
             objects: continuous.objects.clone(),
         })
     }
@@ -914,6 +921,14 @@ where
             preceding_column_break: preceding_column_breaks != 0,
             after_page_break,
             anchor_starts_with_page_break: first_break.is_some(),
+            keep_anchor_leading_columns: after_page_break
+                && anchor
+                    .runs
+                    .iter()
+                    .take_while(|run| !run_has_inline_drawing(run))
+                    .flat_map(|run| run.text.chars())
+                    .next()
+                    == Some(jade_docx_reader::COLUMN_BREAK_CHAR),
             objects,
         })
     }
@@ -1227,9 +1242,9 @@ where
             )?;
             return Ok(stays_on_page.then_some(self.column_index));
         }
-        if lookahead.anchor_starts_with_page_break {
-            // The anchor's text starts on the next page; only the preceding
-            // paragraph and the fixed wrap band have to fit on this one.
+        if lookahead.anchor_starts_with_page_break || lookahead.keep_anchor_leading_columns {
+            // The anchor's text starts after an authored advance; only the
+            // preceding paragraph and its fixed wrap band need this column.
             return Ok(Some(self.column_index));
         }
         // The body loop sets last_document before constructing lookahead.
@@ -1797,6 +1812,7 @@ mod tests {
             preceding_column_break: false,
             after_page_break: false,
             anchor_starts_with_page_break: false,
+            keep_anchor_leading_columns: false,
             objects: vec![LookaheadObject {
                 run_index: 0,
                 kind: FloatingObjectKind::TextBox,

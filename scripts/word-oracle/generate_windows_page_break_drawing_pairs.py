@@ -73,3 +73,19 @@ def anchor_control_variants():
 
 def generate_page_break_drawing_anchor_controls(output, fixtures=FIXTURES):
     yield from generate_anchors(output, anchor_control_variants(), fixtures)
+
+
+def anchor_column_fit_variants():
+    return (case for case in anchor_variants() if case[-1] == 'column' and case[0].endswith('-196'))
+
+
+def anchor_across_page_variants():
+    return (case for case in anchor_variants() if case[-1] == 'column-column')
+
+
+def generate_page_break_drawing_anchor_column_fit(output, fixtures=FIXTURES):
+    yield from generate_anchors(output, anchor_column_fit_variants(), fixtures)
+
+
+def generate_page_break_drawing_anchor_across_page(output, fixtures=FIXTURES):
+    yield from generate_anchors(output, anchor_across_page_variants(), fixtures)
