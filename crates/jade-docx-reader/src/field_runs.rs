@@ -254,6 +254,9 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
     let mut reader = Reader::from_str(xml);
     let mut depth = 0;
     let mut runs: Vec<Run> = Vec::new();
+    // Most runs are siblings. Keep their child buffer for the next run.
+    let mut spare_children = Vec::new();
+    let mut cuts = Vec::new();
     let mut insertions = Vec::new();
     loop {
         let start = reader.buffer_position() as usize;
@@ -288,7 +291,7 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                         opening: start..end,
                         properties: None,
                         child: None,
-                        children: Vec::new(),
+                        children: std::mem::take(&mut spare_children),
                     });
                 }
             }
@@ -299,7 +302,7 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             }
             Event::End(element) => {
                 if element.name().as_ref() == b"w:r" {
-                    if let Some(run) = runs.pop() {
+                    if let Some(mut run) = runs.pop() {
                         // A floating drawing can share a run with text. If
                         // several drawings share a run, split before the next
                         // drawing so none overwrites the first in the model.
@@ -310,7 +313,6 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                                     ChildKind::InlineObject | ChildKind::Text | ChildKind::Drawing
                                 )
                             });
-                        let mut cuts = Vec::new();
                         let boundaries =
                             run.children
                                 .windows(2)
@@ -335,7 +337,7 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                         }
                         let mut opening = None;
                         let mut trailing_opening = None;
-                        for (position, trailing) in cuts {
+                        for (position, trailing) in cuts.drain(..) {
                             let source = &xml[run.opening.clone()];
                             if trailing && trailing_opening.is_none() {
                                 let mut tagged = String::from("</w:r>");
@@ -359,6 +361,8 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                             });
                             insertions.push((position, opening.clone()));
                         }
+                        run.children.clear();
+                        spare_children = run.children;
                     }
                 }
                 depth -= 1;
