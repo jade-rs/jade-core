@@ -2018,7 +2018,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
     from generate_windows_bordered_proportional_picture_cases import (
         aligned_picture_border_variants, authored_picture_column_flow_variants,
         authored_picture_column_variants, bordered_picture_variants,
-        column_picture_border_variants,
+        column_picture_border_variants, consecutive_picture_column_break_variants,
         is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
         last_wide_picture_column_variants, small_picture_border_variants,
@@ -2067,6 +2067,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _, _ in authored_picture_column_variants(controls=False))),
         ('proportional-picture-border-authored-flow', 'aa3404ce229434cb848bdff8b2ada5d07646e360502c9159901f96b009f1aac6',
          (case for case, _, _ in authored_picture_column_flow_variants())),
+        ('proportional-picture-border-double-break', 'a9254146e3b32c22b4988b0244632d65b21b6aa407e8fd21d5019570db6b7f5c',
+         (case for case, _ in consecutive_picture_column_break_variants())),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',

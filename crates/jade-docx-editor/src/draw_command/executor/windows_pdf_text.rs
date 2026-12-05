@@ -248,6 +248,28 @@ fn regular_calibri(descriptor: &str) -> Option<(&str, &str)> {
     None
 }
 
+// Runs following an inline picture keep their layout origin in the PDF,
+// but Word advances the following regular Arial glyphs at the realized em.
+pub(crate) fn inline_picture_advance_scale<P: Painter>(
+    context: &P,
+    text: &str,
+    style: &TextStyle,
+) -> Option<f64> {
+    let dpi = context.text_output_dpi()?;
+    let descriptor = &style.font_descriptor_latin_ascii;
+    if !text.is_ascii()
+        || style.letter_spacing_px != 0.0
+        || jade_painter::font_features::has_features(descriptor)
+        || !eligible(context, text, style)
+        || !regular_arial_print_realization(descriptor, dpi)
+    {
+        return None;
+    }
+    let (_, _, realized) = realized_print_parts(descriptor, dpi)?;
+    let source = jade_docx_layout::line_metrics::font_em_px(descriptor)?;
+    Some(realized / source)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cold]
 pub(super) fn try_draw<P: Painter>(
