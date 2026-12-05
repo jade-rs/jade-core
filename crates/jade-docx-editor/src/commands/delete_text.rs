@@ -9,7 +9,9 @@ use crate::word_document::{
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
+use super::paragraph_undo::{
+    commented_body_paragraph, has_ordered_run_controls, ParagraphRangeUndo,
+};
 use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
@@ -855,6 +857,7 @@ impl DeleteTextCommand {
                     delete_end,
                 ))
                 || commented_body_paragraph(ctx, start.paragraph)
+                || has_ordered_run_controls(ctx, start.paragraph)
                 || ctx
                     .document
                     .paragraph(start.paragraph)
