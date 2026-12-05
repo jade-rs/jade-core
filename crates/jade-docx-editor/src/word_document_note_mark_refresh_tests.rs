@@ -348,12 +348,12 @@ fn run_format_writes_a_selected_note_mark_with_its_text() {
 }
 
 #[test]
-fn undo_batches_note_marks_around_a_revised_mark() {
+fn undo_batches_note_paragraphs_around_a_revised_mark() {
     use crate::commands::set_run_format::SetRunFormatCommand;
     use crate::commands::Command;
     use jade_docx_headless_api::HeadlessRunFormat;
 
-    for (paragraphs, revised, mark_parses) in [(4, false, 1), (7, true, 3)] {
+    for (paragraphs, revised, expected_parses) in [(4, false, 2), (7, true, 6)] {
         let options = Options {
             render_footnotes: true,
             ..Options::default()
@@ -404,9 +404,8 @@ fn undo_batches_note_marks_around_a_revised_mark() {
             revised
         );
         assert_eq!(
-            parses,
-            paragraphs + mark_parses,
-            "note mark restoration should batch ordinary marks between revision writes"
+            parses, expected_parses,
+            "note undo should batch ordinary paragraphs between revision writes"
         );
         command.apply(&mut ctx).unwrap();
         assert_eq!(exported_part_xml(ctx.document, part), applied);

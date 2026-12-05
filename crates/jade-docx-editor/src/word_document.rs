@@ -42582,6 +42582,116 @@ impl WordDocument {
         self.sync_paragraph_run_properties_with_mark(paragraph_index, restyled_runs, false);
     }
 
+    /// Undo can keep one XML tree for adjacent note paragraphs whose runs
+    /// rebuild without source IDs, new namespaces, or revision elements.
+    pub(crate) fn sync_restored_run_properties(
+        &mut self,
+        index: usize,
+        next: Option<usize>,
+        restyled: &[XmlNodeId],
+        pending: &mut Option<RestoredNoteRuns>,
+    ) {
+        let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+        let kind = note_kind(self, index);
+        let can_defer = kind.is_some()
+            && restyled.is_empty()
+            && self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.node_id.is_none()
+                    && paragraph.runs.iter().all(Self::can_defer_note_run_write)
+            });
+        if pending
+            .as_ref()
+            .is_some_and(|batch| !can_defer || Some(batch.kind) != kind)
+        {
+            self.save_restored_note_runs(pending.take());
+        }
+        let continuing = pending.is_some();
+        let batch = pending.take().or_else(|| {
+            let kind = kind.filter(|&kind| {
+                can_defer && next.is_some_and(|next| note_kind(self, next) == Some(kind))
+            })?;
+            let part = self.ensure_notes_part(kind).ok()?;
+            #[cfg(test)]
+            NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+            let raw = DocxXmlDocument::parse(&self.parts.get(&part)?.content).ok()?;
+            Some(RestoredNoteRuns { kind, part, raw })
+        });
+        let mut sync = NoteParagraphSync::default();
+        if let Some(mut batch) = batch {
+            let id = self.note_paragraph_xml_id(index, &batch.raw);
+            let canonical = continuing
+                || (batch
+                    .raw
+                    .root()
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name == "xmlns:w")
+                    && batch.raw.follows_schema_rules());
+            if let Some(id) = id.filter(|&id| {
+                canonical
+                    && batch
+                        .raw
+                        .element(id)
+                        .is_some_and(|paragraph| !paragraph.contains_revision_elements())
+            }) {
+                // The guard excludes ruby, drawings and main-part bindings,
+                // so this note only needs its XML run children rebuilt.
+                let mut runs = self.paragraph(index).unwrap().runs.clone();
+                if Self::rebuild_note_paragraph_children(
+                    &mut batch.raw,
+                    id,
+                    &mut runs,
+                    DrawingsToUpdate::None,
+                )
+                .is_ok()
+                {
+                    batch.raw.rebuild_index_for_subtree(id);
+                    *pending = Some(batch);
+                    return;
+                }
+            }
+
+            if continuing {
+                self.save_restored_note_runs(Some(batch));
+            } else if let Some(id) = id {
+                sync.source = Some((batch.part, batch.raw, id));
+            }
+        }
+        self.sync_paragraph_run_properties_in(index, restyled, sync);
+    }
+
+    fn can_defer_note_run_write(run: &Run) -> bool {
+        run.node_id.is_none()
+            && run.text_node_id.is_none()
+            && run.revision_node_id.is_none()
+            && run.revision.is_none()
+            && run.image.is_none()
+            && run.text_box.is_none()
+            && run.math.is_none()
+            && run.field.is_none()
+            && run.hyperlink.is_none()
+            && run.text_controls.as_ref().is_none_or(|controls| {
+                controls.symbols.is_empty() && controls.source_alternate.is_none()
+            })
+            && run.properties.as_ref().is_none_or(|properties| {
+                properties.change.is_none()
+                    && properties.ruby.is_none()
+                    && properties.text_effects.is_none()
+                    && properties.preserved_rpr.0.is_empty()
+            })
+    }
+
+    pub(crate) fn save_restored_note_runs(&mut self, pending: Option<RestoredNoteRuns>) {
+        if let Some(batch) = pending {
+            if let Ok(xml) = self.serialize_story_part(&batch.raw) {
+                self.upsert_xml_part_content(&batch.part, xml);
+            }
+        }
+    }
+
     pub(crate) fn sync_paragraph_run_properties_with_mark(
         &mut self,
         paragraph_index: usize,
@@ -44063,29 +44173,7 @@ impl WordDocument {
         drawings: DrawingsToUpdate,
         mark: &mut Option<usize>,
     ) -> Result<(), String> {
-        let old_children = {
-            let paragraph_element = notes_doc
-                .element_mut(paragraph_id)
-                .ok_or_else(|| "failed to locate note paragraph".to_string())?;
-            std::mem::take(&mut paragraph_element.children)
-        };
-        let mut new_children =
-            Self::build_paragraph_children_in(notes_doc, old_children, &mut runs, drawings, &[]);
-        // The generic writer prunes contentless runs. An empty text run in
-        // a styled note still carries the paragraph's inherited font metrics;
-        // retain it so saving/reopening agrees with the in-memory paragraph.
-        if runs.iter().all(|run| run.text.is_empty())
-            && runs
-                .iter()
-                .any(|run| run.node_id.is_none() && run.field.is_none() && run.math.is_none())
-        {
-            let (text, _) = Self::create_text_element(notes_doc, "", "w:t");
-            let run = notes_doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
-            new_children.push(XmlNode::Element(run));
-        }
-        if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
-            paragraph_element.children = new_children;
-        }
+        Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, &mut runs, drawings)?;
         let mark_written = mark.is_some_and(|index| {
             let properties = self
                 .paragraph(index)
@@ -44104,6 +44192,38 @@ impl WordDocument {
         self.upsert_xml_part_content(part_path, serialized);
         if mark_written {
             *mark = None;
+        }
+        Ok(())
+    }
+
+    fn rebuild_note_paragraph_children(
+        notes_doc: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        runs: &mut [Run],
+        drawings: DrawingsToUpdate,
+    ) -> Result<(), String> {
+        let old_children = {
+            let paragraph_element = notes_doc
+                .element_mut(paragraph_id)
+                .ok_or_else(|| "failed to locate note paragraph".to_string())?;
+            std::mem::take(&mut paragraph_element.children)
+        };
+        let mut new_children =
+            Self::build_paragraph_children_in(notes_doc, old_children, runs, drawings, &[]);
+        // The generic writer prunes contentless runs. An empty text run in
+        // a styled note still carries the paragraph's inherited font metrics;
+        // retain it so saving/reopening agrees with the in-memory paragraph.
+        if runs.iter().all(|run| run.text.is_empty())
+            && runs
+                .iter()
+                .any(|run| run.node_id.is_none() && run.field.is_none() && run.math.is_none())
+        {
+            let (text, _) = Self::create_text_element(notes_doc, "", "w:t");
+            let run = notes_doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
+            new_children.push(XmlNode::Element(run));
+        }
+        if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
+            paragraph_element.children = new_children;
         }
         Ok(())
     }
@@ -52961,6 +53081,13 @@ fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
 pub(crate) struct NoteParts {
     footnotes: Option<Option<(String, DocxXmlDocument)>>,
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
+}
+
+/// A notes part with adjacent formatting undo writes pending.
+pub(crate) struct RestoredNoteRuns {
+    kind: NoteKind,
+    part: String,
+    raw: DocxXmlDocument,
 }
 
 /// The notes part path, its parsed XML, and the paragraph's part-local ID.

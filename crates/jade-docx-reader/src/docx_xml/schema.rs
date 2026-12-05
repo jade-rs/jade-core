@@ -415,6 +415,10 @@ const REVISION_ELEMENTS: &[&str] = &[
     "w:cellMerge",
 ];
 
+pub(super) fn is_revision_element(name: &str) -> bool {
+    REVISION_ELEMENTS.contains(&name)
+}
+
 /// Plans the write of the tree under `root` in one walk, so export pays for a
 /// single extra pass over the part. Fresh revision ids count up from past
 /// both the part's largest `w:id` and `floor`: revision ids are unique across
@@ -513,8 +517,7 @@ impl<'a> Walk<'a> {
                 if let Ok(value) = attribute.value.parse::<u64>() {
                     self.maximum = self.maximum.max(value);
                 }
-                if REVISION_ELEMENTS.contains(&element.name.as_str())
-                    && !self.revision_ids.insert(&attribute.value)
+                if is_revision_element(&element.name) && !self.revision_ids.insert(&attribute.value)
                 {
                     self.duplicates.push(element.id);
                 }
