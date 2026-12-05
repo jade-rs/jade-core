@@ -54,7 +54,7 @@ use crate::Options;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use jade_docx_headless_api::HeadlessChangeCaseMode;
-use jade_docx_layout::selection::{SelectionRange, TextPosition};
+use jade_docx_layout::selection::{CellRectSelection, SelectionRange, TextPosition};
 use jade_docx_writer::{self, DocxWriteError};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -22767,37 +22767,16 @@ impl WordDocument {
         };
         let table_path = &first[..common];
         let table = self.body_table_at_path(table_path)?;
-        let grid = Self::table_grid_cells(table);
-        let at = |row: usize, cell: usize| {
-            grid.iter()
-                .find(|(r, c, _)| (*r, *c) == (row, cell))
-                .map(|(_, _, place)| *place)
-        };
-        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
-        let rect = jade_docx_layout::selection::CellRectSelection::between(
-            0,
-            &places,
-            at(first_row, first_cell)?,
-            at(last_row, last_cell)?,
-        );
-        let cells = grid
-            .iter()
-            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
-            .map(|(row, cell, _)| (*row, *cell))
-            .collect();
-        let mut rectangle = TableCellRectangle {
-            table_path: table_path.to_vec(),
-            cells,
-            trailing_break: false,
-        };
+        let (mut rectangle, rect) = Self::rectangle_between_cells(
+            table_path,
+            table,
+            (first_row, first_cell),
+            (last_row, last_cell),
+        )?;
         if start.offset == 0
             && first_cell == 0
             && last_cell + 1 == table.rows[last_row].cells.len()
-            && rectangle.len()
-                == table.rows[rect.rows.0..=rect.rows.1]
-                    .iter()
-                    .map(|row| row.cells.len())
-                    .sum::<usize>()
+            && rectangle.len() == Self::cells_in_grid_rows(table, rect)
         {
             rectangle.trailing_break = rectangle
                 .cell_range(self, 0)
@@ -22807,6 +22786,66 @@ impl WordDocument {
                     .is_some_and(|range| range.focus == end);
         }
         Some(rectangle)
+    }
+
+    /// Builds the rectangle for a cell selected explicitly in the layout,
+    /// including an empty cell and the continuations of a vertical merge.
+    pub fn explicit_body_cell_rectangle(
+        &self,
+        table_order: usize,
+        paragraph: usize,
+    ) -> Option<TableCellRectangle> {
+        let ParagraphSurface::Body { path } = self.paragraph_surfaces.get(paragraph)? else {
+            return None;
+        };
+        let table = self.table_by_order(table_order)?;
+        let (depth, cell) = path.iter().enumerate().rev().find_map(|(depth, entry)| {
+            let PathEntry::TableCell { row, cell } = *entry else {
+                return None;
+            };
+            let candidate = self.body_table_at_path(&path[..depth])?;
+            std::ptr::eq(candidate, table).then_some((depth, (row, cell)))
+        })?;
+        let (mut rectangle, rect) =
+            Self::rectangle_between_cells(&path[..depth], table, cell, cell)?;
+        rectangle.trailing_break = rectangle.len() == Self::cells_in_grid_rows(table, rect);
+        Some(rectangle)
+    }
+
+    fn cells_in_grid_rows(table: &Table, rect: CellRectSelection) -> usize {
+        table.rows[rect.rows.0..=rect.rows.1]
+            .iter()
+            .map(|row| row.cells.len())
+            .sum()
+    }
+
+    fn rectangle_between_cells(
+        table_path: &[PathEntry],
+        table: &Table,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Option<(TableCellRectangle, CellRectSelection)> {
+        let grid = Self::table_grid_cells(table);
+        let at = |position| {
+            grid.iter()
+                .find(|(row, cell, _)| (*row, *cell) == position)
+                .map(|(_, _, place)| *place)
+        };
+        let places: Vec<_> = grid.iter().map(|(_, _, place)| *place).collect();
+        let rect = CellRectSelection::between(0, &places, at(start)?, at(end)?);
+        let cells = grid
+            .iter()
+            .filter(|(_, _, place)| rect.contains(0, place.row, place.column, place.column_span))
+            .map(|(row, cell, _)| (*row, *cell))
+            .collect();
+        Some((
+            TableCellRectangle {
+                table_path: table_path.to_vec(),
+                cells,
+                trailing_break: false,
+            },
+            rect,
+        ))
     }
 
     /// Where each original editable paragraph lands after a cell edit. Body
@@ -36786,15 +36825,24 @@ impl WordDocument {
             return HashSet::new();
         };
         let mut positions = HashMap::new();
-        let xml_positions: HashMap<_, _> = element
-            .children
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| match node {
-                XmlNode::Element(run) if run.name == "w:r" => Some((run.id, index)),
-                _ => None,
-            })
-            .collect();
+        // Each run's container (the paragraph, a hyperlink, a content
+        // control) and its place there.
+        fn place_runs<'a>(
+            container: &'a XmlElement,
+            places: &mut HashMap<XmlNodeId, (&'a XmlElement, usize)>,
+        ) {
+            for (index, node) in container.children.iter().enumerate() {
+                match node {
+                    XmlNode::Element(run) if run.name == "w:r" => {
+                        places.insert(run.id, (container, index));
+                    }
+                    XmlNode::Element(child) => place_runs(child, places),
+                    _ => {}
+                }
+            }
+        }
+        let mut xml_positions = HashMap::new();
+        place_runs(element, &mut xml_positions);
         let mut offset = 0;
         for (index, run) in paragraph.runs.iter().enumerate() {
             if let Some(id) = run.node_id.filter(|_| zero_width.protects_field_code(run)) {
@@ -36848,17 +36896,20 @@ impl WordDocument {
                 ) else {
                     return false;
                 };
-                let (Some(&xml_first), Some(&xml_last)) =
+                let (Some(&(container, xml_first)), Some(&(last_container, xml_last))) =
                     (xml_positions.get(&first), xml_positions.get(&last))
                 else {
                     return false;
                 };
+                // The field's runs are siblings, in the paragraph or in one
+                // hyperlink or content control.
                 event_counts.get(&first) == Some(&1)
                     && event_counts.get(&last) == Some(&1)
+                    && container.id == last_container.id
                     && paragraph.runs[span.clone()]
                         .iter()
                         .all(|run| run.revision.is_none())
-                    && element
+                    && container
                         .children
                         .get(xml_first..=xml_last)
                         .is_some_and(|nodes| {
@@ -36887,6 +36938,7 @@ impl WordDocument {
         };
 
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
+        self.expand_simple_fields_within(paragraph_index, start, start.saturating_add(length));
         let zero_width = self.zero_width_runs(paragraph_index);
         let covered_code = self.covered_complex_field_code(
             paragraph_index,
@@ -39398,19 +39450,97 @@ impl WordDocument {
         else {
             return;
         };
+        self.expand_simple_field(index, source, first, last);
+    }
 
-        let Some(raw) = self.raw_document.as_mut() else {
+    /// Rewrites each `w:fldSimple` whose whole result lies in `start..end`
+    /// of the paragraph at surface `index` as the complex field it stands
+    /// for, as [`Self::expand_simple_field_cut_at`] does.
+    ///
+    /// A tracked deletion of a whole field takes its code with it, and Word
+    /// saves that code as deleted field characters and `w:delInstrText`: a
+    /// `w:fldSimple` cannot go in a `w:del`.
+    fn expand_simple_fields_within(&mut self, index: usize, start: usize, end: usize) {
+        // Other stories keep their XML in their own parts.
+        if !matches!(
+            self.paragraph_surfaces.get(index),
+            Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
+        ) {
             return;
+        }
+        loop {
+            let (Some(raw), Some(paragraph)) = (self.raw_document.as_ref(), self.paragraph(index))
+            else {
+                return;
+            };
+            // Each field's first and last run, where its result starts and
+            // ends, and whether its result is free of revisions, by source.
+            let mut spans: Vec<(XmlNodeId, usize, usize, usize, usize, bool)> = Vec::new();
+            let mut position = 0usize;
+            for (run_index, run) in paragraph.runs.iter().enumerate() {
+                let to = position + run.text.len();
+                if let Some(source) = run.field.as_ref().and_then(|field| field.source_field_id) {
+                    match spans.iter_mut().find(|span| span.0 == source) {
+                        Some(span) => {
+                            span.2 = run_index;
+                            span.4 = to;
+                            span.5 &= run.revision.is_none();
+                        }
+                        None => spans.push((
+                            source,
+                            run_index,
+                            run_index,
+                            position,
+                            to,
+                            run.revision.is_none(),
+                        )),
+                    }
+                }
+                position = to;
+            }
+            let Some((source, first, last)) = spans
+                .into_iter()
+                .find(|&(source, _, _, from, to, unmarked)| {
+                    unmarked
+                        && from < to
+                        && start <= from
+                        && to <= end
+                        && raw
+                            .element(source)
+                            .is_some_and(|element| element.name == "w:fldSimple")
+                })
+                .map(|(source, first, last, ..)| (source, first, last))
+            else {
+                return;
+            };
+            if !self.expand_simple_field(index, source, first, last) {
+                return;
+            }
+        }
+    }
+
+    /// Rewrites the `w:fldSimple` `source`, whose result is the model runs
+    /// `first..=last` of the paragraph at surface `index`, as a complex
+    /// field. Returns whether it did.
+    fn expand_simple_field(
+        &mut self,
+        index: usize,
+        source: XmlNodeId,
+        first: usize,
+        last: usize,
+    ) -> bool {
+        let Some(raw) = self.raw_document.as_mut() else {
+            return false;
         };
         let (Some(simple), Some(parent_id), Some(path)) = (
             raw.element(source).cloned(),
             raw.parent_id(source),
             raw.path(source),
         ) else {
-            return;
+            return false;
         };
         let Some(&at) = path.as_slice().last() else {
-            return;
+            return false;
         };
         let attribute = |name: &str| {
             simple
@@ -39506,7 +39636,7 @@ impl WordDocument {
         let ids = [begin.id, code.id, separate.id, end.id];
 
         if raw.remove_node(&path).is_err() {
-            return;
+            return false;
         }
         // The result's elements left the index with the field, so they go
         // back in under their own ids, still bound to the model's runs.
@@ -39520,12 +39650,12 @@ impl WordDocument {
                 .insert_node_preserving_ids(parent_id, at + inserted, node)
                 .is_err()
             {
-                return;
+                return false;
             }
         }
 
         let Some(paragraph) = self.paragraph_mut(index) else {
-            return;
+            return false;
         };
         for run in &mut paragraph.runs[first..=last] {
             if let Some(field) = run.field.as_mut() {
@@ -39570,6 +39700,8 @@ impl WordDocument {
         paragraph
             .runs
             .splice(first..first, ids[..3].iter().map(|&id| code_model_run(id)));
+
+        true
     }
 
     /// After a split, moves the comment references that start the second

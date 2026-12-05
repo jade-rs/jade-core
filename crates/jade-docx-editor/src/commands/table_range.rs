@@ -278,6 +278,13 @@ pub(super) fn delete_range_with_tables(
                 raw.and_then(|raw| raw.path(id))
                     .is_some_and(|table| table.as_slice().starts_with(cell.as_slice()))
             }),
+            // Selecting just the text inside a table does not select its grid.
+            TableDeletion::Range
+                if paragraphs.first() == Some(&start.paragraph)
+                    && paragraphs.last() == Some(&end.paragraph) =>
+            {
+                false
+            }
             TableDeletion::Range => paragraphs.iter().all(|p| {
                 *p >= start.paragraph
                 && *p <= end.paragraph

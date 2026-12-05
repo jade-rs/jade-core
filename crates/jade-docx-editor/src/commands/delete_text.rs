@@ -1467,7 +1467,8 @@ impl DeleteTextCommand {
 }
 
 /// Whether deleting `start..end` can take a zero-width run of field code with
-/// it: one at either edge goes when its whole field does.
+/// it: one at either edge goes when its whole field does, and a simple field
+/// whose result it covers becomes a complex field first.
 fn deletes_field_code(
     paragraph: &Paragraph,
     start: usize,
@@ -1476,8 +1477,10 @@ fn deletes_field_code(
 ) -> bool {
     let mut position = 0;
     paragraph.runs.iter().any(|run| {
-        let deleted = zero_width.keeps(run) && (start..=end).contains(&position);
-        position += run.text.len();
+        let to = position + run.text.len();
+        let deleted = (zero_width.keeps(run) && (start..=end).contains(&position))
+            || (run.field.is_some() && position < end && start < to);
+        position = to;
         deleted
     })
 }

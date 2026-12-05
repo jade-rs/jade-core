@@ -1582,6 +1582,7 @@ impl NativeDocument {
                 ))
             })
             .flatten();
+        self.renderer.clear_cell_selection();
         self.selection = Some(range);
         self.renderer.set_selection_range(Some(range));
         let visible_end = visible_end_page_1idx.max(1);
@@ -3177,6 +3178,7 @@ impl NativeDocument {
         let _ = self.ensure_layout_reaches(paragraph);
         self.renderer.set_caret_affinity(affinity);
         let range = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
+        self.renderer.clear_cell_selection();
         self.selection = Some(range);
         self.renderer.set_selection_range(Some(range));
         self.renderer.caret_metrics().map(|metrics| CaretRect {
