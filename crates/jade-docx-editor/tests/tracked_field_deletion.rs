@@ -729,16 +729,9 @@ fn a_whole_note_field_is_deleted_with_its_code() {
 #[test]
 fn undo_restores_a_footnotes_field() {
     let mut failures = Vec::new();
-    // A complex field in a note comes back as a simple one, whatever the
-    // edit (#1424).
-    for field in [SIMPLE] {
+    for field in [SIMPLE, COMPLEX] {
         for tracked in [false, true] {
             for whole in [false, true] {
-                if whole && !tracked {
-                    // Untracked, undo of the whole field adds an empty
-                    // simple field to the note (#1424).
-                    continue;
-                }
                 let context = format!("tracked {tracked}, whole {whole}: {field}");
                 let mut document = common::load(&footnote_package(field));
                 if tracked {
@@ -746,7 +739,7 @@ fn undo_restores_a_footnotes_field() {
                 }
                 let index = document.footnote_paragraph_index("1").unwrap();
                 let mut session = common::Session::new(document);
-                let before = footnote_paragraph(&export(&session.document));
+                let before = common::part(&export(&session.document), "word/footnotes.xml");
                 let range = if whole {
                     whole_field_range(&session.document, index)
                 } else {
@@ -771,15 +764,15 @@ fn undo_restores_a_footnotes_field() {
                     range,
                     DeleteDirection::Backward,
                 )));
-                let after = footnote_paragraph(&export(&session.document));
+                let after = common::part(&export(&session.document), "word/footnotes.xml");
                 assert_ne!(after, before, "{context}");
                 session.undo();
-                let undone = footnote_paragraph(&export(&session.document));
+                let undone = common::part(&export(&session.document), "word/footnotes.xml");
                 if undone != before {
                     failures.push(format!("{context}: undo\n{undone}\n{before}"));
                 }
                 session.redo();
-                let redone = footnote_paragraph(&export(&session.document));
+                let redone = common::part(&export(&session.document), "word/footnotes.xml");
                 if redone != after {
                     failures.push(format!("{context}: redo\n{redone}\n{after}"));
                 }
