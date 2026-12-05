@@ -61,3 +61,63 @@ def generate_short_text_column_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = text.replace('w:h="15840"', f'w:h="{height * 20}"').encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def page_wrap_variants():
+    for case in variants('page'):
+        name, _, location = case
+        if '-low-first-' in name and location != 'trailing':
+            yield case
+
+
+def generate_text_page_wrap_cases(output, fixtures=FIXTURES):
+    yield from generate(output, 'page', page_wrap_variants(), fixtures)
+
+
+def page_variant_cases(tag):
+    for source, _, location in variants('page'):
+        if '-low-first-' in source and (tag == 'consecutive' or location != 'trailing'):
+            yield source.replace('-page-', f'-page-{tag}-'), source
+
+
+def generate_page_variant_cases(output, tag, fixtures=FIXTURES):
+    for name, source in page_variant_cases(tag):
+        parts = read_seed(fixtures, source)
+        if tag == 'consecutive':
+            key = 'word/document.xml'
+            marker = b'<w:br w:type="page"/>'
+            assert parts[key].count(marker) == 1, name
+            parts[key] = parts[key].replace(marker, marker * 2)
+        else:
+            key = 'word/settings.xml'
+            pattern = rb'(w:name="compatibilityMode"[^>]*w:val=")15(")'
+            parts[key], count = re.subn(pattern, rb'\g<1>14\2', parts[key])
+            assert count == 1, name
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_text_page_consecutive_cases(output, fixtures=FIXTURES):
+    yield from generate_page_variant_cases(output, 'consecutive', fixtures)
+
+
+def generate_text_page_legacy_cases(output, fixtures=FIXTURES):
+    yield from generate_page_variant_cases(output, 'legacy', fixtures)
+
+
+def page_then_column_variants():
+    for widths, location in product(('equal', 'unequal'), ('leading', 'embedded')):
+        source = f'word-windows-continuous-text-page-embedded-low-first-{widths}'
+        yield f'word-windows-continuous-text-page-then-column-{location}-{widths}', source, location
+
+
+def generate_text_page_then_column_cases(output, fixtures=FIXTURES):
+    for name, source, location in page_then_column_variants():
+        parts = read_seed(fixtures, source)
+        key = 'word/document.xml'
+        marker = b'<w:br w:type="page"/>'
+        text = b'<w:t>On the new page</w:t>' if location == 'embedded' else b''
+        assert parts[key].count(marker) == 1, name
+        parts[key] = parts[key].replace(marker, marker + text + b'<w:br w:type="column"/>')
+        write(output / f'{name}.docx', parts)
+        yield name
