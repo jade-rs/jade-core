@@ -107,8 +107,18 @@ def short_mixed_wrap_variants():
         yield name, seed, clearance
 
 
-def generate_short_mixed_wrap_cases(output, fixtures=FIXTURES):
-    for name, seed, clearance in short_mixed_wrap_variants():
+def short_picture_first_wrap_variants():
+    for (companion, wrap), timing, rule, clearance in product(
+        (('shape', 'none'), ('picture', 'vertical')), ('same', 'split'), ('exact', 'auto'), (0, 12),
+    ):
+        suffix = f'{companion}-{wrap}-{timing}-{rule}'
+        name = f'word-windows-edge-short-picture-first-vertical-{suffix}-clear{clearance}'
+        seed = f'word-windows-edge-picture-first-vertical-{suffix}-flags00'
+        yield name, seed, clearance
+
+
+def generate_short_mixed_wrap_cases(output, fixtures=FIXTURES, *, variants=short_mixed_wrap_variants):
+    for name, seed, clearance in variants():
         parts = read_seed(fixtures, seed)
         document = parts['word/document.xml'].decode()
         first = re.search(r'<wp:anchor\b.*?</wp:anchor>', document)
