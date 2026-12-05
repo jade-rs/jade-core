@@ -1,8 +1,9 @@
 """Generate Windows Word specimens for grouped line-relative drawings."""
 from itertools import product
+import re
 
 from generate_windows_line_shape_wrap_cases import drawings_in
-from generate_windows_local_picture_anchor_cases import FIXTURES, LABEL
+from generate_windows_local_picture_anchor_cases import FIXTURES, LABEL, read_seed
 from generate_windows_manual_empty_band_cases import replace_second_paragraph
 from generate_windows_mixed_drawing_overlap_cases import mixed_drawing_document
 from generate_windows_picture_stack_cases import set_offset
@@ -55,5 +56,28 @@ def generate_mixed_vertical_wrap_cases(output, variants, fixtures=FIXTURES):
         parts['word/document.xml'] = parts['word/document.xml'].replace(
             b'w:lineRule="exact"', f'w:lineRule="{rule}"'.encode(),
         )
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def short_mixed_wrap_variants():
+    for companion, timing, rule, clearance in product(
+        ('none', 'vertical'), ('same', 'split'), ('exact', 'auto'), (0, 12),
+    ):
+        name = f'word-windows-edge-mixed-line-short-vertical-{companion}-{timing}-{rule}-clear{clearance}'
+        seed = f'word-windows-edge-mixed-line-vertical-shape-{companion}-{timing}-{rule}-flags00'
+        yield name, seed, clearance
+
+
+def generate_short_mixed_wrap_cases(output, fixtures=FIXTURES):
+    for name, seed, clearance in short_mixed_wrap_variants():
+        parts = read_seed(fixtures, seed)
+        document = parts['word/document.xml'].decode()
+        first = re.search(r'<wp:anchor\b.*?</wp:anchor>', document)
+        assert first is not None
+        drawing = first[0].replace('cy="533400"', 'cy="152400"')
+        for side in ('T', 'B'):
+            drawing = drawing.replace(f'dist{side}="152400"', f'dist{side}="{clearance * 12700}"')
+        parts['word/document.xml'] = (document[:first.start()] + drawing + document[first.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
