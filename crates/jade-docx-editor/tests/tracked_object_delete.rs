@@ -1469,3 +1469,197 @@ mod grouping_revisions {
         assert!(export(&session.document) == before, "unchanged");
     }
 }
+
+/// A content control, smart tag or custom XML element between a decided
+/// revision and its runs keeps its properties and stays one element when
+/// every run in it is decided alike; decided for some runs only, it is cut
+/// with its properties in each piece. Split as a plain run list, its
+/// properties went loose into the link and each run became a bare control.
+#[test]
+fn deciding_runs_in_a_control_keeps_the_control_whole() {
+    let sdt = |runs: &str| {
+        format!(
+            r#"<w:sdt><w:sdtPr><w:alias w:val="cc"/><w:id w:val="77"/></w:sdtPr><w:sdtContent>{runs}</w:sdtContent></w:sdt>"#
+        )
+    };
+    let smart_tag = |runs: &str| {
+        format!(
+            r#"<w:smartTag w:uri="u" w:element="e"><w:smartTagPr><w:attr w:name="n" w:val="v"/></w:smartTagPr>{runs}</w:smartTag>"#
+        )
+    };
+    let custom_xml = |runs: &str| {
+        format!(
+            r#"<w:customXml w:element="e"><w:customXmlPr><w:attr w:name="n" w:val="v"/></w:customXmlPr>{runs}</w:customXml>"#
+        )
+    };
+    type Wrap<'a> = &'a dyn Fn(&str) -> String;
+    let cases: [(&str, &str, &str, RevisionKind, Wrap); 4] = [
+        ("ins > sdt", "ins", "sdt", RevisionKind::Inserted, &sdt),
+        ("del > sdt", "del", "sdt", RevisionKind::Deleted, &sdt),
+        (
+            "del > smartTag",
+            "del",
+            "smartTag",
+            RevisionKind::Deleted,
+            &smart_tag,
+        ),
+        (
+            "ins > customXml",
+            "ins",
+            "customXml",
+            RevisionKind::Inserted,
+            &custom_xml,
+        ),
+    ];
+    for (name, revision, control, kind, wrap) in cases {
+        let text = if revision == "del" { "delText" } else { "t" };
+        let runs = format!(
+            r#"<w:r><w:{text}>a</w:{text}></w:r><w:r><w:rPr><w:b/></w:rPr><w:{text}>b</w:{text}></w:r>"#
+        );
+        let body = format!(
+            r#"<w:p><w:hyperlink w:anchor="x"><w:{revision} w:id="1" w:author="O" w:date="2026-01-01T00:00:00Z">{}</w:{revision}></w:hyperlink></w:p>"#,
+            wrap(&runs)
+        );
+        let bytes = common::package(&body, &[]);
+        // Each `*Pr` sits in its control, and there are `count` controls.
+        let check = |document: &WordDocument, count: usize, how: &str| {
+            let xml = document_xml(&export(document));
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let controls = parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, control)))
+                .count();
+            assert_eq!(controls, count, "{name}, {how}: {xml}");
+            let properties: Vec<_> = parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, format!("{control}Pr").as_str())))
+                .collect();
+            assert_eq!(properties.len(), count, "{name}, {how}: {xml}");
+            assert!(
+                properties
+                    .iter()
+                    .all(|node| node.parent().unwrap().has_tag_name((W, control))),
+                "{name}, {how}: {xml}"
+            );
+            xml
+        };
+
+        // Accept All / Reject All.
+        let mut document = common::load(&bytes);
+        document
+            .decide_revisions(kind == RevisionKind::Inserted, None, None, None, None, None)
+            .unwrap();
+        let xml = check(&document, 1, "whole");
+        assert!(
+            !xml.contains("<w:ins ") && !xml.contains("<w:del "),
+            "{name}: {xml}"
+        );
+        assert_eq!(
+            reopened_marks(&export(&document)),
+            [("a".into(), None, false), ("b".into(), None, false)],
+            "{name}, whole"
+        );
+
+        // Deciding a alone.
+        let mut document = common::load(&bytes);
+        decide_span(
+            &mut document,
+            kind == RevisionKind::Inserted,
+            kind.clone(),
+            "1",
+            (0, 1),
+        );
+        check(&document, 2, "partial");
+        assert_eq!(
+            reopened_marks(&export(&document)),
+            [("a".into(), None, false), ("b".into(), Some(kind), false)],
+            "{name}, partial"
+        );
+    }
+}
+
+/// The pieces a decision cuts from one revision, side by side again, are
+/// one element, as the file had them: three runs left three `w:del`s.
+#[test]
+fn deciding_a_container_revision_leaves_one_piece_per_run_of_runs() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:ins w:id="1" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>a1</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a2</w:delText></w:r><w:r><w:rPr><w:i/></w:rPr><w:delText>a3</w:delText></w:r></w:del></w:ins></w:hyperlink></w:p>"#;
+    let mut document = common::load(&common::package(body, &[]));
+    document
+        .accept_revisions(Some(RevisionKind::Inserted), None, None, None)
+        .unwrap();
+    let xml = document_xml(&export(&document));
+    assert_eq!(xml.matches("<w:del ").count(), 1, "{xml}");
+    assert!(!xml.contains("<w:ins "), "{xml}");
+}
+
+#[test]
+fn a_partly_decided_control_keeps_the_bookmark_around_its_text() {
+    let body = concat!(
+        r#"<w:p><w:hyperlink w:anchor="kept"><w:ins w:id="1" w:author="O">"#,
+        r#"<w:sdt><w:sdtPr><w:alias w:val="tag"/><w:id w:val="77"/></w:sdtPr><w:sdtContent>"#,
+        r#"<w:bookmarkStart w:id="42" w:name="kept"/><w:r><w:t>a</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:b/></w:rPr><w:t>b</w:t></w:r><w:bookmarkEnd w:id="42"/>"#,
+        r#"</w:sdtContent></w:sdt></w:ins></w:hyperlink></w:p>"#,
+    );
+    let bytes = common::package(body, &[]);
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&bytes);
+        decide_span(
+            &mut document,
+            true,
+            RevisionKind::Inserted,
+            "1",
+            (start, end),
+        );
+        let saved = export(&document);
+        let xml = document_xml(&saved);
+        let opening = xml
+            .find(r#"<w:bookmarkStart w:id="42""#)
+            .unwrap_or_else(|| panic!("{xml}"));
+        let closing = xml
+            .find(r#"<w:bookmarkEnd w:id="42""#)
+            .unwrap_or_else(|| panic!("{xml}"));
+        assert!(xml[opening..closing].contains("<w:t>a</w:t>"), "{xml}");
+        assert!(xml[opening..closing].contains("<w:t>b</w:t>"), "{xml}");
+        let reopened = common::load(&saved);
+        assert_eq!(document_xml(&export(&reopened)), xml);
+    }
+}
+
+/// Untracked, the canvas takes the same picture the headless path does:
+/// none for Delete in front of a space before one, or for Backspace before
+/// one, which is after the caret.
+#[test]
+fn the_canvas_takes_the_picture_the_headless_path_does() {
+    let body = format!(
+        "<w:p>{}{}{}{}</w:p>",
+        text("AB "),
+        inline_picture(1, "rId10"),
+        text("CD"),
+        inline_picture(2, "rId11"),
+    );
+    let document = common::load(&common::package(
+        &body,
+        &[("m0.png", common::png()), ("m1.png", common::png())],
+    ));
+    for (offset, direction) in [
+        (
+            2,
+            jade_docx_editor::commands::delete_text::DeleteDirection::Forward,
+        ),
+        (
+            3,
+            jade_docx_editor::commands::delete_text::DeleteDirection::Backward,
+        ),
+    ] {
+        let found =
+            jade_docx_editor::canvas_view::OffscreenDocumentView::inline_image_delete_target(
+                &document,
+                jade_selection::SelectionRange::collapsed(jade_selection::TextPosition::new(
+                    0, offset,
+                )),
+                direction,
+            );
+        assert_eq!(found, None, "{offset} {direction:?}");
+    }
+}
