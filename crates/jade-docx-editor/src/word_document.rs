@@ -499,7 +499,7 @@ fn rebase_run_style_properties(
     macro_rules! rebase {
         ($($field:ident => $direct:expr),* $(,)?) => {
             $(
-                if !$direct && run.$field == old.$field {
+                if run.$field == old.$field && run.$field != new.$field && !$direct {
                     run.$field = new.$field.clone();
                 }
             )*
@@ -512,7 +512,7 @@ fn rebase_run_style_properties(
     macro_rules! release {
         ($($field:ident => $direct:expr),* $(,)?) => {
             $(
-                if !$direct && run.$field == old.$field {
+                if run.$field.is_some() && run.$field == old.$field && !$direct {
                     run.$field = None;
                 }
             )*
