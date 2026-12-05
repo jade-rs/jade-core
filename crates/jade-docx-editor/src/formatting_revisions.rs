@@ -167,32 +167,26 @@ fn record_paragraph_changes(
         }
     }
     let mut offset = 0usize;
-    let mut empty_ordinal = 0usize;
+    let mut source_offset = 0usize;
+    let mut sources = old.runs.as_slice();
     for run in &current.runs {
         let start = offset;
         offset += run.text.len();
-        let mut old_offset = 0usize;
-        // Several references can occupy the same text offset. Match each
-        // zero-width run in order instead of reusing the first one's baseline.
-        let source = if run.text.is_empty() {
-            let source = old
-                .runs
-                .iter()
-                .filter(|source| {
-                    let from = old_offset;
-                    old_offset += source.text.len();
-                    source.text.is_empty() && from == start
-                })
-                .nth(empty_ordinal);
-            empty_ordinal += 1;
-            source
-        } else {
-            empty_ordinal = 0;
-            old.runs.iter().find(|source| {
-                let from = old_offset;
-                old_offset += source.text.len();
-                from <= start && start < old_offset
-            })
+        let source = loop {
+            let Some((source, remaining)) = sources.split_first() else {
+                break None;
+            };
+            let source_end = source_offset + source.text.len();
+            if start < source_end {
+                // Keep a text run available for any later split fragments.
+                break (!run.text.is_empty()).then_some(source);
+            }
+            sources = remaining;
+            // Each zero-width run at this offset uses the next old reference.
+            if run.text.is_empty() && source.text.is_empty() && source_offset == start {
+                break Some(source);
+            }
+            source_offset = source_end;
         };
         let Some(source) = source else {
             continue;
@@ -970,5 +964,73 @@ mod signature_tests {
         for run in current.runs {
             assert_eq!(raw.element(run.node_id.unwrap()).unwrap().name, "w:r");
         }
+    }
+
+    #[test]
+    fn split_text_and_note_marks_at_the_same_offset_keep_their_formatting_baselines() {
+        let paragraph = |runs: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{runs}</w:p></w:body></w:document>"#
+            );
+            let raw = DocxXmlDocument::parse(&xml).unwrap();
+            let mut document = DocumentParser::new().parse_document_xml(&xml).unwrap();
+            attach_document_xml_ids(&mut document, &raw).unwrap();
+            let BodyElement::Paragraph(paragraph) = document.body.unwrap().elements.remove(0)
+            else {
+                panic!("missing test paragraph");
+            };
+            (raw, paragraph)
+        };
+        let (old_raw, old) = paragraph(concat!(
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>日本語</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+            r#"<w:r><w:rPr><w:color w:val="008800"/></w:rPr><w:footnoteReference w:id="2"/></w:r>"#,
+            r#"<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>A</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>BC</w:t></w:r>"#,
+        ));
+        let (mut raw, current) = paragraph(concat!(
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>日</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:smallCaps/></w:rPr><w:footnoteReference w:id="3"/></w:r>"#,
+            r#"<w:r><w:rPr><w:strike/></w:rPr><w:t>本語</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:footnoteReference w:id="2"/></w:r>"#,
+            r#"<w:r><w:rPr><w:smallCaps/></w:rPr><w:footnoteReference w:id="4"/></w:r>"#,
+            r#"<w:r><w:rPr><w:strike/></w:rPr><w:t>ABC</w:t></w:r>"#,
+        ));
+        let mut next_revision_id = 10;
+        let mut seen_ids = std::collections::HashSet::new();
+        let changes = record_paragraph_changes(
+            &old,
+            &current,
+            &old_raw,
+            &mut raw,
+            &RevisionSession::default(),
+            &mut next_revision_id,
+            &mut seen_ids,
+        );
+        let previous: Vec<_> = current
+            .runs
+            .iter()
+            .map(|run| {
+                let (_, change) = changes.get(&run.node_id.unwrap())?;
+                let previous = child(change, "w:rPr")?;
+                previous.children.iter().find_map(|node| match node {
+                    XmlNode::Element(element) => Some(element.name.as_str()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(
+            previous,
+            [
+                None,
+                None,
+                Some("w:b"),
+                Some("w:i"),
+                Some("w:color"),
+                None,
+                Some("w:u"),
+            ]
+        );
     }
 }
