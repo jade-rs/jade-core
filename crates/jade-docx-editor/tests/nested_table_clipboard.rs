@@ -124,3 +124,33 @@ fn copying_an_offset_rectangle_keeps_nested_grids_and_vertical_merges() {
     target.redo();
     assert_eq!(target.xml(), pasted);
 }
+
+#[test]
+fn a_nested_layout_constructs_a_grid_for_pasted_paragraphs() {
+    use jade_docx_editor::word_document::NestedTableClipboard;
+
+    let source = common::Session::open(SOURCE, &[]);
+    let layout = source.document.table_by_order(0).unwrap().clone();
+    let grid = NestedTableClipboard::from_layout(layout).unwrap();
+    assert_eq!(grid.paragraph_count(), 4);
+    assert_eq!(grid.layout().rows[0].cells.len(), 2);
+
+    let mut target = common::Session::open(TARGET, &[]);
+    target.run(Box::new(grid.wrap_paragraphs(0)));
+    let reopened = target.reopened();
+    assert_eq!(reopened.table_dimensions(0), Some((1, 2)));
+    assert_eq!(reopened.table_dimensions(1), Some((1, 1)));
+    assert_eq!(
+        reopened.table_by_order(1).unwrap().columns[0].width,
+        Some(75.0)
+    );
+    let inner = reopened.table_by_order(1).unwrap();
+    assert_eq!(
+        inner.rows[0].cells[0]
+            .style
+            .get("background-color")
+            .map(String::as_str),
+        Some("#FFEEDD")
+    );
+    assert_eq!(reopened.paragraph(2).unwrap().runs[0].text, "C");
+}
