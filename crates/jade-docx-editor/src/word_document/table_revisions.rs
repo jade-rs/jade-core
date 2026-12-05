@@ -55,7 +55,11 @@ fn row_change_attribute(raw: &mut DocxXmlDocument) -> String {
         .iter_mut()
         .find(|attribute| attribute.name == ignorable_name)
     {
-        if !ignorable.value.split_whitespace().any(|part| part == prefix) {
+        if !ignorable
+            .value
+            .split_whitespace()
+            .any(|part| part == prefix)
+        {
             ignorable.value.push(' ');
             ignorable.value.push_str(&prefix);
         }
@@ -650,14 +654,21 @@ impl WordDocument {
     ) -> Result<bool, String> {
         let row_id = row_mark.id.as_deref().ok_or("row deletion has no ID")?;
         let mut paragraphs = Vec::new();
-        if let Some(row) = self.table_by_order(table).and_then(|table| table.rows.get(row)) {
+        if let Some(row) = self
+            .table_by_order(table)
+            .and_then(|table| table.rows.get(row))
+        {
             for cell in &row.cells {
                 collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
             }
         }
 
         let count_boxes = |paragraph: &Paragraph| {
-            paragraph.runs.iter().filter(|run| run.text_box.is_some()).count()
+            paragraph
+                .runs
+                .iter()
+                .filter(|run| run.text_box.is_some())
+                .count()
         };
         let mut removed_box = false;
         for index in paragraphs {
@@ -688,7 +699,9 @@ impl WordDocument {
                     .and_then(|props| props.mark_revision.as_deref())
                     .and_then(|mark| mark.id.clone())
             };
-            removed_box |= self.paragraph(index).is_some_and(|p| count_boxes(p) < boxes);
+            removed_box |= self
+                .paragraph(index)
+                .is_some_and(|p| count_boxes(p) < boxes);
             if self.raw_document.is_some() {
                 self.edit_paragraph_xml(index, |raw, id| {
                     let attribute = row_change_attribute(raw);
@@ -769,7 +782,7 @@ impl WordDocument {
         let restored_rows = grouped.iter().filter_map(|(&row, decisions)| {
             (!decisions.iter().any(|&(removes, _)| removes)
                 && decisions.iter().any(|&(_, deletion)| deletion))
-                .then_some(row)
+            .then_some(row)
         });
         let ids = self.row_content_deletion_ids(restored_rows);
         if !ids.is_empty() {

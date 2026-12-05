@@ -3064,7 +3064,10 @@ mod tests {
                 .and_then(|surface| reopened.paragraph(surface))
                 .map(paragraph_plain_text)
                 .unwrap();
-            assert!(note.contains("Keep this note"), "tracked column {column}: {note}");
+            assert!(
+                note.contains("Keep this note"),
+                "tracked column {column}: {note}"
+            );
         }
     }
 
@@ -3235,7 +3238,10 @@ mod tests {
                 crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
             );
             let saved = batched.export_docx().unwrap();
-            assert!(saved == expected, "sequential conversion differs for {rows} rows");
+            assert!(
+                saved == expected,
+                "sequential conversion differs for {rows} rows"
+            );
             let reopened = load(&saved);
             let note = reopened
                 .footnote_paragraph_index(&id)

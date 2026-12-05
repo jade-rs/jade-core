@@ -8503,7 +8503,10 @@ fn revision_groups(
                 paragraph_mark_revision_snapshots(element, paragraph_index, offset)
                     .into_iter()
                     .filter(|snapshot| {
-                        snapshot.id.as_ref().is_none_or(|id| !row_content.contains(id))
+                        snapshot
+                            .id
+                            .as_ref()
+                            .is_none_or(|id| !row_content.contains(id))
                     })
                     .map(|snapshot| {
                         let ids = vec![snapshot.id.clone()];
