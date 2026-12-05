@@ -63434,6 +63434,22 @@
     {
       "fixture": "word-windows-edge-fixed-top-bottom-flow-page-fit-compat15",
       "docx_sha256": "8934599ee75cb4e576923e893f7c2846023caf7ec37817ec970dd80039129dd7"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat14-anchor-before-break",
+      "docx_sha256": "a08621bffdd59d6a25c6e4c7f6539cefbfc280ec8b119e7ee99d433dc5faad03"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat15-anchor-before-break",
+      "docx_sha256": "dc072bccbf594f07ae99d664e5f23e0882bc13a0d3255449b0dfec1a79711cde"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-leading-compat14-anchor-before-break",
+      "docx_sha256": "774865badbcf467ad72a3ae0f25bbf58ba5147ad32a8b3d2622b60dcf53936d5"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-leading-compat15-anchor-before-break",
+      "docx_sha256": "967b88c53e2b872976d626b1264d76a5ea858d0e196a5f706f2accf5f1ef2196"
     }
   ]
 }

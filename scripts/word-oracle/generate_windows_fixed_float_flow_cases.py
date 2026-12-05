@@ -110,3 +110,23 @@ def generate_fixed_picture_automatic_flow_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = text.encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def fixed_picture_break_anchor_order_variants():
+    for boundary, mode in product(('page-leading', 'column-leading'), (14, 15)):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-{boundary}-compat{mode}'
+        yield seed + '-anchor-before-break', seed
+
+
+def generate_fixed_picture_break_anchor_order_cases(output, fixtures=FIXTURES):
+    for name, seed in fixed_picture_break_anchor_order_variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        drawing = re.search(DRAWING_RUN, text)
+        hard_break = re.search(r'<w:r><w:br w:type="(?:page|column)"/></w:r>', text)
+        assert hard_break is not None and drawing is not None and hard_break.end() < drawing.start(), name
+        parts['word/document.xml'] = (
+            text[:hard_break.start()] + drawing[0] + text[hard_break.start():drawing.start()] + text[drawing.end():]
+        ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name

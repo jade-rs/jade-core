@@ -25668,7 +25668,40 @@ where
                 }
             },
         )?;
+        let leading_fixed_page_breaks = layout_text
+            .chars()
+            .take_while(|&ch| ch == PAGE_BREAK_CHAR)
+            .count();
+        let first_page_break_run = (leading_fixed_page_breaks != 0
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none())
+        .then(|| {
+            paragraph
+                .runs
+                .iter()
+                .position(|run| run.text.contains(PAGE_BREAK_CHAR))
+        })
+        .flatten();
+        let before_leading_page_break = |run_index, layout: &RunImageLayout| {
+            first_page_break_run.is_some_and(|first| run_index < first)
+                && float_lookahead::page_top_bottom_drawing(layout)
+        };
+        let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
+        let mut add_wrap_exclusion = |run_index,
+                                      layout: &RunImageLayout,
+                                      bounds,
+                                      grouped_square| {
+            if before_leading_page_break(run_index, layout) {
+                before_break_exclusions.push(bounds);
+            } else {
+                paragraph_float_exclusions.push((bounds, anchored_to_line(layout), grouped_square));
+            }
+        };
         let mut text_anchored_picture_exclusions = HashMap::new();
         let mut early_picture_anchor = None;
         let grouped_square_pictures = pin_line_anchors
@@ -25784,11 +25817,7 @@ where
                 let grouped_square = grouped_square_pictures
                     && collision_transforms.contains_key(run_index)
                     && float_lookahead::line_square_picture(image);
-                paragraph_float_exclusions.push((
-                    bounds,
-                    anchored_to_line(&image.layout),
-                    grouped_square,
-                ));
+                add_wrap_exclusion(*run_index, &image.layout, bounds, grouped_square);
             }
         }
         for (run_index, text_box, _) in &floating_text_boxes {
@@ -25804,11 +25833,7 @@ where
                     transform,
                     float_anchor_column,
                 ) {
-                    paragraph_float_exclusions.push((
-                        bounds,
-                        anchored_to_line(&text_box.layout),
-                        false,
-                    ));
+                    add_wrap_exclusion(*run_index, &text_box.layout, bounds, false);
                 }
                 continue;
             }
@@ -25833,11 +25858,7 @@ where
                 float_anchor_column,
                 None,
             ) {
-                paragraph_float_exclusions.push((
-                    bounds,
-                    anchored_to_line(&text_box.layout),
-                    false,
-                ));
+                add_wrap_exclusion(*run_index, &text_box.layout, bounds, false);
             }
         }
         // An object placed from its anchor line does not move that line:
@@ -25845,10 +25866,6 @@ where
         // and wraps only what follows it around the box.
         let mac = paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-        let leading_fixed_page_breaks = layout_text
-            .chars()
-            .take_while(|&ch| ch == PAGE_BREAK_CHAR)
-            .count();
         let starts_with_surface_break = leading_fixed_page_breaks != 0
             || layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let mut current_float_exclusions = paragraph_float_exclusions
@@ -26500,7 +26517,19 @@ where
         let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
             .any(|bounds| bounds.fixed_wrap_span.is_some());
-        let replan_fixed_breaks = owns_fixed_clearance || !fixed_column_lookahead.is_empty();
+        let replan_fixed_breaks = owns_fixed_clearance
+            || !before_break_exclusions.is_empty()
+            || !fixed_column_lookahead.is_empty();
+        self.active_float_exclusions
+            .extend(
+                before_break_exclusions
+                    .into_iter()
+                    .map(|bounds| PageFloatExclusion {
+                        is_table: false,
+                        page_number: self.current_page_number,
+                        bounds,
+                    }),
+            );
         self.active_float_exclusions
             .extend(
                 paragraph_float_exclusions
@@ -26589,9 +26618,15 @@ where
             immediate_objects.push((object, sequence));
         }
 
+        // A fixed object before a leading break belongs to the page about
+        // to close. Paint it before the text advances, in its original layer.
+        let paints_before_text = |object: &FloatingPaintObject<'_>| {
+            object.layout().behind_doc
+                || before_leading_page_break(object.run_index(), object.layout())
+        };
         for (object, sequence) in immediate_objects
             .iter()
-            .filter(|(object, _)| object.layout().behind_doc)
+            .filter(|(object, _)| paints_before_text(object))
         {
             let layer = self.begin_float_layer_in_order(object.layout(), *sequence);
             match object {
@@ -27217,7 +27252,7 @@ where
 
         for (object, sequence) in immediate_objects
             .into_iter()
-            .filter(|(object, _)| !object.layout().behind_doc)
+            .filter(|(object, _)| !paints_before_text(object))
         {
             let layer = self.begin_float_layer_in_order(object.layout(), sequence);
             match object {
