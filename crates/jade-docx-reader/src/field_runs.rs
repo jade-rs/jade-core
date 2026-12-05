@@ -29,9 +29,20 @@ impl ChildKind {
         match name {
             b"w:rPr" => Self::Properties,
             b"w:fldChar" => Self::FieldMarker,
-            b"w:t" | b"w:delText" | b"w:tab" | b"w:ptab" | b"w:br" | b"w:cr" | b"w:sym"
-            | b"w:softHyphen" | b"w:noBreakHyphen" => Self::Text,
-            b"w:drawing" => Self::Drawing,
+            // A rendered page break is a marker in the text; it goes with it.
+            b"w:t"
+            | b"w:delText"
+            | b"w:tab"
+            | b"w:ptab"
+            | b"w:br"
+            | b"w:cr"
+            | b"w:sym"
+            | b"w:softHyphen"
+            | b"w:noBreakHyphen"
+            | b"w:lastRenderedPageBreak" => Self::Text,
+            // A drawing with its fallback is one drawing (an inline one when
+            // its choice is; see `normalize`).
+            b"w:drawing" | b"mc:AlternateContent" => Self::Drawing,
             b"w:object" => Self::InlineObject,
             _ => Self::Other,
         }
@@ -113,9 +124,15 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                 if let Some(run) = runs.last_mut() {
                     if depth == run.depth {
                         run.child = Some((start, ChildKind::from_name(element.name().as_ref())));
-                    } else if depth == run.depth + 1 && element.local_name().as_ref() == b"inline" {
-                        if let Some((_, kind @ ChildKind::Drawing)) = run.child.as_mut() {
-                            *kind = ChildKind::InlineObject;
+                    } else if element.local_name().as_ref() == b"inline" {
+                        // `wp:inline` directly in the `w:drawing`, or in the
+                        // drawing of an `mc:AlternateContent` choice.
+                        if let Some((child_start, kind @ ChildKind::Drawing)) = run.child.as_mut() {
+                            let alternate = xml[*child_start..].starts_with("<mc:AlternateContent");
+                            let at = if alternate { 3 } else { 1 };
+                            if depth == run.depth + at {
+                                *kind = ChildKind::InlineObject;
+                            }
                         }
                     }
                 }

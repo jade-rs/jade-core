@@ -43790,11 +43790,19 @@ impl WordDocument {
         // (see `patch_image_drawing_element`) rather than rebuilt.
         let mut existing_image_drawing: Option<XmlElement> = None;
         let mut image_alternate_content: Option<(XmlElement, usize, usize)> = None;
-        // Where that picture was among the run's text and other children,
-        // for a run that also holds text (a floating picture anchored in
-        // it), which is rebuilt there rather than after the run properties.
-        let mut rebuilt_image_offset = 0;
-        let mut rebuilt_image_child_index = 0;
+        // A run that also holds text (pictures anchored among it) keeps each
+        // drawing among its children, where it was. The model holds the
+        // last of them (the reader keeps the last picture of a run), which is
+        // patched there; the others it does not edit, and they stay as they
+        // are.
+        let has_serialized_text = !run.text.is_empty()
+            || run.field.as_ref().is_some_and(|field| {
+                field
+                    .cached_text
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+            });
+        let mut modelled_image_child = None;
         let mut preserved_text_box_drawing = false;
         let mut preserved_image_drawing = false;
         // A box saved only as VML, rebuilt as DrawingML: its `w:txbxContent`,
@@ -43829,7 +43837,6 @@ impl WordDocument {
                 if matches!(element.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"));
             let preserved_before = preserved_inline_children.len();
             let rebuilt_before = existing_text_box_drawing.is_some() || vml_text_box_replaced;
-            let image_before = existing_image_drawing.is_some();
             match child {
                 XmlNode::Element(mut element)
                     if matches!(element.name.as_str(), "w:instrText" | "w:delInstrText") =>
@@ -44008,8 +44015,12 @@ impl WordDocument {
                     }
                 }
                 XmlNode::Element(element) if element.name == "w:drawing" && run.image.is_some() => {
-                    if preserve_drawings {
-                        preserved_image_drawing = true;
+                    if preserve_drawings || has_serialized_text {
+                        if preserve_drawings {
+                            preserved_image_drawing = true;
+                        } else {
+                            modelled_image_child = Some(preserved_inline_children.len());
+                        }
                         preserved_inline_children.push(PreservedRunChild {
                             offset: logical_offset,
                             node: XmlNode::Element(element),
@@ -44020,10 +44031,23 @@ impl WordDocument {
                         // into it, so a drag or resize reaches the package and
                         // the picture's effects, a group's shapes or a
                         // SmartArt's references are still there.
-                        rebuilt_image_offset = logical_offset;
-                        rebuilt_image_child_index = preserved_inline_children.len();
                         existing_image_drawing = Some(element);
                     }
+                }
+                XmlNode::Element(element)
+                    if !preserve_drawings
+                        && has_serialized_text
+                        && element.name == "mc:AlternateContent"
+                        && run.image.is_some()
+                        && run.text_box.is_none()
+                        && Self::alternate_content_choice_drawing(&element).is_some() =>
+                {
+                    modelled_image_child = Some(preserved_inline_children.len());
+                    preserved_inline_children.push(PreservedRunChild {
+                        offset: logical_offset,
+                        node: XmlNode::Element(element),
+                        consumed_text: None,
+                    });
                 }
                 XmlNode::Element(mut element)
                     if !preserve_drawings
@@ -44039,8 +44063,6 @@ impl WordDocument {
                         if let XmlNode::Element(choice) = &mut element.children[choice_index] {
                             if let XmlNode::Element(drawing) = choice.children.remove(drawing_index)
                             {
-                                rebuilt_image_offset = logical_offset;
-                                rebuilt_image_child_index = preserved_inline_children.len();
                                 existing_image_drawing = Some(drawing);
                             }
                             image_alternate_content = Some((element, choice_index, drawing_index));
@@ -44110,8 +44132,6 @@ impl WordDocument {
                     && (existing_text_box_drawing.is_some() || vml_text_box_replaced)
                 {
                     DrawingSlot::RebuiltTextBox
-                } else if !image_before && existing_image_drawing.is_some() {
-                    DrawingSlot::RebuiltImage
                 } else {
                     DrawingSlot::Taken
                 });
@@ -44137,7 +44157,6 @@ impl WordDocument {
                         preserved_inline_children[index].offset = offset
                     }
                     DrawingSlot::RebuiltTextBox => rebuilt_text_box_offset = offset,
-                    DrawingSlot::RebuiltImage => rebuilt_image_offset = offset,
                     DrawingSlot::Taken => {}
                 }
             }
@@ -44147,13 +44166,6 @@ impl WordDocument {
             Self::sync_run_properties_node(doc, run, run_properties_element);
         let reference_nodes = Self::build_run_reference_nodes(doc, run);
 
-        let has_serialized_text = !run.text.is_empty()
-            || run.field.as_ref().is_some_and(|field| {
-                field
-                    .cached_text
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-            });
         // A mixed run rebuilds its text below. Its replacement box must be
         // carried through that path at the original logical text offset too,
         // including on later edits after a VML box has become DrawingML.
@@ -44202,21 +44214,11 @@ impl WordDocument {
                 },
             );
         }
-        // A picture anchored among the run's text is rebuilt where it was
-        // there, as a text box is; the text path below writes no picture.
-        if has_serialized_text && !preserved_image_drawing && existing_image_drawing.is_some() {
-            if let Some(image) = run.image.as_ref() {
-                let drawing =
-                    Self::create_image_drawing_element(doc, image, existing_image_drawing.take());
-                let node = Self::wrap_rebuilt_image(drawing, image_alternate_content.take());
-                preserved_inline_children.insert(
-                    rebuilt_image_child_index.min(preserved_inline_children.len()),
-                    PreservedRunChild {
-                        offset: rebuilt_image_offset,
-                        node,
-                        consumed_text: None,
-                    },
-                );
+        if let (Some(index), Some(image)) = (modelled_image_child, run.image.as_ref()) {
+            let child = &mut preserved_inline_children[index].node;
+            let placeholder = XmlNode::Text(String::new());
+            if let XmlNode::Element(element) = std::mem::replace(child, placeholder) {
+                *child = Self::patch_modelled_image(doc, image, element);
             }
         }
         if places_drawings {
@@ -44264,6 +44266,30 @@ impl WordDocument {
         rebuilt_children.extend(text_nodes);
         run_element.children = rebuilt_children;
         Some((run_element, text_id))
+    }
+
+    /// `element`, a picture's `w:drawing` or the `mc:AlternateContent` whose
+    /// choice holds it, with the drawing patched to `image`.
+    fn patch_modelled_image(
+        doc: &mut DocxXmlDocument,
+        image: &RunImage,
+        mut element: XmlElement,
+    ) -> XmlNode {
+        if element.name == "w:drawing" {
+            return XmlNode::Element(Self::create_image_drawing_element(doc, image, Some(element)));
+        }
+        let Some((choice_index, drawing_index)) = Self::alternate_content_choice_drawing(&element)
+        else {
+            return XmlNode::Element(element);
+        };
+        let XmlNode::Element(choice) = &mut element.children[choice_index] else {
+            return XmlNode::Element(element);
+        };
+        let XmlNode::Element(drawing) = choice.children.remove(drawing_index) else {
+            unreachable!("the choice's drawing is an element");
+        };
+        let drawing = Self::create_image_drawing_element(doc, image, Some(drawing));
+        Self::wrap_rebuilt_image(drawing, Some((element, choice_index, drawing_index)))
     }
 
     /// A rebuilt picture's `w:drawing`, put back in the
@@ -44443,19 +44469,14 @@ impl WordDocument {
         let mut attributes = old_container.attributes;
         let mut kept = Vec::new();
         let mut graphic = None;
+        let mut old_wrap = None;
         for node in old_container.children {
             if let XmlNode::Element(element) = node {
                 match element.name.as_str() {
                     "a:graphic" => graphic = Some(element),
-                    "wp:simplePos"
-                    | "wp:positionH"
-                    | "wp:positionV"
-                    | "wp:extent"
-                    | "wp:wrapNone"
-                    | "wp:wrapSquare"
-                    | "wp:wrapTight"
-                    | "wp:wrapThrough"
-                    | "wp:wrapTopAndBottom" => {}
+                    "wp:wrapNone" | "wp:wrapSquare" | "wp:wrapTight" | "wp:wrapThrough"
+                    | "wp:wrapTopAndBottom" => old_wrap = Some(element),
+                    "wp:simplePos" | "wp:positionH" | "wp:positionV" | "wp:extent" => {}
                     _ => kept.push(element),
                 }
             }
@@ -44643,6 +44664,10 @@ impl WordDocument {
             // The wrap goes before `wp:docPr`; `kept` holds the effect extent
             // first when there is one.
             let wrap = Self::anchor_wrap_element(doc, layout);
+            let wrap = match old_wrap {
+                Some(old) if Self::same_wrap(&old, &wrap, &attributes) => old,
+                _ => wrap,
+            };
             let at = kept
                 .iter()
                 .position(|element| element.name != "wp:effectExtent")
@@ -45950,6 +45975,42 @@ impl WordDocument {
             }],
             vec![XmlNode::Element(child)],
         )
+    }
+
+    /// Whether the authored wrap element `old` says what the rebuilt `new`
+    /// does, for a container with `anchor` attributes: the same wrap with
+    /// the same attributes, but for distances it leaves to the anchor's.
+    fn same_wrap(old: &XmlElement, new: &XmlElement, anchor: &[XmlAttribute]) -> bool {
+        let value = |attributes: &[XmlAttribute], name: &str| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .map(|attribute| attribute.value.clone())
+        };
+        let has_children = |element: &XmlElement| {
+            element
+                .children
+                .iter()
+                .any(|child| matches!(child, XmlNode::Element(_)))
+        };
+        old.name == new.name
+            && !has_children(old)
+            && !has_children(new)
+            && old
+                .attributes
+                .iter()
+                .all(|attribute| value(&new.attributes, &attribute.name) == Some(attribute.value.clone()))
+            && new.attributes.iter().all(|attribute| {
+                let written = value(&old.attributes, &attribute.name)
+                    .or_else(|| {
+                        attribute
+                            .name
+                            .starts_with("dist")
+                            .then(|| value(anchor, &attribute.name))
+                            .flatten()
+                    });
+                written.as_deref() == Some(attribute.value.as_str())
+            })
     }
 
     /// The `wp:wrap*` child an anchored drawing's layout calls for.
@@ -50550,8 +50611,6 @@ enum DrawingSlot {
     Preserved(usize),
     /// Rebuilt as the run's text box.
     RebuiltTextBox,
-    /// Rebuilt as the run's picture.
-    RebuiltImage,
     /// Taken to be rebuilt in the run's drawing, or dropped.
     Taken,
 }
