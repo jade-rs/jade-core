@@ -2010,6 +2010,16 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
     )
 
 
+def check_mixed_line_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_line_alignment_cases import mixed_line_alignment_variants
+
+    check_continuous_text_break_capture(
+        'mixed-line-alignment', 'ff2d0f1a25b51d66e1f01de5ea532fa0a11b3a95cfd21a4ae922dcc128cb5036',
+        mixed_line_alignment_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=0,
+    )
+
+
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_flexible_line_alignment_cases import (
         flexible_picture_font_variants, flexible_picture_variants, flexible_text_variants,
@@ -2599,6 +2609,7 @@ def check(output_dir, native_executable, system_fonts):
     check_proportional_picture_only(output_dir, native_executable, system_fonts)
     check_proportional_page_fit(output_dir, native_executable, system_fonts)
     check_kept_proportional_lines(output_dir, native_executable, system_fonts)
+    check_mixed_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
