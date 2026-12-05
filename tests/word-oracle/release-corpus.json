@@ -66878,6 +66878,86 @@
     {
       "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-190",
       "docx_sha256": "0c37a39c96882610b4479ca16c2bc0ced07cc9373defde0a01f8549309b937d9"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-two-columns-page-147",
+      "docx_sha256": "89036ce577e3c5a0c36f969e4e2a06941ce2a5b117d2ac46c981375a18ed70ce"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-two-columns-page-153",
+      "docx_sha256": "151be0e585691486b9a62f2e2617ec8715e5dff9959fc4529bbdbf3e686cb8b6"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-two-columns-page-163",
+      "docx_sha256": "20e01f112609c12cc89bd39d5ed602592e8ec141374eafe1ff6cec3028f4c85a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-two-columns-page-173",
+      "docx_sha256": "fd210aa503a9051fd156cefb94a592d4011320228ddc0aea95021787ccaf747a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-two-columns-page-190",
+      "docx_sha256": "b594b6a28767b1992a6cf56faf52db6d08c86c59ac9ff25bb58c9312f8769d5a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-two-columns-page-147",
+      "docx_sha256": "9d2f01548e450fd38cfe7a8124e1500b24117ba0e97ef36d2d16108964c05049"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-two-columns-page-153",
+      "docx_sha256": "6d936c44a8cdb29c3805fb4dc23dfa5ec27d3fdeeda5f9ab7ed7d39c89a59725"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-two-columns-page-163",
+      "docx_sha256": "1d8acde3d9871d9b8809943125fa05793d84718b547adbaecb3a551d9e586e2b"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-two-columns-page-173",
+      "docx_sha256": "5b83216af7812e98e3a4f904abc47d268251bd4de9260d40b1791af1824a3178"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-two-columns-page-190",
+      "docx_sha256": "0f74e04c298db492433e19e2f70899fe9e9df36059db2cf85878ea56d269aa73"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-two-columns-page-147",
+      "docx_sha256": "639891cb1bf83f0fea5e88001ab55a18b3db597288535727bc3c31ca37d8bffa"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-two-columns-page-153",
+      "docx_sha256": "14059c57e0bbefd22f1b3dcc69d038afb9ef66e1118eac862a04c0557fd8eaed"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-two-columns-page-163",
+      "docx_sha256": "f071fe8dcf5739ac3a005b3f9549795d4d32d1054d4142303df0345856c81cf7"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-two-columns-page-173",
+      "docx_sha256": "f3da17dae5bf30c54f9310cfb45003aa4fe48f3070548394404d2eeaa72d0a77"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-two-columns-page-190",
+      "docx_sha256": "627c588cf8e5ae63f1de65be5dbae08c55ba71d89abde3bf786ada9c3a5f5d91"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-two-columns-page-147",
+      "docx_sha256": "23f7a3f700d3bfcd376527513c500f61d68d0a8e03017e8a735f550b1e22f325"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-two-columns-page-153",
+      "docx_sha256": "f781043b6fe3be9e82af6b2bbaebb5b0061ca9ab9db301137766827496dc3531"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-two-columns-page-163",
+      "docx_sha256": "06851bb023ade109028be7b4c24ff98acd1d90a26decb500ca524e0df7292045"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-two-columns-page-173",
+      "docx_sha256": "625a1308d9a1b67d7eab88d4a0704a5877bd202db6959fc8ba96f4fa2003e910"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-two-columns-page-190",
+      "docx_sha256": "f958e723690e3beaeab88cb8f2c2ddc6ae0fb021f74d3883399fb087130cec10"
     }
   ]
 }

@@ -2035,6 +2035,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         ('proportional-picture-border-small', 'db8bdb6f4f81dac18029785e0069ed06bb031125166ac6d2d492cddd6a65b27c', small_picture_border_variants()),
         ('proportional-picture-border-wide-columns', 'a77284b3fc09f09b07bfece1b9e00d63e741cf8718892505a2a9b1daa6950559', column_picture_border_variants('wide-columns')),
         ('proportional-picture-border-split-columns', 'bc274f56458b05b371d5e2f55004f53ddc94ec20ae56264797e28c6749dc64e3', column_picture_border_variants('split-columns')),
+        ('proportional-picture-border-columns', '4155e04223db70223b29aefb19df93000fc78f2af4be09c700c1964e5bb371d3', column_picture_border_variants('two-columns')),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',

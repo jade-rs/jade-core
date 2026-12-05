@@ -31388,13 +31388,59 @@ where
         } else {
             band_count
         };
-        if !keep_lines_handled
+        let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
             && widow_control_enabled
             && !self.pageless_mode
-            && widow_band_count > 1
-        {
+            && widow_band_count > 1;
+        let bordered_picture_pair_fit = flexible_word_lines
+            .as_ref()
+            .filter(|_| {
+                needs_widow_control
+                    && !self.measuring_keep_next
+                    && !self.rendering_note_story
+                    && self.column_layout.count() == 2
+                    && band_count == 2
+                    && lines.len() == 2
+                    && matches!(lines[0].break_kind, LineBreakKind::Soft)
+                    && matches!(lines[1].break_kind, LineBreakKind::ParagraphEnd)
+                    && lines.iter().all(|line| {
+                        line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    })
+            })
+            .and_then(|planned| {
+                let last = planned[1]?;
+                let borders = paragraph_borders.as_ref()?;
+                let edge = borders
+                    .outgoing
+                    .and_then(ParagraphBorderAfter::divider_fit_extent)
+                    .or_else(|| borders.closing_edge_extent())
+                    .unwrap_or(0.0);
+                Some((band_height(0) + band_height(1) - last.trailing_leading + edge, borders))
+            });
+        if let Some((fit, borders)) = bordered_picture_pair_fit {
+            let opening = borders.incoming_divider_extent();
+            let current_opening = if borders.incoming.is_none() { opening } else { 0.0 };
+            let flow = (self.current_page_number, self.column_index);
+            let at_top = self.current_y <= self.current_column_top() + current_opening
+                + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+            if !at_top
+                && self.current_y + fit
+                    > self.effective_body_bottom()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+            {
+                // Try the next column for both lines. An oversized pair can
+                // split once it has reached the first column of a new page.
+                self.ensure_space(fit)?;
+                if self.current_page_number == flow.0 && self.column_index != flow.1 {
+                    self.ensure_space(fit + opening)?;
+                }
+                if borders.incoming.is_none() && flow != (self.current_page_number, self.column_index) {
+                    self.current_y += opening;
+                }
+            }
+        } else if needs_widow_control {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             // Count what the placement below keeps on this page: a line whose
