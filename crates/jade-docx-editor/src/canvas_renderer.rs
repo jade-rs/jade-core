@@ -33527,7 +33527,10 @@ where
                 let (border_top, border_height) = if border_spans_empty_column {
                     // Consecutive breaks leave the box sides on the empty band.
                     // Its opening rule still goes with the first visible line.
-                    (self.current_column_top(), line_box_height)
+                    let break_band_height = proportional_raster_mark_pitch
+                        .zip(auto_line_multiple)
+                        .map_or(line_box_height, |(pitch, multiple)| pitch * multiple);
+                    (self.current_column_top(), break_band_height)
                 } else if bare_raster_column_break {
                     // End the old column at its between rule. The visible
                     // paragraph band and its opening rule go in the next one.
