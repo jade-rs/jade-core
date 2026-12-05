@@ -68094,6 +68094,54 @@
     {
       "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-start-column-break-leading-page-205",
       "docx_sha256": "457f4f95cff27504323efecee13818b58240a0513980c72a796daf5ca59d8502"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-double-lead-page-156",
+      "docx_sha256": "65348b6d3faba2f1cee2a19805cdd51806346ba92a7a40a4a399946a33a2b2eb"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-double-lead-page-205",
+      "docx_sha256": "010d6fdde1d3f98f2aae1afba351c04dc5891c757885c79ffcf3892f5046a44d"
+    },
+    {
+      "fixture": "word-windows-picture-box-wide-end-double-lead-page-156",
+      "docx_sha256": "c54462ba0f4b493d0d670d4afe366333f4f78832c75a27e2483f3ffc0f079047"
+    },
+    {
+      "fixture": "word-windows-picture-box-wide-end-double-lead-page-205",
+      "docx_sha256": "c192aa2541a1397452e9ecb1bc5d52ef886a0531544fd5c5967b54f69474c8ed"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-equal-double-lead-page-156",
+      "docx_sha256": "ed1961f11ad36a59a59e525395e11eeb09058cd22235c2a8cfe2fc5af3929a9f"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-equal-double-lead-page-205",
+      "docx_sha256": "36ce098483e3f0638ee6dc2b73bb2c7faf6c504d64ce63793a63f5596b8f7cbe"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-wide-end-double-lead-page-156",
+      "docx_sha256": "91cfd112b36cd9286005db98b5b9f447789fdf41dfd567dacc2796e4efcc6ddb"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-wide-end-double-lead-page-205",
+      "docx_sha256": "075586c7b95146caf1845fe1a3a1adb7cf37a02f8b6508ee3b55b82998dc6a27"
+    },
+    {
+      "fixture": "word-windows-picture-box-3-leading-column-breaks",
+      "docx_sha256": "4ed564e6d8ac05cacd8a33f3ced1346b5b8e131e1fe51c75d95965ce8dc17614"
+    },
+    {
+      "fixture": "word-windows-picture-box-4-leading-column-breaks",
+      "docx_sha256": "6f9eadaf1291236ba3a5a2cb1ec40e37268c078be33f37ffe4795fbb3b1e7329"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-3-leading-column-breaks",
+      "docx_sha256": "510224334ea141bb3aa89e991aaf76e70bb7f116cfefc688fbb52904cf548451"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-4-leading-column-breaks",
+      "docx_sha256": "64edadee4db3dbad5e9e95a196b0d49eac5e2d7f8e019b69f8d32883a423e0d3"
     }
   ]
 }

@@ -162,7 +162,22 @@ def authored_picture_column_flow_variants():
             yield (name, seed, mode, height), widths, where
 
 
-def insert_picture_column_break(xml, where):
+def consecutive_picture_column_break_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    layouts = (('equal', (5520, 5520, 5520)), ('wide-end', (4440, 4560, 7440)))
+    for (layout, widths), mode, height in product(layouts, ('box', 'join-before'), (156, 205)):
+        name = f'word-windows-picture-{mode}-{layout}-double-lead-page-{height}'
+        yield (name, seed, mode, height), widths
+
+
+def picture_column_break_across_page_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for count, mode in product((3, 4), ('box', 'join-before')):
+        name = f'word-windows-picture-{mode}-{count}-leading-column-breaks'
+        yield (name, seed, mode, 188), AUTHORED_PICTURE_COLUMN_WIDTHS['stepped'], count
+
+
+def insert_picture_column_break(xml, where, count=1):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
     paragraph_end = xml.index('</w:p>', picture_text)
@@ -175,12 +190,13 @@ def insert_picture_column_break(xml, where):
             offset = xml.rindex('<w:r>', property_end, picture_text + pictures[1].start())
         else:
             offset = xml.rindex('<w:r>', property_end, xml.index(' Closing ', picture_text, paragraph_end))
-    return xml[:offset] + '<w:r><w:br w:type="column"/></w:r>' + xml[offset:]
+    mark = '<w:r><w:br w:type="column"/></w:r>'
+    return xml[:offset] + mark * count + xml[offset:]
 
 
 def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
-    disable_widow_control=False, column_break=None,
+    disable_widow_control=False, column_break=None, column_break_count=1,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -231,7 +247,7 @@ def generate_bordered_pictures(
             properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
             xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
         if column_break is not None:
-            xml = insert_picture_column_break(xml, column_break)
+            xml = insert_picture_column_break(xml, column_break, column_break_count)
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name

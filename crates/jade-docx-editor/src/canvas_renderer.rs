@@ -33450,8 +33450,11 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             let bare_raster_column_break = raster_leading_column_break && column_break_marker;
+            let border_spans_empty_column =
+                bare_raster_column_break && after_leading_picture_column_break;
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
                 !bare_raster_column_break
+                    || border_spans_empty_column
                     || borders.top.is_some() && borders.incoming.is_some_and(|join| {
                         join.flow == (self.current_page_number, self.column_index)
                     })
@@ -33500,7 +33503,9 @@ where
                 let flow = (self.current_page_number, self.column_index);
                 // Rewrapping a suffix in another column resets its line index.
                 // The opening edge belongs to the paragraph's first painted band.
-                let first_border_band = line_index == 0 && (!windows_box || first_border_flow.is_none());
+                let first_border_band = line_index == 0
+                    && !border_spans_empty_column
+                    && (!windows_box || first_border_flow.is_none());
                 if windows_box && !bare_raster_column_break {
                     first_border_flow.get_or_insert(flow);
                 }
@@ -33519,7 +33524,14 @@ where
                     } else {
                         0.0
                     };
-                let (border_top, border_height) = if bare_raster_column_break {
+                let (border_top, border_height) = if border_spans_empty_column {
+                    // Consecutive breaks leave the box sides on the empty band.
+                    // Its opening rule still goes with the first visible line.
+                    let break_band_height = proportional_raster_mark_pitch
+                        .zip(auto_line_multiple)
+                        .map_or(line_box_height, |(pitch, multiple)| pitch * multiple);
+                    (self.current_column_top(), break_band_height)
+                } else if bare_raster_column_break {
                     // End the old column at its between rule. The visible
                     // paragraph band and its opening rule go in the next one.
                     (incoming.zip(borders.top.as_ref()).map_or(top, |(join, edge)| {
@@ -33536,7 +33548,7 @@ where
                     border_top,
                     border_height,
                     first_border_band && (borders.incoming.is_none() || incoming.is_some()),
-                    line_index + 1 == lines_len,
+                    !border_spans_empty_column && line_index + 1 == lines_len,
                     windows_box,
                     incoming,
                     &mut commands_out,
@@ -34299,6 +34311,13 @@ where
                     }))
                 })
                 .flatten();
+            let first_print_picture_end = if self.page_export_mode && !inline_images.is_empty() {
+                wrapped_line.clusters.iter().find_map(|cluster| {
+                    inline_images.contains_key(&cluster.start).then_some(cluster.end)
+                })
+            } else {
+                None
+            };
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
@@ -34471,6 +34490,33 @@ where
                         }
                     }
                 }
+                let print_steps = first_print_picture_end
+                    .filter(|&end| end <= prepared.segment.start)
+                    .and_then(|_| {
+                        let text = prepared.segment.text.as_str();
+                        let steps = &prepared.glyph_steps;
+                        if steps.len() != text.len()
+                            || !steps.iter().enumerate().all(|(index, step)| {
+                                step.font_slot == ResolvedFontSlot::LatinAscii
+                                    && step.text_start as usize == index
+                                    && step.text_end as usize == index + 1
+                            })
+                        {
+                            return None;
+                        }
+                        let scale = crate::draw_command::executor::windows_pdf_text::inline_picture_advance_scale(
+                            &context,
+                            text,
+                            &text_style,
+                        )?;
+                        let first = steps.first()?.x_offset;
+                        let mut print_steps = steps.to_vec();
+                        for step in &mut print_steps {
+                            step.x_offset = first + (step.x_offset - first) * scale;
+                        }
+                        Some(print_steps)
+                    });
+                let glyph_steps = print_steps.as_deref().unwrap_or(&prepared.glyph_steps);
                 if let Some(buf) = commands_out.as_deref_mut() {
                     self.push_text_commands_for_plan(
                         buf,
@@ -34478,7 +34524,7 @@ where
                         text_y,
                         &text_style,
                         (&prepared.segment.text, prepared.has_soft_hyphen),
-                        &prepared.glyph_steps,
+                        glyph_steps,
                     );
                 }
                 self.draw_planned_text(
@@ -34491,7 +34537,7 @@ where
                         style.resolved.as_ref(),
                         prepared.has_soft_hyphen,
                     ),
-                    &prepared.glyph_steps,
+                    glyph_steps,
                 )
                 .map_err(PainterError::into_js_value)?;
                 // Paint the line-end hyphen in the final cluster's run style.
