@@ -264,9 +264,13 @@ pub(super) fn delete_range_with_tables(
     let mut tables = Vec::new();
     let mut partial_rows: Vec<(XmlNodeId, std::ops::Range<usize>)> = Vec::new();
     let mut covered = HashSet::new();
-    let mut whole_tables = HashSet::new();
-    // The ends that lie in a table's cells.
-    let mut ends_in_tables = HashSet::new();
+    // The paragraphs of a table only one end lies in, which the range
+    // takes whole rows of or nothing: none of them is text to delete,
+    // whatever their indices (a text box anchored in a kept row is indexed
+    // after its host, between the range's ends).
+    let mut row_tables = HashSet::new();
+    // The last paragraph of the table taken whole that the range ends in.
+    let mut end_table_last = None;
     ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
             return;
@@ -297,7 +301,9 @@ pub(super) fn delete_range_with_tables(
             }),
         };
         if selected {
-            whole_tables.extend(paragraphs.iter().copied());
+            if paragraphs.contains(&end.paragraph) {
+                end_table_last = paragraphs.last().copied();
+            }
             covered.extend(paragraphs.iter().copied());
             tables.push(id);
             return;
@@ -313,15 +319,10 @@ pub(super) fn delete_range_with_tables(
         // row, or starting at the end of one, does not reach that row.
         let start_inside = paragraphs.contains(&start.paragraph);
         let end_inside = paragraphs.contains(&end.paragraph);
-        if start_inside {
-            ends_in_tables.insert(start.paragraph);
-        }
-        if end_inside {
-            ends_in_tables.insert(end.paragraph);
-        }
         if start_inside == end_inside {
             return;
         }
+        row_tables.extend(paragraphs.iter().copied());
         let Some(order) = order_of(ctx.document, id) else {
             return;
         };
@@ -357,7 +358,9 @@ pub(super) fn delete_range_with_tables(
             return;
         }
         if selected.len() == rows.len() {
-            whole_tables.extend(paragraphs.iter().copied());
+            if end_inside {
+                end_table_last = paragraphs.last().copied();
+            }
             covered.extend(paragraphs.iter().copied());
             tables.push(id);
             return;
@@ -372,34 +375,26 @@ pub(super) fn delete_range_with_tables(
     }
     // Stable raw IDs survive removal of preceding tables and paragraphs.
     let outside: Vec<_> = (start.paragraph..=end.paragraph)
-        .filter(|p| !covered.contains(p))
+        .filter(|p| !covered.contains(p) && !row_tables.contains(p))
         .filter_map(|p| {
-            let from = if p == start.paragraph {
-                start.offset
-            } else {
-                0
-            };
-            let to = if p == end.paragraph {
-                end.offset
-            } else {
-                len(ctx.document, p)
-            };
-            // An end at a row's edge that reaches no further into its cell
-            // leaves the cell alone.
-            if from == to && ends_in_tables.contains(&p) {
-                return None;
-            }
-            Some((ctx.document.paragraph(p)?.node_id?, from, to))
+            Some((
+                ctx.document.paragraph(p)?.node_id?,
+                if p == start.paragraph {
+                    start.offset
+                } else {
+                    0
+                },
+                if p == end.paragraph {
+                    end.offset
+                } else {
+                    len(ctx.document, p)
+                },
+            ))
         })
         .collect();
-    let following = whole_tables
-        .contains(&end.paragraph)
-        .then(|| {
-            ctx.document
-                .paragraph(end.paragraph + 1)
-                .and_then(|p| p.node_id)
-        })
-        .flatten();
+    // A table taken whole up to the range's end joins the text before it
+    // to the paragraph after it.
+    let following = end_table_last.and_then(|last| ctx.document.paragraph(last + 1)?.node_id);
     let tracking = ctx.document.revision_session().is_some();
     let selected_tables = tables.iter().copied().collect();
     let table_boundaries: HashMap<_, _> = outside

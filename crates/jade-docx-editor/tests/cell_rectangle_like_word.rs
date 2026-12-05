@@ -492,3 +492,73 @@ fn a_range_starting_at_the_end_of_a_row_starts_at_the_row_after() {
     let after = edit_xml(&body(), false, replace((6, 1), (10, 2), ""));
     assert_eq!(cells(&after), grid(&[&["a1", "b1", "c1"]]));
 }
+
+/// A text box as Word 2010+ saves one, with its VML copy, holding "Boxed".
+fn text_box() -> &'static str {
+    r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251662336" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="5" name="Text Box 5"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" id="Text Box 5" style="position:absolute;width:72pt;height:36pt;z-index:251662336"><v:textbox><w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#
+}
+
+/// Both copies of the text box keep "Boxed", neither struck through.
+fn assert_text_box_kept(xml: &str) {
+    assert_eq!(xml.matches("<w:t>Boxed</w:t>").count(), 2, "{xml}");
+    assert!(!xml.contains("<w:delText>Boxed"), "{xml}");
+}
+
+#[test]
+fn rows_taken_after_a_text_box_in_the_kept_row_leave_the_text_box_alone() {
+    // "before", a1 b1 c1[box] / a2 b2 c2, "after": paragraphs 0, 1–3, the
+    // box's paragraph 4, 5–7, 8.
+    let body = format!(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",
+        table(&[&["a1", "b1", "c1"], &["a2", "b2", "c2"]]).replace(
+            "<w:t>c1</w:t></w:r></w:p>",
+            &format!("<w:t>c1</w:t></w:r>{}</w:p>", text_box())
+        )
+    );
+    for end in [(8, 2), (8, 0)] {
+        // c1| to af|ter (or |after): the second row only.
+        let after = edit_xml(&body, false, replace((3, 2), end, ""));
+        assert_text_box_kept(&after);
+        assert_eq!(cells(&after).len(), 1, "{after}");
+        assert!(!after.contains("<w:t>a2</w:t>"), "{after}");
+
+        let after = edit_xml(&body, true, replace((3, 2), end, ""));
+        assert_text_box_kept(&after);
+        assert_eq!(deleted_rows(&after), 1, "{after}");
+    }
+}
+
+#[test]
+fn a_whole_table_after_a_text_box_at_a_row_end_leaves_the_text_box_alone() {
+    // "before", a1 c1[box], "mid", b1, "after": paragraphs 0, 1, 2, the box's
+    // paragraph 3, 4, 5, 6.
+    let body = format!(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>mid</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",
+        table(&[&["a1", "c1"]]).replace(
+            "<w:t>c1</w:t></w:r></w:p>",
+            &format!("<w:t>c1</w:t></w:r>{}</w:p>", text_box())
+        ),
+        table(&[&["b1"]]),
+    );
+    for tracked in [false, true] {
+        // c1| through the second table to af|ter.
+        let after = edit_xml(&body, tracked, replace((2, 2), (6, 2), ""));
+        assert_text_box_kept(&after);
+        assert!(after.contains("<w:t>c1</w:t>"), "{after}");
+    }
+}
+
+#[test]
+fn reaching_any_cell_of_the_last_row_from_outside_joins_the_text_around_the_table() {
+    for end in [(9, 1), (8, 1), (7, 1)] {
+        // be|fore to c3, b3 or a3: every row, so the table goes and "be"
+        // joins "after".
+        let after = edit_xml(&body(), false, replace((0, 2), end, ""));
+        assert!(!after.contains("<w:tbl>"), "{after}");
+        assert!(
+            after.contains("<w:t>be</w:t></w:r><w:r><w:t>after</w:t>")
+                || after.contains("<w:t>beafter</w:t>"),
+            "{end:?}: {after}"
+        );
+    }
+}
