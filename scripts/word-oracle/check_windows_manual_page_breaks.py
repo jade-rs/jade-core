@@ -1624,6 +1624,16 @@ def check_continuous_text_page_controls(output_dir, native_executable, system_fo
     )
 
 
+def check_continuous_text_column_breaks(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_column_variants, variants
+
+    for group, digest, cases in (
+        ('continuous-text-column-breaks', '7a10ca6db37110116cf79d1c113ae066404a46df712ed396d14d362b7de528d2', variants('column')),
+        ('continuous-text-column-short', '7e1212a15cd156d96cc5c3a295d952cc0c8384c3b78fff4dfc30a88f594e446a', short_text_column_variants()),
+    ):
+        check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts)
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2148,6 +2158,7 @@ def check(output_dir, native_executable, system_fonts):
     check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
     check_continuous_picture_bridges(output_dir, native_executable, system_fonts)
     check_continuous_text_page_controls(output_dir, native_executable, system_fonts)
+    check_continuous_text_column_breaks(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

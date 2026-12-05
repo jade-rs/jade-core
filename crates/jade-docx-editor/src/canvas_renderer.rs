@@ -25549,17 +25549,25 @@ where
         if paragraph_format_changed {
             format_change_ranges.push((0, current_pos.max(1)));
         }
-        if self.continuous_anchor_advance
-            == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
-            && !self.rendering_header_footer_story
-            && !self.rendering_note_story
-            && layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
-        {
-            // On the preceding page the drawing and the cleared heading did
-            // not fit together. Use the leading break to reach a fresh page
-            // while retaining the authored column break in selection text.
-            debug_text.get_or_insert_with(|| layout_text.clone());
-            layout_text.replace_range(0..1, "\u{000C}");
+        if !self.rendering_header_footer_story && !self.rendering_note_story {
+            use float_lookahead::ContinuousAnchorAdvance;
+            let promoted_break = match self.continuous_anchor_advance {
+                Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                    if layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR) =>
+                {
+                    Some(0)
+                }
+                Some(ContinuousAnchorAdvance::AtOpeningColumnBreak) => {
+                    layout_text.rfind(jade_docx_reader::COLUMN_BREAK_CHAR)
+                }
+                _ => None,
+            };
+            if let Some(offset) = promoted_break {
+                // Use the authored break to reach a fresh page while retaining
+                // the original column marker in selection text.
+                debug_text.get_or_insert_with(|| layout_text.clone());
+                layout_text.replace_range(offset..offset + 1, "\u{000C}");
+            }
         }
         let model_decoration_text = self.has_active_decoration_plugins().then(|| {
             Rc::new(ModelDecorationText::from_runs(
@@ -26648,7 +26656,9 @@ where
             .any(|bounds| bounds.fixed_wrap_span.is_some());
         let replan_fixed_breaks = owns_fixed_clearance
             || !before_break_exclusions.is_empty()
-            || !fixed_column_lookahead.is_empty();
+            || !fixed_column_lookahead.is_empty()
+            || self.continuous_anchor_advance
+                == Some(float_lookahead::ContinuousAnchorAdvance::KeepOpeningColumnBreak);
         self.active_float_exclusions
             .extend(
                 before_break_exclusions
@@ -30434,7 +30444,11 @@ where
         };
         let placed_leading_column_break =
             keeps_column && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
-        let before_content = section_break_without_content || placed_leading_column_break;
+        let opening_split = self.continuous_anchor_advance
+            == Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak)
+            && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let before_content =
+            section_break_without_content || placed_leading_column_break || opening_split;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         let keep_next_enabled = keep_next_enabled && !before_content;
         let widow_control_enabled = widow_control_enabled && !before_content;
@@ -31473,6 +31487,18 @@ where
                 self.ensure_space(remaining_height + force_break_reserve)?;
             }
             let break_kind = wrapped_line.break_kind;
+            let authored_break = if break_kind == LineBreakKind::Page
+                && (self.continuous_anchor_advance
+                    == Some(ContinuousAnchorAdvance::AtOpeningColumnBreak)
+                    || (self.continuous_anchor_advance
+                        == Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                        && line_index == 0
+                        && text.starts_with(PAGE_BREAK_CHAR)))
+            {
+                LineBreakKind::Column
+            } else {
+                break_kind
+            };
             let defer_page_advance = break_kind == LineBreakKind::Page
                 && section_consumes_final_break
                 && wrapped_line
@@ -32565,15 +32591,6 @@ where
                 let mut line_end_x = line_start_x;
 
                 if show_formatting_marks {
-                    let authored_break = if moved_continuous_anchor
-                        && line_index == 0
-                        && break_kind == LineBreakKind::Page
-                        && text.starts_with(PAGE_BREAK_CHAR)
-                    {
-                        LineBreakKind::Column
-                    } else {
-                        break_kind
-                    };
                     if let Some(symbol) = formatting_mark_symbol(authored_break) {
                         let mark_properties = wrapped_line.break_properties.clone();
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
@@ -33910,7 +33927,7 @@ where
             cursor_x = line_end_x;
 
             if show_formatting_marks {
-                if let Some(symbol) = match break_kind {
+                if let Some(symbol) = match authored_break {
                     LineBreakKind::Soft => None,
                     other => formatting_mark_symbol(other),
                 } {
