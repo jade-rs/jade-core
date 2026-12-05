@@ -1190,6 +1190,18 @@ def compare_mixed_drawing_bounds(word_pdf, native_pdf, name):
         )
 
 
+def check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_drawing_overlap_cases import cross_layer_picture_overlap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-overlap-layer-flags' / f'word-{WORD_VERSION}.zip',
+        '4315ffa61de846f7d7515f07e9d01f76a22b14235d29a4737e72b32b7fa7c32a',
+        {name for name, *_ in cross_layer_picture_overlap_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1692,6 +1704,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_picture_stacks(output_dir, native_executable, system_fonts)
     check_floating_picture_overlap(output_dir, native_executable, system_fonts)
+    check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

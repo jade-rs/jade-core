@@ -99,6 +99,28 @@ def mixed_drawing_document(fixtures, variant, rotation=None):
     return parts
 
 
+def cross_layer_picture_overlap_variants():
+    for layers, flags, paragraphs, mode in product(
+        ('01', '10'), ('00', '01'), ('same', 'separate'), (14, 15),
+    ):
+        name = f'word-windows-edge-picture-overlap-layers{layers}-flags{flags}-{paragraphs}-compat{mode}'
+        yield name, layers, flags, paragraphs, mode
+
+
+def generate_cross_layer_picture_overlap_cases(output, fixtures=FIXTURES):
+    for name, layers, flags, paragraphs, mode in cross_layer_picture_overlap_variants():
+        variant = (name, 'picture-picture', 'none', paragraphs, flags, (117, 72, 134, 85), mode, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        matches = iter(layers)
+        document, count = re.subn(
+            'behindDoc="0"', lambda _: f'behindDoc="{next(matches)}"', parts['word/document.xml'].decode(),
+        )
+        assert count == 2, name
+        parts['word/document.xml'] = document.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 def generate_mixed_overlap_cases(output, variants, fixtures=FIXTURES):
     for variant in variants():
         name = variant[0]
