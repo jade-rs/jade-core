@@ -43064,6 +43064,23 @@ impl WordDocument {
             .as_ref()
             .map(|(raw, _)| raw)
             .or(self.raw_document.as_ref());
+        let resolve_inherited = |style| {
+            let character = RunProperties {
+                style,
+                ..Default::default()
+            };
+            let mut inherited = styles
+                .resolve_effective_run_properties(paragraph_style, Some(&character))
+                .unwrap_or_default();
+            if let Some(theme) = theme.as_ref() {
+                Self::apply_theme_fonts_to_run_props(&mut inherited, theme);
+            }
+            inherited
+        };
+        // Inheritance is shared by runs with the same old and new styles.
+        // Direct XML still has to be read for each run.
+        let cache_limit = if changes.len() > 1 { 8 } else { 0 };
+        let mut inherited = HashMap::new();
         let mut restyled = Vec::new();
         for (index, previous) in changes {
             let Some(run) = paragraph.runs.get(*index) else {
@@ -43072,30 +43089,26 @@ impl WordDocument {
             let Some(props) = run.properties.as_ref() else {
                 continue;
             };
-            let character = |style: Option<Rc<str>>| RunProperties {
-                style,
-                ..Default::default()
+            let key = (previous.as_deref(), props.style.as_deref());
+            let resolve_pair = || {
+                (
+                    resolve_inherited(previous.clone()),
+                    resolve_inherited(props.style.clone()),
+                )
             };
-            let mut old = styles
-                .resolve_effective_run_properties(
-                    paragraph_style,
-                    Some(&character(previous.clone())),
-                )
-                .unwrap_or_default();
-            let mut new = styles
-                .resolve_effective_run_properties(
-                    paragraph_style,
-                    Some(&character(props.style.clone())),
-                )
-                .unwrap_or_default();
-            if let Some(theme) = theme.as_ref() {
-                Self::apply_theme_fonts_to_run_props(&mut old, theme);
-                Self::apply_theme_fonts_to_run_props(&mut new, theme);
-            }
+            let uncached;
+            let (old, new) = if inherited.len() < cache_limit {
+                inherited.entry(key).or_insert_with(resolve_pair)
+            } else if let Some(cached) = inherited.get(&key) {
+                cached
+            } else {
+                uncached = resolve_pair();
+                &uncached
+            };
             let id = note.as_ref().map_or(run.node_id, |(_, ids)| ids[*index]);
             let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, &old, &new, declared);
+            rebase_run_style_properties(&mut props, old, new, declared);
             release_inherited_fonts(&mut props, declared);
             restyled.push((*index, props));
         }
