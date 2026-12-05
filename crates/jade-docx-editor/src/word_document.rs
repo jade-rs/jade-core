@@ -14,7 +14,8 @@ use crate::chart::{
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
     rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    split_runs_at_preserving_source_with, FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
+    split_runs_at_preserving_source_with, split_runs_at_preserving_source_with_binding, FieldChars,
+    ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -15100,7 +15101,7 @@ impl WordDocument {
                         })
                     })
                 });
-            let note_xml = reviews_note_field
+            let mut note_xml = reviews_note_field
                 .then(|| self.bind_note_field_runs(paragraph_index))
                 .flatten();
             let zero_width = (!cuts.is_empty()).then(|| match &note_xml {
@@ -15110,17 +15111,18 @@ impl WordDocument {
                 ),
                 None => self.zero_width_runs(paragraph_index),
             });
+            if let Some(zero_width) = &zero_width {
+                self.split_runs_for_revision_review(
+                    paragraph_index,
+                    &cuts,
+                    zero_width,
+                    note_xml.as_mut(),
+                );
+            }
             {
                 let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
                     continue;
                 };
-                if let Some(zero_width) = &zero_width {
-                    for cut in cuts.iter().rev() {
-                        let tail =
-                            split_runs_at_preserving_source(&mut paragraph.runs, *cut, zero_width);
-                        paragraph.runs.extend(tail);
-                    }
-                }
                 let mut new_runs = Vec::with_capacity(paragraph.runs.len());
                 let mut original_offset = 0usize;
                 let mut removed_text_ranges = Vec::new();
@@ -15449,6 +15451,89 @@ impl WordDocument {
             .saturating_add(formatting_count)
             .saturating_add(section_count)
             .saturating_add(decided_rows))
+    }
+
+    fn split_runs_for_revision_review(
+        &mut self,
+        index: usize,
+        cuts: &[usize],
+        zero_width: &ZeroWidthRuns,
+        note_xml: Option<&mut NoteFieldEdit>,
+    ) {
+        let mut body_xml = if self.is_note_paragraph_surface(index) {
+            None
+        } else {
+            self.raw_document.take()
+        };
+        let mut raw = note_xml.map(|note| &mut note.raw).or(body_xml.as_mut());
+        if let Some(paragraph) = self.paragraph_mut(index) {
+            for &cut in cuts.iter().rev() {
+                let tail = split_runs_at_preserving_source_with_binding(
+                    &mut paragraph.runs,
+                    cut,
+                    zero_width,
+                    crate::document::DrawingAtSplit::After,
+                    |left, right| {
+                        if let Some(raw) = raw.as_deref_mut() {
+                            Self::bind_split_revision_run(raw, left, right);
+                        }
+                    },
+                );
+                paragraph.runs.extend(tail);
+            }
+        }
+        if body_xml.is_some() {
+            self.raw_document = body_xml;
+        }
+    }
+
+    /// A split fragment has no source run of its own. Give it one in the
+    /// original revision and control before reviewing either half, so the
+    /// writer can keep its container while lifting any decided revisions.
+    fn bind_split_revision_run(raw: &mut DocxXmlDocument, left: &mut Run, right: &mut Run) {
+        let (source, fragment, after) = match (left.node_id, right.node_id) {
+            (Some(_), None) => (left, right, true),
+            (None, Some(_)) => (right, left, false),
+            _ => return,
+        };
+        if source.revision.is_none() {
+            return;
+        }
+        let Some((parent, position)) = source
+            .node_id
+            .and_then(|id| raw.parent_with_child_position(id))
+        else {
+            return;
+        };
+        let parent_id = parent.id;
+        let mut in_container = false;
+        let mut in_revision = false;
+        for element in std::iter::successors(Some(parent_id), |&id| raw.parent_id(id))
+            .map_while(|id| raw.element(id))
+            .take_while(|element| element.name != "w:p")
+        {
+            in_container |= is_transparent_run_container(&element.name);
+            in_revision |= is_revision_wrapper(&element.name);
+        }
+        if !in_container || !in_revision {
+            return;
+        }
+        let Some((element, text_id)) = Self::create_paragraph_run_element(raw, fragment, false) else {
+            return;
+        };
+        let id = element.id;
+        if raw
+            .insert_node_preserving_ids(
+                parent_id,
+                position + usize::from(after),
+                XmlNode::Element(element),
+            )
+            .is_ok()
+        {
+            fragment.node_id = Some(id);
+            fragment.text_node_id = text_id;
+            fragment.revision_node_id = source.revision_node_id;
+        }
     }
 
     /// Remove a paragraph when a decision left its mark with nothing to join
@@ -49102,6 +49187,14 @@ impl WordDocument {
                             Self::revision_wrapper(doc, mark, XmlNode::Element(updated))
                         }
                         Some(_) => Self::wrap_run_element(doc, run, updated),
+                        None if !enclosing.inserted => match run
+                            .revision
+                            .as_ref()
+                            .and_then(RevisionMark::insertion_layer)
+                        {
+                            Some(mark) => Self::revision_wrapper(doc, mark, XmlNode::Element(updated)),
+                            None => updated,
+                        },
                         None => updated,
                     });
                     return Some((container, updated_id, text_id));

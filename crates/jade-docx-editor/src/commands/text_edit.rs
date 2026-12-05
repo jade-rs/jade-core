@@ -1250,6 +1250,22 @@ pub(crate) fn split_runs_at_preserving_source_with(
     zero_width: &ZeroWidthRuns,
     drawing_at_split: DrawingAtSplit,
 ) -> Vec<Run> {
+    split_runs_at_preserving_source_with_binding(
+        runs,
+        offset,
+        zero_width,
+        drawing_at_split,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn split_runs_at_preserving_source_with_binding(
+    runs: &mut Vec<Run>,
+    offset: usize,
+    zero_width: &ZeroWidthRuns,
+    drawing_at_split: DrawingAtSplit,
+    bind_split: impl FnOnce(&mut Run, &mut Run),
+) -> Vec<Run> {
     let mut cumulative = 0usize;
     let mut index = 0usize;
 
@@ -1296,6 +1312,7 @@ pub(crate) fn split_runs_at_preserving_source_with(
                 ruby.continuation = true;
             }
 
+            bind_split(&mut runs[index], &mut new_run);
             runs.insert(index + 1, new_run);
             index += 1;
             break;
