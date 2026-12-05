@@ -50,18 +50,27 @@ fn body() -> String {
 }
 
 fn package(body: &str) -> Vec<u8> {
+    // Comment 2 is in the comment parts only when the body marks it.
+    let late = body.contains(r#"w:id="2""#);
+    let pick = |xml: &'static str| if late { xml } else { "" };
+    let late_extended = pick(r#"<w15:commentEx w15:paraId="00000A02" w15:done="0"/>"#);
+    let late_id =
+        pick(r#"<w16cid:commentId w16cid:paraId="00000A02" w16cid:durableId="33333333"/>"#);
+    let late = pick(
+        r#"<w:comment w:id="2" w:author="R" w:initials="R"><w:p w14:paraId="00000A02"><w:r><w:t>late</w:t></w:r></w:p></w:comment>"#,
+    );
     let document = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
         common::NAMESPACES
     );
     let comments = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments {W}><w:comment w:id="0" w:author="R" w:initials="R"><w:p w14:paraId="00000A00"><w:r><w:t>across</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="R" w:initials="R"><w:p w14:paraId="00000A01"><w:r><w:t>inside</w:t></w:r></w:p></w:comment></w:comments>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments {W}><w:comment w:id="0" w:author="R" w:initials="R"><w:p w14:paraId="00000A00"><w:r><w:t>across</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="R" w:initials="R"><w:p w14:paraId="00000A01"><w:r><w:t>inside</w:t></w:r></w:p></w:comment>{late}</w:comments>"#
     );
     let extended = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx {W}><w15:commentEx w15:paraId="00000A00" w15:done="0"/><w15:commentEx w15:paraId="00000A01" w15:done="0"/></w15:commentsEx>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx {W}><w15:commentEx w15:paraId="00000A00" w15:done="0"/><w15:commentEx w15:paraId="00000A01" w15:done="0"/>{late_extended}</w15:commentsEx>"#
     );
     let ids = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cid:commentsIds {W}><w16cid:commentId w16cid:paraId="00000A00" w16cid:durableId="11111111"/><w16cid:commentId w16cid:paraId="00000A01" w16cid:durableId="22222222"/></w16cid:commentsIds>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cid:commentsIds {W}><w16cid:commentId w16cid:paraId="00000A00" w16cid:durableId="11111111"/><w16cid:commentId w16cid:paraId="00000A01" w16cid:durableId="22222222"/>{late_id}</w16cid:commentsIds>"#
     );
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -143,7 +152,12 @@ fn parts(document: &WordDocument) -> Parts {
 /// Runs `commands`, checks every part after reopening and undo and redo
 /// byte for byte, and returns the saved parts.
 fn edit(tracked: bool, commands: Value) -> Parts {
-    let mut document = common::load(&package(&body()));
+    edit_body(&body(), tracked, commands)
+}
+
+/// [`edit`] on `body`.
+fn edit_body(body: &str, tracked: bool, commands: Value) -> Parts {
+    let mut document = common::load(&package(body));
     if tracked {
         let request: HeadlessEditRequest = serde_json::from_value(
             json!({ "commands": [{ "type": "start_change_tracking", "author": "A" }] }),
@@ -279,4 +293,74 @@ fn emptying_cells_deletes_the_comments_whose_references_they_hold() {
 fn a_tracked_cell_deletion_keeps_the_comments() {
     let parts = edit(true, json!([replace((3, 1), (6, 1))]));
     assert!(parts.kept(0) && parts.kept(1), "{parts:?}");
+}
+
+/// [`body`], with comment 2 starting in a3 and ending, with its reference,
+/// at the end of "after".
+fn body_with_late_comment() -> String {
+    body()
+        .replacen(
+            "<w:r><w:t>a3</w:t></w:r>",
+            r#"<w:commentRangeStart w:id="2"/><w:r><w:t>a3</w:t></w:r>"#,
+            1,
+        )
+        .replacen(
+            "<w:r><w:t>after</w:t></w:r>",
+            r#"<w:r><w:t>after</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r>"#,
+            1,
+        )
+}
+
+/// The text of the paragraph comment 2 starts in, from its start marker.
+fn late_start(document: &str) -> String {
+    let marker = r#"<w:commentRangeStart w:id="2"/>"#;
+    assert_eq!(document.matches(marker).count(), 1, "{document}");
+    let (before, rest) = document.split_once(marker).unwrap();
+    let (_, own) = before.rsplit_once("<w:p").unwrap();
+    assert!(!own.contains("<w:t>"), "the start is not first: {document}");
+    let (paragraph, _) = rest.split_once("</w:p>").unwrap();
+    paragraph
+        .split("<w:t>")
+        .skip(1)
+        .map(|piece| &piece[..piece.find('<').unwrap()])
+        .collect()
+}
+
+#[test]
+fn deleting_the_row_with_only_a_comments_start_moves_the_start_to_what_follows() {
+    // The row with a3 goes: the start moves to "after", where the end and
+    // the reference are.
+    for (tracked, commands) in [
+        (false, json!([delete_row(2)])),
+        (true, json!([delete_row(2), accept()])),
+    ] {
+        let parts = edit_body(&body_with_late_comment(), tracked, commands);
+        assert!(parts.kept(2), "{parts:?}");
+        assert_eq!(late_start(&parts.document), "after");
+    }
+    // The middle row goes when comment 2 starts there: its start moves to a3.
+    let body = body_with_late_comment()
+        .replacen(r#"<w:commentRangeStart w:id="2"/>"#, "", 1)
+        .replacen(
+            "<w:r><w:t>b2</w:t></w:r>",
+            r#"<w:commentRangeStart w:id="2"/><w:r><w:t>b2</w:t></w:r>"#,
+            1,
+        );
+    let parts = edit_body(&body, false, json!([delete_row(1)]));
+    // Comment 0's reference went with the row; comment 2 stays.
+    assert!(parts.lost(0) && parts.kept(2), "{parts:?}");
+    assert_eq!(late_start(&parts.document), "a3");
+}
+
+#[test]
+fn deleting_from_a_row_end_through_the_row_with_a_comments_start_moves_the_start() {
+    // b2| to af|ter: the last row and "af" go; the start moves to "ter".
+    for (tracked, commands) in [
+        (false, json!([replace((4, 2), (7, 2))])),
+        (true, json!([replace((4, 2), (7, 2)), accept()])),
+    ] {
+        let parts = edit_body(&body_with_late_comment(), tracked, commands);
+        assert!(parts.kept(2), "{parts:?}");
+        assert_eq!(late_start(&parts.document), "ter");
+    }
 }

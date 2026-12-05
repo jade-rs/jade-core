@@ -74,6 +74,8 @@ fn cells(xml: &str) -> Vec<Vec<String>> {
         let row = &piece[start..];
         let mut cells = Vec::new();
         for cell in row.split("<w:tc>").skip(1) {
+            // Keep a paragraph's properties with it.
+            let cell = cell.replace("<w:pPr", "<w:PPr");
             let paragraphs: Vec<String> = cell
                 .split("<w:p")
                 .skip(1)
@@ -456,8 +458,8 @@ fn tracked_deletion_from_body_text_into_a_table_marks_the_rows_deleted() {
     assert_eq!(
         cells(&after),
         grid(&[
-            &["a1", "b1", "c1"],
-            &["a2", "b2", "c2"],
+            &["[a1]", "[b1]", "[c1]"],
+            &["[a2]", "[b2]", "[c2]"],
             &["a3", "b3", "c3"]
         ])
     );
@@ -524,7 +526,14 @@ fn a_range_ending_at_the_start_of_a_row_stops_at_the_row_before() {
 
     let after = edit_xml(&body(), true, replace((0, 2), (4, 0), ""));
     assert_eq!(deleted_rows(&after), 1, "{after}");
-    assert_eq!(cells(&after), untouched());
+    assert_eq!(
+        cells(&after),
+        grid(&[
+            &["[a1]", "[b1]", "[c1]"],
+            &["a2", "b2", "c2"],
+            &["a3", "b3", "c3"]
+        ])
+    );
 
     // be|fore to |a1 reaches no row at all.
     let after = edit_xml(&body(), false, replace((0, 2), (1, 0), ""));
@@ -577,6 +586,37 @@ fn rows_taken_after_a_text_box_in_the_kept_row_leave_the_text_box_alone() {
         let after = edit_xml(&body, true, replace((3, 2), end, ""));
         assert_text_box_kept(&after);
         assert_eq!(deleted_rows(&after), 1, "{after}");
+    }
+}
+
+#[test]
+fn rows_taken_after_a_text_box_in_the_kept_row_leave_a_table_in_the_box_alone() {
+    // "before", a1 b1 c1[box: x1 table, "Boxed"] / a2 b2 c2, "after":
+    // paragraphs 0, 1–3, the box's paragraphs 4–5, 6–8, 9.
+    let boxed = table(&[&["x1"]]) + "<w:p><w:r><w:t>Boxed</w:t></w:r></w:p>";
+    let text_box = text_box().replace(
+        "<w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r></w:p>",
+        &format!("<w:txbxContent>{boxed}"),
+    );
+    let body = format!(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",
+        table(&[&["a1", "b1", "c1"], &["a2", "b2", "c2"]]).replace(
+            "<w:t>c1</w:t></w:r></w:p>",
+            &format!("<w:t>c1</w:t></w:r>{text_box}</w:p>")
+        )
+    );
+    for tracked in [false, true] {
+        // c1| to af|ter: the second row only.
+        let after = edit_xml(&body, tracked, replace((3, 2), (9, 2), ""));
+        assert_text_box_kept(&after);
+        assert_eq!(after.matches("<w:t>x1</w:t>").count(), 2, "{after}");
+        assert!(!after.contains("<w:delText>x1"), "{after}");
+        if tracked {
+            assert_eq!(deleted_rows(&after), 1, "{after}");
+        } else {
+            assert!(!after.contains("<w:t>a2</w:t>"), "{after}");
+            assert_eq!(after.matches("<w:tbl>").count(), 3, "{after}");
+        }
     }
 }
 

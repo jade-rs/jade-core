@@ -30232,6 +30232,8 @@ impl WordDocument {
         table_order_index: usize,
         row_index: usize,
     ) -> Result<(), String> {
+        // (deleted cell, the cell below it, whether that cell was blank).
+        let mut moved_content = Vec::new();
         let removed_row_id = {
             let table = self
                 .table_mut_by_order(table_order_index)
@@ -30243,74 +30245,55 @@ impl WordDocument {
                 return Err(format!("row index {row_index} is out of range"));
             }
 
-            let deleted_boundaries = Self::row_cell_boundaries(&table.rows[row_index]);
-            if row_index + 1 < table.rows.len() {
-                for boundary in deleted_boundaries {
-                    let Some(deleted_cell) = table.rows[row_index].cells.get(boundary.cell_index)
-                    else {
-                        continue;
-                    };
-                    if deleted_cell.vertical_merge.as_deref() != Some("restart") {
-                        continue;
-                    }
-                    let next_boundary =
-                        Self::find_row_boundary(&table.rows[row_index + 1], boundary.start);
-                    let Some(next_boundary) = next_boundary else {
-                        continue;
-                    };
-                    if next_boundary.start != boundary.start || next_boundary.end != boundary.end {
-                        continue;
-                    }
-                    let Some(next_cell) = table.rows[row_index + 1]
-                        .cells
-                        .get(next_boundary.cell_index)
-                    else {
-                        continue;
-                    };
-                    if next_cell.vertical_merge.as_deref() != Some("continue") {
-                        continue;
-                    }
-
-                    let has_further_continue = if row_index + 2 < table.rows.len() {
-                        let probe_row = row_index + 2;
-                        if let Some(probe_boundary) =
-                            Self::find_row_boundary(&table.rows[probe_row], boundary.start)
-                        {
-                            if probe_boundary.start != boundary.start
-                                || probe_boundary.end != boundary.end
-                            {
-                                false
-                            } else if let Some(probe_cell) =
-                                table.rows[probe_row].cells.get(probe_boundary.cell_index)
-                            {
-                                probe_cell.vertical_merge.as_deref() == Some("continue")
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if let Some(next_cell_mut) = table.rows[row_index + 1]
-                        .cells
-                        .get_mut(next_boundary.cell_index)
-                    {
-                        next_cell_mut.vertical_merge = if has_further_continue {
-                            Some("restart".to_string())
-                        } else {
-                            None
-                        };
-                    }
+            for (cell, next, further) in Self::merges_carried_down(table, row_index) {
+                // The merged cell's content moves down with its first row,
+                // as in Word, ahead of any text the continuation held.
+                let content = std::mem::take(&mut table.rows[row_index].cells[cell].blocks);
+                let from = table.rows[row_index].cells[cell].node_id;
+                let next = &mut table.rows[row_index + 1].cells[next];
+                next.vertical_merge = further.then(|| "restart".to_string());
+                let replace = Self::blocks_are_blank(&next.blocks);
+                if replace {
+                    next.blocks = content;
+                } else {
+                    next.blocks.splice(0..0, content);
                 }
+                moved_content.push((from, next.node_id, replace));
             }
 
             let removed = table.rows.remove(row_index);
             Self::normalize_vertical_merges(table);
             removed.node_id
         };
+        if let Some(raw) = self.raw_document.as_mut() {
+            for (from, to, replace) in moved_content {
+                let (Some(from), Some(to)) = (from, to) else {
+                    continue;
+                };
+                let is_content =
+                    |node: &XmlNode| !matches!(node, XmlNode::Element(e) if e.name == "w:tcPr");
+                let Some(source) = raw.element_mut(from) else {
+                    continue;
+                };
+                let (content, properties): (Vec<_>, Vec<_>) = std::mem::take(&mut source.children)
+                    .into_iter()
+                    .partition(is_content);
+                source.children = properties;
+                let Some(target) = raw.element_mut(to) else {
+                    continue;
+                };
+                if replace {
+                    target.children.retain(|node| !is_content(node));
+                }
+                let at = target
+                    .children
+                    .iter()
+                    .position(is_content)
+                    .unwrap_or(target.children.len());
+                target.children.splice(at..at, content);
+            }
+            raw.rebuild_index();
+        }
 
         let mut removed_comment_starts = Vec::new();
         if let Some(row) = removed_row_id.and_then(|id| self.raw_document.as_ref()?.element(id)) {
@@ -30321,6 +30304,58 @@ impl WordDocument {
         self.restore_row_comment_starts(&removed_comment_starts)?;
         self.refresh_table_paragraph_properties(table_order_index);
         Ok(())
+    }
+
+    /// The vertical merges that row `row_index` of `table` starts and the
+    /// next row continues: (the row's cell, the next row's cell, whether the
+    /// merge goes on past the next row). Deleting the row hands each merge,
+    /// and its content, to the next row.
+    pub(crate) fn merges_carried_down(
+        table: &Table,
+        row_index: usize,
+    ) -> Vec<(usize, usize, bool)> {
+        let (Some(row), Some(next)) = (table.rows.get(row_index), table.rows.get(row_index + 1))
+        else {
+            return Vec::new();
+        };
+        // The cell of `row` over exactly the grid columns of `boundary`, if
+        // it continues a merge.
+        let continued = |row: &TableRow, boundary: &TableCellBoundary| {
+            Self::find_row_boundary(row, boundary.start)
+                .filter(|found| found.start == boundary.start && found.end == boundary.end)
+                .filter(|found| {
+                    row.cells
+                        .get(found.cell_index)
+                        .and_then(|cell| cell.vertical_merge.as_deref())
+                        == Some("continue")
+                })
+                .map(|found| found.cell_index)
+        };
+        Self::row_cell_boundaries(row)
+            .into_iter()
+            .filter(|boundary| {
+                row.cells
+                    .get(boundary.cell_index)
+                    .and_then(|cell| cell.vertical_merge.as_deref())
+                    == Some("restart")
+            })
+            .filter_map(|boundary| {
+                let below = continued(next, &boundary)?;
+                let further = table
+                    .rows
+                    .get(row_index + 2)
+                    .is_some_and(|row| continued(row, &boundary).is_some());
+                Some((boundary.cell_index, below, further))
+            })
+            .collect()
+    }
+
+    /// Whether a cell holds only one empty paragraph, as a vertical merge's
+    /// continuation cells do.
+    fn blocks_are_blank(blocks: &[BodyElement]) -> bool {
+        matches!(blocks, [BodyElement::Paragraph(paragraph)] if paragraph.runs.iter().all(|run| {
+            run.text.is_empty() && run.image.is_none() && run.text_box.is_none()
+        }))
     }
 
     fn collect_row_comment_starts(element: &XmlElement, starts: &mut Vec<String>) {
