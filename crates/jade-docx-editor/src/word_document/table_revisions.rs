@@ -407,23 +407,37 @@ impl WordDocument {
             return ids;
         };
         let attribute = format!("{prefix}:row");
+        let mut pending = HashMap::<usize, Vec<usize>>::new();
         for (table, row) in rows {
-            let Some(row) = self.table_by_order(table).and_then(|table| table.rows.get(row))
-            else {
-                continue;
-            };
-            let Some(id) = row
-                .revision
-                .as_deref()
-                .filter(|mark| mark.is_deletion())
-                .and_then(|mark| mark.id.as_deref())
-            else {
-                continue;
-            };
-            if let Some(element) = row.node_id.and_then(|node_id| raw.element(node_id)) {
-                collect_linked_content_deletions(element, &attribute, id, &mut ids);
-            }
+            pending.entry(table).or_default().push(row);
         }
+        if pending.is_empty() {
+            return ids;
+        }
+        let mut order = 0;
+        let _: ControlFlow<()> = self.visit_body_tables(|table| {
+            if let Some(rows) = pending.remove(&order) {
+                for row in rows.into_iter().filter_map(|index| table.rows.get(index)) {
+                    let Some(id) = row
+                        .revision
+                        .as_deref()
+                        .filter(|mark| mark.is_deletion())
+                        .and_then(|mark| mark.id.as_deref())
+                    else {
+                        continue;
+                    };
+                    if let Some(element) = row.node_id.and_then(|node_id| raw.element(node_id)) {
+                        collect_linked_content_deletions(element, &attribute, id, &mut ids);
+                    }
+                }
+            }
+            order += 1;
+            if pending.is_empty() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
         ids
     }
 
