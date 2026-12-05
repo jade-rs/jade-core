@@ -1782,9 +1782,27 @@ struct FloatingImageAnchors {
     resolved: Option<FloatingObjectTransform>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DrawingOverlapOptions {
+    allow_overlap: bool,
+    wraps_text: bool,
+    effects: jade_docx_reader::document::EffectExtent,
+}
+
+impl DrawingOverlapOptions {
+    fn new(layout: &RunImageLayout, allow_overlap: bool) -> Self {
+        Self {
+            allow_overlap,
+            wraps_text: layout.wrap != WrapMode::None,
+            effects: effect_extent(layout).unwrap_or_default(),
+        }
+    }
+}
+
 struct DrawingOverlapFrame {
     transform: FloatingObjectTransform,
     allow_overlap: bool,
+    wraps_text: bool,
     left_inset: f64,
     top_inset: f64,
     width: f64,
@@ -1793,7 +1811,7 @@ struct DrawingOverlapFrame {
 
 impl DrawingOverlapFrame {
     fn from_region(region: &RegisteredObjectRegion) -> Option<Self> {
-        let (allow_overlap, effects) = region.drawing_collision?;
+        let options = region.drawing_collision?;
         Some(Self::new(
             FloatingObjectTransform {
                 x: region.x,
@@ -1802,16 +1820,12 @@ impl DrawingOverlapFrame {
                 height: region.height,
                 rotation_deg: region.rotation_deg,
             },
-            allow_overlap,
-            effects,
+            options,
         ))
     }
 
-    fn new(
-        transform: FloatingObjectTransform,
-        allow_overlap: bool,
-        effects: jade_docx_reader::document::EffectExtent,
-    ) -> Self {
+    fn new(transform: FloatingObjectTransform, options: DrawingOverlapOptions) -> Self {
+        let effects = options.effects;
         let (width, height) = windows_floating_picture_frame_size(
             transform.width,
             transform.height,
@@ -1819,7 +1833,8 @@ impl DrawingOverlapFrame {
         );
         Self {
             transform,
-            allow_overlap,
+            allow_overlap: options.allow_overlap,
+            wraps_text: options.wraps_text,
             left_inset: (transform.width - width) / 2.0 - effects.left,
             top_inset: (transform.height - height) / 2.0 - effects.top,
             width: width + effects.left + effects.right,
@@ -1840,7 +1855,11 @@ impl DrawingOverlapFrame {
             let blocker = |left: f64, right: f64| {
                 placed
                     .iter()
-                    .filter(|placed| !placed.allow_overlap || !self.allow_overlap)
+                    .filter(|placed| {
+                        // Word resolves collisions between drawings with the same text-wrap status.
+                        self.wraps_text == placed.wraps_text
+                            && (!placed.allow_overlap || !self.allow_overlap)
+                    })
                     .map(Self::bounds)
                     .find(|&(x0, y0, x1, y1)| {
                         (right.min(x1) - left.max(x0)) > contact + 1.0e-7
@@ -1998,7 +2017,7 @@ struct RegisteredObjectRegion {
     #[serde(skip)]
     inline_picture: bool,
     #[serde(skip)]
-    drawing_collision: Option<(bool, jade_docx_reader::document::EffectExtent)>,
+    drawing_collision: Option<DrawingOverlapOptions>,
 }
 
 impl std::ops::Deref for RegisteredObjectRegion {
@@ -33723,7 +33742,7 @@ where
         });
         let drawing_collision = self
             .windows_picture_overlap_option(image)
-            .map(|allow| (allow, effect_extent(&image.layout).unwrap_or_default()));
+            .map(|allow| DrawingOverlapOptions::new(&image.layout, allow));
 
         // Always record the object region for hit-testing and selection
         // even when drawing is skipped (e.g. page not in dirty set).
@@ -37283,7 +37302,7 @@ where
             });
         let drawing_collision = self
             .windows_shape_overlap_option(text_box)
-            .map(|allow| (allow, effect_extent(&text_box.layout).unwrap_or_default()));
+            .map(|allow| DrawingOverlapOptions::new(&text_box.layout, allow));
         self.object_debug_regions
             .borrow_mut()
             .push(RegisteredObjectRegion {
@@ -47241,7 +47260,11 @@ where
             });
         if !current_forbids_overlap
             && !pin_resolved_lines
-            && !previous().any(|region| region.drawing_collision.is_some_and(|(allow, _)| !allow))
+            && !previous().any(|region| {
+                region
+                    .drawing_collision
+                    .is_some_and(|options| !options.allow_overlap)
+            })
         {
             return Ok(result);
         }
@@ -47304,8 +47327,8 @@ where
                 // Windows Word keeps this full-width shape within the body area.
                 transform.y = transform.y.max(self.effective_body_top());
             }
-            let effects = effect_extent(drawing.layout()).unwrap_or_default();
-            let mut frame = DrawingOverlapFrame::new(transform, allow_overlap, effects);
+            let options = DrawingOverlapOptions::new(drawing.layout(), allow_overlap);
+            let mut frame = DrawingOverlapFrame::new(transform, options);
             frame.place_after(&frames, self.page_width, legacy);
             if pin_resolved_lines && drawing.layout().wrap == WrapMode::TopAndBottom {
                 if let Some(bounds) = self.floating_wrap_exclusion_for_transform(

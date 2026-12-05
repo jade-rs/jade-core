@@ -1473,6 +1473,27 @@ def check_picture_first_square_lookahead(output_dir, native_executable, system_f
         )
 
 
+def check_line_square_overlap_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import (
+        picture_first_square_overlap_variants, square_overlap_order_variants,
+    )
+
+    for group, digest, variants in (
+        ('picture-first-square-overlap-flags', 'e17ec7e7cebbc8b2bf449e7e711b47a29c13f186aee2bc97adaf9eee79d4cd4b',
+         picture_first_square_overlap_variants()),
+        ('line-overlap-order-picture', '0102743c9372b5af6ef12e99f24a87a62e0501940ddd7046fbf6ee4e1bf85e3a',
+         square_overlap_order_variants('picture')),
+        ('line-overlap-order-shape', '4f1e0f0770085e93df1db9a998228e2f97c6d6fc579333a9606bb732fbda7c0c',
+         square_overlap_order_variants('shape')),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
 def check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
 
@@ -1683,6 +1704,7 @@ def check(output_dir, native_executable, system_fonts):
     check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
     check_picture_first_square_controls(output_dir, native_executable, system_fonts)
     check_picture_first_square_lookahead(output_dir, native_executable, system_fonts)
+    check_line_square_overlap_flags(output_dir, native_executable, system_fonts)
     check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
     check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts)
     check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
