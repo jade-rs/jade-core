@@ -1381,6 +1381,51 @@ fn check_cross_paragraph_field_decision(saved: &str, accept: bool) {
 }
 
 #[test]
+fn a_cross_paragraph_field_keeps_an_existing_instruction_deletion() {
+    let instruction = del(
+        70,
+        "Other",
+        r#"<w:r><w:delInstrText xml:space="preserve"> REF Target </w:delInstrText></w:r>"#,
+    );
+    let body = format!(
+        concat!(
+            r#"<w:p><w:r><w:t>Xa</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r>{}"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>01</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>23</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>bY</w:t></w:r></w:p>"#,
+        ),
+        instruction
+    );
+    let mut session = common::Session::new(tracking(&common::package(&body, &[])));
+    let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(1, 3));
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let tracked = export(&session.document);
+    let saved = common::part(&tracked, "word/document.xml");
+    let xml = roxmltree::Document::parse(&saved).unwrap();
+    let instruction = xml
+        .descendants()
+        .find(|node| node.has_tag_name("delInstrText"))
+        .unwrap();
+    assert_eq!(deletion_id(instruction).as_deref(), Some("70"), "{saved}");
+    assert!(
+        xml.descendants()
+            .filter(is_field_part)
+            .all(|node| deletion_id(node).is_some()),
+        "{saved}"
+    );
+
+    let accepted = decided(&tracked, true, None);
+    let xml = roxmltree::Document::parse(&accepted).unwrap();
+    assert!(
+        !xml.descendants().any(|node| is_field_part(&node)),
+        "{accepted}"
+    );
+    assert_eq!(shown_text(&xml), "XY", "{accepted}");
+}
+
+#[test]
 fn a_cross_paragraph_field_at_the_selection_edges_is_deleted_only_when_whole() {
     let body = concat!(
         r#"<w:p><w:r><w:t>X</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,

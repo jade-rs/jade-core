@@ -2551,6 +2551,8 @@ enum FieldEvent {
     End,
 }
 
+type DeletedFieldRun<'a> = (usize, usize, usize, &'a RevisionMark);
+
 /// A paragraph's XML in one copy of a text box, as
 /// [`WordDocument::paragraph_xml_copies`] gives it.
 pub(crate) struct ParagraphXmlCopy {
@@ -37283,7 +37285,10 @@ impl WordDocument {
         let covered = |run: &Run| {
             run.text.is_empty()
                 && run.node_id.is_some_and(|id| code.contains(&id))
-                && field_result_run_is_deletable(run)
+                && run
+                    .revision
+                    .as_ref()
+                    .is_none_or(|mark| mark.kind == RevisionKind::Inserted)
         };
         if code.is_empty()
             || !self
@@ -39976,7 +39981,7 @@ impl WordDocument {
         &self,
         index: usize,
         note_parts: &mut NoteParts,
-    ) -> Vec<Vec<(usize, usize, usize, &RevisionMark)>> {
+    ) -> Vec<Vec<DeletedFieldRun<'_>>> {
         let mut fields = Vec::new();
         let Some(paragraph) = self.paragraph(index) else {
             return fields;
@@ -40035,7 +40040,7 @@ impl WordDocument {
     /// A field can continue past hosted stories listed between its siblings.
     fn visit_wholly_deleted_cross_paragraph_fields(
         &self,
-        mut visit: impl FnMut(&[(usize, usize, usize, &RevisionMark)]),
+        mut visit: impl FnMut(&[DeletedFieldRun<'_>]),
     ) {
         let mut continuations = HashMap::new();
         for index in 0..self.paragraph_count() {
@@ -40050,7 +40055,7 @@ impl WordDocument {
                     .as_ref()
                     .is_some_and(|mark| mark.kind == RevisionKind::Deleted && mark.id.is_some())
             };
-            let (mut depth, mut parts): (usize, Vec<(usize, usize, usize, &RevisionMark)>) =
+            let (mut depth, mut parts): (usize, Vec<DeletedFieldRun<'_>>) =
                 continuations.remove(&index).unwrap_or_default();
             if depth == 0
                 && !paragraph
@@ -40106,7 +40111,7 @@ impl WordDocument {
     /// field widens the filter.
     fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
         let mut widened = HashSet::new();
-        let mut widen = |field: &[(usize, usize, usize, &RevisionMark)]| {
+        let mut widen = |field: &[DeletedFieldRun<'_>]| {
             let named: HashSet<_> = field
                 .iter()
                 .filter(|(_, _, _, mark)| filter.matches(mark.id.as_deref()))
@@ -40155,7 +40160,7 @@ impl WordDocument {
     fn whole_field_deletion_targets(&self, targets: &RevisionTargets) -> Option<RevisionTargets> {
         let mut widened = targets.clone();
         let mut changed = false;
-        let mut widen = |field: &[(usize, usize, usize, &RevisionMark)]| {
+        let mut widen = |field: &[DeletedFieldRun<'_>]| {
             let named: HashSet<_> = field
                 .iter()
                 .filter(|(index, start, end, mark)| {
