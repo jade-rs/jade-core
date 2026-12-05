@@ -198,7 +198,7 @@ impl Command for SetCharacterStyleCommand {
             .previous_runs
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        restore_paragraph_runs(ctx, &backups)?;
+        restore_paragraph_runs(ctx, backups)?;
         for (index, properties) in self.previous_mark_properties.drain(..) {
             ctx.document
                 .paragraph_mut(index)

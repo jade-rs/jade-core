@@ -6,14 +6,12 @@ use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 use super::paragraph_undo::needs_full_run_xml;
 use super::{CommandContext, CommandError, CommandResult};
 
-#[derive(Clone)]
 pub(crate) struct ParagraphRunsBackup {
     pub paragraph_index: usize,
     pub runs: Vec<Run>,
     run_xml: Vec<(XmlNodeId, RunXmlBackup)>,
 }
 
-#[derive(Clone)]
 enum RunXmlBackup {
     Properties(Option<XmlElement>),
     WholeRun(XmlElement),
@@ -62,7 +60,7 @@ pub(crate) fn capture_paragraph_runs(
 
 pub(crate) fn restore_paragraph_runs(
     ctx: &mut CommandContext<'_>,
-    backups: &[ParagraphRunsBackup],
+    backups: Vec<ParagraphRunsBackup>,
 ) -> CommandResult<()> {
     for backup in backups {
         let paragraph = ctx
@@ -73,7 +71,7 @@ pub(crate) fn restore_paragraph_runs(
         // element whose `w:rPr` the edit rewrote; rebuild those. Drawings are
         // not changed by these edits and keep their source XML.
         let restyled = restyled_run_ids(&paragraph.runs, &backup.runs);
-        paragraph.runs = backup.runs.clone();
+        paragraph.runs = backup.runs;
         ctx.document
             .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
         // The model normalizes some authored properties (for example, a font
@@ -85,10 +83,10 @@ pub(crate) fn restore_paragraph_runs(
             let _ = ctx
                 .document
                 .update_note_paragraph_xml(backup.paragraph_index, |raw, _| {
-                    restore_run_xml(raw, &backup.run_xml);
+                    restore_run_xml(raw, backup.run_xml);
                 });
         } else if let Some(raw) = ctx.document.raw_document.as_mut() {
-            restore_run_xml(raw, &backup.run_xml);
+            restore_run_xml(raw, backup.run_xml);
         }
     }
     Ok(())
@@ -138,23 +136,23 @@ fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXm
         .collect()
 }
 
-fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: &[(XmlNodeId, RunXmlBackup)]) {
+fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: Vec<(XmlNodeId, RunXmlBackup)>) {
     for (id, backup) in snapshots {
-        let Some(run) = raw.element_mut(*id) else {
+        let Some(run) = raw.element_mut(id) else {
             continue;
         };
         match backup {
-            RunXmlBackup::WholeRun(source) => *run = source.clone(),
+            RunXmlBackup::WholeRun(source) => *run = source,
             RunXmlBackup::Properties(properties) => {
                 run.children.retain(
                     |child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"),
                 );
                 if let Some(properties) = properties {
-                    run.children.insert(0, XmlNode::Element(properties.clone()));
+                    run.children.insert(0, XmlNode::Element(properties));
                 }
             }
         }
-        raw.rebuild_index_for_subtree(*id);
+        raw.rebuild_index_for_subtree(id);
     }
 }
 
