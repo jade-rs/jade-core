@@ -1758,6 +1758,16 @@ def check_page_break_drawing_anchor_short_pages(output_dir, native_executable, s
     )
 
 
+def check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import height_control_variants
+
+    check_continuous_text_break_capture(
+        'paired-fixed-anchor-height-controls', '0a07fca3973d4f137ff757decedead8b40114f9e51b2e3f923c38933aaad90e2',
+        height_control_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=3,
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2294,6 +2304,7 @@ def check(output_dir, native_executable, system_fonts):
     check_page_break_drawing_pair_controls(output_dir, native_executable, system_fonts)
     check_page_break_drawing_anchor_columns(output_dir, native_executable, system_fonts)
     check_page_break_drawing_anchor_short_pages(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
