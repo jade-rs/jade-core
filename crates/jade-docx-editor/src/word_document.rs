@@ -15087,7 +15087,6 @@ impl WordDocument {
                     changed_runs = changed_runs.saturating_add(1);
                 }
             }
-            let zero_width = (!cuts.is_empty()).then(|| self.zero_width_runs(paragraph_index));
             let reviews_note_field = self.is_note_paragraph_surface(paragraph_index)
                 && self.paragraph(paragraph_index).is_some_and(|paragraph| {
                     paragraph.runs.iter().any(|run| {
@@ -15101,14 +15100,21 @@ impl WordDocument {
                         })
                     })
                 });
-            let note_runs = reviews_note_field
+            let note_xml = reviews_note_field
                 .then(|| self.bind_note_field_runs(paragraph_index))
                 .flatten();
+            let zero_width = (!cuts.is_empty()).then(|| match &note_xml {
+                Some(note) => self.paragraph(paragraph_index).map_or_else(
+                    ZeroWidthRuns::default,
+                    |paragraph| Self::zero_width_runs_in(&note.raw, paragraph, Some(note.paragraph)),
+                ),
+                None => self.zero_width_runs(paragraph_index),
+            });
             {
                 let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
                     continue;
                 };
-                if let Some(zero_width) = note_runs.as_ref().or(zero_width.as_ref()) {
+                if let Some(zero_width) = &zero_width {
                     for cut in cuts.iter().rev() {
                         let tail =
                             split_runs_at_preserving_source(&mut paragraph.runs, *cut, zero_width);
@@ -15150,7 +15156,7 @@ impl WordDocument {
                                 RevisionDecision::Reject => *properties = change.previous,
                             }
                         }
-                        if note_runs.is_none() {
+                        if note_xml.is_none() {
                             restyled_runs.extend(run.node_id);
                         }
                         paragraph_changed = true;
@@ -15266,6 +15272,10 @@ impl WordDocument {
 
             if paragraph_changed {
                 touched_paragraphs.push(paragraph_index);
+            }
+            if let Some(note) = note_xml {
+                self.finish_note_field_edit(paragraph_index, note, paragraph_changed)?;
+            } else if paragraph_changed {
                 if restyled_runs.is_empty() {
                     // A decision takes runs out or keeps them: a text box
                     // beside them keeps its XML. Rewritten from the model, a
@@ -15284,9 +15294,6 @@ impl WordDocument {
                         self.apply_theme_fonts_at(paragraph_index, &theme);
                     }
                 }
-            }
-            if note_runs.is_some() {
-                self.clear_note_run_bindings(paragraph_index);
             }
         }
 
@@ -36402,17 +36409,17 @@ impl WordDocument {
         start: usize,
         length: usize,
     ) -> bool {
-        self.apply_deletion_revision_with_note_runs(paragraph_index, start, length, None)
+        self.apply_deletion_revision_with_note_xml(paragraph_index, start, length, None)
     }
 
-    pub(crate) fn apply_deletion_revision_with_note_runs(
+    pub(crate) fn apply_deletion_revision_with_note_xml(
         &mut self,
         paragraph_index: usize,
         start: usize,
         length: usize,
-        note_runs: Option<&ZeroWidthRuns>,
+        note_xml: Option<&mut NoteFieldEdit>,
     ) -> bool {
-        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_runs);
+        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_xml);
         let objects = self.mark_covered_objects_deleted(paragraph_index);
         text || objects
     }
@@ -36936,6 +36943,7 @@ impl WordDocument {
         start: usize,
         end: usize,
         zero_width: &ZeroWidthRuns,
+        note_xml: Option<&NoteFieldEdit>,
     ) -> HashSet<XmlNodeId> {
         let Some(paragraph) = self.paragraph(paragraph_index) else {
             return HashSet::new();
@@ -36947,10 +36955,13 @@ impl WordDocument {
         {
             return HashSet::new();
         }
-        let Some(element) = paragraph
-            .node_id
-            .and_then(|id| self.raw_document.as_ref()?.element(id))
-        else {
+        let element = match note_xml {
+            Some(note) => note.raw.element(note.paragraph),
+            None => paragraph
+                .node_id
+                .and_then(|id| self.raw_document.as_ref()?.element(id)),
+        };
+        let Some(element) = element else {
             return HashSet::new();
         };
         let mut positions = HashMap::new();
@@ -37054,7 +37065,7 @@ impl WordDocument {
         paragraph_index: usize,
         start: usize,
         length: usize,
-        note_runs: Option<&ZeroWidthRuns>,
+        mut note_xml: Option<&mut NoteFieldEdit>,
     ) -> bool {
         if length == 0 {
             return false;
@@ -37064,25 +37075,35 @@ impl WordDocument {
         };
 
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
-        self.expand_simple_fields_within(paragraph_index, start, start.saturating_add(length));
-        let main_runs;
-        let zero_width = match note_runs {
-            Some(note_runs) => note_runs,
+        let end = start.saturating_add(length);
+        let zero_width = match note_xml.as_deref_mut() {
+            Some(note) => {
+                let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
+                    return false;
+                };
+                while let Some((source, first, last)) =
+                    Self::simple_field_within(&note.raw, paragraph, start, end)
+                {
+                    let Some((ids, insertion)) = Self::expand_simple_field_xml(&mut note.raw, source)
+                    else {
+                        break;
+                    };
+                    Self::add_expanded_field_runs(paragraph, source, first, last, ids, insertion);
+                }
+                Self::zero_width_runs_in(&note.raw, paragraph, Some(note.paragraph))
+            }
             None => {
-                main_runs = self.zero_width_runs(paragraph_index);
-                &main_runs
+                self.expand_simple_fields_within(paragraph_index, start, end);
+                self.zero_width_runs(paragraph_index)
             }
         };
-        let covered_field_runs = if note_runs.is_some() {
-            HashSet::new()
-        } else {
-            self.covered_complex_field_runs(
-                paragraph_index,
-                start,
-                start.saturating_add(length),
-                zero_width,
-            )
-        };
+        let covered_field_runs = self.covered_complex_field_runs(
+            paragraph_index,
+            start,
+            end,
+            &zero_width,
+            note_xml.as_deref(),
+        );
         // Some runs have no editable text but should still be marked
         // deleted with their drawing or field.
         let deletes_zero_width_source = |run: &Run| {
@@ -37092,10 +37113,9 @@ impl WordDocument {
         };
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
-                let end = start.saturating_add(length);
-                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, zero_width);
+                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
                 let middle =
-                    split_runs_at_preserving_source(&mut paragraph.runs, start, zero_width);
+                    split_runs_at_preserving_source(&mut paragraph.runs, start, &zero_width);
                 let left = std::mem::take(&mut paragraph.runs);
                 (left, middle, tail)
             }
@@ -37810,7 +37830,7 @@ impl WordDocument {
 
     /// Keep runs and split field results attached to their original note
     /// XML until the revision edit is written to the notes part.
-    pub(crate) fn bind_note_field_runs(&mut self, index: usize) -> Option<ZeroWidthRuns> {
+    pub(crate) fn bind_note_field_runs(&mut self, index: usize) -> Option<NoteFieldEdit> {
         if !self.is_note_paragraph_surface(index) {
             return None;
         }
@@ -37818,17 +37838,20 @@ impl WordDocument {
         if !paragraph.runs.iter().any(|run| run.field.is_some()) {
             return None;
         }
-        let (_, raw, id) = self.note_paragraph_xml(index)?;
+        let (part, raw, id) = self.note_paragraph_xml(index)?;
         let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
-        let zero_width = Self::zero_width_runs_in(&raw, &bound, Some(id));
         // The paragraph itself has no ID in the main document part.
         self.paragraph_mut(index)?.runs = bound.runs;
-        Some(zero_width)
+        Some(NoteFieldEdit {
+            part,
+            raw,
+            paragraph: id,
+        })
     }
 
     /// Notes are parsed again on the next edit. Their IDs are local to the
     /// notes part and must not be used to resolve nodes in the main part.
-    pub(crate) fn clear_note_run_bindings(&mut self, index: usize) {
+    fn clear_note_run_bindings(&mut self, index: usize) {
         if let Some(paragraph) = self.paragraph_mut(index) {
             for run in &mut paragraph.runs {
                 run.node_id = None;
@@ -37839,6 +37862,34 @@ impl WordDocument {
                 }
             }
         }
+    }
+
+    /// Stores the edited paragraph in the same part that supplied its run IDs.
+    pub(crate) fn finish_note_field_edit(
+        &mut self,
+        index: usize,
+        mut note: NoteFieldEdit,
+        write: bool,
+    ) -> Result<(), String> {
+        let result = if write {
+            let paragraph = self
+                .paragraph(index)
+                .cloned()
+                .ok_or_else(|| "note paragraph XML is missing".to_string());
+            paragraph.and_then(|paragraph| {
+                self.write_note_paragraph_xml(
+                    &note.part,
+                    &mut note.raw,
+                    note.paragraph,
+                    &paragraph,
+                    true,
+                )
+            })
+        } else {
+            Ok(())
+        };
+        self.clear_note_run_bindings(index);
+        result
     }
 
     /// The `w:p` backing paragraph `index` in each copy of its text box (the
@@ -39643,11 +39694,12 @@ impl WordDocument {
     /// Saved, a field's parts in separate wrappers (around a bookmark, or
     /// across a hyperlink's edge) each have their own ID, and other authors'
     /// deletions can sit inside it.
-    fn wholly_deleted_fields(&self, index: usize) -> Vec<Vec<(usize, usize, &RevisionMark)>> {
+    fn wholly_deleted_fields(
+        &self,
+        index: usize,
+        note_parts: &mut NoteParts,
+    ) -> Vec<Vec<(usize, usize, &RevisionMark)>> {
         let mut fields = Vec::new();
-        if !self.rewrites_simple_fields(index) {
-            return fields;
-        }
         let Some(paragraph) = self.paragraph(index) else {
             return fields;
         };
@@ -39656,7 +39708,21 @@ impl WordDocument {
                 .as_ref()
                 .filter(|mark| mark.kind == RevisionKind::Deleted && mark.id.is_some())
         }
-        let zero_width = self.zero_width_runs(index);
+        let bound;
+        let (runs, zero_width) = if self.is_note_paragraph_surface(index) {
+            if !paragraph.runs.iter().any(|run| run.field.is_some()) {
+                return fields;
+            }
+            let Some((raw, id)) = self.note_paragraph_xml_in(index, note_parts) else {
+                return fields;
+            };
+            bound = formatting_revisions::bind_note_paragraph(paragraph, raw, id);
+            (&bound.runs, Self::zero_width_runs_in(raw, &bound, Some(id)))
+        } else if self.rewrites_simple_fields(index) {
+            (&paragraph.runs, self.zero_width_runs(index))
+        } else {
+            return fields;
+        };
         let mut offsets = Vec::with_capacity(paragraph.runs.len());
         let mut offset = 0usize;
         for run in &paragraph.runs {
@@ -39665,7 +39731,7 @@ impl WordDocument {
         }
         let mut depth = 0usize;
         let mut first = 0usize;
-        for (at, run) in paragraph.runs.iter().enumerate() {
+        for (at, run) in runs.iter().enumerate() {
             let Some(chars) = zero_width.field_chars(run) else {
                 continue;
             };
@@ -39695,6 +39761,7 @@ impl WordDocument {
     /// field widens the filter.
     fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
         let mut widened = HashSet::new();
+        let mut note_parts = NoteParts::default();
         for index in 0..self.paragraph_count() {
             let names_a_revision = self.paragraph(index).is_some_and(|paragraph| {
                 paragraph.runs.iter().any(|run| {
@@ -39706,7 +39773,7 @@ impl WordDocument {
             if !names_a_revision {
                 continue;
             }
-            for field in self.wholly_deleted_fields(index) {
+            for field in self.wholly_deleted_fields(index, &mut note_parts) {
                 let named: HashSet<_> = field
                     .iter()
                     .filter(|(_, _, mark)| filter.matches(mark.id.as_deref()))
@@ -39744,8 +39811,9 @@ impl WordDocument {
     fn whole_field_deletion_targets(&self, targets: &RevisionTargets) -> Option<RevisionTargets> {
         let mut widened = targets.clone();
         let mut changed = false;
+        let mut note_parts = NoteParts::default();
         for &index in targets.runs.keys() {
-            for field in self.wholly_deleted_fields(index) {
+            for field in self.wholly_deleted_fields(index, &mut note_parts) {
                 let named: HashSet<_> = field
                     .iter()
                     .filter(|(start, end, mark)| {
@@ -39792,52 +39860,7 @@ impl WordDocument {
             else {
                 return;
             };
-            // Each field's first and last run, where its result starts and
-            // ends, and whether its result is free of revisions, by source.
-            let mut spans: Vec<(XmlNodeId, usize, usize, usize, usize, bool)> = Vec::new();
-            let mut position = 0usize;
-            for (run_index, run) in paragraph.runs.iter().enumerate() {
-                let to = position + run.text.len();
-                if let Some(source) = run.field.as_ref().and_then(|field| field.source_field_id) {
-                    match spans.iter_mut().find(|span| span.0 == source) {
-                        Some(span) => {
-                            span.2 = run_index;
-                            span.4 = to;
-                            span.5 &= field_result_run_is_deletable(run);
-                        }
-                        None => spans.push((
-                            source,
-                            run_index,
-                            run_index,
-                            position,
-                            to,
-                            field_result_run_is_deletable(run),
-                        )),
-                    }
-                }
-                position = to;
-            }
-            // Only a field the deletion will then take whole, as
-            // `covered_complex_field_runs` decides: a computed field (PAGE)
-            // has no text in the model and is inside the range, not at its
-            // edge.
-            let Some((source, first, last)) =
-                spans
-                    .into_iter()
-                    .find(|&(source, _, _, from, to, deletable)| {
-                        let inside = if from == to {
-                            start < from && to < end
-                        } else {
-                            start <= from && to <= end
-                        };
-                        deletable && inside && raw.element(source).is_some_and(|element| {
-                            element.name == "w:fldSimple" && element.children.iter().all(|child| {
-                                matches!(child, XmlNode::Element(data) if data.name == "w:fldData")
-                                    || goes_with_field_deletion(child)
-                            })
-                        })
-                    })
-                    .map(|(source, first, last, ..)| (source, first, last))
+            let Some((source, first, last)) = Self::simple_field_within(raw, paragraph, start, end)
             else {
                 return;
             };
@@ -39845,6 +39868,59 @@ impl WordDocument {
                 return;
             }
         }
+    }
+
+    fn simple_field_within(
+        raw: &DocxXmlDocument,
+        paragraph: &Paragraph,
+        start: usize,
+        end: usize,
+    ) -> Option<(XmlNodeId, usize, usize)> {
+        // Each field's first and last run, where its result starts and
+        // ends, and whether its result is free of revisions, by source.
+        let mut spans: Vec<(XmlNodeId, usize, usize, usize, usize, bool)> = Vec::new();
+        let mut position = 0usize;
+        for (run_index, run) in paragraph.runs.iter().enumerate() {
+            let to = position + run.text.len();
+            if let Some(source) = run.field.as_ref().and_then(|field| field.source_field_id) {
+                match spans.iter_mut().find(|span| span.0 == source) {
+                    Some(span) => {
+                        span.2 = run_index;
+                        span.4 = to;
+                        span.5 &= field_result_run_is_deletable(run);
+                    }
+                    None => spans.push((
+                        source,
+                        run_index,
+                        run_index,
+                        position,
+                        to,
+                        field_result_run_is_deletable(run),
+                    )),
+                }
+            }
+            position = to;
+        }
+        // Only a field the deletion will then take whole, as
+        // `covered_complex_field_runs` decides: a computed field (PAGE)
+        // has no text in the model and is inside the range, not at its
+        // edge.
+        spans
+            .into_iter()
+            .find(|&(source, _, _, from, to, deletable)| {
+                let inside = if from == to {
+                    start < from && to < end
+                } else {
+                    start <= from && to <= end
+                };
+                deletable && inside && raw.element(source).is_some_and(|element| {
+                    element.name == "w:fldSimple" && element.children.iter().all(|child| {
+                        matches!(child, XmlNode::Element(data) if data.name == "w:fldData")
+                            || goes_with_field_deletion(child)
+                    })
+                })
+            })
+            .map(|(source, first, last, ..)| (source, first, last))
     }
 
     /// Rewrites the `w:fldSimple` `source`, whose result is the model runs
@@ -39860,15 +39936,29 @@ impl WordDocument {
         let Some(raw) = self.raw_document.as_mut() else {
             return false;
         };
+        let Some((ids, insertion)) = Self::expand_simple_field_xml(raw, source) else {
+            return false;
+        };
+        let Some(paragraph) = self.paragraph_mut(index) else {
+            return false;
+        };
+        Self::add_expanded_field_runs(paragraph, source, first, last, ids, insertion);
+        true
+    }
+
+    fn expand_simple_field_xml(
+        raw: &mut DocxXmlDocument,
+        source: XmlNodeId,
+    ) -> Option<([XmlNodeId; 4], Option<RevisionMark>)> {
         let (Some(simple), Some(parent_id), Some(path)) = (
             raw.element(source).cloned(),
             raw.parent_id(source),
             raw.path(source),
         ) else {
-            return false;
+            return None;
         };
         let Some(&at) = path.as_slice().last() else {
-            return false;
+            return None;
         };
         // An insertion around the whole field also owns the code when
         // there is a hyperlink or content control between it and the field.
@@ -39987,7 +40077,7 @@ impl WordDocument {
         let ids = [begin.id, code.id, separate.id, end.id];
 
         if raw.remove_node(&path).is_err() {
-            return false;
+            return None;
         }
         // The result's elements left the index with the field, so they go
         // back in under their own ids, still bound to the model's runs.
@@ -40001,13 +40091,21 @@ impl WordDocument {
                 .insert_node_preserving_ids(parent_id, at + inserted, node)
                 .is_err()
             {
-                return false;
+                return None;
             }
         }
 
-        let Some(paragraph) = self.paragraph_mut(index) else {
-            return false;
-        };
+        Some((ids, insertion))
+    }
+
+    fn add_expanded_field_runs(
+        paragraph: &mut Paragraph,
+        source: XmlNodeId,
+        first: usize,
+        last: usize,
+        ids: [XmlNodeId; 4],
+        insertion: Option<RevisionMark>,
+    ) {
         for run in &mut paragraph.runs[first..=last] {
             if let Some(field) = run.field.as_mut() {
                 if field.source_field_id == Some(source) {
@@ -40052,8 +40150,6 @@ impl WordDocument {
         paragraph
             .runs
             .splice(first..first, ids[..3].iter().map(|&id| code_model_run(id)));
-
-        true
     }
 
     /// After a split, moves the comment references that start the second
@@ -43128,6 +43224,23 @@ impl WordDocument {
                 )
             })?;
 
+        self.write_note_paragraph_xml(
+            &part_path,
+            &mut notes_doc,
+            paragraph_id,
+            paragraph,
+            preserve_drawings,
+        )
+    }
+
+    fn write_note_paragraph_xml(
+        &mut self,
+        part_path: &str,
+        notes_doc: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        paragraph: &Paragraph,
+        preserve_drawings: bool,
+    ) -> Result<(), String> {
         let old_children = {
             let paragraph_element = notes_doc
                 .element_mut(paragraph_id)
@@ -43136,7 +43249,7 @@ impl WordDocument {
         };
         let mut runs = paragraph.runs.clone();
         let mut new_children = Self::build_paragraph_children(
-            &mut notes_doc,
+            notes_doc,
             old_children,
             &mut runs,
             preserve_drawings,
@@ -43149,16 +43262,16 @@ impl WordDocument {
                 .iter()
                 .any(|run| run.node_id.is_none() && run.field.is_none() && run.math.is_none())
         {
-            let (text, _) = Self::create_text_element(&mut notes_doc, "", "w:t");
+            let (text, _) = Self::create_text_element(notes_doc, "", "w:t");
             let run = notes_doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
             new_children.push(XmlNode::Element(run));
         }
         if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
             paragraph_element.children = new_children;
         }
-        notes_doc.rebuild_index_for_subtree(note_element_id);
-        let serialized = self.serialize_story_part(&notes_doc)?;
-        self.upsert_xml_part_content(&part_path, serialized);
+        notes_doc.rebuild_index_for_subtree(paragraph_id);
+        let serialized = self.serialize_story_part(notes_doc)?;
+        self.upsert_xml_part_content(part_path, serialized);
         Ok(())
     }
 
@@ -51127,6 +51240,13 @@ fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
 pub(crate) struct NoteParts {
     footnotes: Option<Option<(String, DocxXmlDocument)>>,
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
+}
+
+/// One note paragraph and its part-local XML, held until the edit is saved.
+pub(crate) struct NoteFieldEdit {
+    part: String,
+    raw: DocxXmlDocument,
+    paragraph: XmlNodeId,
 }
 
 #[cfg(test)]

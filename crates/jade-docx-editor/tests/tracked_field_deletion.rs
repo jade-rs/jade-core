@@ -630,6 +630,99 @@ fn check_note_field_deletion(kind: &str, fields: &str, following: &str, field_co
     assert_eq!(note_paragraph(&export(&session.document), kind), saved);
 }
 
+#[test]
+fn a_whole_note_field_is_deleted_with_its_code() {
+    let mut failures = Vec::new();
+    for kind in ["footnote", "endnote"] {
+        for field in [SIMPLE, COMPLEX, SIMPLE_BOOKMARK, COMPLEX_MARKS] {
+            let document = tracking(&note_package(kind, field));
+            let index = (0..document.paragraph_count())
+                .find(|&index| document.is_note_paragraph_surface(index))
+                .unwrap();
+            let range = whole_field_range(&document, index);
+            let mut session = common::Session::new(document);
+            let before = export(&session.document);
+            session.run(Box::new(DeleteTextCommand::new(
+                range,
+                DeleteDirection::Backward,
+            )));
+            let tracked = export(&session.document);
+            let saved = note_paragraph(&tracked, kind);
+            let xml = parse(&saved);
+            let field_parts: Vec<_> = xml.descendants().filter(is_field_part).collect();
+            if field_parts.len() != 4
+                || field_parts.iter().any(|&node| deletion_id(node).is_none())
+                || !saved.contains("<w:delInstrText")
+            {
+                failures.push(format!("{kind} {field}: {saved}"));
+                continue;
+            }
+            let mut accepted = common::load(&tracked);
+            accepted.accept_revisions(None, None, None, None).unwrap();
+            check_accepted(&note_paragraph(&export(&accepted), kind), kind);
+            let mut rejected = common::load(&tracked);
+            rejected.reject_revisions(None, None, None, None).unwrap();
+            check_restored(
+                &note_paragraph(&export(&rejected), kind),
+                " REF Target ",
+                "0123",
+                Wrap::None,
+                kind,
+            );
+            let ids: std::collections::BTreeSet<_> =
+                field_parts.into_iter().filter_map(deletion_id).collect();
+            for id in ids {
+                let mut accepted = common::load(&tracked);
+                assert!(
+                    accepted
+                        .accept_revisions(None, None, None, Some(&id))
+                        .unwrap()
+                        > 0
+                );
+                let accepted = note_paragraph(&export(&accepted), kind);
+                let xml = parse(&accepted);
+                assert!(
+                    !xml.descendants().any(|node| is_field_part(&node)),
+                    "{accepted}"
+                );
+                assert!(!shown_text(&xml).contains("0123"), "{accepted}");
+
+                let mut rejected = common::load(&tracked);
+                assert!(
+                    rejected
+                        .reject_revisions(None, None, None, Some(&id))
+                        .unwrap()
+                        > 0
+                );
+                let rejected = note_paragraph(&export(&rejected), kind);
+                let xml = parse(&rejected);
+                assert_eq!(
+                    xml.descendants()
+                        .filter(|node| node.has_tag_name("instrText"))
+                        .count(),
+                    1,
+                    "{rejected}"
+                );
+                assert!(
+                    xml.descendants()
+                        .filter(is_field_part)
+                        .all(|node| deletion_id(node).is_none()),
+                    "{rejected}"
+                );
+                assert!(shown_text(&xml).contains("0123"), "{rejected}");
+            }
+            session.undo();
+            assert_eq!(
+                note_paragraph(&export(&session.document), kind),
+                note_paragraph(&before, kind)
+            );
+            session.redo();
+            assert_eq!(note_paragraph(&export(&session.document), kind), saved);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Undo of an edit in a footnote's field gives the footnote back byte for
 /// byte, tracked or not: Backspace inside the result, or a deletion of the
 /// whole field.
