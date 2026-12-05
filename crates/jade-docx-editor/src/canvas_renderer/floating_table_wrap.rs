@@ -196,6 +196,7 @@ pub(super) fn word_clearance(
         }),
         left: f64::NEG_INFINITY,
         right: f64::INFINITY,
+        fixed_wrap_span: None,
         square_drawing: false,
         ..blocker.clone()
     })

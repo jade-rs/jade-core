@@ -314,6 +314,7 @@ fn bench_float_line_segment(c: &mut Criterion) {
             left: 150.0 + index as f64 * 80.0,
             right: 180.0 + index as f64 * 80.0,
             wrap_text: WrapTextSide::BothSides,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         })
@@ -337,6 +338,7 @@ fn bench_float_line_segment(c: &mut Criterion) {
         left: 200.0,
         right: 400.0,
         wrap_text: WrapTextSide::BothSides,
+        fixed_wrap_span: None,
         square_drawing: false,
         polygon: Some(FloatWrapPolygon {
             points: vec![
