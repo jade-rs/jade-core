@@ -34553,9 +34553,9 @@ where
             );
         }
 
-        // Keep the model region but omit the draw command when the raster
-        // starts at or beyond the bottom of the paper with no rotated ink.
-        let below_paper = !self.pageless_mode
+        // Keep the model region, but omit plain rasters whose bounds have
+        // no positive-area intersection with the physical page.
+        let outside_paper = !self.pageless_mode
             && self.view_geometry.is_none()
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
@@ -34563,8 +34563,11 @@ where
             && image.shape_group.is_none()
             && !has_ink_strokes(image)
             && transform.rotation_deg == 0.0
-            && transform.y >= self.page_height;
-        if below_paper || !self.should_draw_current_page_for_render() {
+            && (transform.x + transform.width <= 0.0
+                || transform.x >= self.page_width
+                || transform.y + transform.height <= 0.0
+                || transform.y >= self.page_height);
+        if outside_paper || !self.should_draw_current_page_for_render() {
             return Ok(Some(transform.y + transform.height));
         }
         if image.data_uri.is_some() || has_ink_strokes(image) {
