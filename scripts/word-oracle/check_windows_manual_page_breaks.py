@@ -2019,7 +2019,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         aligned_picture_border_variants, bordered_picture_variants, column_picture_border_variants,
         is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
-        small_picture_border_variants, three_unequal_picture_column_variants,
+        last_wide_picture_column_variants, small_picture_border_variants,
+        three_unequal_picture_column_boundary_variants, three_unequal_picture_column_variants,
         unequal_picture_column_boundary_variants,
         unequal_picture_column_split_variants, unequal_picture_column_variants,
     )
@@ -2054,6 +2055,10 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _ in three_unequal_picture_column_variants(controls=True))),
         ('proportional-picture-border-unequal-three-fit', '4267637ae92a45d8ca8711ff2759cc8a1d76e5074f0e246320bbdec236b1dd66',
          (case for case, _ in three_unequal_picture_column_variants(controls=False))),
+        ('proportional-picture-border-three-last-wide', '120bb5a774bd55fec42fdd32aa33ec3b4ec2d585f73328035f7cb6409f5e852f',
+         (case for case, _ in last_wide_picture_column_variants())),
+        ('proportional-picture-border-unequal-three-boundaries', 'd1a785965e00a2458320d002c2b7bbe749f3d7386c4cea223507857d650237bb',
+         (case for case, _ in three_unequal_picture_column_boundary_variants())),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
