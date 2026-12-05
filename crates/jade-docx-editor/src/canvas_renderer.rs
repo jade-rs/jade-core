@@ -25737,6 +25737,68 @@ where
         } else {
             0.0
         };
+        let can_paint_at_leading_break = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none();
+        // A leading column break ends a page only in the final column.
+        // Record those boundaries in layout-text offsets to place both the
+        // drawing and its exclusion on the same physical page.
+        let mut leading_page_end_offsets = Vec::new();
+        let mut leading_columns = Vec::new();
+        if can_paint_at_leading_break && !floating_paint_objects.is_empty() {
+            let mut column = self.column_index;
+            for (offset, ch) in layout_text.char_indices() {
+                let Some(page_end) = float_lookahead::advance_leading_break(
+                    ch,
+                    &mut column,
+                    self.column_layout.count(),
+                ) else {
+                    break;
+                };
+                leading_columns.push(column);
+                if page_end {
+                    leading_page_end_offsets.push(offset);
+                }
+            }
+        }
+        let leading_fixed_page_breaks = if can_paint_at_leading_break {
+            leading_page_end_offsets.len()
+        } else {
+            layout_text
+                .chars()
+                .take_while(|&ch| ch == PAGE_BREAK_CHAR)
+                .count()
+        };
+        let drawing_page_offset = |offset, layout: &RunImageLayout| {
+            if float_lookahead::page_top_bottom_drawing(layout) {
+                leading_page_end_offsets.partition_point(|&boundary| boundary < offset)
+            } else {
+                0
+            }
+        };
+        let earlier_page_offset = |anchor_offset, layout: &RunImageLayout| {
+            leading_page_end_offsets
+                .last()
+                .filter(|&&boundary| {
+                    anchor_offset <= boundary && float_lookahead::page_top_bottom_drawing(layout)
+                })
+                .map(|_| drawing_page_offset(anchor_offset, layout))
+        };
+        let column_for_anchor = |offset: usize, layout: &RunImageLayout, columns: &ColumnLayout| {
+            if float_lookahead::column_relative_page_top_bottom_drawing(layout) {
+                if let Some(&column) = offset
+                    .checked_sub(1)
+                    .and_then(|index| leading_columns.get(index))
+                {
+                    return Some((columns.start_x(column), columns.width(column)));
+                }
+                return fixed_drawing_column.or(float_anchor_column);
+            }
+            float_anchor_column
+        };
         let collision_transforms = self.plan_windows_drawing_overlap(
             paragraph_index,
             &floating_paint_objects,
@@ -25748,7 +25810,12 @@ where
                 text: None,
                 resolved: None,
             },
-            fixed_drawing_column,
+            |offset, layout| {
+                (
+                    drawing_page_offset(offset, layout),
+                    column_for_anchor(offset, layout, &self.column_layout),
+                )
+            },
             pin_line_anchors,
             |anchor_offset, preceding_vertical_exclusions| {
                 if self.active_float_exclusions.is_empty()
@@ -25800,62 +25867,10 @@ where
                 }
             },
         )?;
-        let can_paint_at_leading_break = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && !self.pageless_mode
-            && !self.rendering_header_footer_story
-            && !self.rendering_note_story
-            && self.paragraph_frame_column.is_none();
-        // A leading column break ends a page only in the final column.
-        // Record those boundaries in layout-text offsets to place both the
-        // drawing and its exclusion on the same physical page.
-        let mut leading_page_end_offsets = Vec::new();
-        let mut leading_columns = Vec::new();
-        if can_paint_at_leading_break && !floating_paint_objects.is_empty() {
-            let mut column = self.column_index;
-            for (offset, ch) in layout_text.char_indices() {
-                let Some(page_end) = float_lookahead::advance_leading_break(
-                    ch,
-                    &mut column,
-                    self.column_layout.count(),
-                ) else {
-                    break;
-                };
-                leading_columns.push(column);
-                if page_end {
-                    leading_page_end_offsets.push(offset);
-                }
-            }
-        }
-        let leading_fixed_page_breaks = if can_paint_at_leading_break {
-            leading_page_end_offsets.len()
-        } else {
-            layout_text
-                .chars()
-                .take_while(|&ch| ch == PAGE_BREAK_CHAR)
-                .count()
-        };
-        let earlier_page_offset = |anchor_offset, layout: &RunImageLayout| {
-            leading_page_end_offsets
-                .last()
-                .filter(|&&boundary| {
-                    anchor_offset <= boundary && float_lookahead::page_top_bottom_drawing(layout)
-                })
-                .map(|_| {
-                    leading_page_end_offsets.partition_point(|&boundary| boundary < anchor_offset)
-                })
-        };
-        let column_for_anchor = |offset: usize, layout: &RunImageLayout, columns: &ColumnLayout| {
-            if float_lookahead::column_relative_page_top_bottom_drawing(layout) {
-                if let Some(&column) = offset
-                    .checked_sub(1)
-                    .and_then(|index| leading_columns.get(index))
-                {
-                    return Some((columns.start_x(column), columns.width(column)));
-                }
-                return fixed_drawing_column.or(float_anchor_column);
-            }
-            float_anchor_column
+        let collision_on_page = |page, offset, layout: &RunImageLayout, run_index| {
+            (page == float_anchor_page + drawing_page_offset(offset, layout))
+                .then(|| collision_transforms.get(&run_index).copied())
+                .flatten()
         };
         let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
@@ -26855,9 +26870,12 @@ where
                         &self.column_layout,
                     ),
                     text: None,
-                    resolved: (self.current_page_number == float_anchor_page)
-                        .then(|| collision_transforms.get(&object.run_index()).copied())
-                        .flatten(),
+                    resolved: collision_on_page(
+                        self.current_page_number,
+                        object.anchor_offset(),
+                        object.layout(),
+                        object.run_index(),
+                    ),
                 },
                 render_changes,
                 &mut cache_hyperlink_regions,
@@ -26931,7 +26949,12 @@ where
                                     self.current_column_width(),
                                 )),
                                 text: None,
-                                resolved: None,
+                                resolved: collision_on_page(
+                                    self.current_page_number,
+                                    object.anchor_offset(),
+                                    object.layout(),
+                                    object.run_index(),
+                                ),
                             },
                             render_changes,
                             &mut cache_hyperlink_regions,
@@ -27114,8 +27137,10 @@ where
                                 self.current_column_top() + height_of(first, style)
                                     <= bottom + epsilon
                             })
-                            && (lookahead.anchor_drawings_follow_leading_columns()
-                                || bounds.iter().all(|exclusion| {
+                            && (lookahead.anchor_drawings_follow_leading_columns((
+                                self.current_column_x(),
+                                self.current_column_width(),
+                            )) || bounds.iter().all(|exclusion| {
                                     let x = self.column_layout.start_x(next_column);
                                     let width = self.column_layout.width(next_column);
                                     exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
@@ -27695,9 +27720,12 @@ where
                             line_height,
                             column: drawing_column,
                             text: text_anchor,
-                            resolved: (self.current_page_number == float_anchor_page)
-                                .then(|| collision_transforms.get(&run_index).copied())
-                                .flatten(),
+                            resolved: collision_on_page(
+                                self.current_page_number,
+                                anchor_offset,
+                                &image.layout,
+                                run_index,
+                            ),
                         },
                         Some(&mut cache_hyperlink_regions),
                     )?;
@@ -27705,7 +27733,7 @@ where
                 FloatingPaintObject::TextBox {
                     run_index,
                     text_box,
-                    ..
+                    anchor_offset,
                 } => {
                     let _ = self.render_floating_text_box_in_column(
                         text_box,
@@ -27715,9 +27743,12 @@ where
                         line_height,
                         render_changes,
                         drawing_column,
-                        (self.current_page_number == float_anchor_page)
-                            .then(|| collision_transforms.get(&run_index).copied())
-                            .flatten(),
+                        collision_on_page(
+                            self.current_page_number,
+                            anchor_offset,
+                            &text_box.layout,
+                            run_index,
+                        ),
                     )?;
                 }
             }
@@ -47978,7 +48009,7 @@ where
         drawings: &[FloatingPaintObject<'_>],
         fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
-        fixed_drawing_column: Option<(f64, f64)>,
+        drawing_flow: impl Fn(usize, &RunImageLayout) -> (usize, Option<(f64, f64)>),
         pin_line_anchors: bool,
         natural_anchor: impl Fn(
             usize,
@@ -48016,34 +48047,37 @@ where
         {
             return Ok(result);
         }
-        let mut frames: Vec<_> = previous()
-            .filter_map(DrawingOverlapFrame::from_region)
-            .collect();
+        // Leading breaks can place drawings from one paragraph on
+        // different physical pages. Only compare drawings on the same page.
+        let mut frames_by_page = HashMap::from([(
+            0,
+            (
+                previous()
+                    .filter_map(DrawingOverlapFrame::from_region)
+                    .collect::<Vec<_>>(),
+                Vec::<FloatExclusion>::new(),
+            ),
+        )]);
         let legacy = self
             .document_east_asian_rules
             .compatibility_mode
             .is_some_and(|mode| mode < 15);
-        let mut vertical_exclusions = Vec::new();
         for drawing in drawings {
             let Some(allow_overlap) = self.windows_floating_overlap_option(drawing) else {
                 continue;
             };
             let run_index = drawing.run_index();
+            let (page_offset, column) = drawing_flow(drawing.anchor_offset(), drawing.layout());
+            let (frames, vertical_exclusions) = frames_by_page.entry(page_offset).or_default();
             let (line_height, text_anchor) =
                 if let Some(offset) = Self::windows_drawing_anchor_offset(drawing) {
-                    let Some(anchor) = natural_anchor(offset, &vertical_exclusions)? else {
+                    let Some(anchor) = natural_anchor(offset, vertical_exclusions)? else {
                         continue;
                     };
                     (anchor.line_height, Some(anchor.position))
                 } else {
                     (anchors.line_height, None)
                 };
-            let column = if float_lookahead::column_relative_page_top_bottom_drawing(drawing.layout())
-            {
-                fixed_drawing_column.or(anchors.column)
-            } else {
-                anchors.column
-            };
             let mut transform = match drawing {
                 FloatingPaintObject::Image { image, .. } => self.resolve_floating_object_transform(
                     FloatingObjectTarget {
@@ -48083,7 +48117,7 @@ where
             }
             let options = DrawingOverlapOptions::new(drawing.layout(), allow_overlap);
             let mut frame = DrawingOverlapFrame::new(transform, options);
-            frame.place_after(&frames, self.page_width, legacy);
+            frame.place_after(frames, self.page_width, legacy);
             if pin_resolved_lines && drawing.layout().wrap == WrapMode::TopAndBottom {
                 if let Some(bounds) = self.floating_wrap_exclusion_for_transform(
                     drawing.kind(),

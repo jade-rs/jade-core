@@ -64530,6 +64530,78 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-height-page-186",
       "docx_sha256": "5bef720bd7e815028378a104fe9d4b776994759c0b5d3a55d955f1116b1738b8"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-column-equal",
+      "docx_sha256": "c7321ad137dd6cd7ad9aeda721a18e41dce1d0dcbf0b292df5a3c712c8b7b2bb"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-column-unequal",
+      "docx_sha256": "ab72e6b7e770f186f102889015aee5288bea4ac14d948ae85317c45aa6a5eaab"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-equal",
+      "docx_sha256": "b64aad46033b10e7f0aebf75071a556c2850f95f521435adf56c178592d30ec9"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-unequal",
+      "docx_sha256": "db7022883f34be39863ca2b9533ab081f05a0162325e95a2e91c8e210c9656d6"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-page-equal",
+      "docx_sha256": "f5c819ee0c0d27fe7cd5d2d21937bd97856aa3798053efb8dde8c6c9325188c7"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-page-unequal",
+      "docx_sha256": "cefb6a76479c28e0ac20bb3114d91ad2752fa25de0d58ed15ddf6d994c26c21d"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-column-equal-196",
+      "docx_sha256": "f356c4c95a820264b0e0be0a6bf1abe4746a654249bd9d19b86c2a07d3683c58"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-column-equal-238",
+      "docx_sha256": "190baee9eaaa32cd927409548c7a10edbcc98f9db5a72b5a604048b0fb45637e"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-equal-196",
+      "docx_sha256": "cdb6f51417b9e03b49cbd1430d8ecfcf10cb77e7e9014a1829087a510869cb15"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-column-equal-238",
+      "docx_sha256": "521152326d3f06f138aa4c04bb65e7a4cf2eeff268dc0da2ad5f8d954c197a73"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-page-equal-196",
+      "docx_sha256": "2e19438dbff5526f3b3e70075f2340e30403100be11e7f93fc4f4d90fe69b685"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-no-overlap-page-equal-238",
+      "docx_sha256": "cdd6bdcb7d07be3436cd53ce6b9b49db57fa358ba2c431d4c1d53fef99caf36c"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-column-both",
+      "docx_sha256": "51b021f6112671940399019a5b354ccb3f9551cf609abaa96663fd886cc186fd"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-column-column-both",
+      "docx_sha256": "ec10ffaf75474f7fa64b1d11213c1e1ebe5bf57cc87d51a9f1be3d702b3f2a44"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-column-column-first",
+      "docx_sha256": "979772f890dadadcfdddd555e89fbd4f011967af3754b93bd412570c2d1f46cb"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-column-first",
+      "docx_sha256": "e8433b7d868b7e7c47d23aa9ec448ea6d8c84999b1ce20ff495959f743ad8e15"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-page-both",
+      "docx_sha256": "a627b3c921a69b3b71f78f90933f96936dcca74053bb995f3e3bdbbbf8b8be62"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-overlap-order-page-first",
+      "docx_sha256": "98984b67d924b00a7b7796642c927bd71bd4a4d53c7ee65e82322f9ff87a331d"
     }
   ]
 }
