@@ -31,6 +31,14 @@ def picture_border_padding_variants(space):
         yield f'{seed}-border-{mode}-space-{space}-page-{height}', seed, mode, height
 
 
+def kept_picture_border_variants():
+    for mode, pitch, height in product(
+        ('bottom', 'box', 'join-before', 'join-after'), (360, 480), (153, 172, 190),
+    ):
+        base = f'word-windows-inline-pair-auto-{pitch}-align-baseline-28'
+        yield f'{base}-keep-lines-border-{mode}-page-{height}', f'{base}-keep-lines-page-153', mode, height
+
+
 def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2):
     if cases is None:
         cases = bordered_picture_variants()
@@ -45,11 +53,14 @@ def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2
         borders = '<w:pBdr>' + ''.join(BORDER.format(edge, space, BORDER_INK) for edge in edges) + '</w:pBdr>'
         for index in reversed(targets[mode]):
             paragraph = paragraphs[index]
-            changed = paragraph[0].replace('<w:pPr>', '<w:pPr>' + borders, 1)
+            anchor = '<w:widowControl w:val="0"/>'
+            if anchor not in paragraph[0]:
+                anchor = '<w:pPr>'
+            changed = paragraph[0].replace(anchor, anchor + borders, 1)
             assert changed != paragraph[0], name
             xml = xml[:paragraph.start()] + changed + xml[paragraph.end():]
         xml, count = re.subn(
-            r'(<w:pgSz w:w="12240" w:h=")15840(")', lambda m: m[1] + str(height * 20) + m[2], xml
+            r'(<w:pgSz w:w="12240" w:h=")\d+(")', lambda m: m[1] + str(height * 20) + m[2], xml
         )
         assert count == 1, name
         parts['word/document.xml'] = xml.encode()
