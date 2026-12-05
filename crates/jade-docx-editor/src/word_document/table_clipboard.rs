@@ -182,22 +182,54 @@ impl WordDocument {
         }) {
             return None;
         }
-        let whole =
-            rectangle.cells().len() == source.rows.iter().map(|row| row.cells.len()).sum::<usize>();
+        self.copy_table_fragment(
+            source,
+            rectangle.cells(),
+            rectangle.paragraphs(self).count(),
+            false,
+        )
+    }
+
+    /// Captures the whole grid width for rows reached from outside a table.
+    pub fn copy_table_row_grid(
+        &self,
+        selection: &super::SelectedTableRows,
+    ) -> Option<NestedTableClipboard> {
+        let source = self.table_by_order(selection.table_order)?;
+        let cells: Vec<_> = source
+            .rows
+            .get(selection.rows.clone())?
+            .iter()
+            .enumerate()
+            .flat_map(|(offset, row)| {
+                (0..row.cells.len()).map(move |cell| (selection.rows.start + offset, cell))
+            })
+            .collect();
+        self.copy_table_fragment(source, &cells, selection.paragraphs.len(), true)
+    }
+
+    fn copy_table_fragment(
+        &self,
+        source: &Table,
+        cells: &[(usize, usize)],
+        expected_paragraphs: usize,
+        keep_grid_width: bool,
+    ) -> Option<NestedTableClipboard> {
+        let whole = cells.len() == source.rows.iter().map(|row| row.cells.len()).sum::<usize>();
         let raw = self.raw_document.as_ref()?.element(source.node_id?)?;
         let mut slots = 0;
         let (mut table, grid) = if whole {
             (source.clone(), copy_grid(raw, &mut slots)?)
         } else {
-            let crop = TableCrop::from_selection(source, rectangle)?;
+            let mut crop = TableCrop::from_selection(source, cells)?;
+            if keep_grid_width {
+                crop.columns = 0..crop.source_columns;
+            }
             let grid = crop.copy_grid(raw, &mut slots)?;
             (crop.copy_table(source), grid)
         };
         let paragraphs = empty_table(&mut table)?;
-        if paragraphs == 0
-            || paragraphs != rectangle.paragraphs(self).count()
-            || slots != paragraphs
-        {
+        if paragraphs == 0 || paragraphs != expected_paragraphs || slots != paragraphs {
             return None;
         }
         Some(NestedTableClipboard {
@@ -223,10 +255,10 @@ struct RowCrop {
 }
 
 impl TableCrop {
-    fn from_selection(table: &Table, rectangle: &TableCellRectangle) -> Option<Self> {
-        let first_row = rectangle.cells().first()?.0;
+    fn from_selection(table: &Table, cells: &[(usize, usize)]) -> Option<Self> {
+        let first_row = cells.first()?.0;
         let mut rows = Vec::new();
-        for (offset, selected) in rectangle.cells().chunk_by(|a, b| a.0 == b.0).enumerate() {
+        for (offset, selected) in cells.chunk_by(|a, b| a.0 == b.0).enumerate() {
             let (row_index, first_cell) = selected[0];
             if row_index != first_row + offset
                 || !selected

@@ -3097,8 +3097,8 @@ impl NativeDocument {
             self.word_document.rendered_to_model_text_position(end),
         );
         if let Some(crossing) = self.word_document.expanded_table_row_selection(model_range) {
-            let mut parts = Vec::with_capacity(crossing.len());
-            for (paragraph, whole) in crossing {
+            let mut parts = Vec::with_capacity(crossing.paragraphs.len());
+            for (paragraph, whole) in crossing.paragraphs {
                 let text = self.paragraph_text(paragraph)?;
                 let from = if !whole && paragraph == start.paragraph {
                     start.offset

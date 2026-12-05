@@ -148,7 +148,7 @@ impl WordDocument {
     pub fn expanded_table_row_selection(
         &self,
         selection: SelectionRange,
-    ) -> Option<BTreeMap<usize, bool>> {
+    ) -> Option<ExpandedTableRowSelection> {
         let (start, end) = selection.normalized();
         if start.paragraph == end.paragraph
             || (self.is_top_level_body_paragraph_surface(start.paragraph)
@@ -159,6 +159,20 @@ impl WordDocument {
 
         let mut crossed = HashSet::new();
         let mut included = BTreeMap::new();
+        let mut selected_rows = Vec::new();
+        let story = |index| {
+            self.paragraph_story(index).map(|mut story| {
+                match &mut story {
+                    ParagraphStory::Body { index } => *index = 0,
+                    ParagraphStory::TextBox { paragraph, .. }
+                    | ParagraphStory::Footnote { paragraph, .. }
+                    | ParagraphStory::Endnote { paragraph, .. } => *paragraph = 0,
+                }
+                story
+            })
+        };
+        let selected_story = story(start.paragraph)?;
+        let in_story = |paragraph| story(paragraph).as_ref() == Some(&selected_story);
         self.visit_table_paragraphs(|id, paragraphs| {
             if paragraphs.contains(&start.paragraph) == paragraphs.contains(&end.paragraph)
                 || paragraphs
@@ -175,34 +189,36 @@ impl WordDocument {
                 return;
             };
             crossed.extend(paragraphs.iter().copied());
+            let selected_paragraphs: Vec<_> = rows[selected.clone()]
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&paragraph| in_story(paragraph))
+                .collect();
             included.extend(
-                rows[selected]
+                selected_paragraphs
                     .iter()
-                    .flatten()
                     .map(|&paragraph| (paragraph, true)),
             );
+            if !selected_paragraphs.is_empty() {
+                selected_rows.push(SelectedTableRows {
+                    table_order: order,
+                    rows: selected,
+                    paragraphs: selected_paragraphs,
+                });
+            }
         });
         if crossed.is_empty() {
             return None;
         }
         included.extend(
             (start.paragraph..=end.paragraph)
-                .filter(|paragraph| !crossed.contains(paragraph))
+                .filter(|paragraph| !crossed.contains(paragraph) && in_story(*paragraph))
                 .map(|paragraph| (paragraph, false)),
         );
-        let story = |index| {
-            self.paragraph_story(index).map(|mut story| {
-                match &mut story {
-                    ParagraphStory::Body { index } => *index = 0,
-                    ParagraphStory::TextBox { paragraph, .. }
-                    | ParagraphStory::Footnote { paragraph, .. }
-                    | ParagraphStory::Endnote { paragraph, .. } => *paragraph = 0,
-                }
-                story
-            })
-        };
-        let selected_story = story(start.paragraph)?;
-        included.retain(|&paragraph, _| story(paragraph).as_ref() == Some(&selected_story));
-        Some(included)
+        Some(ExpandedTableRowSelection {
+            paragraphs: included,
+            tables: selected_rows,
+        })
     }
 }

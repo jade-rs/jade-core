@@ -339,7 +339,7 @@ pub trait WordClipboard: WordSession {
                 .map(|index| (index, true))
                 .collect()
         } else if let Some(crossing) = document.expanded_table_row_selection(range) {
-            crossing.into_iter().collect()
+            crossing.paragraphs.into_iter().collect()
         } else {
             (start.paragraph..=end.paragraph)
                 .map(|index| (index, false))
