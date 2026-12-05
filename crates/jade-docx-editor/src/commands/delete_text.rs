@@ -874,20 +874,24 @@ impl DeleteTextCommand {
                 if spans.is_empty() {
                     self.no_op = true;
                 } else if recording {
-                    let note_runs = tracked_note_field
+                    let mut note_xml = tracked_note_field
                         .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                         .flatten();
                     let recorded = spans.iter().rev().all(|&(from, to)| {
-                        ctx.document.apply_deletion_revision_with_note_runs(
-                            start.paragraph, from, to - from, note_runs.as_ref(),
+                        ctx.document.apply_deletion_revision_with_note_xml(
+                            start.paragraph,
+                            from,
+                            to - from,
+                            note_xml.as_mut(),
                         )
                     });
-                    if recorded {
+                    if let Some(note) = note_xml {
+                        ctx.document
+                            .finish_note_field_edit(start.paragraph, note, recorded)
+                            .map_err(CommandError::Custom)?;
+                    } else if recorded {
                         ctx.document
                             .sync_paragraph_text_preserving_drawings(start.paragraph);
-                    }
-                    if note_runs.is_some() {
-                        ctx.document.clear_note_run_bindings(start.paragraph);
                     }
                     if !recorded {
                         if let Some(undo) = anchored.take() {
@@ -937,19 +941,23 @@ impl DeleteTextCommand {
 
             if recording {
                 let length = delete_end.saturating_sub(delete_start);
-                let note_runs = (length > 0 && tracked_note_field)
+                let mut note_xml = (length > 0 && tracked_note_field)
                     .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                     .flatten();
                 let recorded = length > 0
-                    && ctx.document.apply_deletion_revision_with_note_runs(
-                        start.paragraph, delete_start, length, note_runs.as_ref(),
+                    && ctx.document.apply_deletion_revision_with_note_xml(
+                        start.paragraph,
+                        delete_start,
+                        length,
+                        note_xml.as_mut(),
                     );
-                if recorded {
+                if let Some(note) = note_xml {
+                    ctx.document
+                        .finish_note_field_edit(start.paragraph, note, recorded)
+                        .map_err(CommandError::Custom)?;
+                } else if recorded {
                     ctx.document
                         .sync_paragraph_text_preserving_drawings(start.paragraph);
-                }
-                if note_runs.is_some() {
-                    ctx.document.clear_note_run_bindings(start.paragraph);
                 }
                 if recorded {
                     self.previous_runs = recorded_runs;
