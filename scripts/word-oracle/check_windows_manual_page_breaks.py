@@ -1325,6 +1325,22 @@ def check_fixed_picture_explicit_flow(output_dir, native_executable, system_font
     )
 
 
+def check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_page_fit_variants, fixed_picture_page_height_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-automatic-page-flow' / f'word-{WORD_VERSION}.zip',
+        '8257b5412e02588549fd11d64d4df60cbb56a953f8c75c11cb12b81e589b0328',
+        {name for name, *_ in (*fixed_picture_page_fit_variants(), *fixed_picture_page_height_variants())},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1834,6 +1850,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_top_bottom_references(output_dir, native_executable, system_fonts)
     check_fixed_picture_flow_controls(output_dir, native_executable, system_fonts)
     check_fixed_picture_explicit_flow(output_dir, native_executable, system_fonts)
+    check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

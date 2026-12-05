@@ -26109,6 +26109,7 @@ where
         // from the lines it takes without them.
         let mut float_lookahead_applied = None;
         let mut fixed_column_lookahead = Vec::new();
+        let mut defer_fixed_anchor_from_page = None;
         let spacing_eligible = !layout_text.is_empty()
             && note_resume_from == 0
             && paragraph_style.drop_cap.is_none()
@@ -26411,12 +26412,49 @@ where
                         &next_transforms,
                     )
                 };
-                // Most next-paragraph shapes never overlap this paragraph. Only
-                // measure anchor pagination when geometry could change its wrap.
+                let fixed_page_clearance = self.column_layout.count() == 1
+                    && !layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    && lookahead_exclusions.as_deref().is_some_and(|bounds| {
+                        bounds.iter().any(|bounds| bounds.fixed_wrap_span.is_some())
+                    });
+                let preceding_height = if fixed_page_clearance {
+                    let mut cleared = paragraph_style.clone();
+                    let mut proposed = exclusions.clone();
+                    proposed.extend(lookahead_exclusions.iter().flatten().cloned());
+                    cleared.float_line_segments = self.plan_paragraph_float_segments(
+                        self.current_y,
+                        line_height,
+                        x,
+                        column_right - cleared.right_indent,
+                        &proposed,
+                        contour_font_box,
+                        cleared.word_grid_line_sizing.is_none(),
+                        table_spacing,
+                        float_line_bottom_leading,
+                    );
+                    let lines = self.wrap_text_into_lines_cached(
+                        &layout_text,
+                        &run_styles,
+                        x,
+                        &cleared,
+                        paragraph_offset,
+                        column_right,
+                    )?;
+                    WrappedLine::physical_height_px(
+                        &lines,
+                        &cleared,
+                        line_height,
+                        paragraph_mark_font_box,
+                        object_line_extra_px,
+                        numbering_ascent,
+                    )
+                } else {
+                    natural_height
+                };
                 let same_flow = lookahead_exclusions.is_some()
                     && self.lookahead_anchor_stays_in_flow(
                         &lookahead,
-                        natural_height,
+                        preceding_height,
                         bottom_border,
                         options,
                         numbering_part,
@@ -26424,6 +26462,11 @@ where
                         deleted_numbering_offsets,
                         section_index,
                     )?;
+                if fixed_page_clearance && !same_flow {
+                    // If the cleared bands cannot share the page with the
+                    // anchor, Word moves the anchor and keeps this paragraph.
+                    defer_fixed_anchor_from_page = Some(self.current_page_number);
+                }
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
                     if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
                         fixed_column_lookahead.extend(
@@ -26454,10 +26497,10 @@ where
                 );
             }
         }
-        let replan_fixed_breaks = paragraph_float_exclusions
+        let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
-            .any(|bounds| bounds.fixed_wrap_span.is_some())
-            || !fixed_column_lookahead.is_empty();
+            .any(|bounds| bounds.fixed_wrap_span.is_some());
+        let replan_fixed_breaks = owns_fixed_clearance || !fixed_column_lookahead.is_empty();
         self.active_float_exclusions
             .extend(
                 paragraph_float_exclusions
@@ -26782,6 +26825,7 @@ where
                     first_line_positioned,
                     section_consumes_final_break,
                     replan_fixed_breaks,
+                    owns_fixed_clearance,
                     if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
                     } else {
@@ -27662,6 +27706,9 @@ where
             self.register_styled_paragraph(paragraph, paragraph_index, start_page, style);
         }
         self.place_remaining_footnote_references(paragraph_index)?;
+        if defer_fixed_anchor_from_page == Some(self.current_page_number) {
+            self.force_page_break()?;
+        }
         Ok(())
     }
 
@@ -29846,6 +29893,7 @@ where
         first_line_positioned: bool,
         section_consumes_final_break: bool,
         replan_fixed_breaks: bool,
+        owns_fixed_clearance: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
         windows_shading_continuation: bool,
@@ -31585,13 +31633,26 @@ where
                         && *column == self.column_index
                 })
                 .map(|(_, _, top, bottom)| (top, bottom));
+            let skipped_float_height =
+                paragraph_style.skipped_float_height_before(line_index, line_height);
+            // The first line can clear its own fixed anchor at the top of a
+            // fresh page, even if the line box extends below the body margin.
+            let keeps_fixed_anchor_line = owns_fixed_clearance
+                && line_index == 0
+                && leading_page_breaks == 0
+                && self.column_layout.count() == 1
+                && skipped_float_height > 0.0
+                && self.current_y
+                    <= self.current_column_top()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                && self.current_y + skipped_float_height + line_box_height <= self.page_height;
             if let Some((band_top, _)) = continued_band {
                 self.current_y = band_top;
             } else {
-                let skipped_float_height =
-                    paragraph_style.skipped_float_height_before(line_index, line_height);
                 if skipped_float_height > 0.0 {
-                    self.ensure_space(skipped_float_height)?;
+                    if !keeps_fixed_anchor_line {
+                        self.ensure_space(skipped_float_height)?;
+                    }
                     self.current_y += skipped_float_height;
                 }
                 // Reserve the whole band before its first segment so both
@@ -31752,7 +31813,9 @@ where
                     })
                     .unwrap_or(0.0);
                 let fit_height = fit_height + outgoing_extent;
-                self.ensure_space(fit_height)?;
+                if !keeps_fixed_anchor_line {
+                    self.ensure_space(fit_height)?;
+                }
                 if line_index == 0 && leading_page_breaks == 0 {
                     let flow = (self.current_page_number, self.column_index);
                     if let Some(borders) = paragraph_borders
