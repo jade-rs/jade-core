@@ -30486,14 +30486,15 @@ where
         }
     }
 
-    fn windows_flexible_raster_line(
+    fn windows_flexible_line(
         &self,
         line: &WrappedLine,
-        alignment: f64,
+        alignment: Option<f64>,
         inline_images: &HashMap<usize, (usize, &RunImage)>,
         mark_line_height: f64,
         minimum: Option<jade_docx_layout::line_metrics::WordProportionalLineSizing>,
-    ) -> Option<text_alignment::FlexibleRasterLine> {
+        multiple: f64,
+    ) -> Option<text_alignment::FlexibleWordLine> {
         let mut picture_height = 0.0_f64;
         for cluster in &line.clusters {
             if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
@@ -30504,13 +30505,14 @@ where
                 picture_height = picture_height.max(-top);
             }
         }
-        if picture_height <= 0.0 {
+        if picture_height <= 0.0 && multiple == 1.0 {
             return None;
         }
 
-        let mut above = picture_height * alignment;
-        let mut below = picture_height * (1.0 - alignment);
-        let mut has_text = false;
+        let picture_alignment = alignment.unwrap_or(1.0);
+        let mut above = picture_height * picture_alignment;
+        let mut below = picture_height * (1.0 - picture_alignment);
+        let mut font_pitch = 0.0_f64;
         let mut cursor = 0;
         for segment in &line.segments {
             let clusters = Self::line_clusters_for_segment(segment, &line.clusters, &mut cursor);
@@ -30532,23 +30534,32 @@ where
                     jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
                         descriptor,
                     )?;
-                let offset = text_alignment::windows_baseline_offset(alignment, ascent, descent)
-                    + style.baseline_shift_px;
+                let offset = alignment.map_or(0.0, |share| {
+                    text_alignment::windows_baseline_offset(share, ascent, descent)
+                }) + style.baseline_shift_px;
                 above = above.max(ascent + leading - offset);
                 below = below.max(descent + offset);
-                has_text = true;
+                font_pitch = font_pitch.max(ascent + descent + leading);
             }
             previous_font_slot?;
         }
         let content_height = above + below;
-        let leading = if has_text {
+        if multiple != 1.0 && font_pitch == 0.0 {
+            return None;
+        }
+        let leading = if font_pitch > 0.0 {
             minimum.map_or(0.0, |spacing| spacing.minimum_extra_above_px(content_height))
         } else {
             (mark_line_height - content_height).max(0.0)
         };
-        Some(text_alignment::FlexibleRasterLine {
-            anchor: leading + above,
-            height: leading + content_height,
+        // Word varies the text font pitch. The raster box keeps its height.
+        // A compressed line also moves the reference relative to the ink
+        // below it. Added spacing stays below the unshifted line.
+        let spacing = (multiple - 1.0) * font_pitch;
+        let compression_shift = (1.0 - multiple).max(0.0) * (below - font_pitch);
+        Some(text_alignment::FlexibleWordLine {
+            anchor: leading + above + compression_shift,
+            height: (leading + content_height + spacing).max(1.0),
             leading,
         })
     }
@@ -31024,14 +31035,18 @@ where
         };
         let minimum_spacing = paragraph_style.word_proportional_line_sizing;
         let single_spacing = auto_line_multiple == Some(1.0);
-        let flexible_raster_lines = (!inline_images.is_empty()
-            && !paragraph_style.exact_line_spacing
+        let multiple = auto_line_multiple.filter(|value| value.is_finite() && *value > 0.0);
+        let proportional = multiple.is_some_and(|value| value != 1.0);
+        let flexible_word_lines = (!paragraph_style.exact_line_spacing
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
             && line_height_neutral_ranges.is_empty()
             && pending_numbering.is_none()
-            && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
+            && ((proportional && (alignment_share.is_some() || !inline_images.is_empty()
+                || multiple.is_some_and(|value| value < 1.0)))
+                || (!inline_images.is_empty()
+                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))))
         .then(|| {
             lines
                 .iter()
@@ -31039,22 +31054,26 @@ where
                     let alignment = alignment_share.or_else(|| {
                         // A picture-only single line uses the bottom of the
                         // paragraph mark's line box as its default baseline.
-                        line.segments
-                            .iter()
-                            .all(|segment| segment_text_is_whitespace(&segment.text))
-                            .then_some(1.0)
-                    })?;
-                    self.windows_flexible_raster_line(
+                        (single_spacing && line.segments.iter().all(|segment| {
+                            segment_text_is_whitespace(&segment.text)
+                        }))
+                        .then_some(1.0)
+                    });
+                    if !proportional && alignment.is_none() {
+                        return None;
+                    }
+                    self.windows_flexible_line(
                         line,
                         alignment,
                         inline_images,
                         line_height,
                         minimum_spacing,
+                        multiple.unwrap_or(1.0),
                     )
                 })
                 .collect::<Vec<_>>()
         });
-        let line_heights = if let Some(aligned) = flexible_raster_lines
+        let line_heights = if let Some(aligned) = flexible_word_lines
             .as_ref()
             .filter(|lines| lines.iter().any(Option::is_some))
         {
@@ -32361,7 +32380,7 @@ where
             // Align each run's natural font box to the line's common anchor.
             // Keep explicit raising/lowering independent of this alignment and
             // leave the cached run style untouched: it can be shared by lines.
-            let flexible_raster_line = flexible_raster_lines
+            let flexible_word_line = flexible_word_lines
                 .as_ref()
                 .and_then(|lines| lines[line_index]);
             let windows_exact_text_or_raster = paragraph_style.exact_line_spacing
@@ -32378,7 +32397,7 @@ where
                 && alignment_share.is_some()
                 && (has_inline_object || !prepared_segments.is_empty());
             let uses_word_alignment_anchor =
-                windows_exact_text_alignment || flexible_raster_line.is_some();
+                windows_exact_text_alignment || flexible_word_line.is_some();
             // Word aligns the selected box edge or center to the line anchor.
             let alignment_shift = |top: f64, bottom: f64| {
                 alignment_share
@@ -32425,7 +32444,7 @@ where
                 prepared.fragment.baseline_shift_px += shift;
             }
             let content_height = (max_bottom_offset - min_top_offset).max(1.0);
-            let line_box_height = if let Some(bounds) = flexible_raster_line {
+            let line_box_height = if let Some(bounds) = flexible_word_line {
                 bounds.height
             } else if paragraph_style.exact_line_spacing {
                 line_height
@@ -32438,7 +32457,7 @@ where
                 }
             };
             // Word puts the leading added by an atLeast minimum above the text.
-            let extra_above = if let Some(bounds) = flexible_raster_line {
+            let extra_above = if let Some(bounds) = flexible_word_line {
                 bounds.leading
             } else if let Some(grid) = paragraph_style.word_grid_line_sizing {
                 grid.extra_above_px(Some(content_height))
@@ -32465,7 +32484,7 @@ where
                         || !has_inline_object
                 })
             };
-            let top_leading = match (flexible_raster_line, exact_line_baseline_share) {
+            let top_leading = match (flexible_word_line, exact_line_baseline_share) {
                 (Some(bounds), _) => bounds.anchor + min_top_offset,
                 (_, Some(share)) => line_height * share + min_top_offset,
                 (_, None) if paragraph_style.exact_line_spacing
