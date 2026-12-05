@@ -2014,6 +2014,18 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
     )
 
 
+def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
+    from generate_windows_bordered_proportional_picture_cases import (
+        bordered_picture_variants, is_border_fit_regression,
+    )
+
+    check_continuous_text_break_capture(
+        'proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
+        (case for case in bordered_picture_variants() if not is_border_fit_regression(case)),
+        output_dir, native_executable, system_fonts,
+    )
+
+
 def check_mixed_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_line_alignment_cases import mixed_line_alignment_variants
 
@@ -2613,6 +2625,7 @@ def check(output_dir, native_executable, system_fonts):
     check_proportional_picture_only(output_dir, native_executable, system_fonts)
     check_proportional_page_fit(output_dir, native_executable, system_fonts)
     check_kept_proportional_lines(output_dir, native_executable, system_fonts)
+    check_bordered_proportional_pictures(output_dir, native_executable, system_fonts)
     check_mixed_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
