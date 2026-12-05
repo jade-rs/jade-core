@@ -249,8 +249,8 @@ def fixed_picture_three_column_flow_variants():
         yield f'{seed}-three-column-anchor{position}', seed, ('column',) * 3, position
 
 
-def fixed_picture_column_relative_flow_variants():
-    seed = 'word-windows-edge-fixed-top-bottom-flow-column-leading-compat15'
+def fixed_picture_column_relative_flow_variants(mode=15):
+    seed = f'word-windows-edge-fixed-top-bottom-flow-column-leading-compat{mode}'
     for suffix, sequence in (
         ('page-column-relative', ('column', 'page')),
         ('column-column-relative', ('column', 'column')),
@@ -273,4 +273,22 @@ def generate_fixed_picture_leading_column_control_cases(output, fixtures=FIXTURE
 def generate_fixed_picture_column_relative_flow_cases(output, fixtures=FIXTURES):
     yield from generate_fixed_picture_leading_flow_cases(
         output, fixed_picture_column_relative_flow_variants, fixtures, horizontal_column_offset=20,
+    )
+
+
+def fixed_picture_legacy_column_relative_flow_variants():
+    positions = (
+        '-page-column-relative-anchor1',
+        '-column-column-relative-anchor1',
+        '-page-then-column-relative-anchor2',
+        '-single-column-relative-anchor1',
+    )
+    for case in fixed_picture_column_relative_flow_variants(mode=14):
+        if case[0].endswith(positions):
+            yield case
+
+
+def generate_fixed_picture_legacy_column_relative_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_legacy_column_relative_flow_variants, fixtures, horizontal_column_offset=20,
     )
