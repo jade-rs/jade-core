@@ -6026,7 +6026,8 @@ impl WordDocument {
         // order, matching the renderer's reserved endnote surface indices. A
         // text-box paragraph references in the order the renderer lays it out:
         // after its anchoring paragraph (#294).
-        let mut endnote_ids = Vec::new();
+        let mut endnote_ids = Vec::with_capacity(doc.endnotes.len());
+        let mut seen_endnotes = HashSet::with_capacity(doc.endnotes.len());
         for surface in &paragraph_surfaces {
             let paragraph = match surface {
                 ParagraphSurface::Body { path } => Self::locate_paragraph(&body.elements, path),
@@ -6041,24 +6042,25 @@ impl WordDocument {
             if let Some(paragraph) = paragraph {
                 for run in &paragraph.runs {
                     for id in &run.endnote_reference_ids {
-                        if !endnote_ids.contains(id) {
-                            endnote_ids.push(id.clone());
+                        if seen_endnotes.insert(id.as_str()) {
+                            endnote_ids.push(id.as_str());
                         }
                     }
                 }
             }
         }
-        for id in doc.endnotes.keys() {
-            if !endnote_ids.contains(id) {
-                endnote_ids.push(id.clone());
-            }
-        }
+        endnote_ids.extend(
+            doc.endnotes
+                .keys()
+                .map(String::as_str)
+                .filter(|id| seen_endnotes.insert(*id)),
+        );
         for id in endnote_ids {
-            if let Some(note) = doc.endnotes.get(&id) {
+            if let Some(note) = doc.endnotes.get(id) {
                 path.clear();
                 Self::enumerate_note_surfaces(
                     NoteKind::Endnote,
-                    &id,
+                    id,
                     &note.body,
                     &mut path,
                     &mut paragraph_surfaces,
