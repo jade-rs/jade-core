@@ -37299,7 +37299,17 @@ impl WordDocument {
             .and_then(|run| run.revision.as_ref())
             .filter(|mark| matches_session(mark))
             .cloned();
-        let mut revision_mark = left_mark.or(right_mark).unwrap_or_else(|| RevisionMark {
+        // A deletion of this session inside the range (a field deleted
+        // earlier, kept as its own runs) is the change the range joins too.
+        let inner_mark = || {
+            middle
+                .iter()
+                .filter_map(|run| run.revision.as_ref())
+                .find(|mark| matches_session(mark))
+                .cloned()
+        };
+        let joined = left_mark.or(right_mark).or_else(inner_mark);
+        let mut revision_mark = joined.unwrap_or_else(|| RevisionMark {
             kind: RevisionKind::Deleted,
             id: Some(self.allocate_revision_id().to_string()),
             author: session.author.clone(),
@@ -43479,10 +43489,14 @@ impl WordDocument {
                 XmlNode::Element(mut element)
                     if matches!(element.name.as_str(), "w:instrText" | "w:delInstrText") =>
                 {
+                    // Live code, inserted or not, is `w:instrText`: rejecting a
+                    // deletion inside someone's insertion leaves the run in it.
                     match run.revision.as_ref().map(|mark| &mark.kind) {
                         Some(RevisionKind::Deleted) => element.name = "w:delInstrText".to_string(),
-                        None => element.name = "w:instrText".to_string(),
-                        _ => {}
+                        None | Some(RevisionKind::Inserted | RevisionKind::MovedTo) => {
+                            element.name = "w:instrText".to_string()
+                        }
+                        Some(RevisionKind::MovedFrom) => {}
                     }
                     preserved_inline_children.push(PreservedRunChild {
                         offset: logical_offset,
@@ -48080,9 +48094,19 @@ impl WordDocument {
                             == std::mem::discriminant(field.kind.base_kind())
                     })
             });
+            //
+            // A deleted piece of a field's result (part of the result of
+            // someone's inserted field) is written as a deleted run, inside
+            // the insertion it belongs to: a `w:fldSimple` cannot go in a
+            // `w:del`, and one outside it showed the deleted text again
+            // after a reload.
             if runs[run_index].node_id.is_none()
                 && runs[run_index].field.is_some()
                 && !continues_open_field
+                && !runs[run_index]
+                    .revision
+                    .as_ref()
+                    .is_some_and(RevisionMark::is_deletion)
             {
                 let run = &mut runs[run_index];
                 if let Some((field_element, run_id, text_id)) =
@@ -48097,13 +48121,13 @@ impl WordDocument {
                     // rest of an inserted field after deleting text inside
                     // it) stays in that insertion.
                     let node = match run.revision.as_ref() {
-                        Some(mark) if !mark.is_deletion() => {
+                        Some(mark) => {
                             let wrapper =
                                 Self::revision_wrapper(doc, mark, XmlNode::Element(field_element));
                             run.revision_node_id = Some(wrapper.id);
                             wrapper
                         }
-                        _ => {
+                        None => {
                             run.revision_node_id = None;
                             field_element
                         }
@@ -50151,13 +50175,15 @@ fn has_unhandled_paragraph_mark_revision(
 
 /// Whether `node`, between a field's first and last code run, goes into a
 /// deletion of the whole field: a run, a proofing or bookmark marker, which
-/// stay where they are, or a hyperlink or tracked insertion holding only
-/// these.
+/// stay where they are, or a hyperlink, tracked insertion or tracked
+/// deletion holding only these.
 fn goes_with_field_deletion(node: &XmlNode) -> bool {
     match node {
         XmlNode::Element(element) => match element.name.as_str() {
             "w:r" | "w:proofErr" | "w:bookmarkStart" | "w:bookmarkEnd" => true,
-            "w:hyperlink" | "w:ins" => element.children.iter().all(goes_with_field_deletion),
+            "w:hyperlink" | "w:ins" | "w:del" => {
+                element.children.iter().all(goes_with_field_deletion)
+            }
             _ => false,
         },
         _ => true,
@@ -50175,13 +50201,14 @@ fn change_author_and_time(mark: &RevisionMark) -> (Option<&str>, Option<&str>, O
 }
 
 /// Whether a run of a field, of its code or its result, can go into a
-/// deletion of the whole field: one not yet deleted. A tracked insertion
+/// deletion of the whole field: any run but a move's. A tracked insertion
 /// stays one around it, or goes with the run when it is the deleting
-/// author's own.
+/// author's own. A run already deleted counts as covered and keeps its own
+/// deletion, so a field whose result is partly deleted still goes whole.
 fn field_result_run_is_deletable(run: &Run) -> bool {
     run.revision
         .as_ref()
-        .is_none_or(|mark| mark.kind == RevisionKind::Inserted)
+        .is_none_or(|mark| matches!(mark.kind, RevisionKind::Inserted | RevisionKind::Deleted))
 }
 
 fn collect_safe_paragraph_mark_revision_ids(
