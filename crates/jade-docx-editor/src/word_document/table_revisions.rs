@@ -605,6 +605,7 @@ impl WordDocument {
                 cancelled.push(row);
             }
         }
+        removed_box |= self.mark_merges_without_surviving_rows(table, &indices)?;
         if removed_box {
             self.rebuild_paragraph_surfaces();
         }
@@ -652,17 +653,81 @@ impl WordDocument {
         row_mark: &RevisionMark,
         indices: &HashMap<XmlNodeId, usize>,
     ) -> Result<bool, String> {
-        let row_id = row_mark.id.as_deref().ok_or("row deletion has no ID")?;
         let mut paragraphs = Vec::new();
-        if let Some(row) = self
-            .table_by_order(table)
-            .and_then(|table| table.rows.get(row))
-        {
-            for cell in &row.cells {
-                collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
+        if let Some(table) = self.table_by_order(table) {
+            // A merge the row starts that a row below keeps keeps its
+            // content: accepting the deletion moves it down to the next row.
+            let carried: Vec<usize> = Self::merges_carried_down(table, row)
+                .into_iter()
+                .map(|(cell, _, _)| cell)
+                .collect();
+            for (index, cell) in table
+                .rows
+                .get(row)
+                .into_iter()
+                .flat_map(|row| row.cells.iter().enumerate())
+            {
+                if !carried.contains(&index) {
+                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
+                }
             }
         }
 
+        self.mark_row_paragraphs_deleted(paragraphs, row_mark)
+    }
+
+    /// Marks the content of each merge a deleted row starts deleted once no
+    /// row of the merge below is left unmarked: the content was kept for a
+    /// row that is now deleted too, so accepting would lose it unmarked.
+    fn mark_merges_without_surviving_rows(
+        &mut self,
+        table: usize,
+        indices: &HashMap<XmlNodeId, usize>,
+    ) -> Result<bool, String> {
+        let mut pending = Vec::new();
+        if let Some(table) = self.table_by_order(table) {
+            for (index, row) in table.rows.iter().enumerate() {
+                let Some(mark) = row.revision.as_deref().filter(|mark| mark.is_deletion()) else {
+                    continue;
+                };
+                for (cell, _, _, surviving) in Self::merges_started(table, index) {
+                    if surviving {
+                        continue;
+                    }
+                    let mut paragraphs = Vec::new();
+                    collect_row_paragraphs(
+                        &row.cells[cell].blocks,
+                        indices,
+                        &mut paragraphs,
+                        false,
+                    );
+                    paragraphs.retain(|&index| {
+                        !self
+                            .paragraph(index)
+                            .and_then(|paragraph| paragraph.properties.as_ref())
+                            .and_then(|props| props.mark_revision.as_deref())
+                            .is_some_and(RevisionMark::is_deletion)
+                    });
+                    if !paragraphs.is_empty() {
+                        pending.push((paragraphs, mark.clone()));
+                    }
+                }
+            }
+        }
+        let mut removed_box = false;
+        for (paragraphs, mark) in pending {
+            removed_box |= self.mark_row_paragraphs_deleted(paragraphs, &mark)?;
+        }
+        Ok(removed_box)
+    }
+
+    /// Marks `paragraphs` of a row deleted under `row_mark`, linked to it.
+    fn mark_row_paragraphs_deleted(
+        &mut self,
+        paragraphs: Vec<usize>,
+        row_mark: &RevisionMark,
+    ) -> Result<bool, String> {
+        let row_id = row_mark.id.as_deref().ok_or("row deletion has no ID")?;
         let count_boxes = |paragraph: &Paragraph| {
             paragraph
                 .runs
