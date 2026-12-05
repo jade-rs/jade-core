@@ -2082,6 +2082,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _, _ in consecutive_equal_picture_column_border_variants(2))),
         ('proportional-picture-border-chain-equal-three', '40606ce65bf69443ba284def46ea6f15bc34866996aac8dc6bb8cea900eafd51',
          (case for case, _, _ in consecutive_equal_picture_column_border_variants(3))),
+        ('proportional-picture-border-mix-continuation', 'fdb67b0932ce6984fe88813414106c952f57f72e5891a5e45b7a335961cb4cd6',
+         (case for case, *_ in mixed_picture_break_variants(controls=False))),
         ('proportional-picture-border-mix-controls', '20a9f1e2f9e3f9fc3d4ae0ec2b8baf3704694fd02769839823be88b74e5cba5e',
          (case for case, *_ in mixed_picture_break_variants(controls=True))),
         ('proportional-picture-border-chain-tail', 'b129e9f5f5cca097d3f2593ca22efa48bc65984f2a97f0ccefbc662028554f8d',
