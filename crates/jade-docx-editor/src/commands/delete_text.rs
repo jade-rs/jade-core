@@ -894,14 +894,17 @@ impl DeleteTextCommand {
                     let mut note_xml = note_has_field
                         .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                         .flatten();
-                    let recorded = joined_spans(&spans).iter().rev().all(|&(from, to)| {
-                        ctx.document.apply_deletion_revision_with_note_xml(
-                            start.paragraph,
-                            from,
-                            to - from,
-                            note_xml.as_mut(),
-                        )
-                    });
+                    let recorded = joined_spans(&previous_runs, &spans, delete_start, delete_end)
+                        .iter()
+                        .rev()
+                        .all(|&(from, to)| {
+                            ctx.document.apply_deletion_revision_with_note_xml(
+                                start.paragraph,
+                                from,
+                                to - from,
+                                note_xml.as_mut(),
+                            )
+                        });
                     if let Some(note) = note_xml {
                         ctx.document
                             .finish_note_field_edit(start.paragraph, note, recorded)
@@ -1111,13 +1114,17 @@ impl DeleteTextCommand {
                         }
                         continue;
                     }
-                    let spans = ctx
+                    let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            (spans, stretch)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in joined_spans(&spans).iter().rev() {
+                        for (span_start, span_end) in stretch.iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -1264,12 +1271,15 @@ impl DeleteTextCommand {
                     }
                     continue;
                 }
-                let spans = ctx
+                let stretch = ctx
                     .document
                     .paragraph(paragraph_index)
-                    .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                    .map(|paragraph| {
+                        let spans = unprotected_spans(&paragraph.runs, from, to);
+                        joined_spans(&paragraph.runs, &spans, from, to)
+                    })
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                for (span_start, span_end) in joined_spans(&spans).iter().rev() {
+                for (span_start, span_end) in stretch.iter().rev() {
                     if !ctx.document.apply_deletion_revision(
                         paragraph_index,
                         *span_start,

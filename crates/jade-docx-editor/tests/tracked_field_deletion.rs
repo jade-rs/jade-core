@@ -1906,3 +1906,210 @@ fn a_whole_field_with_a_partly_deleted_result_is_deleted_with_its_code() {
         }
     }
 }
+
+/// The paragraph "Xab", `field`, "cdY", and the bookmark paragraph.
+fn wide_body(field: &str) -> String {
+    format!(
+        r#"<w:p><w:r><w:t>Xab</w:t></w:r>{field}<w:r><w:t>cdY</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+    )
+}
+
+/// Checks that every part of the field in `bytes` is deleted, that
+/// accepting every change leaves "XabcdY" and no field, and that rejecting
+/// every change gives the field back, saved and reopened.
+fn check_exact_field_deleted(bytes: &[u8], context: &str) {
+    let saved = first_paragraph(&common::part(bytes, "word/document.xml"));
+    assert!(!saved.contains("<w:instrText"), "{context}: {saved}");
+    let parsed = parse(&saved);
+    for node in parsed.descendants().filter(|node| {
+        node.has_tag_name("fldChar")
+            || node.has_tag_name("delInstrText")
+            || node.has_tag_name("delText")
+    }) {
+        assert!(
+            deletion_id(node).is_some(),
+            "{context}: {:?} live: {saved}",
+            node.tag_name().name()
+        );
+    }
+    for (label, bytes) in [
+        ("saved", bytes.to_vec()),
+        ("reopened", export(&common::load(bytes))),
+    ] {
+        let accepted = first_paragraph(&decided(&bytes, true, None));
+        let parsed = parse(&accepted);
+        assert!(
+            !parsed.descendants().any(|node| is_field_part(&node)),
+            "{context} {label}: accept leaves the field: {accepted}"
+        );
+        assert_eq!(shown_text(&parsed), "XabcdY", "{context} {label}");
+        let rejected = first_paragraph(&decided(&bytes, false, None));
+        let parsed = parse(&rejected);
+        assert_eq!(shown_text(&parsed), "Xab0123cdY", "{context} {label}");
+        assert!(
+            !rejected.contains("<w:del") && rejected.contains("<w:instrText"),
+            "{context} {label}: {rejected}"
+        );
+    }
+}
+
+/// #1512 review: selecting exactly a field whose result starts or ends
+/// with text already deleted (by another author, by me earlier, or earlier
+/// in this session) takes the whole field, code too.
+#[test]
+fn an_exact_field_selection_takes_a_result_deleted_at_its_edge() {
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF Target </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    for author in ["Other", "Me"] {
+        for (deleted, live, deleted_first) in [("01", "23", true), ("23", "01", false)] {
+            let result = if deleted_first {
+                format!(
+                    "{}<w:r><w:t>{live}</w:t></w:r>",
+                    del(70, author, &deleted_text(deleted))
+                )
+            } else {
+                format!(
+                    "<w:r><w:t>{live}</w:t></w:r>{}",
+                    del(70, author, &deleted_text(deleted))
+                )
+            };
+            let field = format!("{begin}{result}{FIELD_END}");
+            let source = common::package(&wide_body(&field), &[]);
+            let mut session = common::Session::new(tracking(&source));
+            let before = export(&session.document);
+            // "Xab0123cdY": exactly the field.
+            delete_range(&mut session, 3, 7);
+            let after = export(&session.document);
+            let context = format!("{author} deleted {deleted}");
+            check_exact_field_deleted(&after, &context);
+            let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+            assert_eq!(
+                deleting_authors(&saved, "delText"),
+                if deleted_first {
+                    vec![Some(author.to_owned()), Some("Me".to_owned())]
+                } else {
+                    vec![Some("Me".to_owned()), Some(author.to_owned())]
+                },
+                "{context}: {saved}"
+            );
+            session.undo();
+            assert!(export(&session.document) == before, "{context}: undo");
+            session.redo();
+            assert!(export(&session.document) == after, "{context}: redo");
+        }
+    }
+
+    // The same session: the result's first characters, then the field.
+    let source = common::package(&wide_body(COMPLEX), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    delete_range(&mut session, 3, 5);
+    delete_range(&mut session, 3, 7);
+    let after = export(&session.document);
+    check_exact_field_deleted(&after, "session");
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    assert_eq!(deletion_ids(&saved).len(), 1, "one deletion: {saved}");
+}
+
+/// #1512 review: a second partial deletion inside a simple field another
+/// author inserted saves as the first does: the pieces of the field in
+/// Other's insertion, each deleted piece in my deletion inside it, and no
+/// insertion inside another. Deciding any one change leaves no empty
+/// insertion behind.
+#[test]
+fn a_second_partial_deletion_inside_another_authors_inserted_simple_field() {
+    let source = common::package(&body(&ins(50, "Other", SIMPLE), Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let before = export(&session.document);
+    // "Xa0123bY": delete "1", then "2".
+    delete_range(&mut session, 3, 4);
+    let middle = export(&session.document);
+    delete_range(&mut session, 4, 5);
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    let parsed = parse(&saved);
+    for node in parsed.descendants().filter(|node| node.has_tag_name("ins")) {
+        assert!(
+            !node
+                .ancestors()
+                .skip(1)
+                .any(|parent| parent.has_tag_name("ins")),
+            "an insertion inside another: {saved}"
+        );
+    }
+    for node in parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("fldSimple") || node.has_tag_name("delText"))
+    {
+        assert!(
+            node.ancestors().any(|parent| parent.has_tag_name("ins")
+                && parent.attribute((W, "author")) == Some("Other")),
+            "{:?} outside Other's insertion: {saved}",
+            node.tag_name().name()
+        );
+    }
+    for node in parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("delText"))
+    {
+        assert!(
+            !node
+                .ancestors()
+                .any(|parent| parent.has_tag_name("fldSimple")),
+            "deleted text in a field: {saved}"
+        );
+    }
+    assert_eq!(shown_text(&parsed), "Xa03bY", "{saved}");
+
+    for (label, bytes) in [
+        ("saved", after.clone()),
+        ("reopened", export(&common::load(&after))),
+    ] {
+        let accepted = first_paragraph(&decided(&bytes, true, None));
+        assert_eq!(
+            shown_text(&parse(&accepted)),
+            "Xa03bY",
+            "{label}: {accepted}"
+        );
+        assert!(!accepted.contains("delText"), "{label}: {accepted}");
+        let rejected = first_paragraph(&decided(&bytes, false, None));
+        let parsed = parse(&rejected);
+        assert_eq!(shown_text(&parsed), "XabY", "{label}: {rejected}");
+        assert!(
+            !parsed.descendants().any(|node| is_field_part(&node)),
+            "{label}: {rejected}"
+        );
+        let saved = first_paragraph(&common::part(&bytes, "word/document.xml"));
+        let parsed = parse(&saved);
+        let mut ids: Vec<String> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name("ins") || node.has_tag_name("del"))
+            .filter_map(|node| node.attribute((W, "id")).map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            for accept in [true, false] {
+                let decided = first_paragraph(&decided(&bytes, accept, Some(&id)));
+                let parsed = parse(&decided);
+                for node in parsed
+                    .descendants()
+                    .filter(|node| node.has_tag_name("ins") || node.has_tag_name("del"))
+                {
+                    assert!(
+                        node.descendants()
+                            .any(|inner| inner.has_tag_name("t") || inner.has_tag_name("delText")),
+                        "{label}: deciding {id} ({accept}) leaves an empty {:?}: {decided}",
+                        node.tag_name().name()
+                    );
+                }
+            }
+        }
+    }
+
+    session.undo();
+    assert!(export(&session.document) == middle, "undo");
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+}

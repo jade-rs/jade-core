@@ -65,11 +65,41 @@ pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(
 /// deletion, which leaves the deletions between them as they are. Deleted
 /// piece by piece, a field with no text next to one of them (PAGE) sat at
 /// the edge of a piece and stayed out.
-pub(super) fn joined_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    match (spans.first(), spans.last()) {
-        (Some(&(start, _)), Some(&(_, end))) => vec![(start, end)],
-        _ => Vec::new(),
+///
+/// The stretch also takes whole runs already deleted at either edge of
+/// `start..end`, as the selection does: a field selected exactly whose
+/// result begins or ends with deleted text was otherwise not inside it.
+pub(super) fn joined_spans(
+    runs: &[Run],
+    spans: &[(usize, usize)],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let (Some(&(mut from, _)), Some(&(_, mut to))) = (spans.first(), spans.last()) else {
+        return Vec::new();
+    };
+    let deleted = |run: &Run| {
+        run.revision.as_ref().is_some_and(|mark| {
+            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+        })
+    };
+    let mut position = 0;
+    let mut bounds = Vec::with_capacity(runs.len());
+    for run in runs {
+        bounds.push((position, position + run.text.len()));
+        position += run.text.len();
     }
+    for (run, &(run_start, run_end)) in runs.iter().zip(&bounds).rev() {
+        if run_end == from && run_start >= start && run_start < run_end && deleted(run) {
+            from = run_start;
+        }
+    }
+    for (run, &(run_start, run_end)) in runs.iter().zip(&bounds) {
+        if run_start == to && run_end <= end && run_start < run_end && deleted(run) {
+            to = run_end;
+        }
+    }
+    vec![(from, to)]
 }
 
 pub(super) fn record_cross_paragraph_deletion(
@@ -85,7 +115,7 @@ pub(super) fn record_cross_paragraph_deletion(
             .paragraph(index)
             .ok_or("selected paragraph is unavailable")?;
         let spans = unprotected_spans(&paragraph.runs, from, to);
-        for (start, end) in joined_spans(&spans) {
+        for (start, end) in joined_spans(&paragraph.runs, &spans, from, to) {
             if !document.apply_deletion_revision(index, start, end - start) {
                 return Err("could not record cross-paragraph deletion");
             }

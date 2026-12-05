@@ -47987,6 +47987,50 @@ impl WordDocument {
                 }
             }
 
+            // A simple field's result with a piece of it now deleted is
+            // written in pieces, as when its runs have no element yet.
+            let split_field = match (tokens.front(), runs[run_index].node_id) {
+                (Some(ChildToken::NonRun(XmlNode::Element(element))), Some(run_id))
+                    if element.name == "w:fldSimple"
+                        && Self::element_contains_run_id(element, run_id) =>
+                {
+                    let field = runs[run_index].field.clone();
+                    let fragments = runs[run_index..]
+                        .iter()
+                        .take_while(|run| match run.node_id {
+                            Some(id) => Self::element_contains_run_id(element, id),
+                            None => field.is_some() && run.field == field,
+                        })
+                        .count();
+                    runs[run_index..run_index + fragments]
+                        .iter()
+                        .any(deletes_inserted_text)
+                        .then_some(fragments)
+                }
+                _ => None,
+            };
+            if let Some(fragments) = split_field {
+                if let Some(ChildToken::NonRun(XmlNode::Element(mut container))) =
+                    tokens.pop_front()
+                {
+                    container.children.retain(|child| match child {
+                        XmlNode::Element(element) => {
+                            element.name != "w:r" && !Self::element_contains_any_run(element)
+                        }
+                        _ => true,
+                    });
+                    run_index = Self::write_split_field_fragments(
+                        doc,
+                        container,
+                        runs,
+                        run_index..run_index + fragments,
+                        preserve_empty_text,
+                        &mut new_children,
+                    );
+                    continue;
+                }
+            }
+
             let wrapped_result = match (tokens.front(), runs[run_index].node_id) {
                 (Some(ChildToken::NonRun(XmlNode::Element(element))), Some(run_id))
                     if Self::element_contains_run_id(element, run_id) =>
@@ -48313,6 +48357,24 @@ impl WordDocument {
                         _ => true,
                     });
                     let field = runs[run_index].field.clone();
+                    let fragments = runs[run_index..fragment_end]
+                        .iter()
+                        .take_while(|run| run.node_id.is_none() && run.field == field)
+                        .count();
+                    if runs[run_index..run_index + fragments]
+                        .iter()
+                        .any(deletes_inserted_text)
+                    {
+                        run_index = Self::write_split_field_fragments(
+                            doc,
+                            container,
+                            runs,
+                            run_index..run_index + fragments,
+                            preserve_empty_text,
+                            &mut new_children,
+                        );
+                        continue;
+                    }
                     while run_index < fragment_end
                         && runs[run_index].node_id.is_none()
                         && runs[run_index].field == field
@@ -49955,6 +50017,92 @@ impl WordDocument {
         }
     }
 
+    /// Writes the pieces of a `w:fldSimple`'s result when some of them are
+    /// deleted text of an insertion, as a single deletion inside the field
+    /// saves them:
+    /// each deleted piece a deleted run (inside the insertion it belongs
+    /// to), and each stretch of live pieces with one revision a field of its
+    /// own, inside that insertion. A `w:fldSimple` cannot go in a `w:del`,
+    /// and an insertion wrapped inside the field nested the next piece's
+    /// insertion in it. Returns the index after the last piece.
+    fn write_split_field_fragments(
+        doc: &mut DocxXmlDocument,
+        container: XmlElement,
+        runs: &mut [Run],
+        fragments: std::ops::Range<usize>,
+        preserve_empty_text: bool,
+        new_children: &mut Vec<XmlNode>,
+    ) -> usize {
+        type Piece = (XmlElement, Option<RevisionMark>, Vec<usize>);
+        fn flush(
+            doc: &mut DocxXmlDocument,
+            piece: Option<Piece>,
+            runs: &mut [Run],
+            new_children: &mut Vec<XmlNode>,
+        ) {
+            let Some((element, mark, members)) = piece else {
+                return;
+            };
+            let node = match mark {
+                Some(mark) => {
+                    let wrapper =
+                        WordDocument::revision_wrapper(doc, &mark, XmlNode::Element(element));
+                    for &index in &members {
+                        runs[index].revision_node_id = Some(wrapper.id);
+                    }
+                    wrapper
+                }
+                None => element,
+            };
+            new_children.push(XmlNode::Element(node));
+        }
+        // A later live stretch is a field of its own, with the same
+        // instruction.
+        let attributes = container.attributes.clone();
+        let mut template = Some(container);
+        let mut piece: Option<Piece> = None;
+        let end = fragments.end;
+        for index in fragments {
+            let Some((run_element, text_id)) =
+                Self::create_paragraph_run_element(doc, &runs[index], preserve_empty_text)
+            else {
+                runs[index].text_node_id = None;
+                runs[index].revision_node_id = None;
+                continue;
+            };
+            runs[index].node_id = Some(run_element.id);
+            runs[index].text_node_id = text_id;
+            if runs[index]
+                .revision
+                .as_ref()
+                .is_some_and(RevisionMark::is_deletion)
+            {
+                flush(doc, piece.take(), runs, new_children);
+                let wrapper = Self::wrap_run_element(doc, &runs[index], run_element);
+                runs[index].revision_node_id = Some(wrapper.id);
+                new_children.push(XmlNode::Element(wrapper));
+                continue;
+            }
+            runs[index].revision_node_id = None;
+            let mark = runs[index].revision.clone();
+            if let Some((element, _, members)) =
+                piece.as_mut().filter(|(_, current, _)| *current == mark)
+            {
+                Self::insert_after_last_run_in_container(element, XmlNode::Element(run_element));
+                members.push(index);
+                continue;
+            }
+            flush(doc, piece.take(), runs, new_children);
+            let mut element = template.take().unwrap_or_else(|| {
+                doc.create_element("w:fldSimple", attributes.clone(), Vec::new())
+            });
+            Self::insert_after_last_run_in_container(&mut element, XmlNode::Element(run_element));
+            piece = Some((element, mark, vec![index]));
+        }
+        flush(doc, piece, runs, new_children);
+        end
+    }
+
     fn insert_after_last_run_in_container(container: &mut XmlElement, node: XmlNode) {
         for index in (0..container.children.len()).rev() {
             let XmlNode::Element(child_element) = &mut container.children[index] else {
@@ -50465,6 +50613,16 @@ fn goes_with_field_deletion(node: &XmlNode) -> bool {
         },
         _ => true,
     }
+}
+
+/// Whether `run` is deleted text that is still a tracked insertion. A
+/// simple field holding such a piece is written in pieces (see
+/// `write_split_field_fragments`); a deletion of plain result text stays
+/// inside the field.
+fn deletes_inserted_text(run: &Run) -> bool {
+    run.revision
+        .as_ref()
+        .is_some_and(|mark| mark.is_deletion() && mark.insertion.is_some())
 }
 
 /// Saving can give parts of the same change separate IDs. Match those
