@@ -1,3 +1,6 @@
+import re
+
+from generate_windows_fixed_float_flow_cases import PARAGRAPH
 
 
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
@@ -54,3 +57,61 @@ def generate_unequal_column_drawing_cases(output, fixtures=FIXTURES):
 
 def generate_mirrored_column_drawing_cases(output, fixtures=FIXTURES):
     yield from generate(output, mirrored_variants, fixtures)
+
+
+def continuous_variants():
+    for kind, width in (('continuous-equal', None), ('continuous-unequal', 3360)):
+        for ending in CASES:
+            yield kind, width, PREFIX + ending
+
+
+def generate_continuous_column_drawing_cases(output, fixtures=FIXTURES):
+    for kind, width, seed in continuous_variants():
+        name = seed + '-' + kind
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        original = re.search(r'<w:sectPr\b[^>]*>.*?</w:sectPr>', text)
+        assert original is not None and COLS in original[0], name
+        columns = COLS if width is None else uneven_columns(width)
+        intro_properties = original[0].replace(COLS, '<w:cols w:space="720"/>')
+        next_properties = original[0].replace(COLS, columns)
+        next_properties = next_properties.replace('<w:pgSz', '<w:type w:val="continuous"/><w:pgSz', 1)
+        title = (
+            '<w:p><w:pPr><w:spacing w:after="0" w:line="360" w:lineRule="exact"/>'
+            + intro_properties + '</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>'
+            '<w:sz w:val="22"/></w:rPr><w:t>Section title</w:t></w:r></w:p>'
+        )
+        text = text[:original.start()] + next_properties + text[original.end():]
+        parts['word/document.xml'] = text.replace('<w:body>', '<w:body>' + title, 1).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def opening_variants():
+    yield 'first', 'single-column-relative-anchor0', 792, 0, False
+    yield 'after-two', 'single-column-relative-anchor1', 792, 2, False
+    yield 'previous-title', 'single-column-relative-anchor1', 792, 1, True
+    yield 'after-two-early-anchor', 'page-column-relative-anchor1', 792, 2, False
+    yield 'short184-early-anchor', 'page-column-relative-anchor1', 184, 1, False
+
+
+def generate_section_opening_cases(output, fixtures=FIXTURES):
+    for ending, anchor, height, opening, earlier_title in opening_variants():
+        seed = PREFIX + anchor + '-continuous-equal'
+        name = 'word-windows-continuous-drawing-' + ending
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        title, first, *_ = re.finditer(PARAGRAPH, text)
+        if opening == 0:
+            text = text[:first.start()] + text[first.end():]
+        elif opening == 2:
+            lead = first[0].replace('sample line 1', 'lead line 0')
+            text = text[:first.start()] + lead + text[first.start():]
+        if earlier_title:
+            lead = re.sub(r'<w:sectPr\b.*?</w:sectPr>', '', title[0]).replace('Section title', 'Previous title')
+            text = text[:title.start()] + lead + text[title.start():]
+        if height != 792:
+            text = text.replace('w:h="15840"', f'w:h="{height * 20}"')
+        parts['word/document.xml'] = text.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
