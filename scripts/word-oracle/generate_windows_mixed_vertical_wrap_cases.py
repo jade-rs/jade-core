@@ -34,13 +34,13 @@ def mixed_vertical_wrap_control_variants():
         yield name, companion, 'square', 'none', timing, rule, '11'
 
 
-def picture_first_vertical_variants():
+def picture_first_vertical_variants(overlap_flags=('00', '11')):
     companions = (
         ('shape', 'none'), ('shape', 'square'),
         ('picture', 'none'), ('picture', 'vertical'),
     )
     for (companion, other_wrap), timing, rule, flags in product(
-        companions, ('same', 'split'), ('exact', 'auto'), ('00', '11'),
+        companions, ('same', 'split'), ('exact', 'auto'), overlap_flags,
     ):
         name = f'word-windows-edge-picture-first-vertical-{companion}-{other_wrap}-{timing}-{rule}-flags{flags}'
         yield name, companion, 'vertical', other_wrap, timing, rule, flags
