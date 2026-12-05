@@ -48418,6 +48418,21 @@ impl WordDocument {
                                             in_field_instruction(&runs[run_index]),
                                         )
                                     else {
+                                        // The empty result run of a result-less
+                                        // simple field (a TC or XE entry saved
+                                        // as `<w:r><w:t/></w:r>`) has nothing
+                                        // to write, so it stays as written.
+                                        // Ended here with nothing updated, the
+                                        // container was dropped with its
+                                        // instruction.
+                                        if Self::is_zero_width_field_container(&container)
+                                            && runs[run_index].text.is_empty()
+                                        {
+                                            previous_run_id = Some(run_id);
+                                            updated += 1;
+                                            run_index += 1;
+                                            continue;
+                                        }
                                         break;
                                     };
                                     container = updated_container;
