@@ -1202,6 +1202,22 @@ def check_picture_overlap_layer_flags(output_dir, native_executable, system_font
     )
 
 
+def check_three_picture_overlaps(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_mixed_drawing_overlap_cases import three_picture_overlap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'three-picture-overlap' / f'word-{WORD_VERSION}.zip',
+        'ff1f6a1ae29c5507d9faeb458554436d5f74962c04c778ec68cc1b15c984bb66',
+        {name for name, *_ in three_picture_overlap_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=3,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1705,6 +1721,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_stacks(output_dir, native_executable, system_fonts)
     check_floating_picture_overlap(output_dir, native_executable, system_fonts)
     check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts)
+    check_three_picture_overlaps(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
