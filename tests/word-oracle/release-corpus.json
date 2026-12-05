@@ -64930,6 +64930,50 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-one-before",
       "docx_sha256": "ca7786c408603eb9d6c1709330cd05f88711a28a1d406911ea2f8b2da0c311c3"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-alternate-alternate-separate",
+      "docx_sha256": "b8fcb283ce86d7ac905fed7599d0e5cf23f6fdb150ea4c7ccf0c3018238c577c"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-alternate-alternate-shared",
+      "docx_sha256": "e0a22d8647420e3d61c0053ad737b108bc09b57738699b65a37ad99664c16e11"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-alternate-modern-separate",
+      "docx_sha256": "34056568327cf14472cc0791befd8b88aedb772df5b443a4abeb3db911022949"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-alternate-modern-shared",
+      "docx_sha256": "aad6472c256ff5b45ffc466c0b8a1337a0ec0a831e73dd20ab36eba755bd8b32"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-alternate-separate",
+      "docx_sha256": "89d95260012c07fc41a84bffd15eeb0f5b9e08c17d03383624fe7d833fd523c9"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-alternate-shared",
+      "docx_sha256": "8963a6db3582564f492040546bf0dbaa64b8bfcb4d256a4eb46fd9be3df38d53"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-modern-separate",
+      "docx_sha256": "b56e3d9b47e4106af7fd5430e2d6bb3f836e2033dc004f3b50cbd6c507e466cb"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-modern-shared",
+      "docx_sha256": "568b7d3f1045a47e67cf126a40e44677c8292a7d3925aebce0069b00b9815403"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-vml-separate",
+      "docx_sha256": "2ac4a9fb1d29641f57d6c9b9bcfc810866dbe4cec96a1fb69ace6f2581ffa9b2"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-vml-modern-separate",
+      "docx_sha256": "d0a52d2bab9d895c2d1f2d6abc99cc8c1b544ff0be0c35c38c229e8300ceb792"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-vml-vml-separate",
+      "docx_sha256": "b13e096ba81bed01ee9d82c2594c545b15acf6c09e65464d837d186d60778d42"
     }
   ]
 }
