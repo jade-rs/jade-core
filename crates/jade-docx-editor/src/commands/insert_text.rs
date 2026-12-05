@@ -5,6 +5,7 @@ use super::delete_text::{
 };
 use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
 use super::raw_xml_undo::RawXmlUndo;
+use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
     insert_after_inline_objects, insert_after_note_references, normalize_break_runs,
@@ -22,7 +23,7 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 pub struct InsertTextCommand {
     range: SelectionRange,
     text: String,
-    delete_selected_tables: bool,
+    table_deletion: Option<TableDeletion>,
     retained_suffix_len: usize,
     inline_properties: Option<RunProperties>,
     previous_runs: Option<Vec<Run>>,
@@ -59,7 +60,7 @@ impl InsertTextCommand {
         Self {
             range,
             text,
-            delete_selected_tables: false,
+            table_deletion: None,
             retained_suffix_len: 0,
             inline_properties,
             previous_runs: None,
@@ -77,8 +78,12 @@ impl InsertTextCommand {
 
     /// Server range deletion includes tables whose complete content is selected.
     /// Browser text selections retain their existing cell-clearing behavior.
-    pub(crate) fn deleting_selected_tables(mut self) -> Self {
-        self.delete_selected_tables = true;
+    pub(crate) fn deleting_selected_tables(self) -> Self {
+        self.with_table_deletion(TableDeletion::Range)
+    }
+
+    pub(super) fn with_table_deletion(mut self, scope: TableDeletion) -> Self {
+        self.table_deletion = Some(scope);
         self
     }
 
@@ -112,6 +117,7 @@ impl InsertTextCommand {
         } else {
             0
         };
+        let rendered_span = start != end;
         let start = ctx.document.rendered_to_model_text_position(start);
         let end = ctx.document.rendered_to_model_text_position(end);
 
@@ -134,8 +140,8 @@ impl InsertTextCommand {
         let start_offset = start.offset.min(start_len);
         let end_offset = end.offset.min(end_len);
 
-        if self.delete_selected_tables && self.text.is_empty() {
-            if let Some(snapshot) = super::table_range::delete_range_with_tables(ctx, start, end)? {
+        if let Some(scope) = self.table_deletion.filter(|_| self.text.is_empty()) {
+            if let Some(snapshot) = delete_range_with_tables(ctx, start, end, scope)? {
                 self.previous_snapshot = Some(snapshot);
                 self.previous_selection = previous_selection;
                 self.in_place = None;
@@ -194,6 +200,11 @@ impl InsertTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -435,6 +446,9 @@ impl InsertTextCommand {
                                 ));
                             }
                         }
+                        // And its objects in the range, when it has no text
+                        // there.
+                        ctx.document.mark_covered_objects_deleted(index);
                     } else {
                         let zero_width = ctx.document.zero_width_runs(index);
                         for (span_start, span_end) in spans.iter().rev() {
@@ -565,7 +579,12 @@ impl InsertTextCommand {
                     .is_some_and(|paragraph| {
                         range_contains_deleted_revision(&paragraph.runs, start_offset, end_offset)
                     });
-            let tracked_replacement = start_offset < end_offset
+            // A selection of only pictures, shapes or text boxes has no text
+            // in the model; tracked, they are marked deleted all the same.
+            let objects_only = rendered_span
+                && start_offset == end_offset
+                && ctx.document.covers_objects_in(start.paragraph);
+            let tracked_replacement = (start_offset < end_offset || objects_only)
                 && !selected_deleted_revision
                 && !mixed_deleted_revision
                 && ctx.document.revision_session().is_some();
@@ -589,6 +608,7 @@ impl InsertTextCommand {
             // re-sync.
             let needs_original_xml = !ctx.document.is_note_paragraph_surface(start.paragraph)
                 && (start_offset < end_offset
+                    || objects_only
                     || (start_offset == 0
                         && ctx
                             .document
@@ -851,6 +871,12 @@ impl InsertTextCommand {
                         (0, len)
                     };
                     if from == to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(paragraph_index) {
+                            ctx.document
+                                .sync_paragraph_text_preserving_drawings(paragraph_index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -1229,7 +1255,11 @@ impl Command for InsertTextCommand {
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(text_len = self.text.len(), paragraph = self.paragraph_index)))]
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.previous_revision_id = Some(ctx.document.revision_id_counter());
+        // As for a deletion: the objects in a tracked replacement's range are
+        // marked deleted with its text.
+        ctx.document.cover_objects_in_tracked_deletion(self.range);
         let result = self.apply_edit(ctx);
+        ctx.document.clear_objects_in_tracked_deletion();
         self.raw_xml_undo.finish(ctx, result.is_ok());
         if result.is_err() {
             if let Some(snapshot) = self.previous_snapshot.take() {

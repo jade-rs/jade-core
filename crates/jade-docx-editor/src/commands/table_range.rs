@@ -2,12 +2,167 @@
 //! rather than leaving an empty grid. Partial-cell selections keep their cells.
 
 use super::delete_table::DeleteTableCommand;
+use super::inline_objects::{inline_objects_in_range, InlineObject};
 use super::insert_text::InsertTextCommand;
+use super::range_notes::{note_marks_in_rendered_range, DeleteRangeNotesCommand};
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::document::BodyElement;
 use crate::docx_xml::XmlNodeId;
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::word_document::{TableCellRectangle, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::collections::{HashMap, HashSet};
+
+/// Clears the cells in the rectangle, then puts replacement text in its
+/// first cell. Children keep their normal undo records, and the whole edit is
+/// one history step.
+pub(crate) struct ReplaceTableCellContentsCommand {
+    rectangle: TableCellRectangle,
+    text: String,
+    applied: Vec<Box<dyn Command>>,
+    previous_selection: Option<SelectionRange>,
+}
+
+impl ReplaceTableCellContentsCommand {
+    pub(crate) fn new(rectangle: TableCellRectangle, text: String) -> Self {
+        Self {
+            rectangle,
+            text,
+            applied: Vec::new(),
+            previous_selection: None,
+        }
+    }
+
+    fn execute_child(
+        &mut self,
+        mut command: Box<dyn Command>,
+        ctx: &mut CommandContext<'_>,
+    ) -> CommandResult<()> {
+        command.apply(ctx)?;
+        self.applied.push(command);
+        Ok(())
+    }
+
+    fn replace_cell(&mut self, ctx: &mut CommandContext<'_>, cell: usize) -> CommandResult<()> {
+        let cell_range = |document: &WordDocument, rectangle: &TableCellRectangle| {
+            rectangle
+                .cell_range(document, cell)
+                .ok_or(CommandError::ParagraphUnavailable)
+        };
+        let range = cell_range(ctx.document, &self.rectangle)?;
+        let tracking = ctx.document.revision_session().is_some();
+        let objects = inline_objects_in_range(ctx.document, range);
+        // Work from the end. Removing an inline text box can remove its
+        // surfaces too, without moving any of the earlier object targets.
+        for object in objects.into_iter().rev() {
+            let (paragraph, run) = object.key();
+            if !ctx.document.is_body_paragraph_surface(paragraph)
+                || (tracking && matches!(object, InlineObject::Equation { .. }))
+                || (tracking
+                    && ctx
+                        .document
+                        .paragraph(paragraph)
+                        .and_then(|p| p.runs.get(run))
+                        .and_then(|run| run.revision.as_ref())
+                        .is_some_and(|mark| mark.is_deletion()))
+            {
+                continue;
+            }
+            self.execute_child(object.command(), ctx)?;
+        }
+
+        let range = cell_range(ctx.document, &self.rectangle)?;
+        let model = self
+            .rectangle
+            .cell(ctx.document, cell)
+            .ok_or(CommandError::ParagraphUnavailable)?;
+        let nested = model
+            .blocks
+            .iter()
+            .any(|block| matches!(block, BodyElement::Table(_)));
+        let cell_id = model.node_id;
+        let text = if cell == 0 && !nested {
+            self.text.clone()
+        } else {
+            String::new()
+        };
+        let (start, end) = range.normalized();
+        if nested || start != end || !text.is_empty() {
+            let insert = InsertTextCommand::new(range, text, None);
+            let command: Box<dyn Command> = if nested {
+                let scope = cell_id.map_or(TableDeletion::Range, TableDeletion::Cell);
+                Box::new(insert.with_table_deletion(scope))
+            } else {
+                Box::new(insert)
+            };
+            let marks = if (start.paragraph..=end.paragraph)
+                .any(|index| !ctx.document.reference_marker_spans(index).is_empty())
+            {
+                note_marks_in_rendered_range(ctx.document, range)
+            } else {
+                Vec::new()
+            };
+            let command = if marks.is_empty() {
+                command
+            } else {
+                Box::new(DeleteRangeNotesCommand::new(command, marks))
+            };
+            *ctx.selection = Some(range);
+            self.execute_child(command, ctx)?;
+        } else {
+            *ctx.selection = Some(SelectionRange::collapsed(start));
+        }
+
+        if cell == 0 {
+            // Deleting a nested table can remove the original first paragraph.
+            // Removing a note can also shift the first cell's surface index.
+            let (start, _) = cell_range(ctx.document, &self.rectangle)?.normalized();
+            let offset = ctx
+                .selection
+                .filter(|_| !nested)
+                .map_or(0, |selection| selection.focus.offset);
+            let caret = SelectionRange::collapsed(TextPosition::new(start.paragraph, offset));
+            *ctx.selection = Some(caret);
+            if nested && !self.text.is_empty() {
+                self.execute_child(
+                    Box::new(InsertTextCommand::new(caret, self.text.clone(), None)),
+                    ctx,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Command for ReplaceTableCellContentsCommand {
+    fn name(&self) -> &'static str {
+        "insert_text"
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.previous_selection = *ctx.selection;
+        // Right to left keeps every earlier cell address stable. The first
+        // selected cell runs last so its caret becomes the result.
+        for cell in (0..self.rectangle.len()).rev() {
+            if let Err(error) = self.replace_cell(ctx, cell) {
+                self.undo(ctx)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        while let Some(mut command) = self.applied.pop() {
+            command.undo(ctx)?;
+        }
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+
+    fn should_record_history(&self) -> bool {
+        !self.applied.is_empty()
+    }
+}
 
 fn len(document: &WordDocument, paragraph: usize) -> usize {
     document
@@ -41,27 +196,55 @@ fn only_deleted_text(document: &WordDocument, paragraph: usize, from: usize, to:
     to <= offset
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TableDeletion {
+    Range,
+    Cell(XmlNodeId),
+}
+
 pub(super) fn delete_range_with_tables(
     ctx: &mut CommandContext<'_>,
     start: TextPosition,
     end: TextPosition,
+    scope: TableDeletion,
 ) -> CommandResult<Option<WordDocumentSnapshot>> {
-    if start.paragraph == end.paragraph && start.offset == end.offset {
+    if matches!(scope, TableDeletion::Range) && start == end {
         return Ok(None);
     }
+    // A top-level body paragraph cannot belong to a table. This also
+    // excludes text box paragraphs, which can belong to nested tables.
+    if (start.paragraph..=end.paragraph)
+        .all(|index| ctx.document.is_top_level_body_paragraph_surface(index))
+    {
+        return Ok(None);
+    }
+    let raw = ctx.document.raw_document.as_ref();
+    let cell_path = match scope {
+        TableDeletion::Range => None,
+        TableDeletion::Cell(cell) => raw.and_then(|raw| raw.path(cell)),
+    };
     let mut tables = Vec::new();
     let mut covered = HashSet::new();
-    for order in 0.. {
-        let Some(table) = ctx.document.table_by_order(order) else {
-            break;
-        };
-        let Some(id) = table.node_id else { continue };
-        let paragraphs = ctx.document.table_paragraphs(order);
+    ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
-            continue;
+            return;
         }
-        if paragraphs.iter().all(|p| {
-            *p >= start.paragraph
+        let selected = match scope {
+            // An explicit cell rectangle includes all nested tables, even
+            // when its last paragraph is empty and the range ends at zero.
+            TableDeletion::Cell(_) => cell_path.as_ref().is_some_and(|cell| {
+                raw.and_then(|raw| raw.path(id))
+                    .is_some_and(|table| table.as_slice().starts_with(cell.as_slice()))
+            }),
+            // Selecting just the text inside a table does not select its grid.
+            TableDeletion::Range
+                if paragraphs.first() == Some(&start.paragraph)
+                    && paragraphs.last() == Some(&end.paragraph) =>
+            {
+                false
+            }
+            TableDeletion::Range => paragraphs.iter().all(|p| {
+                *p >= start.paragraph
                 && *p <= end.paragraph
                 && (*p != start.paragraph || only_deleted_text(ctx.document, *p, 0, start.offset))
                 // The range end is exclusive. Reaching an empty cell at offset
@@ -69,11 +252,13 @@ pub(super) fn delete_range_with_tables(
                 && (*p != end.paragraph
                     || (end.offset > 0
                         && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
-        }) {
-            covered.extend(paragraphs);
+            }),
+        };
+        if selected {
+            covered.extend(paragraphs.iter().copied());
             tables.push(id);
         }
-    }
+    });
     if tables.is_empty() {
         return Ok(None);
     }

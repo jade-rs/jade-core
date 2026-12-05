@@ -165,7 +165,7 @@ pub enum InlineObject {
 }
 
 impl InlineObject {
-    fn key(&self) -> (usize, usize) {
+    pub(super) fn key(&self) -> (usize, usize) {
         match self {
             Self::Drawing(target) => (target.paragraph_index, target.run_index),
             Self::Equation {
@@ -175,7 +175,7 @@ impl InlineObject {
         }
     }
 
-    fn command(self) -> Box<dyn Command> {
+    pub(super) fn command(self) -> Box<dyn Command> {
         match self {
             Self::Drawing(target) => Box::new(DeleteObjectCommand::new(target)),
             Self::Equation {

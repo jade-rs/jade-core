@@ -15,6 +15,8 @@ struct Inputs {
     fallback: f64,
     grid: Option<WordGridLineSizing>,
     proportional: Option<WordProportionalLineSizing>,
+    windows_empty_end_line_height_px: Option<f64>,
+    windows_empty_break_line_multiple: Option<f64>,
     mark: Option<(f64, f64)>,
     label: Option<f64>,
     first_band_end: usize,
@@ -86,6 +88,8 @@ impl LineHeightPlanCache {
             fallback,
             grid: style.word_grid_line_sizing,
             proportional: style.word_proportional_line_sizing,
+            windows_empty_end_line_height_px: style.windows_empty_end_line_height_px,
+            windows_empty_break_line_multiple: style.windows_empty_break_line_multiple,
             mark,
             label,
             first_band_end: (1..lines.len())

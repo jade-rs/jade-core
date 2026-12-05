@@ -647,12 +647,13 @@ fn deleting_a_picture_another_author_inserted_is_tracked_inside_the_insertion() 
         assert!(export(&session.document) == after, "{open}: redo");
     }
 }
-/// A decided revision inside a hyperlink lets go of its runs: rejected, a
-/// deletion there was saved still around its run, now with ordinary text.
+/// A decided revision inside a hyperlink lets go of its runs, also when it
+/// holds more than one: rejected, a deletion there was saved still around
+/// them, now ordinary text.
 #[test]
 fn a_decided_revision_in_a_hyperlink_lets_go_of_its_runs() {
     let body = format!(
-        r#"<w:p><w:hyperlink w:anchor="x">{}<w:del w:id="3" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><w:ins w:id="4" w:author="O" w:date="2026-01-01T00:00:00Z">{}</w:ins>{}</w:hyperlink></w:p>"#,
+        r#"<w:p><w:hyperlink w:anchor="x">{}<w:del w:id="3" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>go</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>ne</w:delText></w:r></w:del><w:ins w:id="4" w:author="O" w:date="2026-01-01T00:00:00Z">{}</w:ins>{}</w:hyperlink></w:p>"#,
         text("link"),
         text("new"),
         inline_picture(1, "rId10"),
@@ -936,28 +937,6 @@ fn the_caret_steps_over_a_picture_marked_deleted() {
     assert_eq!(kept_text(&reopened), "AD");
 }
 
-/// A drawing that shares its run with text cannot be marked deleted alone:
-/// the deletion is refused, and nothing changes.
-#[test]
-fn deleting_a_drawing_that_shares_its_run_with_text_is_refused() {
-    let drawing = inline_picture(1, "rId10");
-    let drawing = &drawing["<w:r>".len()..drawing.len() - "</w:r>".len()];
-    let body = format!("<w:p><w:r><w:t>AB</w:t>{drawing}<w:t>CD</w:t></w:r></w:p>");
-    let mut session = open_tracking(&body, 1);
-    let before = export(&session.document);
-    let found = objects(&session.document);
-    let [(target, false)] = found[..] else {
-        panic!("one picture: {found:?}");
-    };
-    let selection = session.selection;
-    let error = session
-        .try_run(Box::new(DeleteObjectCommand::new(target)))
-        .expect_err("refused");
-    assert!(error.contains("shares its run with text"), "{error}");
-    assert!(export(&session.document) == before);
-    assert_eq!(session.selection, selection);
-}
-
 /// A picture in a table cell, and one inside a text box, are marked deleted
 /// as one in the body is, and saved so.
 #[test]
@@ -1016,4 +995,88 @@ fn deleting_a_picture_in_a_table_cell_or_a_text_box_is_tracked() {
     assert!(export(&session.document) == before, "undo");
     session.redo();
     assert!(export(&session.document) == after, "redo");
+}
+
+/// A selected picture in a link, or in another author's insertion in a link,
+/// is saved inside a `w:del` (within that `w:ins`, as Word writes it), never
+/// in a deletion nested in another; rejecting gives the link back as it was.
+#[test]
+fn deleting_a_selected_picture_in_a_link_is_saved_in_a_deletion() {
+    let inserted = format!(
+        r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">{}</w:ins>"#,
+        inline_picture(1, "rId10")
+    );
+    for (name, inner, revisions) in [
+        ("link", inline_picture(1, "rId10"), vec!["del"]),
+        ("insertion in a link", inserted, vec!["del", "ins"]),
+    ] {
+        let body = format!(
+            r#"<w:p><w:r><w:t>AB</w:t></w:r><w:hyperlink w:anchor="x"><w:r><w:t>li</w:t></w:r>{inner}<w:r><w:t>nk</w:t></w:r></w:hyperlink><w:r><w:t>CD</w:t></w:r></w:p>"#
+        );
+        let seed = common::package(&body, &[("inline.png", common::png())]);
+        let mut session = common::Session::new(tracking(&seed));
+        let before = export(&session.document);
+        let (target, _) = objects(&session.document)[0];
+        delete_object(&mut session, target);
+        let after = export(&session.document);
+        let xml = document_xml(&after);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let drawing = parsed
+            .descendants()
+            .find(|node| node.has_tag_name((W, "drawing")))
+            .unwrap();
+        let around: Vec<&str> = drawing
+            .ancestors()
+            .filter(|node| node.has_tag_name((W, "ins")) || node.has_tag_name((W, "del")))
+            .map(|node| node.tag_name().name())
+            .collect();
+        assert_eq!(around, revisions, "{name}: {xml}");
+        assert!(
+            drawing
+                .ancestors()
+                .any(|node| node.has_tag_name((W, "hyperlink"))),
+            "{name}: {xml}"
+        );
+        let deletion = drawing
+            .ancestors()
+            .find(|node| node.has_tag_name((W, "del")))
+            .unwrap();
+        assert_eq!(deletion.attribute((W, "author")), Some(AUTHOR), "{name}");
+        assert!(
+            !deletion
+                .ancestors()
+                .skip(1)
+                .any(|node| node.has_tag_name((W, "del"))),
+            "{name}: a w:del inside a w:del: {xml}"
+        );
+        assert_references_resolve(&after, name);
+        assert_eq!(
+            objects(&common::load(&after))
+                .iter()
+                .map(|(_, deleted)| *deleted)
+                .collect::<Vec<_>>(),
+            [true],
+            "{name}: reopened"
+        );
+
+        // Rejecting only the deletion leaves the link as it was.
+        let mut document = common::load(&after);
+        document
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        let mut original = common::load(&seed);
+        original
+            .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+            .unwrap();
+        assert_eq!(
+            common::document_xml(&document),
+            common::document_xml(&original),
+            "{name}: rejected"
+        );
+
+        session.undo();
+        assert!(export(&session.document) == before, "{name}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{name}: redo");
+    }
 }

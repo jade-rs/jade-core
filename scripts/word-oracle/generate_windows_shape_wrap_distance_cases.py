@@ -26,6 +26,46 @@ def shape_wrap_control_variants():
         yield name, wrap, x, anchor, {}, kind, mode
 
 
+def shape_wrap_precedence_variants():
+    anchors = (
+        ('square', 'conflict', (0, 12, 18, 6), {'T': 24, 'B': 0, 'L': 0, 'R': 24}),
+        ('square', 'missing', (0, 12, None, None), {'L': 24, 'R': 0}),
+        ('top-bottom', 'conflict', (12, 0, 0, 0), {'T': 0, 'B': 24}),
+        ('top-bottom', 'missing', (None, None, 0, 0), {'T': 24, 'B': 12}),
+    )
+    for (wrap, variant, anchor, local), kind, mode in product(
+        anchors, ('shape', 'textbox'), (14, 15),
+    ):
+        name = f'word-windows-edge-{kind}-wrap-distance-{wrap}-{variant}-compat{mode}'
+        yield name, wrap, 242, anchor, local, kind, mode
+
+
+def shape_contour_vertical_variants():
+    for mode, wrap, contour, (top, bottom) in product(
+        (14, 15), ('Tight', 'Through'), ('rect', 'triangle'), ((0, 0), (18, 12)),
+    ):
+        name = f'word-windows-edge-shape-contour-{wrap.lower()}-{contour}-top{top}-bottom{bottom}-compat{mode}'
+        yield name, mode, wrap, contour, top, bottom
+
+
+def shape_contour_contact_variants():
+    for wrap, y, offset in product(('tight', 'through'), (138, 156), (-2, -1, 0, 1, 2)):
+        name = f'word-windows-edge-shape-contour-contact-{wrap}-y{y}-{offset:+d}twip'
+        yield name, wrap, y, offset
+
+
+def shape_wrap_compat12_variants():
+    stems = (
+        'shape-wrap-distance-square-conflict', 'textbox-wrap-distance-square-conflict',
+        'shape-wrap-distance-square-missing', 'textbox-wrap-distance-square-missing',
+        'shape-wrap-distance-top-bottom-conflict', 'textbox-wrap-distance-top-bottom-missing',
+        'shape-contour-tight-rect-top18-bottom12', 'shape-contour-through-triangle-top18-bottom12',
+    )
+    for stem in stems:
+        prefix = f'word-windows-edge-{stem}'
+        yield f'{prefix}-compat12', f'{prefix}-compat14'
+
+
 def shape_graphic(kind):
     has_text = kind == 'textbox'
     story = (
@@ -71,5 +111,62 @@ def generate_shape_wrap_distance_cases(output, variants, fixtures=FIXTURES):
             settings = parts['word/settings.xml']
             assert settings.count(COMPATIBILITY) == 1
             parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="15"'))
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_contour_vertical_cases(output, fixtures=FIXTURES):
+    contours = {
+        'rect': ((0, 0), (0, 21600), (21600, 21600), (21600, 0), (0, 0)),
+        'triangle': ((10800, 0), (0, 21600), (21600, 21600), (10800, 0)),
+    }
+    for name, mode, wrap, contour, top, bottom in shape_contour_vertical_variants():
+        parts = read_seed(fixtures, SEED)
+        xml = set_page_offset(parts['word/document.xml'].decode(), 'H', 242)
+        xml, count = re.subn(
+            r'distT="[0-9]+" distB="[0-9]+"', f'distT="{top * 12700}" distB="{bottom * 12700}"', xml,
+        )
+        assert count == 1
+        points = ''.join(
+            f'<wp:{"start" if index == 0 else "lineTo"} x="{x}" y="{y}"/>'
+            for index, (x, y) in enumerate(contours[contour])
+        )
+        polygon = f'<wp:wrapPolygon edited="1">{points}</wp:wrapPolygon>'
+        wrap_element = f'<wp:wrap{wrap} wrapText="bothSides">{polygon}</wp:wrap{wrap}>'
+        xml, count = re.subn(r'<wp:wrapSquare\b[^>]*/>', wrap_element, xml)
+        assert count == 1
+        graphic = shape_graphic('shape').replace('prst="rect"', f'prst="{contour}"')
+        xml, count = re.subn(r'<a:graphic\b[^>]*>.*?</a:graphic>', graphic, xml, flags=re.S)
+        assert count == 1
+        parts['word/document.xml'] = xml.encode()
+        if mode == 15:
+            settings = parts['word/settings.xml']
+            assert settings.count(COMPATIBILITY) == 1
+            parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="15"'))
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_contour_contact_cases(output, fixtures=FIXTURES):
+    for name, wrap, y, offset in shape_contour_contact_variants():
+        seed = f'word-windows-edge-shape-contour-{wrap}-rect-top18-bottom12-compat15'
+        parts = read_seed(fixtures, seed)
+        position = y * 12700 + offset * 635
+        xml, count = re.subn(
+            rb'(<wp:positionV relativeFrom="page"><wp:posOffset>)[0-9]+',
+            rb'\g<1>%d' % position, parts['word/document.xml'],
+        )
+        assert count == 1
+        parts['word/document.xml'] = xml
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_shape_wrap_compat12_cases(output, fixtures=FIXTURES):
+    for name, seed in shape_wrap_compat12_variants():
+        parts = read_seed(fixtures, seed)
+        settings = parts['word/settings.xml']
+        assert settings.count(COMPATIBILITY) == 1
+        parts['word/settings.xml'] = settings.replace(COMPATIBILITY, COMPATIBILITY.replace(b'="14"', b'="12"'))
         write(output / f'{name}.docx', parts)
         yield name

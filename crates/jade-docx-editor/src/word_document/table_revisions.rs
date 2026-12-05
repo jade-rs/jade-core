@@ -70,14 +70,26 @@ impl WordDocument {
             .filter(|(_, _, removes)| *removes)
             .map(|(table, row, _)| (*table, *row))
             .collect();
-        (0..)
-            .map_while(|order| self.table_by_order(order).map(|table| (order, table)))
-            .filter(|(order, table)| {
-                !table.rows.is_empty()
-                    && (0..table.rows.len()).all(|row| removed.contains(&(*order, row)))
-            })
-            .filter_map(|(_, table)| table.node_id)
-            .collect()
+        let mut tables = HashSet::new();
+        let Some(last) = removed.iter().map(|(table, _)| *table).max() else {
+            return tables;
+        };
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id {
+                if !table.rows.is_empty()
+                    && (0..table.rows.len()).all(|row| removed.contains(&(order, row)))
+                {
+                    tables.insert(id);
+                }
+            }
+            if order == last {
+                return ControlFlow::Break(());
+            }
+            order += 1;
+            ControlFlow::Continue(())
+        });
+        tables
     }
 
     /// A paragraph mark may cross selected deleted tables, never a surviving
@@ -115,21 +127,31 @@ impl WordDocument {
         None
     }
 
-    pub(crate) fn table_paragraphs(&self, table: usize) -> Vec<usize> {
-        let indices: HashMap<_, _> = (0..self.paragraph_count())
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+    /// Visits each bound table's paragraphs in document order. All tables
+    /// use the same index of editable surfaces, including nested stories.
+    pub(crate) fn visit_table_paragraphs(&self, mut visit: impl FnMut(XmlNodeId, &[usize])) {
+        let mut indices = None;
         let mut paragraphs = Vec::new();
-        if let Some(table) = self.table_by_order(table) {
+        let _: ControlFlow<()> = self.visit_body_tables(|table| {
+            let Some(id) = table.node_id else {
+                return ControlFlow::Continue(());
+            };
+            let indices = indices.get_or_insert_with(|| {
+                (0..self.paragraph_count())
+                    .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
+                    .collect::<HashMap<_, _>>()
+            });
+            paragraphs.clear();
             for row in &table.rows {
                 for cell in &row.cells {
-                    collect_row_paragraphs(&cell.blocks, &indices, &mut paragraphs);
+                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs);
                 }
             }
-        }
-        paragraphs.sort_unstable();
-        paragraphs.dedup();
-        paragraphs
+            paragraphs.sort_unstable();
+            paragraphs.dedup();
+            visit(id, &paragraphs);
+            ControlFlow::Continue(())
+        });
     }
 
     /// Cancelling our inserted row must not discard another author's later edits.
@@ -469,7 +491,7 @@ impl WordDocument {
         let count = rows.len();
         let comments_before = (!self.comments.is_empty()
             && rows.iter().any(|(_, _, removes, _)| *removes))
-        .then(|| self.referenced_comment_ids());
+        .then(|| self.comment_anchor_ids());
         let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (table, row, removes, deletion) in rows {
             grouped
@@ -511,9 +533,7 @@ impl WordDocument {
             }
         }
         if let Some(comments_before) = comments_before {
-            let comments_after = self.referenced_comment_ids();
-            let mut orphaned: Vec<_> = comments_before.difference(&comments_after).collect();
-            orphaned.sort();
+            let orphaned = comments_before.removed_after(&self.comment_anchor_ids());
             crate::commands::snapshot_edit::delete_orphaned_comments(self, &orphaned)?;
         }
         Ok(count)

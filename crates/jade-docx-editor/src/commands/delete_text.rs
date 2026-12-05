@@ -525,7 +525,12 @@ impl Command for DeleteTextCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        self.apply_with_body_removals(ctx, None)
+        // The pictures, shapes and text boxes in a tracked deletion's range
+        // are marked deleted with its text, as Word marks them.
+        ctx.document.cover_objects_in_tracked_deletion(self.range);
+        let result = self.apply_with_body_removals(ctx, None);
+        ctx.document.clear_objects_in_tracked_deletion();
+        result
     }
 
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
@@ -674,6 +679,8 @@ impl DeleteTextCommand {
 
         // Offsets arrive in rendered space; the model has no bytes for the
         // note marks a body paragraph renders.
+        let rendered_start = start;
+        let rendered_span = start != end;
         let start = ctx.document.rendered_to_model_text_position(start);
         let end = ctx.document.rendered_to_model_text_position(end);
 
@@ -705,6 +712,33 @@ impl DeleteTextCommand {
                 };
                 (text, runs_snapshot)
             };
+            // A selection of only pictures, shapes or text boxes has no text
+            // in the model: it is not a caret, and only they are marked.
+            if recording
+                && rendered_span
+                && start_offset == end_offset
+                && ctx.document.covers_objects_in(start.paragraph)
+            {
+                self.previous_anchors = ctx
+                    .document
+                    .paragraph(start.paragraph)
+                    .map(CommentAnchors::of);
+                // Their runs keep their elements, now inside a `w:del`;
+                // re-syncing the restored runs left that `w:del` in place.
+                let anchored = Some(ParagraphRangeUndo::begin(
+                    ctx,
+                    Some((start.paragraph, start.paragraph)),
+                )?);
+                // Ones already deleted stay as they are.
+                self.no_op = !ctx.document.mark_covered_objects_deleted(start.paragraph);
+                ctx.document
+                    .sync_paragraph_text_preserving_drawings(start.paragraph);
+                self.previous_runs = recorded_runs;
+                self.keep_anchored_undo(ctx, anchored);
+                self.previous_selection = previous_selection;
+                *ctx.selection = Some(SelectionRange::collapsed(rendered_start));
+                return Ok(());
+            }
             let (delete_start, delete_end, caret_offset) =
                 self.compute_deletion(&paragraph_text, start_offset, end_offset);
 
@@ -782,11 +816,17 @@ impl DeleteTextCommand {
             // pushed some together, re-syncing the restored runs cannot tell
             // which side of a marker the text goes back on, and the comment
             // lost or gained text after an undo; journal this paragraph's XML.
-            // So too when a field's code runs can go: the model holds nothing
-            // to rebuild their `w:fldChar`s and `w:instrText` from.
+            // The journal also restores a field's code runs and the original
+            // position of a floating drawing inside a text run.
             // (Note paragraphs keep their XML in their own part.)
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
-            let mut anchored = if commented_body_paragraph(ctx, start.paragraph)
+            let mut anchored = if (recording
+                && ctx.document.has_mixed_floating_drawing_in_range(
+                    start.paragraph,
+                    delete_start,
+                    delete_end,
+                ))
+                || commented_body_paragraph(ctx, start.paragraph)
                 || ctx
                     .document
                     .paragraph(start.paragraph)
@@ -998,6 +1038,11 @@ impl DeleteTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -1094,6 +1139,11 @@ impl DeleteTextCommand {
                         (0, len)
                     };
                     if from >= to {
+                        // Its pictures, shapes and text boxes in the range are
+                        // marked even when it has no text there.
+                        if ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
                     let spans = ctx
@@ -1159,6 +1209,12 @@ impl DeleteTextCommand {
                     (0, len)
                 };
                 if from == to {
+                    // Its pictures, shapes and text boxes in the range are
+                    // marked even when it has no text there.
+                    if ctx.document.mark_covered_objects_deleted(paragraph_index) {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(paragraph_index);
+                    }
                     continue;
                 }
                 let spans = ctx
@@ -1411,7 +1467,8 @@ impl DeleteTextCommand {
 }
 
 /// Whether deleting `start..end` can take a zero-width run of field code with
-/// it: one at either edge goes when its whole field does.
+/// it: one at either edge goes when its whole field does, and a simple field
+/// whose result it covers becomes a complex field first.
 fn deletes_field_code(
     paragraph: &Paragraph,
     start: usize,
@@ -1420,8 +1477,10 @@ fn deletes_field_code(
 ) -> bool {
     let mut position = 0;
     paragraph.runs.iter().any(|run| {
-        let deleted = zero_width.keeps(run) && (start..=end).contains(&position);
-        position += run.text.len();
+        let to = position + run.text.len();
+        let deleted = (zero_width.keeps(run) && (start..=end).contains(&position))
+            || (run.field.is_some() && position < end && start < to);
+        position = to;
         deleted
     })
 }

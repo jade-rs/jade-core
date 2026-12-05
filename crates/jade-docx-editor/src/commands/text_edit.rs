@@ -1,7 +1,7 @@
 use super::edit_offset::rebase_byte_offset;
 use crate::document::{
-    Paragraph, RevisionKind, RubyAnnotation, Run, RunFonts, RunProperties, PAGE_BREAK_CHAR,
-    PAGE_BREAK_STR,
+    DrawingAtSplit, Paragraph, RevisionKind, RubyAnnotation, Run, RunFonts, RunProperties,
+    PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::XmlNodeId;
 use std::collections::{HashMap, HashSet};
@@ -1062,6 +1062,7 @@ fn run_carries_content_besides_field(run: &Run) -> bool {
 pub(crate) struct ZeroWidthRuns {
     field_chars: HashMap<XmlNodeId, FieldChars>,
     field_code: HashSet<XmlNodeId>,
+    opaque_drawings: HashSet<XmlNodeId>,
     /// A split at a note reference keeps the reference before it: the caret
     /// Word shows after a mark ("Hello¹|") is at the mark's model offset.
     references_before_split: bool,
@@ -1085,6 +1086,7 @@ impl ZeroWidthRuns {
     pub(crate) fn extend(&mut self, other: ZeroWidthRuns) {
         self.field_chars.extend(other.field_chars);
         self.field_code.extend(other.field_code);
+        self.opaque_drawings.extend(other.opaque_drawings);
     }
 
     /// The `w:fldChar`s of `run` when it is one of the zero-width runs kept.
@@ -1104,8 +1106,17 @@ impl ZeroWidthRuns {
         self.field_code.insert(id);
     }
 
-    fn protects_field_code(&self, run: &Run) -> bool {
+    pub(crate) fn protects_field_code(&self, run: &Run) -> bool {
         run.text.is_empty() && run.node_id.is_some_and(|id| self.field_code.contains(&id))
+    }
+
+    pub(crate) fn mark_opaque_drawing(&mut self, id: XmlNodeId) {
+        self.opaque_drawings.insert(id);
+    }
+
+    pub(crate) fn holds_opaque_drawing(&self, run: &Run) -> bool {
+        run.node_id
+            .is_some_and(|id| self.opaque_drawings.contains(&id))
     }
 
     fn closes_field(&self, run: &Run) -> bool {
@@ -1217,6 +1228,18 @@ pub(crate) fn split_runs_at_preserving_source(
     offset: usize,
     zero_width: &ZeroWidthRuns,
 ) -> Vec<Run> {
+    split_runs_at_preserving_source_with(runs, offset, zero_width, DrawingAtSplit::After)
+}
+
+/// [`split_runs_at_preserving_source`], with `drawing_at_split` saying which
+/// side takes a drawing sitting right at a split inside a run
+/// ([`Run::split_off_text`]).
+pub(crate) fn split_runs_at_preserving_source_with(
+    runs: &mut Vec<Run>,
+    offset: usize,
+    zero_width: &ZeroWidthRuns,
+    drawing_at_split: DrawingAtSplit,
+) -> Vec<Run> {
     let mut cumulative = 0usize;
     let mut index = 0usize;
 
@@ -1250,11 +1273,9 @@ pub(crate) fn split_runs_at_preserving_source(
         if offset > run_start && offset < run_end {
             let split_point = offset - run_start;
             let split_point = clamp_to_char_boundary(&runs[index].text, split_point);
-            let mut new_run = runs[index].with_text_range(split_point..len);
-            runs[index].replace_text_range(split_point..len, "");
-            new_run.node_id = None;
-            new_run.text_node_id = None;
-            new_run.revision_node_id = None;
+            // The drawings among the text go with one piece, the run's XML
+            // with them (`Run::split_off_text`).
+            let mut new_run = runs[index].split_off_text(split_point, drawing_at_split);
             // The right half continues the left half's ruby base; the guide
             // stays with the run that starts it.
             if let Some(ruby) = new_run

@@ -18,6 +18,16 @@ enum DrawingObject {
     TextBox(RunTextBox),
 }
 
+impl DrawingObject {
+    fn is_floating(&self) -> bool {
+        let layout = match self {
+            Self::Image(image) => &image.layout,
+            Self::TextBox(text_box) => &text_box.layout,
+        };
+        layout.kind == RunImageKind::Floating
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ShapeThemeColorTarget {
     Fill,
@@ -39,6 +49,24 @@ struct ParsedVmlStyle {
     dist_bottom: Option<f64>,
     dist_left: Option<f64>,
     dist_right: Option<f64>,
+    /// `z-index`, as the `relativeHeight` DrawingML gives the same stacking
+    /// ([`vml_relative_height`]).
+    relative_height: Option<u32>,
+    /// A negative `z-index`: Word puts the shape behind the text, as
+    /// DrawingML's `behindDoc` does.
+    behind_doc: bool,
+}
+
+/// The `relativeHeight` of a VML shape at `z-index`, as Word maps one to
+/// the other: a shape behind the text has a negative `z-index`, which is
+/// its height less 503316480 (Word writes 251659264 as `z-index:-251657216`).
+fn vml_relative_height(z_index: i64) -> Option<u32> {
+    let height = if z_index < 0 {
+        z_index + 503_316_480
+    } else {
+        z_index
+    };
+    u32::try_from(height).ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -400,6 +428,10 @@ impl DocumentParser {
         let mut current_paragraph_is_math_wrapper = false;
         let mut current_run: Option<Run> = None;
         let mut current_run_image: Option<RunImage> = None;
+        // Where each of the run's drawings came among its text, and
+        // whether one of them floats.
+        let mut current_run_object_offsets: Vec<usize> = Vec::new();
+        let mut current_run_has_floating_object = false;
         let mut current_run_text_box: Option<RunTextBox> = None;
         let mut current_text = String::new();
         let mut in_text = false;
@@ -1215,6 +1247,8 @@ impl DocumentParser {
                             current_run_props = Some(RunProperties::default());
                             current_run_image = None;
                             current_run_text_box = None;
+                            current_run_object_offsets.clear();
+                            current_run_has_floating_object = false;
                             let current_field = active_fields
                                 .iter()
                                 .rev()
@@ -1924,7 +1958,10 @@ impl DocumentParser {
                             });
                         }
                         b"w:drawing" => {
+                            current_run_object_offsets
+                                .extend(current_run.as_ref().map(|run| run.text.len()));
                             if let Some(drawing) = self.parse_drawing(reader)? {
+                                current_run_has_floating_object |= drawing.is_floating();
                                 match drawing {
                                     DrawingObject::Image(mut image) => {
                                         // Word ink's choice and its picture
@@ -1959,11 +1996,18 @@ impl DocumentParser {
                             // on reopen.
                             if current_run_text_box.is_some() || current_run_image.is_some() {
                                 Self::consume_element(reader, b"w:pict")?;
-                            } else if let Some(drawing) = self.parse_vml_picture(reader)? {
-                                match drawing {
-                                    DrawingObject::Image(image) => current_run_image = Some(image),
-                                    DrawingObject::TextBox(text_box) => {
-                                        current_run_text_box = Some(text_box)
+                            } else {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                                if let Some(drawing) = self.parse_vml_picture(reader)? {
+                                    current_run_has_floating_object |= drawing.is_floating();
+                                    match drawing {
+                                        DrawingObject::Image(image) => {
+                                            current_run_image = Some(image)
+                                        }
+                                        DrawingObject::TextBox(text_box) => {
+                                            current_run_text_box = Some(text_box)
+                                        }
                                     }
                                 }
                             }
@@ -1986,6 +2030,8 @@ impl DocumentParser {
                                     _ => {}
                                 }
                             }
+                            current_run_object_offsets
+                                .extend(current_run.as_ref().map(|run| run.text.len()));
                             if let Some(image) =
                                 self.parse_vml_ole_object(reader, width_hint_px, height_hint_px)?
                             {
@@ -2035,7 +2081,7 @@ impl DocumentParser {
                                 current_run_field_text.clear();
                             }
                         }
-                        b"w:instrText" => {
+                        b"w:instrText" | b"w:delInstrText" => {
                             in_instr_text = true;
                             current_instr_text.clear();
                         }
@@ -3707,7 +3753,7 @@ impl DocumentParser {
                         }
                         current_text.clear();
                     }
-                    b"w:instrText" => {
+                    b"w:instrText" | b"w:delInstrText" => {
                         in_instr_text = false;
                         if let Some(field) = active_fields
                             .iter_mut()
@@ -3745,6 +3791,19 @@ impl DocumentParser {
                             run.properties = current_run_props.take();
                             run.image = current_run_image.take();
                             run.text_box = current_run_text_box.take();
+                            // Drawings among the run's text, one of them
+                            // floating, keep their places there through edits
+                            // (`object_offsets`).
+                            let offsets = std::mem::take(&mut current_run_object_offsets);
+                            if std::mem::take(&mut current_run_has_floating_object)
+                                && !run.text.is_empty()
+                                && current_run_field.is_none()
+                                && offsets
+                                    .iter()
+                                    .all(|&offset| run.text.is_char_boundary(offset))
+                            {
+                                run.set_object_offsets(offsets);
+                            }
                             if let Some(kind) = current_run_field.take() {
                                 let cached_text = if current_run_field_text.is_empty() {
                                     None
@@ -7432,6 +7491,8 @@ impl DocumentParser {
         let mut dist_bottom = None;
         let mut dist_left = None;
         let mut dist_right = None;
+        let mut relative_height = None;
+        let mut behind_doc = false;
         // Children of a `v:group` size and place themselves in the group's
         // coordinate space (`coordsize` / `coordorigin`), not CSS px.
         let mut group_depth = 0usize;
@@ -7519,6 +7580,10 @@ impl DocumentParser {
                                 dist_bottom = parsed.dist_bottom.or(dist_bottom);
                                 dist_left = parsed.dist_left.or(dist_left);
                                 dist_right = parsed.dist_right.or(dist_right);
+                                if relative_height.is_none() {
+                                    relative_height = parsed.relative_height;
+                                    behind_doc = parsed.behind_doc;
+                                }
                             }
                         }
                         b"w10:wrap" => {
@@ -7695,6 +7760,10 @@ impl DocumentParser {
                                 dist_bottom = parsed.dist_bottom.or(dist_bottom);
                                 dist_left = parsed.dist_left.or(dist_left);
                                 dist_right = parsed.dist_right.or(dist_right);
+                                if relative_height.is_none() {
+                                    relative_height = parsed.relative_height;
+                                    behind_doc = parsed.behind_doc;
+                                }
                             }
                         }
                         b"w10:wrap" => {
@@ -7813,6 +7882,8 @@ impl DocumentParser {
                 dist_bottom,
                 dist_left,
                 dist_right,
+                relative_height: relative_height.filter(|_| is_absolute),
+                behind_doc: behind_doc && is_absolute,
                 ..RunImageLayout::default()
             };
             return Ok(Some(DrawingObject::Image(image)));
@@ -7843,6 +7914,8 @@ impl DocumentParser {
             dist_bottom,
             dist_left,
             dist_right,
+            relative_height: relative_height.filter(|_| is_absolute),
+            behind_doc: behind_doc && is_absolute,
             ..RunImageLayout::default()
         };
 
@@ -8008,6 +8081,10 @@ impl DocumentParser {
             if image.layout.rotation_deg.is_none() {
                 image.layout.rotation_deg = parsed.rotation_deg;
             }
+            if image.layout.relative_height.is_none() && parsed.is_absolute {
+                image.layout.relative_height = parsed.relative_height;
+                image.layout.behind_doc |= parsed.behind_doc;
+            }
         }
     }
 
@@ -8085,6 +8162,8 @@ impl DocumentParser {
         let mut dist_bottom = None;
         let mut dist_left = None;
         let mut dist_right = None;
+        let mut relative_height = None;
+        let mut behind_doc = false;
 
         for part in style.split(';') {
             let part = part.trim();
@@ -8125,6 +8204,10 @@ impl DocumentParser {
                 dist_left = Self::points_str_to_px(rest.trim());
             } else if let Some(rest) = part.strip_prefix("mso-wrap-distance-right:") {
                 dist_right = Self::points_str_to_px(rest.trim());
+            } else if let Some(rest) = part.strip_prefix("z-index:") {
+                let z_index = rest.trim().parse::<i64>().ok();
+                relative_height = z_index.and_then(vml_relative_height);
+                behind_doc = z_index.is_some_and(|z_index| z_index < 0);
             }
         }
 
@@ -8153,6 +8236,9 @@ impl DocumentParser {
             dist_bottom,
             dist_left,
             dist_right,
+            // A group's child stacks within the group, not on the page.
+            relative_height: relative_height.filter(|_| !in_group),
+            behind_doc: behind_doc && !in_group,
         }
     }
 

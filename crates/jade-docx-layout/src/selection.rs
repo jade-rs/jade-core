@@ -345,7 +345,44 @@ pub struct CellLayout {
     pub row: usize,
     pub column: usize,
     pub column_span: usize,
+    /// The rows a vertically merged cell (a `w:vMerge` restart) covers from
+    /// `row`; 1 for any other cell, a continuation of a merge included.
+    pub row_span: usize,
     pub order: usize,
+}
+
+impl CellLayout {
+    /// The cell's place in its table's grid.
+    pub fn grid_cell(&self) -> GridCell {
+        GridCell {
+            row: self.row,
+            row_span: self.row_span,
+            column: self.column,
+            column_span: self.column_span,
+        }
+    }
+}
+
+/// A cell's place in its table's grid: `row_span` rows from `row` and
+/// `column_span` grid columns from `column` (a span of 0 counts as 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridCell {
+    pub row: usize,
+    pub row_span: usize,
+    pub column: usize,
+    pub column_span: usize,
+}
+
+impl GridCell {
+    /// First and last row, inclusive.
+    fn rows(&self) -> (usize, usize) {
+        (self.row, self.row + self.row_span.max(1) - 1)
+    }
+
+    /// First and last grid column, inclusive.
+    fn columns(&self) -> (usize, usize) {
+        (self.column, self.column + self.column_span.max(1) - 1)
+    }
 }
 
 /// The row x column region of a rectangular cell selection.
@@ -359,6 +396,36 @@ pub struct CellRectSelection {
 }
 
 impl CellRectSelection {
+    /// Word's rectangle of cells between cells `a` and `b` of table
+    /// `table_id`, whose cells are `cells`: the rows and grid columns between
+    /// them, grown until no merged cell straddles its edge. A cell spanning
+    /// grid columns widens it; a vertically merged cell, whose continuations
+    /// belong to it, lengthens it. The canvas highlight and the editor's
+    /// edits (Delete, typing over, Cut and Copy) both take their cells from
+    /// it, so an edit never reaches a cell that was not highlighted.
+    pub fn between(table_id: usize, cells: &[GridCell], a: GridCell, b: GridCell) -> Self {
+        let union = |x: (usize, usize), y: (usize, usize)| (x.0.min(y.0), x.1.max(y.1));
+        let overlaps = |x: (usize, usize), y: (usize, usize)| x.0 <= y.1 && y.0 <= x.1;
+        let mut rows = union(a.rows(), b.rows());
+        let mut columns = union(a.columns(), b.columns());
+        loop {
+            let before = (rows, columns);
+            for cell in cells {
+                if overlaps(cell.rows(), rows) && overlaps(cell.columns(), columns) {
+                    rows = union(rows, cell.rows());
+                    columns = union(columns, cell.columns());
+                }
+            }
+            if (rows, columns) == before {
+                return Self {
+                    table_id,
+                    rows,
+                    columns,
+                };
+            }
+        }
+    }
+
     /// Whether a cell at `row` spanning `column_span` grid columns from
     /// `column` in table `table_id` lies in the selection.
     pub fn contains(&self, table_id: usize, row: usize, column: usize, column_span: usize) -> bool {
@@ -1345,55 +1412,34 @@ impl SelectionManager {
         if anchor.table_id != focus.table_id {
             return None;
         }
-        let columns = |cell: &CellLayout| (cell.column, cell.column + cell.column_span.max(1) - 1);
-        let ((a0, a1), (f0, f1)) = (columns(anchor), columns(focus));
-        Some(CellRectSelection {
-            table_id: anchor.table_id,
-            rows: (anchor.row.min(focus.row), anchor.row.max(focus.row)),
-            columns: (a0.min(f0), a1.max(f1)),
-        })
+        let cells: Vec<GridCell> = self
+            .cells
+            .iter()
+            .filter(|cell| cell.table_id == anchor.table_id)
+            .map(CellLayout::grid_cell)
+            .collect();
+        Some(CellRectSelection::between(
+            anchor.table_id,
+            &cells,
+            anchor.grid_cell(),
+            focus.grid_cell(),
+        ))
     }
 
-    /// Computes the set of cells inside the rectangular (row × column) region
-    /// spanned by the current `cell_selection` anchor/focus, restricted to the
-    /// anchor's `table_id`. Used for Word-like mouse-drag selections where the
-    /// user expects only the middle 2 columns to be highlighted when dragging
-    /// across the middle of a multi-column table, rather than every cell that
-    /// falls between anchor and focus in `order`.
+    /// The cells of the active rectangular cell selection (see
+    /// [`CellRectSelection::between`]), in document order. Used for
+    /// Word-like mouse-drag selections where the user expects only the
+    /// middle 2 columns to be highlighted when dragging across the middle of
+    /// a multi-column table, rather than every cell that falls between
+    /// anchor and focus in `order`.
     pub fn selected_cell_ids_rect(&self) -> Option<Vec<usize>> {
-        let state = self.cell_selection.as_ref()?;
-        let anchor = self.cells.get(state.anchor_cell)?;
-        let focus = self.cells.get(state.focus_cell)?;
-        if anchor.table_id != focus.table_id {
-            return None;
-        }
-        let table_id = anchor.table_id;
-
-        let cell_col_range = |cell: &CellLayout| {
-            let span = cell.column_span.max(1);
-            (cell.column, cell.column + span - 1)
-        };
-        let (a_c0, a_c1) = cell_col_range(anchor);
-        let (f_c0, f_c1) = cell_col_range(focus);
-
-        let r0 = anchor.row.min(focus.row);
-        let r1 = anchor.row.max(focus.row);
-        let c0 = a_c0.min(f_c0);
-        let c1 = a_c1.max(f_c1);
-
+        let rect = self.cell_selection_rect_bounds()?;
         let mut ids: Vec<(usize, usize)> = self
             .cells
             .iter()
             .enumerate()
             .filter(|(_, cell)| {
-                if cell.table_id != table_id {
-                    return false;
-                }
-                if cell.row < r0 || cell.row > r1 {
-                    return false;
-                }
-                let (cs, ce) = cell_col_range(cell);
-                cs <= c1 && ce >= c0
+                rect.contains(cell.table_id, cell.row, cell.column, cell.column_span)
             })
             .map(|(id, cell)| (id, cell.order))
             .collect();
@@ -5866,6 +5912,7 @@ mod tests {
                     row,
                     column,
                     column_span: 1,
+                    row_span: 1,
                     order: paragraph,
                 });
             }
@@ -6505,6 +6552,7 @@ mod tests {
                         bottom: fragment as f64 * 100.0 + 80.0,
                         column,
                         column_span: 1,
+                        row_span: 1,
                         order: fragment * columns + column,
                         ..CellLayout::default()
                     });
@@ -6532,6 +6580,7 @@ mod tests {
                 right: 50.0,
                 bottom: 20.0,
                 column_span: 1,
+                row_span: 1,
                 ..CellLayout::default()
             });
             manager.restore_cell_registry(saved);
@@ -6596,6 +6645,7 @@ mod tests {
             right: 100.0,
             bottom: 80.0,
             column_span: 1,
+            row_span: 1,
             ..CellLayout::default()
         });
         let allocation = manager.cells.as_ptr();
@@ -6624,6 +6674,7 @@ mod tests {
             row: 0,
             column,
             column_span: 1,
+            row_span: 1,
             order,
         };
         let mut manager = SelectionManager::new();
@@ -6676,6 +6727,7 @@ mod tests {
             right: left + 100.0,
             text_bounds: Some((left + 7.0, left + 91.0)),
             column_span: 1,
+            row_span: 1,
             ..CellLayout::default()
         };
         manager.record_table_cell(cell(0, 0, 0.0, 20.0));
@@ -6740,6 +6792,7 @@ mod tests {
             row: 0,
             column,
             column_span: 1,
+            row_span: 1,
             order: column,
         };
         let mut manager = SelectionManager::new();
@@ -6800,6 +6853,7 @@ mod tests {
             row: 0,
             column: 0,
             column_span: 1,
+            row_span: 1,
             order: paragraph,
         };
         let mut manager = SelectionManager::new();
@@ -6829,6 +6883,7 @@ mod tests {
             row: 0,
             column,
             column_span: 1,
+            row_span: 1,
             order: column,
         };
         let mut manager = SelectionManager::new();
@@ -6863,6 +6918,7 @@ mod tests {
             row: 0,
             column: 0,
             column_span: 1,
+            row_span: 1,
             order: 0,
         };
         manager.record_table_cell_fragment(cell(0.0));
@@ -6937,6 +6993,7 @@ mod tests {
             row: 0,
             column: 0,
             column_span: 1,
+            row_span: 1,
             order: 0,
         });
         // Cell 2: Para 1
@@ -6951,6 +7008,7 @@ mod tests {
             row: 0,
             column: 1,
             column_span: 1,
+            row_span: 1,
             order: 1,
         });
 
@@ -6997,6 +7055,7 @@ mod tests {
                 row: 0,
                 column: 0,
                 column_span: 1,
+                row_span: 1,
                 order: 0,
             });
             mgr.record_table_cell(CellLayout {
@@ -7010,6 +7069,7 @@ mod tests {
                 row: 0,
                 column: 1,
                 column_span: 1,
+                row_span: 1,
                 order: 1,
             });
         };
@@ -7056,6 +7116,7 @@ mod tests {
             row: 1,
             column: 2,
             column_span: 0,
+            row_span: 1,
             order: 5,
         });
 
@@ -7103,6 +7164,7 @@ mod tests {
                     row,
                     column: col,
                     column_span: 1,
+                    row_span: 1,
                     order,
                 });
                 cell_ids[row][col] = order;
@@ -7158,6 +7220,7 @@ mod tests {
                 row: 0,
                 column,
                 column_span: 1,
+                row_span: 1,
                 order: column,
             });
         }
@@ -7201,6 +7264,7 @@ mod tests {
                     row,
                     column: col,
                     column_span: 1,
+                    row_span: 1,
                     order,
                 });
                 cell_ids[row][col] = order;
@@ -7262,6 +7326,7 @@ mod tests {
                     row,
                     column: col,
                     column_span: 1,
+                    row_span: 1,
                     order,
                 });
                 cell_ids[row][col] = order;
@@ -7324,6 +7389,7 @@ mod tests {
                         row,
                         column: col,
                         column_span: 1,
+                        row_span: 1,
                         order,
                     });
                     bucket.push(order);
@@ -7386,6 +7452,7 @@ mod tests {
                     row,
                     column: col,
                     column_span: 1,
+                    row_span: 1,
                     order,
                 });
                 cell_ids[row][col] = order;
@@ -7428,6 +7495,7 @@ mod tests {
             row: 0,
             column: 0,
             column_span: 1,
+            row_span: 1,
             order: 0,
         });
         manager.record_table_cell(CellLayout {
@@ -7441,6 +7509,7 @@ mod tests {
             row: 0,
             column: 1,
             column_span: 1,
+            row_span: 1,
             order: 1,
         });
 

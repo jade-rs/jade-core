@@ -8,12 +8,15 @@
 //! wrapper it came from and each marker back beside the unit it preceded.
 //!
 //! A deleted row or cell takes its content with it, but not one end of a
-//! bookmark whose other end stays: as in Word, the bookmark then starts or
-//! ends where the row or cell was, rather than leaving its other end orphaned.
+//! bookmark, editing permission or move range whose other end stays: as in
+//! Word, the range then starts or ends where the row or cell was, rather than
+//! leaving its other end orphaned. A range left with no row or cell between
+//! its ends that had one before goes with them.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::docx_xml::{XmlElement, XmlNode, XmlNodeId};
+use super::content_controls::edit::renumber_sdt_ids;
+use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 
 /// A wrapper's element with its content taken out, and where the content
 /// goes back: inside its `w:sdtContent` child, or directly inside it.
@@ -27,29 +30,64 @@ enum Entry<'a> {
     Other(XmlNode),
 }
 
-/// `(true, id)` for a `w:bookmarkStart`, `(false, id)` for a
-/// `w:bookmarkEnd`.
-pub(super) fn bookmark_key(element: &XmlElement) -> Option<(bool, String)> {
-    let start = match element.name.as_str() {
-        "w:bookmarkStart" => true,
-        "w:bookmarkEnd" => false,
+/// What pairs a range's start with its end: the kind of range, whether this
+/// is its start, and its `w:id`.
+pub(super) type RangeKey = (&'static str, bool, String);
+
+/// The key of a bookmark, editing permission or move range marker. Comment
+/// ranges are left to the comment edits.
+pub(super) fn range_key(element: &XmlElement) -> Option<RangeKey> {
+    let (kind, start) = match element.name.as_str() {
+        "w:bookmarkStart" => ("bookmark", true),
+        "w:bookmarkEnd" => ("bookmark", false),
+        "w:permStart" => ("perm", true),
+        "w:permEnd" => ("perm", false),
+        "w:moveFromRangeStart" => ("moveFrom", true),
+        "w:moveFromRangeEnd" => ("moveFrom", false),
+        "w:moveToRangeStart" => ("moveTo", true),
+        "w:moveToRangeEnd" => ("moveTo", false),
         _ => return None,
     };
     let id = element
         .attributes
         .iter()
         .find(|attribute| attribute.name == "w:id")?;
-    Some((start, id.value.clone()))
+    Some((kind, start, id.value.clone()))
 }
 
-/// Every bookmark end under `node`, in document order.
-pub(super) fn bookmark_markers<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlElement>) {
+/// Every range marker under `node`, in document order.
+pub(super) fn range_markers<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlElement>) {
     if let XmlNode::Element(element) = node {
-        if bookmark_key(element).is_some() {
+        if range_key(element).is_some() {
             out.push(element);
         }
         for child in &element.children {
-            bookmark_markers(child, out);
+            range_markers(child, out);
+        }
+    }
+}
+
+/// The range markers under `node` that sit between rows or cells, outside
+/// every cell, and not in a row whose id is not in `surviving_rows`: the
+/// ones the rebuilt rows do not hold but the edited table keeps.
+pub(super) fn between_unit_markers<'a>(
+    node: &'a XmlNode,
+    surviving_rows: &HashSet<XmlNodeId>,
+    out: &mut Vec<&'a XmlElement>,
+) {
+    let XmlNode::Element(element) = node else {
+        return;
+    };
+    match element.name.as_str() {
+        "w:tc" => {}
+        "w:tr" if !surviving_rows.contains(&element.id) => {}
+        _ => {
+            if range_key(element).is_some() {
+                out.push(element);
+            }
+            for child in &element.children {
+                between_unit_markers(child, surviving_rows, out);
+            }
         }
     }
 }
@@ -65,8 +103,13 @@ fn holds_unit(node: &XmlNode, unit: &str) -> bool {
     }
 }
 
+/// The containers the model reads rows and cells through, as the reader's
+/// mapping does: content controls, custom XML and tracked revisions.
 fn is_wrapper(name: &str) -> bool {
-    matches!(name, "w:sdt" | "w:sdtContent" | "w:customXml")
+    matches!(
+        name,
+        "w:sdt" | "w:sdtContent" | "w:customXml" | "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+    )
 }
 
 /// `element` without what it holds: its properties, and for a content
@@ -128,6 +171,14 @@ fn open_wrapper(element: &XmlElement) -> Option<(Shell, &[XmlNode])> {
                 &element.children[properties..],
             ))
         }
+        // A revision around rows or cells has no properties of its own.
+        "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" => Some((
+            Shell {
+                element: shell,
+                content_child: None,
+            },
+            &element.children,
+        )),
         _ => None,
     }
 }
@@ -214,6 +265,67 @@ fn group(
     out
 }
 
+/// Split the wrappers shared by the rows on both sides of a table split.
+/// The copied shells get new XML ids. Every moved row and its contents keep
+/// their original ids, including a wholly moved nested wrapper.
+pub(super) fn split_row_wrapper(
+    raw: &mut DocxXmlDocument,
+    left: &mut XmlElement,
+    right_branch: &[usize],
+    shared_children: usize,
+    next_sdt_id: &mut i64,
+) -> Result<XmlElement, String> {
+    let at = *right_branch
+        .first()
+        .ok_or("split row path ended in a wrapper")?;
+    if at >= left.children.len() {
+        return Err("split row path is outside its wrapper".into());
+    }
+    let mut tail = left.children.split_off(at);
+    if shared_children > 0 {
+        let XmlNode::Element(child) = &mut tail[0] else {
+            return Err("split row wrapper is unavailable".into());
+        };
+        let right = split_row_wrapper(
+            raw,
+            child,
+            &right_branch[1..],
+            shared_children - 1,
+            next_sdt_id,
+        )?;
+        left.children
+            .push(std::mem::replace(&mut tail[0], XmlNode::Element(right)));
+    }
+
+    let mut copied_properties = Vec::new();
+    for node in &left.children {
+        let XmlNode::Element(properties) = node else {
+            continue;
+        };
+        if !matches!(
+            (left.name.as_str(), properties.name.as_str()),
+            ("w:sdt", "w:sdtPr" | "w:sdtEndPr") | ("w:customXml", "w:customXmlPr")
+        ) {
+            continue;
+        }
+        let mut copy = raw.create_element(
+            properties.name.clone(),
+            properties.attributes.clone(),
+            properties.children.clone(),
+        );
+        if copy.name == "w:sdtPr" {
+            renumber_sdt_ids(&mut copy, next_sdt_id);
+        }
+        copied_properties.push(XmlNode::Element(copy));
+    }
+    copied_properties.extend(tail);
+    Ok(raw.create_element_preserving_child_ids(
+        left.name.clone(),
+        left.attributes.clone(),
+        copied_properties,
+    ))
+}
+
 /// The children that replace `old_children`' units (`w:tr` or `w:tc`),
 /// leaving out the container's own `skip` properties: each
 /// of `units` (the old unit's id, if it had one, and its rebuilt element) in
@@ -240,22 +352,28 @@ pub(super) fn weave_units(
         .collect();
     let surviving: HashSet<XmlNodeId> = units.iter().filter_map(|(id, _)| *id).collect();
 
-    // Markers travel with the next unit that is still there.
+    // Markers travel with the next unit that is still there, each with its
+    // place among the old entries: a rescued marker's is its deleted unit's.
+    let mut old_units = Vec::new();
     let mut chains: HashMap<XmlNodeId, Vec<usize>> = HashMap::new();
-    let mut before: HashMap<XmlNodeId, Vec<(Vec<usize>, XmlNode)>> = HashMap::new();
+    let mut before: HashMap<XmlNodeId, Vec<Placed>> = HashMap::new();
     let mut pending = Vec::new();
-    for (chain, entry) in entries {
+    for (index, (chain, entry)) in entries.into_iter().enumerate() {
         match entry {
-            Entry::Other(node) => pending.push((chain, node)),
+            Entry::Other(node) => pending.push((chain, node, Some(index))),
             Entry::Unit(element) if surviving.contains(&element.id) => {
+                old_units.push(index);
                 chains.insert(element.id, chain);
                 before.insert(element.id, std::mem::take(&mut pending));
             }
-            Entry::Unit(element) => pending.extend(
-                rescue(element)
-                    .into_iter()
-                    .map(|marker| (chain.clone(), marker)),
-            ),
+            Entry::Unit(element) => {
+                old_units.push(index);
+                pending.extend(
+                    rescue(element)
+                        .into_iter()
+                        .map(|marker| (chain.clone(), marker, Some(index))),
+                );
+            }
         }
     }
 
@@ -279,22 +397,74 @@ pub(super) fn weave_units(
         if let Some(markers) = id.and_then(|id| before.remove(&id)) {
             sequence.extend(markers);
         }
-        sequence.push((chain, node));
+        sequence.push((chain, node, None));
     }
     sequence.extend(pending);
+    drop_emptied_ranges(&mut sequence, &old_units);
 
     // A wrapper none of whose units remain is dropped from every chain.
     let alive: HashSet<usize> = sequence
         .iter()
-        .filter(|(_, node)| matches!(node, XmlNode::Element(element) if element.name == unit))
-        .flat_map(|(chain, _)| chain.iter().copied())
+        .filter(|(_, node, _)| matches!(node, XmlNode::Element(element) if element.name == unit))
+        .flat_map(|(chain, _, _)| chain.iter().copied())
         .collect();
-    for (chain, _) in &mut sequence {
-        chain.retain(|shell| alive.contains(shell));
-    }
-
+    let sequence: Vec<(Vec<usize>, XmlNode)> = sequence
+        .into_iter()
+        .map(|(mut chain, node, _)| {
+            chain.retain(|shell| alive.contains(shell));
+            (chain, node)
+        })
+        .collect();
     let mut shells: Vec<Option<Shell>> = shells.into_iter().map(Some).collect();
     group(&mut sequence.into_iter().peekable(), 0, &[], &mut shells)
+}
+
+/// A node of the woven sequence: its wrapper chain, the node, and for a
+/// marker its place among the old entries.
+type Placed = (Vec<usize>, XmlNode, Option<usize>);
+
+/// Drops each range whose start and end now meet with no unit between them
+/// although one was between them before: the rows or cells it covered are
+/// all deleted, and Word deletes the bookmark with them. A range that was
+/// empty to begin with stays.
+fn drop_emptied_ranges(sequence: &mut Vec<Placed>, old_units: &[usize]) {
+    let mut open: HashMap<(&'static str, String), (usize, usize, usize)> = HashMap::new();
+    let mut dropped = HashSet::new();
+    let mut units_seen = 0;
+    for (position, (_, node, origin)) in sequence.iter().enumerate() {
+        let XmlNode::Element(element) = node else {
+            continue;
+        };
+        let Some(origin) = origin else {
+            units_seen += 1;
+            continue;
+        };
+        let Some((kind, start, id)) = range_key(element) else {
+            continue;
+        };
+        if start {
+            open.insert((kind, id), (position, units_seen, *origin));
+            continue;
+        }
+        let Some((start_position, start_units, start_origin)) = open.remove(&(kind, id)) else {
+            continue;
+        };
+        let (low, high) = (start_origin.min(*origin), start_origin.max(*origin));
+        let covered = old_units
+            .get(old_units.partition_point(|unit| *unit < low))
+            .is_some_and(|unit| *unit <= high);
+        if start_units == units_seen && covered {
+            dropped.insert(start_position);
+            dropped.insert(position);
+        }
+    }
+    if !dropped.is_empty() {
+        let mut position = 0;
+        sequence.retain(|_| {
+            position += 1;
+            !dropped.contains(&(position - 1))
+        });
+    }
 }
 
 /// The element with `id` among `children`, looking through wrappers.
