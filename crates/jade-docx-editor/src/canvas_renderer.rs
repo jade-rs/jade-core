@@ -4088,14 +4088,11 @@ fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
         run.image
             .as_ref()
             .is_some_and(|image| drawing_wraps(&image.layout))
-            || run
-                .text_box
-                .as_ref()
-                .is_some_and(|text_box| {
-                    drawing_wraps(&text_box.layout)
-                        || (float_lookahead::line_top_bottom_shape(&text_box.layout)
-                            && float_lookahead::has_single_floating_drawing(paragraph))
-                })
+            || run.text_box.as_ref().is_some_and(|text_box| {
+                drawing_wraps(&text_box.layout)
+                    || (float_lookahead::line_top_bottom_shape(&text_box.layout)
+                        && float_lookahead::has_single_floating_drawing(paragraph))
+            })
     })
 }
 
@@ -25421,8 +25418,10 @@ where
                     let effective = self.effective_run_properties(paragraph, mark);
                     let style = self.resolve_applied_run_style_cached(effective.as_ref());
                     paragraph_style.windows_empty_end_line_height_px =
-                        word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
-                            .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
+                        word_empty_paragraph_line_height_pt(
+                            &style.resolved.font_descriptor_latin_ascii,
+                        )
+                        .map(|points| (points_to_px(points) * multiple).max(points_to_px(1.0)));
                 }
             }
         }
@@ -26245,7 +26244,9 @@ where
                             })
                             .zip(natural_lines.last())
                             .filter(|(_, line)| {
-                                line.clusters.iter().all(|cluster| cluster.inline_object.is_none())
+                                line.clusters
+                                    .iter()
+                                    .all(|cluster| cluster.inline_object.is_none())
                             })
                             .map_or(0.0, |(multiple, line)| {
                                 line.line_height_px(&paragraph_style, line_height)
@@ -81449,7 +81450,8 @@ mod tests {
     fn floating_object_does_not_hide_text_from_its_source_run() {
         for kind in [FloatingObjectKind::Image, FloatingObjectKind::TextBox] {
             let mut document = doc_with_paragraph_texts(&["ABCD", "EF"]);
-            let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[0]
+            let BodyElement::Paragraph(paragraph) =
+                &mut document.body.as_mut().unwrap().elements[0]
             else {
                 panic!("paragraph");
             };

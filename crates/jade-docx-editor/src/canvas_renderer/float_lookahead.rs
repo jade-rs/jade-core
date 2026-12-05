@@ -86,9 +86,10 @@ fn lookahead_layout(layout: &RunImageLayout) -> bool {
 
 fn line_positioned(layout: &RunImageLayout) -> bool {
     layout.simple_position.is_none()
-        && layout.position_v.as_ref().is_some_and(|position| {
-            position.relative_from.as_deref() == Some("line")
-        })
+        && layout
+            .position_v
+            .as_ref()
+            .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
 }
 
 pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {

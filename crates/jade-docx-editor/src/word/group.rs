@@ -197,7 +197,7 @@ pub trait WordGroups: WordSession + WordObjects {
         let mut removals: Vec<_> = others.iter().map(|object| object.target).collect();
         removals.sort_by_key(|target| (target.paragraph_index, target.run_index));
         for target in removals.into_iter().rev() {
-            sequence.push(Box::new(DeleteObjectCommand::new(target)));
+            sequence.push(Box::new(DeleteObjectCommand::untracked(target)));
         }
         sequence.push(Box::new(group));
         self.execute_command(Box::new(Sequence::new("group_objects", sequence)), true)
@@ -385,7 +385,7 @@ pub trait WordGroups: WordSession + WordObjects {
             run_index: anchor.run_index + commands.len(),
             ..anchor
         };
-        commands.push(Box::new(DeleteObjectCommand::new(shifted)));
+        commands.push(Box::new(DeleteObjectCommand::untracked(shifted)));
         self.execute_command(Box::new(Sequence::new("ungroup_object", commands)), false)
     }
 }

@@ -5257,7 +5257,9 @@ impl WrappedLine {
         let style = crate::font_resolver::resolve_run_style_for_wrap(Some(properties), None);
         let (ascent, descent) =
             crate::line_metrics::word_font_vertical_metrics_px(&style.font_descriptor_latin_ascii)?;
-        let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(properties)));
+        let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(
+            properties,
+        )));
         Some((ascent + border, descent + border))
     }
 
@@ -5365,10 +5367,14 @@ impl WrappedLine {
                     }
                 }
                 LineBreakKind::Hard(_) => {
-                    if let Some(height) = style.windows_empty_break_line_multiple.and_then(|multiple| {
-                        self.empty_break_font_box_px()
-                            .map(|(ascent, descent)| (ascent + descent) * multiple)
-                    }) {
+                    if let Some(height) =
+                        style
+                            .windows_empty_break_line_multiple
+                            .and_then(|multiple| {
+                                self.empty_break_font_box_px()
+                                    .map(|(ascent, descent)| (ascent + descent) * multiple)
+                            })
+                    {
                         return height.max(points_to_px(1.0));
                     }
                 }
