@@ -31112,6 +31112,41 @@ where
         let single_spacing = auto_line_multiple == Some(1.0);
         let multiple = auto_line_multiple.filter(|value| value.is_finite() && *value > 0.0);
         let proportional = multiple.is_some_and(|value| value != 1.0);
+        let measure_flexible_word_line = |renderer: &Self, line: &WrappedLine| {
+            if !proportional
+                && !line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                && !line.segments.iter().any(|segment| {
+                    segment.properties.as_deref()
+                        .and_then(|props| props.text_position)
+                        .is_some_and(|position| position > 0.0)
+                })
+            {
+                return None;
+            }
+            let alignment = alignment_share.or_else(|| {
+                // A picture-only single line uses the bottom of the
+                // paragraph mark's line box as its default baseline.
+                (single_spacing && line.segments.iter().all(|segment| {
+                    segment_text_is_whitespace(&segment.text)
+                }))
+                .then_some(1.0)
+            });
+            if !proportional && alignment.is_none() {
+                return None;
+            }
+            renderer.windows_flexible_line(
+                line,
+                alignment,
+                inline_images,
+                if proportional {
+                    proportional_raster_mark_pitch
+                } else {
+                    Some(line_height)
+                },
+                minimum_spacing,
+                multiple.unwrap_or(1.0),
+            )
+        };
         let flexible_word_lines = (!paragraph_style.exact_line_spacing
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -31123,46 +31158,7 @@ where
                 || (!inline_images.is_empty()
                     && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
                 || (alignment_share == Some(0.0) && (single_spacing || minimum_spacing.is_some()))))
-        .then(|| {
-            lines
-                .iter()
-                .map(|line| {
-                    if !proportional
-                        && !line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
-                        && !line.segments.iter().any(|segment| {
-                            segment.properties.as_deref()
-                                .and_then(|props| props.text_position)
-                                .is_some_and(|position| position > 0.0)
-                        })
-                    {
-                        return None;
-                    }
-                    let alignment = alignment_share.or_else(|| {
-                        // A picture-only single line uses the bottom of the
-                        // paragraph mark's line box as its default baseline.
-                        (single_spacing && line.segments.iter().all(|segment| {
-                            segment_text_is_whitespace(&segment.text)
-                        }))
-                        .then_some(1.0)
-                    });
-                    if !proportional && alignment.is_none() {
-                        return None;
-                    }
-                    self.windows_flexible_line(
-                        line,
-                        alignment,
-                        inline_images,
-                        if proportional {
-                            proportional_raster_mark_pitch
-                        } else {
-                            Some(line_height)
-                        },
-                        minimum_spacing,
-                        multiple.unwrap_or(1.0),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
+        .then(|| lines.iter().map(|line| measure_flexible_word_line(self, line)).collect::<Vec<_>>());
         let line_heights = if let Some(aligned) = flexible_word_lines
             .as_ref()
             .filter(|lines| lines.iter().any(Option::is_some))
@@ -31394,49 +31390,85 @@ where
             && widow_control_enabled
             && !self.pageless_mode
             && widow_band_count > 1;
-        let bordered_picture_pair_fit = flexible_word_lines
+        let same_column_width = self
+            .column_layout
+            .widths
+            .windows(2)
+            .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
+        let can_probe_unequal_columns = !same_column_width
+            && self.column_layout.count() == 2
+            && rewrap_after_column_move
+            && !reapply_facing_indent
+            && !text.contains('\t');
+        let picture_bands_fit =
+            |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
+                let (last_line, preceding) = wrapped.split_last()?;
+                if preceding.len() > 1
+                    || preceding.is_empty() && !can_probe_unequal_columns
+                    || !matches!(last_line.break_kind, LineBreakKind::ParagraphEnd)
+                    || preceding.iter().any(|line| !matches!(line.break_kind, LineBreakKind::Soft))
+                    || !wrapped.iter().all(|line| {
+                        line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    })
+                {
+                    return None;
+                }
+                let (last, earlier) = planned.split_last()?;
+                let last = (*last)?;
+                let earlier = earlier.iter().try_fold(0.0, |sum, band| Some(sum + (*band)?.height))?;
+                Some(earlier + last.height - last.trailing_leading)
+            };
+        let picture_widow_fit = flexible_word_lines
             .as_ref()
             .filter(|_| {
-                needs_widow_control
+                (needs_widow_control
+                    || can_probe_unequal_columns
+                        && widow_control_enabled
+                        && !keep_lines_enabled
+                        && !keep_next_handled
+                        && !first_line_positioned)
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
                     && self.column_layout.count() > 1
-                    && self
-                        .column_layout
-                        .widths
-                        .windows(2)
-                        .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS)
-                    && band_count == 2
-                    && lines.len() == 2
-                    && matches!(lines[0].break_kind, LineBreakKind::Soft)
-                    && matches!(lines[1].break_kind, LineBreakKind::ParagraphEnd)
-                    && lines.iter().all(|line| {
-                        line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
-                    })
+                    && (same_column_width || can_probe_unequal_columns)
+                    && band_count == lines.len()
             })
             .and_then(|planned| {
-                let last = planned[1]?;
                 let borders = paragraph_borders.as_ref()?;
+                let fit = picture_bands_fit(&lines, planned)?;
                 let edge = borders
                     .outgoing
                     .and_then(ParagraphBorderAfter::divider_fit_extent)
                     .or_else(|| borders.closing_edge_extent())
                     .unwrap_or(0.0);
-                Some((band_height(0) + band_height(1) - last.trailing_leading + edge, borders))
+                Some((fit + edge, edge, borders))
             });
-        if let Some((fit, borders)) = bordered_picture_pair_fit {
+        let picture_widow_move = if let Some((fit, edge, borders)) = picture_widow_fit {
             let opening = borders.incoming_divider_extent();
             let current_opening = if borders.incoming.is_none() { opening } else { 0.0 };
-            let flow = (self.current_page_number, self.column_index);
-            let at_top = self.current_y <= self.current_column_top() + current_opening
-                + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
-            if !at_top
-                && self.current_y + fit
-                    > self.effective_body_bottom()
-                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
-            {
-                // Try the remaining columns for both lines. An oversized pair
-                // can split once it reaches the first column of a new page.
+            let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+            let at_top = self.current_y <= self.current_column_top() + current_opening + epsilon;
+            let will_move = !at_top && self.current_y + fit > self.effective_body_bottom() + epsilon;
+            let destination_fit = if will_move && can_probe_unequal_columns && self.column_index == 0 {
+                let next_width = self.column_layout.widths[1];
+                let wrapped = self.wrap_text_into_lines_cached(
+                    text, run_styles, base_x, paragraph_style, base_offset,
+                    column_right_edge + next_width - entry_column_width,
+                )?;
+                let measured: Vec<_> = wrapped.iter().map(|line| measure_flexible_word_line(self, line)).collect();
+                picture_bands_fit(&wrapped, &measured).map(|height| height + edge)
+            } else {
+                Some(fit)
+            };
+            destination_fit.map(|next_fit| (will_move, fit, next_fit, opening, borders.incoming.is_none()))
+        } else {
+            None
+        };
+        if let Some((will_move, fit, next_fit, opening, opens_box)) = picture_widow_move {
+            if will_move {
+                // Try the remaining columns using their own wraps. An oversized
+                // pair can split once it reaches the first column of a new page.
+                let flow = (self.current_page_number, self.column_index);
                 let mut required = fit;
                 for _ in flow.1..self.column_layout.count() {
                     let column = self.column_index;
@@ -31444,10 +31476,19 @@ where
                     if self.current_page_number != flow.0 || self.column_index == column {
                         break;
                     }
-                    required = fit + opening;
+                    required = next_fit + opening;
                 }
-                if borders.incoming.is_none() && flow != (self.current_page_number, self.column_index) {
+                if opens_box && flow != (self.current_page_number, self.column_index) {
                     self.current_y += opening;
+                }
+                if can_probe_unequal_columns
+                    && (self.current_column_width() - entry_column_width).abs() > COLUMN_EPS
+                {
+                    self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                    return Ok(Some(ColumnWrapRestart {
+                        offset: base_offset,
+                        first_line_positioned: false,
+                    }));
                 }
             }
         } else if needs_widow_control {
