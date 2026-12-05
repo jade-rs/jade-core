@@ -53,6 +53,46 @@ fn the_caret_can_be_located_inside_a_table() {
 }
 
 #[test]
+fn cutting_from_body_text_into_a_table_copies_the_rows_it_removes() {
+    use jade_docx_headless_api::HeadlessCommand;
+
+    let mut document = open_fixture("public/fixtures/blank.docx");
+    document.place_caret(0, 0);
+    document.insert_text(0, 0, "before", 1).unwrap();
+    document.insert_table(3, 3).unwrap();
+    let first = paragraph_in_a_table(&mut document);
+    assert_eq!(first, 1);
+    document
+        .apply_commands(
+            ["a1", "b1", "c1", "a2", "b2", "c2", "a3", "b3", "c3"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| HeadlessCommand::InsertText {
+                    paragraph: first + index,
+                    offset: 0,
+                    text: text.to_string(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    document.select((first + 4, 1), (0, 2), 1).unwrap();
+    assert_eq!(
+        document.selected_text().as_deref(),
+        Some("fore\na1\nb1\nc1\na2\nb2\nc2")
+    );
+    document.replace_selection("", 1).unwrap();
+    let remaining: Vec<_> = (0..document.paragraph_count())
+        .filter_map(|paragraph| document.paragraph_text(paragraph))
+        .filter(|text| !text.is_empty())
+        .collect();
+    assert_eq!(remaining, ["be", "a3", "b3", "c3"]);
+    document.undo().unwrap();
+    assert_eq!(document.paragraph_text(0).as_deref(), Some("before"));
+    assert_eq!(document.paragraph_text(first + 4).as_deref(), Some("b2"));
+}
+
+#[test]
 fn cutting_across_a_merged_cell_copies_the_selected_rectangle() {
     use jade_docx_headless_api::{HeadlessCommand, HeadlessTableCellSelection};
 
