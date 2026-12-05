@@ -1,4 +1,5 @@
 from itertools import product
+import re
 from pathlib import Path
 
 from generate_windows_flexible_line_alignment_cases import generate_picture_line
@@ -83,5 +84,31 @@ def generate_proportional_picture_marks(output, fixtures=FIXTURES):
         end = xml.index('</w:pPr>', marker)
         properties = exact_alignment_run_properties(font, size)
         parts['word/document.xml'] = (xml[:end] + properties + xml[end:]).encode()
+        write(output / (name+'.docx'), parts)
+        yield name
+
+
+PAGE_FIT_CASES = (
+    ('word-windows-inline-pair-auto-480-align-baseline-28', 150),
+    ('word-windows-inline-pair-auto-480-align-center-28', 147),
+    ('word-windows-inline-pair-auto-360-align-top-28', 148),
+    ('word-windows-inline-pair-auto-180-align-bottom-28', 146),
+    ('word-windows-inline-pair-auto-480-picture-only-baseline-28', 148),
+)
+
+
+def proportional_page_fit_variants():
+    for seed, height in PAGE_FIT_CASES:
+        yield f'{seed}-page-fit', seed, height
+
+
+def generate_proportional_page_fit(output, fixtures=FIXTURES):
+    for name, seed, height in proportional_page_fit_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        xml, count = re.subn(r'(<w:pgSz w:w="12240" w:h=")15840(")',
+                             lambda match: match[1] + str(height * 20) + match[2], xml)
+        assert count == 1, name
+        parts['word/document.xml'] = xml.encode()
         write(output / (name+'.docx'), parts)
         yield name

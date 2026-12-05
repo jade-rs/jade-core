@@ -30580,6 +30580,7 @@ where
             anchor: leading + above + compression_shift,
             height: (leading + content_height + spacing).max(1.0),
             leading,
+            trailing_leading: spacing.max(0.0),
         })
     }
 
@@ -32665,6 +32666,12 @@ where
             };
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
+            } else if let Some(bounds) = flexible_word_line
+                .filter(|_| has_inline_object && paragraph_borders.is_none())
+            {
+                // The raster and text must fit; trailing proportional leading
+                // can cross the page foot without moving the line.
+                line_box_height - bounds.trailing_leading
             } else if paragraph_style.word_grid_line_sizing.is_some()
                 || paragraph_style
                     .word_proportional_line_sizing

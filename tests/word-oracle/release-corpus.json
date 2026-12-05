@@ -65906,6 +65906,26 @@
     {
       "fixture": "word-windows-inline-pair-auto-360-picture-only-top-8-mark-arial-small",
       "docx_sha256": "a126e5bd5e601d1d6a1b110448ce42de3d652aa9369e086d40f422694972ba68"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-180-align-bottom-28-page-fit",
+      "docx_sha256": "99dbe23e590c985324901b1e0ab2f329cb39f19ad92d82b1aae32dcc6395c6db"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-360-align-top-28-page-fit",
+      "docx_sha256": "83a4e37eb58a46d282f5a776cd052521ccdee434832bdfe2cfadf661a81a27f8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-page-fit",
+      "docx_sha256": "3f81a17b7fc922808535e9b6e74e9101e3e9b8facd79fe4b1b9b813b34fc68ad"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-center-28-page-fit",
+      "docx_sha256": "1df15beb6f5181263893dddaf735859cbae52cdcd8afca2691791de72304c703"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-picture-only-baseline-28-page-fit",
+      "docx_sha256": "e8919ce79a44452d1005ba8677687c372521fe6e984825956fa5d327e90f6214"
     }
   ]
 }
