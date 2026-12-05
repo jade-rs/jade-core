@@ -982,20 +982,36 @@ fn an_object_beside_a_floating_drawing_leaves_the_text_to_the_run() {
     );
 }
 
-/// Moving and resizing a floating picture anchored among its run's text
-/// patches its frame where it is; the run's text stays around it.
-#[test]
-fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
+/// The source of the `w:drawing` whose `wp:docPr` id is `id`, if any.
+fn drawing_source(bytes: &[u8], id: u32) -> Option<String> {
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let id = id.to_string();
+    let found = parsed.descendants().find(|node| {
+        node.has_tag_name((W, "drawing"))
+            && node
+                .descendants()
+                .any(|d| d.has_tag_name((WP, "docPr")) && d.attribute("id") == Some(&id))
+    });
+    found.map(|node| xml[node.range()].to_string())
+}
+
+/// Moves and resizes the picture of run `run` of the first paragraph of
+/// `seed`, checks the layout after it, live and reopened, and that undo and
+/// redo give the package back byte for byte. Returns the session after the
+/// move and the package before and after it.
+fn check_move(seed: &[u8], run: usize, expected: &[&str]) -> (common::Session, Vec<u8>, Vec<u8>) {
     use jade_docx_editor::commands::transform_object::TransformObjectCommand;
     use jade_docx_editor::word_document::{
         FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
     };
 
-    let mut session = common::Session::new(load(&one()));
+    let mut session = common::Session::new(common::load(seed));
+    let before = export(&session.document);
     session.run(Box::new(TransformObjectCommand::new(
         FloatingObjectTarget {
             paragraph_index: 0,
-            run_index: 0,
+            run_index: run,
             kind: FloatingObjectKind::Image,
         },
         FloatingObjectTransform {
@@ -1007,21 +1023,142 @@ fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
         },
     )));
     let after = export(&session.document);
-    assert_eq!(layout(&after), ["AB|1CDEF"]);
-    let xml = common::part(&after, "word/document.xml");
-    assert!(
-        xml.contains(r#"<wp:extent cx="1905000" cy="952500"/>"#),
-        "{xml}"
-    );
-    assert_eq!(layout(&export(&common::load(&after))), ["AB|1CDEF"]);
-    // Undoing a frame edit writes the frame back from the model, for a
-    // picture in a run of its own too, so only the layout and the extent are
-    // compared.
+    assert_eq!(layout(&after), expected, "moved");
+    assert_eq!(layout(&export(&common::load(&after))), expected, "reopened");
     session.undo();
-    let undone = export(&session.document);
-    assert_eq!(layout(&undone), ["AB|1CDEF"]);
-    assert!(common::part(&undone, "word/document.xml")
-        .contains(r#"<wp:extent cx="457200" cy="304800"/>"#));
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        common::part(&before, "word/document.xml"),
+        "undo"
+    );
+    assert!(export(&session.document) == before, "undo");
     session.redo();
-    assert_eq!(export(&session.document), after, "redo");
+    assert!(export(&session.document) == after, "redo");
+    (session, before, after)
+}
+
+const MOVED_EXTENT: &str = r#"<wp:extent cx="1905000" cy="952500"/>"#;
+
+/// Moving and resizing a floating picture anchored among its run's text
+/// patches its frame where it is; the run's text stays around it.
+#[test]
+fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
+    let seed = common::package(&one(), &[("a.png", common::png())]);
+    let (_, _, after) = check_move(&seed, 0, &["AB|1CDEF"]);
+    assert!(drawing_source(&after, 1).unwrap().contains(MOVED_EXTENT));
+}
+
+/// A run holding two pictures has the last of them in the model. Moving it
+/// patches that one; the other keeps its source and its place.
+#[test]
+fn moving_a_picture_in_a_run_of_two_keeps_the_other() {
+    let second = floating(2).replace(
+        r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        "<wp:wrapTopAndBottom/>",
+    );
+    let seed = common::package(
+        &body(&[t("AB"), floating(1), t("CD"), second, t("GH")]),
+        &[("a.png", common::png())],
+    );
+    let (mut session, before, after) = check_move(&seed, 0, &["AB|1CD|2GHEF"]);
+    assert_eq!(drawing_source(&after, 1), drawing_source(&before, 1));
+    let moved = drawing_source(&after, 2).unwrap();
+    assert!(moved.contains(MOVED_EXTENT), "{moved}");
+    assert!(moved.contains("<wp:wrapTopAndBottom/>"), "{moved}");
+    apply(&mut session, typing(1));
+    assert_eq!(layout(&export(&session.document)), ["AxB|1CD|2GHEF"]);
+}
+
+/// Moving a picture writes its paragraph again; a run of two pictures
+/// elsewhere in it keeps both as they were.
+#[test]
+fn moving_another_picture_leaves_a_run_of_two_as_it_was() {
+    let seed = common::package(
+        &format!(
+            "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+            [t("AB"), floating(1), t("CD"), floating(2), t("GH")].concat(),
+            floating(3)
+        ),
+        &[("a.png", common::png())],
+    );
+    let (_, before, after) = check_move(&seed, 1, &["AB|1CD|2GH|3"]);
+    for id in [1, 2] {
+        assert_eq!(
+            drawing_source(&after, id),
+            drawing_source(&before, id),
+            "{id}"
+        );
+    }
+    assert!(drawing_source(&after, 3).unwrap().contains(MOVED_EXTENT));
+}
+
+/// Undoing the move of a picture Word wrote with a VML fallback brings the
+/// fallback back.
+#[test]
+fn undoing_a_move_restores_the_vml_fallback() {
+    for (name, children, expected) in [
+        (
+            "in text",
+            vec![t("AB"), alternate(), t("CD")],
+            "AB|7<F>{V}CDEF",
+        ),
+        ("own run", vec![alternate()], "|7<F>{V}EF"),
+    ] {
+        let seed = common::package(&body(&children), &[("a.png", common::png())]);
+        let moved = expected.replace("<F>{V}", "");
+        let (_, _, after) = check_move(&seed, 0, &[moved.as_str()]);
+        assert!(
+            drawing_source(&after, 7).unwrap().contains(MOVED_EXTENT),
+            "{name}"
+        );
+    }
+}
+
+/// A picture written again without a change to its frame keeps its source.
+#[test]
+fn an_unchanged_picture_written_again_keeps_its_source() {
+    let seed = body(&[t("AB"), floating(1), inline(2), t("CD")]);
+    let mut session = common::Session::new(load(&seed));
+    let before = export(&session.document);
+    apply(&mut session, replace(1, 6, ""));
+    let after = export(&session.document);
+    assert_eq!(layout(&after), ["A|1DEF"]);
+    assert_eq!(drawing_source(&after, 1), drawing_source(&before, 1));
+}
+
+/// Other children Word writes in a run (a rendered page break, a shape with
+/// a fallback) do not keep an inline object in a run with text.
+#[test]
+fn an_inline_picture_among_other_run_children_leaves_the_text_to_the_run() {
+    for (name, children) in [
+        (
+            "rendered page break",
+            vec![
+                t("AB"),
+                floating(1),
+                inline(2),
+                "<w:lastRenderedPageBreak/>".into(),
+                t("CD"),
+            ],
+        ),
+        (
+            "alternate content",
+            vec![t("AB"), alternate(), inline(2), t("CD")],
+        ),
+    ] {
+        let document = load(&body(&children));
+        assert_eq!(
+            document.rendered_paragraph_text(0),
+            "AB\u{fffc}CDEF",
+            "{name}"
+        );
+        check(
+            &format!("{name}: typing"),
+            &body(&children),
+            typing(1),
+            gives(&[layout(&export(&document))[0]
+                .replacen('A', "Ax", 1)
+                .as_str()]),
+        );
+    }
 }
