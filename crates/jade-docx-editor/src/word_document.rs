@@ -258,34 +258,26 @@ impl BuiltinParagraphStyle {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RemovedRunProperties(Vec<(XmlNodeId, Vec<(usize, XmlNode)>)>);
 
-/// The child tags of the `properties` element (`w:rPr`, `w:pPr`) of the
-/// `element` (`w:r`, `w:p`) at `node_id`.
-fn declared_property_tags<'a>(
-    raw: Option<&'a DocxXmlDocument>,
+/// Checks whether the run at `node_id` declares a property in its `w:rPr`.
+fn declared_run_properties(
+    raw: Option<&DocxXmlDocument>,
     node_id: Option<XmlNodeId>,
-    element: &str,
-    properties: &str,
-) -> Vec<&'a str> {
-    node_id
+) -> impl Fn(&str) -> bool + '_ {
+    let children = node_id
         .and_then(|id| raw.and_then(|raw| raw.element(id)))
-        .filter(|node| node.name == element)
+        .filter(|node| node.name == "w:r")
         .and_then(|node| {
             node.children.iter().find_map(|child| match child {
-                XmlNode::Element(child) if child.name == properties => Some(child),
+                XmlNode::Element(child) if child.name == "w:rPr" => Some(child.children.as_slice()),
                 _ => None,
             })
         })
-        .map(|properties| {
-            properties
-                .children
-                .iter()
-                .filter_map(|child| match child {
-                    XmlNode::Element(element) => Some(element.name.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    move |tag| {
+        children
+            .iter()
+            .any(|child| matches!(child, XmlNode::Element(element) if element.name == tag))
+    }
 }
 
 /// Replaces the paragraph properties `old` resolves to with what `new`
@@ -42871,23 +42863,17 @@ impl WordDocument {
         restored
     }
 
-    /// The XML element of each run of `paragraph` (paragraph `index`), and,
-    /// for a note's paragraph, the note part that holds them: the body's XML
-    /// does not. Looked up there, a property a footnote's run declares read
-    /// as its old style's, and a style set on the note took the run's italic.
-    fn run_xml_ids(
+    /// The XML bindings of the runs in a note paragraph and the note part
+    /// that holds them. Other paragraphs already carry their body bindings.
+    fn note_run_xml_ids(
         &self,
         index: usize,
         paragraph: &Paragraph,
-    ) -> (Option<DocxXmlDocument>, Vec<Option<XmlNodeId>>) {
-        match self.note_paragraph_xml(index) {
-            Some((_, raw, id)) => {
-                let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
-                let ids = bound.runs.iter().map(|run| run.node_id).collect();
-                (Some(raw), ids)
-            }
-            None => (None, paragraph.runs.iter().map(|run| run.node_id).collect()),
-        }
+    ) -> Option<(DocxXmlDocument, Vec<Option<XmlNodeId>>)> {
+        let (_, raw, id) = self.note_paragraph_xml(index)?;
+        let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
+        let ids = bound.runs.iter().map(|run| run.node_id).collect();
+        Some((raw, ids))
     }
 
     /// Gives the runs at `runs` of `paragraph_index`, which were styled by
@@ -42955,8 +42941,11 @@ impl WordDocument {
             return;
         };
         let style = crate::commands::delete_text::style_of(paragraph);
-        let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
-        let raw = note_raw.as_ref().or(self.raw_document.as_ref());
+        let note = self.note_run_xml_ids(paragraph_index, paragraph);
+        let raw = note
+            .as_ref()
+            .map(|(raw, _)| raw)
+            .or(self.raw_document.as_ref());
         let resolve_inherited = |character_style: Option<Rc<str>>| {
             let character = RunProperties {
                 style: character_style,
@@ -42979,10 +42968,13 @@ impl WordDocument {
         const MAX_CACHED_CHARACTER_STYLES: usize = 8;
         let mut inherited = HashMap::new();
         let mut restyled = Vec::new();
-        for (index, run) in paragraph.runs.iter().enumerate() {
-            if !runs.contains(&index) {
-                continue;
-            }
+        for (index, run) in paragraph
+            .runs
+            .iter()
+            .enumerate()
+            .take(runs.end)
+            .skip(runs.start)
+        {
             let Some(props) = run.properties.as_ref() else {
                 continue;
             };
@@ -42998,10 +42990,11 @@ impl WordDocument {
                 uncached = resolve_inherited(props.style.clone());
                 &uncached
             };
-            let declared = declared_property_tags(raw, run_ids[index], "w:r", "w:rPr");
+            let id = note.as_ref().map_or(run.node_id, |(_, ids)| ids[index]);
+            let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, old, new, |tag| declared.contains(&tag));
-            release_inherited_fonts(&mut props, |tag| declared.contains(&tag));
+            rebase_run_style_properties(&mut props, old, new, declared);
+            release_inherited_fonts(&mut props, declared);
             restyled.push((index, props));
         }
         let restyled_any = !restyled.is_empty();
@@ -43045,8 +43038,11 @@ impl WordDocument {
             .properties
             .as_ref()
             .and_then(|props| props.style.as_deref());
-        let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
-        let raw = note_raw.as_ref().or(self.raw_document.as_ref());
+        let note = self.note_run_xml_ids(paragraph_index, paragraph);
+        let raw = note
+            .as_ref()
+            .map(|(raw, _)| raw)
+            .or(self.raw_document.as_ref());
         let mut restyled = Vec::new();
         for (index, previous) in changes {
             let Some(run) = paragraph.runs.get(*index) else {
@@ -43075,10 +43071,11 @@ impl WordDocument {
                 Self::apply_theme_fonts_to_run_props(&mut old, theme);
                 Self::apply_theme_fonts_to_run_props(&mut new, theme);
             }
-            let declared = declared_property_tags(raw, run_ids[*index], "w:r", "w:rPr");
+            let id = note.as_ref().map_or(run.node_id, |(_, ids)| ids[*index]);
+            let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, &old, &new, |tag| declared.contains(&tag));
-            release_inherited_fonts(&mut props, |tag| declared.contains(&tag));
+            rebase_run_style_properties(&mut props, &old, &new, declared);
+            release_inherited_fonts(&mut props, declared);
             restyled.push((*index, props));
         }
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
