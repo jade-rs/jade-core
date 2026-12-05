@@ -42957,16 +42957,9 @@ impl WordDocument {
         let style = crate::commands::delete_text::style_of(paragraph);
         let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
         let raw = note_raw.as_ref().or(self.raw_document.as_ref());
-        let mut restyled = Vec::new();
-        for (index, run) in paragraph.runs.iter().enumerate() {
-            if !runs.contains(&index) {
-                continue;
-            }
-            let Some(props) = run.properties.as_ref() else {
-                continue;
-            };
+        let resolve_inherited = |character_style: Option<Rc<str>>| {
             let character = RunProperties {
-                style: props.style.clone(),
+                style: character_style,
                 ..Default::default()
             };
             let mut old = styles
@@ -42979,9 +42972,35 @@ impl WordDocument {
                 Self::apply_theme_fonts_to_run_props(&mut old, theme);
                 Self::apply_theme_fonts_to_run_props(&mut new, theme);
             }
+            (old, new)
+        };
+        // Paragraph styles and the theme are fixed for this edit. Bound the
+        // scratch space for paragraphs with a different style on every run.
+        const MAX_CACHED_CHARACTER_STYLES: usize = 8;
+        let mut inherited = HashMap::new();
+        let mut restyled = Vec::new();
+        for (index, run) in paragraph.runs.iter().enumerate() {
+            if !runs.contains(&index) {
+                continue;
+            }
+            let Some(props) = run.properties.as_ref() else {
+                continue;
+            };
+            let key = props.style.as_deref();
+            let uncached;
+            let (old, new) = if inherited.len() < MAX_CACHED_CHARACTER_STYLES {
+                inherited
+                    .entry(key)
+                    .or_insert_with(|| resolve_inherited(props.style.clone()))
+            } else if let Some(cached) = inherited.get(&key) {
+                cached
+            } else {
+                uncached = resolve_inherited(props.style.clone());
+                &uncached
+            };
             let declared = declared_property_tags(raw, run_ids[index], "w:r", "w:rPr");
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, &old, &new, |tag| declared.contains(&tag));
+            rebase_run_style_properties(&mut props, old, new, |tag| declared.contains(&tag));
             release_inherited_fonts(&mut props, |tag| declared.contains(&tag));
             restyled.push((index, props));
         }
