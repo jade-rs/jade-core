@@ -4,7 +4,8 @@ import re
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
 from generate_windows_script_cases import write
 
-BORDER = '<w:{0} w:val="single" w:sz="8" w:space="2" w:color="174D81"/>'
+BORDER_INK = '174D81'
+BORDER = '<w:{0} w:val="single" w:sz="8" w:space="2" w:color="{1}"/>'
 
 
 def bordered_picture_variants():
@@ -24,7 +25,7 @@ def generate_bordered_pictures(output, fixtures=FIXTURES):
         assert all(f'Paint order sample line {i}' in p[0] for i, p in enumerate(paragraphs, 1))
         targets = {'bottom': (1,), 'box': (1,), 'join-before': (0, 1), 'join-after': (1, 2)}
         edges = ('bottom',) if mode == 'bottom' else ('top', 'left', 'bottom', 'right', 'between')
-        borders = '<w:pBdr>' + ''.join(BORDER.format(edge) for edge in edges) + '</w:pBdr>'
+        borders = '<w:pBdr>' + ''.join(BORDER.format(edge, BORDER_INK) for edge in edges) + '</w:pBdr>'
         for index in reversed(targets[mode]):
             paragraph = paragraphs[index]
             changed = paragraph[0].replace('<w:pPr>', '<w:pPr>' + borders, 1)
