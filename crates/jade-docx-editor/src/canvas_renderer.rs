@@ -30426,10 +30426,14 @@ where
         // A leading column break that was placed by continuous-section fit
         // has no text band in the old column. Apply keep and widow rules when
         // the text restarts in the destination column.
-        let placed_leading_column_break = self.continuous_anchor_advance
-            == Some(float_lookahead::ContinuousAnchorAdvance::KeepColumnBreak)
-            && owns_fixed_clearance
-            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        use float_lookahead::ContinuousAnchorAdvance;
+        let keeps_column = match self.continuous_anchor_advance {
+            Some(ContinuousAnchorAdvance::KeepColumnBreak) => owns_fixed_clearance,
+            Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak) => true,
+            _ => false,
+        };
+        let placed_leading_column_break =
+            keeps_column && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let before_content = section_break_without_content || placed_leading_column_break;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         let keep_next_enabled = keep_next_enabled && !before_content;

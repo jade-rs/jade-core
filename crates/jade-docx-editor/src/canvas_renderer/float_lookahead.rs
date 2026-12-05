@@ -39,6 +39,7 @@ pub(super) struct ContinuousSectionFloats {
     anchor: usize,
     anchor_before_page_end: bool,
     leading_columns: usize,
+    opening_column_breaks: Vec<(usize, usize)>,
     deferred_advance: Option<ContinuousAnchorAdvance>,
     deferred_page: Cell<Option<usize>>,
     shared_page: Cell<Option<usize>>,
@@ -51,6 +52,7 @@ pub(super) enum ContinuousAnchorAdvance {
     BeforeParagraph,
     AtLeadingColumnBreak,
     KeepColumnBreak,
+    KeepOpeningColumnBreak,
 }
 
 impl ContinuousSectionFloats {
@@ -59,6 +61,22 @@ impl ContinuousSectionFloats {
         element: usize,
         page: usize,
     ) -> Option<ContinuousAnchorAdvance> {
+        if self.deferred_page.get() == Some(page)
+            && self
+                .opening_column_breaks
+                .last()
+                .is_some_and(|&(marker, _)| marker == element)
+        {
+            return Some(ContinuousAnchorAdvance::AtLeadingColumnBreak);
+        }
+        if self.shared_page.get() == Some(page)
+            && self
+                .opening_column_breaks
+                .iter()
+                .any(|&(marker, _)| marker == element)
+        {
+            return Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak);
+        }
         if element != self.anchor {
             return None;
         }
@@ -108,7 +126,8 @@ impl FloatLookahead {
 
     pub(super) fn record_continuous_fit(&self, page: usize, fits: bool) {
         if let Some(continuous) = &self.continuous_section {
-            if continuous.deferred_advance.is_some() {
+            if continuous.deferred_advance.is_some() || !continuous.opening_column_breaks.is_empty()
+            {
                 if fits {
                     continuous.shared_page.set(Some(page));
                 } else {
@@ -420,6 +439,8 @@ where
         }
         let elements = &document.body.as_ref()?.elements;
         let mut anchors = Vec::new();
+        let mut column = 0;
+        let mut opening_column_breaks = Vec::new();
         let mut exact_opening_height = 0.0;
         let opening_limit =
             (self.effective_body_bottom() - self.effective_body_top()).max(0.0) * count as f64;
@@ -434,7 +455,7 @@ where
             }) {
                 break;
             }
-            let first_break = first_leading_page_end(paragraph, 0, count);
+            let first_break = first_leading_page_end(paragraph, column, count);
             if first_break.is_none()
                 && paragraph
                     .runs
@@ -481,7 +502,8 @@ where
                 if !page_top_bottom_drawing(layout) {
                     continue;
                 }
-                let column = leading_drawing_column(paragraph, run_index, 0, count).unwrap_or(0);
+                let drawing_column =
+                    leading_drawing_column(paragraph, run_index, column, count).unwrap_or(column);
                 objects.push(LookaheadObject {
                     run_index,
                     kind,
@@ -490,7 +512,10 @@ where
                     layout: layout.clone(),
                     allow_overlap: None,
                     grouped_square_picture: false,
-                    anchor_column: Some((columns.start_x(column), columns.width(column))),
+                    anchor_column: Some((
+                        columns.start_x(drawing_column),
+                        columns.width(drawing_column),
+                    )),
                 });
             }
             if !objects.is_empty() {
@@ -502,7 +527,8 @@ where
                     .count();
                 let deferred_advance = if first_break.is_none() && leading_columns == 1 {
                     let first = &objects[0];
-                    if first.anchor_column == Some((columns.start_x(0), columns.width(0))) {
+                    if first.anchor_column == Some((columns.start_x(column), columns.width(column)))
+                    {
                         Some(ContinuousAnchorAdvance::BeforeParagraph)
                     } else {
                         Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
@@ -517,6 +543,7 @@ where
                     anchor,
                     anchor_before_page_end: first_break.is_some(),
                     leading_columns,
+                    opening_column_breaks: opening_column_breaks.clone(),
                     deferred_advance,
                     deferred_page: Cell::new(None),
                     shared_page: Cell::new(None),
@@ -524,13 +551,44 @@ where
                     objects,
                 }));
             }
-            // Once the opening itself changes flow, it no longer describes
-            // a common band beneath the one-column section.
-            if paragraph.runs.iter().any(|run| {
-                run.text
-                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
-            }) {
+            // A standalone column break starts another column on the
+            // same physical page. Its trailing empty line belongs there.
+            // Hard page breaks and mixed-content breaks end this scan.
+            if first_break.is_some()
+                || paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+            {
                 break;
+            }
+            if paragraph
+                .runs
+                .iter()
+                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
+            {
+                let stand_alone = paragraph.runs.iter().all(|run| {
+                    run.revision.is_none()
+                        && run.image.is_none()
+                        && run.text_box.is_none()
+                        && run.math.is_none()
+                        && run.field.is_none()
+                        && run.footnote_reference_ids.is_empty()
+                        && run.endnote_reference_ids.is_empty()
+                        && run
+                            .text
+                            .chars()
+                            .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                });
+                if !stand_alone {
+                    break;
+                }
+                column += paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.len())
+                    .sum::<usize>();
+                opening_column_breaks.push((anchor, column));
             }
             // Exact line spacing gives a lower bound on the opening's
             // height. Once even that cannot fit in the physical page's
@@ -1161,9 +1219,6 @@ where
         }) {
             return Ok(false);
         }
-        let Some(opening) = body.elements.get(continuous.opening..continuous.anchor) else {
-            return Ok(false);
-        };
         let saved_y = self.current_y;
         let saved_spacing = self.trailing_spacing_after;
         self.current_y = natural_end + lookahead.space_after;
@@ -1202,16 +1257,59 @@ where
             let saved_column = std::mem::replace(&mut self.column_index, 0);
             self.trailing_spacing_after = None;
             let fits = (|| {
-                let opening_height = if opening.is_empty() {
-                    0.0
-                } else {
-                    self.measure_elements_height(
-                        opening,
+                let mut prefix_start = continuous.opening;
+                for &(marker, destination) in &continuous.opening_column_breaks {
+                    let available = bottom - self.current_y;
+                    let before = self.measure_elements_height(
+                        &body.elements[prefix_start..marker],
                         options,
                         numbering_part,
                         counter,
                         deleted,
-                        continuous.opening,
+                        prefix_start,
+                        continuous.section,
+                        keep_next::Measure::Whole { past: available },
+                    )?;
+                    if before > available + epsilon {
+                        return Ok(false);
+                    }
+                    self.current_y = start;
+                    self.column_index = destination;
+                    self.trailing_spacing_after = None;
+                    let Some(paragraph) = body.elements[marker].as_paragraph() else {
+                        return Ok(false);
+                    };
+                    let mut empty = paragraph.clone();
+                    for run in &mut empty.runs {
+                        run.replace_text_range(0..run.text.len(), "");
+                    }
+                    let tail = BodyElement::from_paragraph(empty);
+                    let marker_height = self.measure_elements_height(
+                        std::slice::from_ref(&tail),
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        marker,
+                        continuous.section,
+                        keep_next::Measure::Whole {
+                            past: bottom - start,
+                        },
+                    )?;
+                    self.current_y += marker_height;
+                    prefix_start = marker + 1;
+                }
+                let available = bottom - self.current_y;
+                let opening_height = if prefix_start == continuous.anchor {
+                    0.0
+                } else {
+                    self.measure_elements_height(
+                        &body.elements[prefix_start..continuous.anchor],
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        prefix_start,
                         continuous.section,
                         keep_next::Measure::Whole { past: available },
                     )?
@@ -1241,9 +1339,9 @@ where
                     )?;
                     return Ok(self.current_y + measured <= bottom + epsilon);
                 }
-                self.column_index = continuous
-                    .leading_columns
+                self.column_index = (self.column_index + continuous.leading_columns)
                     .min(self.column_layout.count() - 1);
+                self.current_y = start;
                 let mut anchor = paragraph.clone();
                 for run in &mut anchor.runs {
                     let n = run
