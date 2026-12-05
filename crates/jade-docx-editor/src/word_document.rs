@@ -14868,6 +14868,15 @@ impl WordDocument {
         targets: Option<&RevisionTargets>,
         snapshot_on_failure: bool,
     ) -> Result<usize, String> {
+        // A field deleted whole is one change, whichever of its deletions
+        // a review ID names: saved, its parts can be in separate wrappers.
+        let whole_fields = id_filter
+            .filter(|_| targets.is_none())
+            .and_then(|filter| self.whole_field_deletion_ids(filter));
+        let id_filter = match &whole_fields {
+            Some(ids) => Some(RevisionIdFilter::Set(ids)),
+            None => id_filter,
+        };
         let paragraph_count = self.paragraph_count();
         let Some((start_paragraph, end_paragraph)) =
             self.revision_decision_bounds(start_paragraph, end_paragraph, targets)?
@@ -36902,23 +36911,23 @@ impl WordDocument {
                 else {
                     return false;
                 };
-                // The field's runs are siblings, in the paragraph or in one
-                // hyperlink or content control.
+                // The field's code runs are siblings, in the paragraph or in
+                // one hyperlink or content control, with nothing between
+                // them a deletion cannot take along.
                 event_counts.get(&first) == Some(&1)
                     && event_counts.get(&last) == Some(&1)
                     && container.id == last_container.id
-                    && paragraph.runs[span.clone()]
-                        .iter()
-                        .all(|run| run.revision.is_none())
+                    && paragraph.runs[span.clone()].iter().all(|run| {
+                        if zero_width.protects_field_code(run) {
+                            run.revision.is_none()
+                        } else {
+                            field_result_run_is_deletable(run)
+                        }
+                    })
                     && container
                         .children
                         .get(xml_first..=xml_last)
-                        .is_some_and(|nodes| {
-                            // Adjacent runs can share one deletion wrapper.
-                            nodes.iter().all(
-                                |node| matches!(node, XmlNode::Element(run) if run.name == "w:r"),
-                            )
-                        })
+                        .is_some_and(|nodes| nodes.iter().all(goes_with_field_deletion))
             })
             .flat_map(|span| paragraph.runs[span].iter())
             .filter_map(|run| run.node_id.filter(|_| zero_width.protects_field_code(run)))
@@ -36951,8 +36960,14 @@ impl WordDocument {
             |run: &Run| run.node_id.is_some_and(|id| covered_code.contains(&id));
         // Keep unmodeled drawings bound to the source when marking their
         // runs deleted, so rejecting the change can restore them.
-        let preserves_source =
-            |run: &Run| covers_field_code(run) || zero_width.holds_opaque_drawing(run);
+        // A computed field's result (PAGE) has no text in the model, only in
+        // its source run: rebuilt without it, the run became a new field
+        // outside the deletion.
+        let preserves_source = |run: &Run| {
+            covers_field_code(run)
+                || zero_width.holds_opaque_drawing(run)
+                || (run.text.is_empty() && run.field.is_some() && run.node_id.is_some())
+        };
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
@@ -39454,6 +39469,81 @@ impl WordDocument {
         self.expand_simple_field(index, source, first, last);
     }
 
+    /// The review IDs `filter` names, with those of every other deletion of
+    /// a complex field the named deletions are part of, when all of that
+    /// field (its code and result) is deleted. A field's parts in separate
+    /// wrappers (around a bookmark, or across a hyperlink's edge) each have
+    /// their own ID; deciding one alone would leave half a field. `None`
+    /// when no field widens the filter.
+    fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
+        let deletion_id = |run: &Run| {
+            run.revision
+                .as_ref()
+                .filter(|mark| mark.kind == RevisionKind::Deleted)
+                .and_then(|mark| mark.id.clone())
+        };
+        let mut widened = HashSet::new();
+        for index in 0..self.paragraph_count() {
+            if !self.rewrites_simple_fields(index) {
+                continue;
+            }
+            let Some(paragraph) = self.paragraph(index) else {
+                continue;
+            };
+            if !paragraph.runs.iter().any(|run| {
+                run.revision
+                    .as_ref()
+                    .is_some_and(|mark| filter.matches(mark.id.as_deref()))
+            }) {
+                continue;
+            }
+            let zero_width = self.zero_width_runs(index);
+            let mut depth = 0usize;
+            let mut first = 0usize;
+            for (at, run) in paragraph.runs.iter().enumerate() {
+                let Some(chars) = zero_width.field_chars(run) else {
+                    continue;
+                };
+                if depth > 0 && chars.closes >= depth {
+                    let ids: Option<Vec<String>> =
+                        paragraph.runs[first..=at].iter().map(deletion_id).collect();
+                    if let Some(ids) = ids.filter(|ids| {
+                        ids.iter().any(|id| filter.matches(Some(id)))
+                            && ids.iter().any(|id| !filter.matches(Some(id)))
+                    }) {
+                        widened.extend(ids);
+                    }
+                }
+                depth = depth.saturating_sub(chars.closes);
+                if depth == 0 && chars.opens > 0 {
+                    first = at;
+                }
+                depth += chars.opens;
+            }
+        }
+        if widened.is_empty() {
+            return None;
+        }
+        // The IDs the filter names elsewhere stay named.
+        match filter {
+            RevisionIdFilter::One(id) => {
+                widened.insert(id.to_string());
+            }
+            RevisionIdFilter::Set(ids) => widened.extend(ids.iter().cloned()),
+        }
+        Some(widened)
+    }
+
+    /// Whether a tracked deletion in the paragraph at surface `index` can
+    /// rewrite its simple fields: one in the main document part. Other
+    /// stories keep their XML in their own parts.
+    pub(crate) fn rewrites_simple_fields(&self, index: usize) -> bool {
+        matches!(
+            self.paragraph_surfaces.get(index),
+            Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
+        )
+    }
+
     /// Rewrites each `w:fldSimple` whose whole result lies in `start..end`
     /// of the paragraph at surface `index` as the complex field it stands
     /// for, as [`Self::expand_simple_field_cut_at`] does.
@@ -39462,11 +39552,7 @@ impl WordDocument {
     /// saves that code as deleted field characters and `w:delInstrText`: a
     /// `w:fldSimple` cannot go in a `w:del`.
     fn expand_simple_fields_within(&mut self, index: usize, start: usize, end: usize) {
-        // Other stories keep their XML in their own parts.
-        if !matches!(
-            self.paragraph_surfaces.get(index),
-            Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
-        ) {
+        if !self.rewrites_simple_fields(index) {
             return;
         }
         loop {
@@ -39485,7 +39571,7 @@ impl WordDocument {
                         Some(span) => {
                             span.2 = run_index;
                             span.4 = to;
-                            span.5 &= run.revision.is_none();
+                            span.5 &= field_result_run_is_deletable(run);
                         }
                         None => spans.push((
                             source,
@@ -39493,24 +39579,33 @@ impl WordDocument {
                             run_index,
                             position,
                             to,
-                            run.revision.is_none(),
+                            field_result_run_is_deletable(run),
                         )),
                     }
                 }
                 position = to;
             }
-            let Some((source, first, last)) = spans
-                .into_iter()
-                .find(|&(source, _, _, from, to, unmarked)| {
-                    unmarked
-                        && from < to
-                        && start <= from
-                        && to <= end
-                        && raw
-                            .element(source)
-                            .is_some_and(|element| element.name == "w:fldSimple")
-                })
-                .map(|(source, first, last, ..)| (source, first, last))
+            // Only a field the deletion will then take whole, as
+            // `covered_complex_field_code` decides: a computed field (PAGE)
+            // has no text in the model and is inside the range, not at its
+            // edge.
+            let Some((source, first, last)) =
+                spans
+                    .into_iter()
+                    .find(|&(source, _, _, from, to, deletable)| {
+                        let inside = if from == to {
+                            start < from && to < end
+                        } else {
+                            start <= from && to <= end
+                        };
+                        deletable && inside && raw.element(source).is_some_and(|element| {
+                            element.name == "w:fldSimple" && element.children.iter().all(|child| {
+                                matches!(child, XmlNode::Element(data) if data.name == "w:fldData")
+                                    || goes_with_field_deletion(child)
+                            })
+                        })
+                    })
+                    .map(|(source, first, last, ..)| (source, first, last))
             else {
                 return;
             };
@@ -49343,6 +49438,29 @@ fn has_unhandled_paragraph_mark_revision(
         }
         _ => false,
     })
+}
+
+/// Whether `node`, between a field's first and last code run, goes into a
+/// deletion of the whole field: a run, a proofing or bookmark marker, which
+/// stay where they are, or a hyperlink or tracked insertion holding only
+/// these.
+fn goes_with_field_deletion(node: &XmlNode) -> bool {
+    match node {
+        XmlNode::Element(element) => match element.name.as_str() {
+            "w:r" | "w:proofErr" | "w:bookmarkStart" | "w:bookmarkEnd" => true,
+            "w:hyperlink" | "w:ins" => element.children.iter().all(goes_with_field_deletion),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// Whether a run of a field's result can go into a deletion of the whole
+/// field: one not yet deleted. A tracked insertion stays one around it.
+fn field_result_run_is_deletable(run: &Run) -> bool {
+    run.revision
+        .as_ref()
+        .is_none_or(|mark| mark.kind == RevisionKind::Inserted)
 }
 
 fn collect_safe_paragraph_mark_revision_ids(

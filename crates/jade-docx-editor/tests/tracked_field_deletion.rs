@@ -1,15 +1,20 @@
 //! #1355: with changes tracked, deleting a range that covers a whole field
 //! marks all of it deleted, as Word does: the field characters' runs, the
-//! instruction (saved as `w:delInstrText`) and the result. Accepting leaves
-//! no field; rejecting gives the field back as it was. This holds for a
-//! simple field (`w:fldSimple`) and for a field inside a hyperlink or a
-//! content control, and a deletion inside the result leaves the field.
+//! instruction (saved as `w:delInstrText`) and the result, under one review
+//! ID. Accepting leaves no field; rejecting gives the field back as it was.
+//! This holds for a simple field (`w:fldSimple`), one Word computes (PAGE),
+//! one whose result holds proofing marks, bookmarks or a hyperlink, and a
+//! field inside a hyperlink or a content control. A deletion inside the
+//! result leaves the field, and undo gives a note's field back.
 
 use jade_docx_editor::commands::delete_text::{DeleteDirection, DeleteTextCommand};
 use jade_docx_editor::word_document::{RevisionSession, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
+use std::io::Write as _;
 
 mod common;
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
 const COMPLEX: &str = concat!(
     r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
@@ -22,19 +27,33 @@ const COMPLEX: &str = concat!(
 const SIMPLE: &str =
     r#"<w:fldSimple w:instr=" REF Target "><w:r><w:t>0123</w:t></w:r></w:fldSimple>"#;
 
-/// The paragraph "Xa", `field`, "bY", with `field` wrapped by `wrap`.
-fn body(field: &str, wrap: Wrap) -> String {
-    let field = match wrap {
-        Wrap::None => field.to_string(),
-        Wrap::Hyperlink => format!(r#"<w:hyperlink w:anchor="Target">{field}</w:hyperlink>"#),
-        Wrap::Sdt => format!(
-            r#"<w:sdt><w:sdtPr><w:id w:val="7"/></w:sdtPr><w:sdtContent>{field}</w:sdtContent></w:sdt>"#
-        ),
-    };
-    format!(
-        r#"<w:p><w:r><w:t>Xa</w:t></w:r>{field}<w:r><w:t>bY</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
-    )
-}
+/// A field whose result Word computes: the model does not read its text.
+const PAGE: &str = r#"<w:fldSimple w:instr=" PAGE "><w:r><w:t>7</w:t></w:r></w:fldSimple>"#;
+
+const SIMPLE_PROOFING: &str = concat!(
+    r#"<w:fldSimple w:instr=" REF Target "><w:proofErr w:type="spellStart"/>"#,
+    r#"<w:r><w:t>0123</w:t></w:r><w:proofErr w:type="spellEnd"/></w:fldSimple>"#,
+);
+
+const SIMPLE_BOOKMARK: &str = concat!(
+    r#"<w:fldSimple w:instr=" REF Target "><w:bookmarkStart w:id="5" w:name="Inner"/>"#,
+    r#"<w:r><w:t>0123</w:t></w:r><w:bookmarkEnd w:id="5"/></w:fldSimple>"#,
+);
+
+const SIMPLE_LINK: &str = concat!(
+    r#"<w:fldSimple w:instr=" REF Target "><w:hyperlink w:anchor="Target">"#,
+    r#"<w:r><w:t>0123</w:t></w:r></w:hyperlink></w:fldSimple>"#,
+);
+
+const COMPLEX_MARKS: &str = concat!(
+    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+    r#"<w:r><w:instrText xml:space="preserve"> REF Target </w:instrText></w:r>"#,
+    r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+    r#"<w:bookmarkStart w:id="5" w:name="Inner"/><w:proofErr w:type="spellStart"/>"#,
+    r#"<w:r><w:t>0123</w:t></w:r>"#,
+    r#"<w:proofErr w:type="spellEnd"/><w:bookmarkEnd w:id="5"/>"#,
+    r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+);
 
 #[derive(Clone, Copy, Debug)]
 enum Wrap {
@@ -43,49 +62,113 @@ enum Wrap {
     Sdt,
 }
 
+fn wrapped(field: &str, wrap: Wrap) -> String {
+    match wrap {
+        Wrap::None => field.to_string(),
+        Wrap::Hyperlink => format!(r#"<w:hyperlink w:anchor="Target">{field}</w:hyperlink>"#),
+        Wrap::Sdt => format!(
+            r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{field}</w:sdtContent></w:sdt>"#
+        ),
+    }
+}
+
+/// The paragraph "Xa", `field`, "bY", with `field` wrapped by `wrap`.
+fn body(field: &str, wrap: Wrap) -> String {
+    let field = wrapped(field, wrap);
+    format!(
+        r#"<w:p><w:r><w:t>Xa</w:t></w:r>{field}<w:r><w:t>bY</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+    )
+}
+
 fn tracking(bytes: &[u8]) -> WordDocument {
     let mut document = common::load(bytes);
+    start_tracking(&mut document);
+    document
+}
+
+fn start_tracking(document: &mut WordDocument) {
     document.set_revision_session(Some(RevisionSession {
         author: Some("Me".into()),
         date: Some("2026-12-05T00:00:00Z".into()),
         date_utc: None,
     }));
-    document
 }
 
 fn export(document: &WordDocument) -> Vec<u8> {
     document.export_docx().expect("export")
 }
 
-fn decided(bytes: &[u8], accept: bool) -> String {
+fn decided(bytes: &[u8], accept: bool, id: Option<&str>) -> String {
     let mut document = common::load(bytes);
     if accept {
-        document.accept_revisions(None, None, None, None).unwrap();
+        document.accept_revisions(None, None, None, id).unwrap();
     } else {
-        document.reject_revisions(None, None, None, None).unwrap();
+        document.reject_revisions(None, None, None, id).unwrap();
     }
     common::document_xml(&document)
+}
+
+fn first_paragraph(xml: &str) -> String {
+    let start = xml.find("<w:p>").or_else(|| xml.find("<w:p ")).unwrap();
+    let end = xml[start..].find("</w:p>").unwrap() + start;
+    xml[start..end].to_string()
+}
+
+fn parse(paragraph: &str) -> roxmltree::Document<'static> {
+    let xml = format!(r#"<root xmlns:w="{W}">{paragraph}</w:p></root>"#);
+    roxmltree::Document::parse(Box::leak(xml.into_boxed_str())).unwrap()
+}
+
+fn shown_text(parsed: &roxmltree::Document<'_>) -> String {
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("t"))
+        .filter_map(|node| node.text())
+        .collect()
+}
+
+fn deletion_id(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    node.ancestors()
+        .find(|parent| parent.has_tag_name("del"))
+        .and_then(|parent| parent.attribute((W, "id")))
+        .map(str::to_owned)
+}
+
+fn is_field_part(node: &roxmltree::Node<'_, '_>) -> bool {
+    node.has_tag_name("fldChar")
+        || node.has_tag_name("instrText")
+        || node.has_tag_name("delInstrText")
+        || node.has_tag_name("fldSimple")
+}
+
+/// The model range from after "X" to after "b" in paragraph `index`, as
+/// rendered positions.
+fn whole_field_range(document: &WordDocument, index: usize) -> SelectionRange {
+    let text: String = document
+        .paragraph(index)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let start = text.find("Xa").unwrap() + 1;
+    let end = text.find("bY").unwrap() + 1;
+    SelectionRange::new(
+        document.model_to_rendered_text_position(TextPosition::new(index, start)),
+        document.model_to_rendered_text_position(TextPosition::new(index, end)),
+    )
 }
 
 /// Checks that rejecting gave the field back: the same text, the same
 /// instruction in the same container, and no revision left. A simple field
 /// comes back as the complex field Word saves it as; runs may split.
-fn check_restored(rejected: &str, original: &str, field: &str, wrap: Wrap, context: &str) {
-    let joined = |xml: &str| xml.replace("</w:t></w:r><w:r><w:t>", "");
-    if field == COMPLEX && matches!(wrap, Wrap::None) {
-        assert_eq!(joined(rejected), joined(original), "{context}: reject");
-        return;
-    }
-    let wrapped = format!(
-        r#"<root xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{rejected}</w:p></root>"#
+fn check_restored(rejected: &str, instruction: &str, shown: &str, wrap: Wrap, context: &str) {
+    let parsed = parse(rejected);
+    assert_eq!(
+        shown_text(&parsed),
+        format!("Xa{shown}bY"),
+        "{context}: reject: {rejected}"
     );
-    let parsed = roxmltree::Document::parse(&wrapped).unwrap();
-    let text: String = parsed
-        .descendants()
-        .filter(|node| node.has_tag_name("t"))
-        .filter_map(|node| node.text())
-        .collect();
-    assert_eq!(text, "Xa0123bY", "{context}: reject: {rejected}");
     for gone in ["del", "ins", "delText", "delInstrText"] {
         assert!(
             !parsed.descendants().any(|node| node.has_tag_name(gone)),
@@ -97,17 +180,11 @@ fn check_restored(rejected: &str, original: &str, field: &str, wrap: Wrap, conte
         .filter(|node| node.has_tag_name("instrText"))
         .collect();
     assert_eq!(instructions.len(), 1, "{context}: reject: {rejected}");
-    assert_eq!(instructions[0].text(), Some(" REF Target "), "{context}");
+    assert_eq!(instructions[0].text(), Some(instruction), "{context}");
     let kinds: Vec<_> = parsed
         .descendants()
         .filter(|node| node.has_tag_name("fldChar"))
-        .map(|node| {
-            node.attribute((
-                "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-                "fldCharType",
-            ))
-            .unwrap()
-        })
+        .map(|node| node.attribute((W, "fldCharType")).unwrap())
         .collect();
     assert_eq!(
         kinds,
@@ -131,22 +208,25 @@ fn check_restored(rejected: &str, original: &str, field: &str, wrap: Wrap, conte
     }
 }
 
-fn first_paragraph(xml: &str) -> String {
-    let start = xml.find("<w:p>").or_else(|| xml.find("<w:p ")).unwrap();
-    let end = xml[start..].find("</w:p>").unwrap() + start;
-    xml[start..end].to_string()
+/// Checks that accepting removed the field and the selected text.
+fn check_accepted(accepted: &str, context: &str) {
+    let parsed = parse(accepted);
+    assert!(
+        !parsed.descendants().any(|node| is_field_part(&node)),
+        "{context}: accept leaves the field: {accepted}"
+    );
+    assert_eq!(shown_text(&parsed), "XY", "{context}: accept: {accepted}");
 }
 
 /// Deletes "a" + the field + "b" with changes tracked and checks the saved
-/// deletion, accept, reject, a save and reopen, and undo and redo.
-fn check_whole_field(field: &str, wrap: Wrap) {
+/// deletion, accept, reject (all, or by the field's review ID), a save and
+/// reopen, and undo and redo.
+fn check_whole_field(field: &str, wrap: Wrap, instruction: &str, shown: &str) {
     let context = format!("{wrap:?} {field}");
     let source = common::package(&body(field, wrap), &[]);
-    let original = first_paragraph(&common::document_xml(&common::load(&source)));
     let mut session = common::Session::new(tracking(&source));
     let before = export(&session.document);
-    // "Xa" + "0123" + "bY": the range covers "a0123b".
-    let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 7));
+    let range = whole_field_range(&session.document, 0);
     session.run(Box::new(DeleteTextCommand::new(
         range,
         DeleteDirection::Backward,
@@ -156,17 +236,15 @@ fn check_whole_field(field: &str, wrap: Wrap) {
     let saved = first_paragraph(&common::part(&after, "word/document.xml"));
     assert!(saved.contains("<w:delInstrText"), "{context}: {saved}");
     assert!(!saved.contains("<w:instrText"), "{context}: {saved}");
-    let wrapped = format!(
-        r#"<root xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{saved}</w:p></root>"#
-    );
-    let parsed = roxmltree::Document::parse(&wrapped).unwrap();
+    assert!(!saved.contains("<w:fldSimple"), "{context}: {saved}");
+    let parsed = parse(&saved);
     for node in parsed.descendants().filter(|node| {
         node.has_tag_name("fldChar")
             || node.has_tag_name("delInstrText")
             || node.has_tag_name("delText")
     }) {
         assert!(
-            node.ancestors().any(|parent| parent.has_tag_name("del")),
+            deletion_id(node).is_some(),
             "{context}: {:?} outside w:del in {saved}",
             node.tag_name().name()
         );
@@ -176,28 +254,43 @@ fn check_whole_field(field: &str, wrap: Wrap) {
         ("saved", after.clone()),
         ("reopened", export(&common::load(&after))),
     ] {
-        let accepted = first_paragraph(&decided(&bytes, true));
-        assert!(
-            !accepted.contains("fldChar")
-                && !accepted.contains("instrText")
-                && !accepted.contains("InstrText")
-                && !accepted.contains("fldSimple")
-                && !accepted.contains("REF Target")
-                && !accepted.contains("0123"),
-            "{context} {label}: accept leaves the field: {accepted}"
-        );
-        assert!(
-            accepted.contains("X") && accepted.contains("Y"),
-            "{context} {label}: {accepted}"
-        );
-        let rejected = first_paragraph(&decided(&bytes, false));
-        check_restored(
-            &rejected,
-            &original,
-            field,
-            wrap,
-            &format!("{context} {label}"),
-        );
+        let context = format!("{context} {label}");
+        check_accepted(&first_paragraph(&decided(&bytes, true, None)), &context);
+        let rejected = first_paragraph(&decided(&bytes, false, None));
+        check_restored(&rejected, instruction, shown, wrap, &context);
+
+        // Saving gives new IDs, so take them from these bytes.
+        let saved = first_paragraph(&common::part(&bytes, "word/document.xml"));
+        let parsed = parse(&saved);
+        let mut ids: Vec<String> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name("fldChar") || node.has_tag_name("delInstrText"))
+            .filter_map(deletion_id)
+            .collect();
+        ids.dedup();
+        assert!(!ids.is_empty(), "{context}: {saved}");
+        for field_id in ids {
+            let accepted = first_paragraph(&decided(&bytes, true, Some(&field_id)));
+            let parsed = parse(&accepted);
+            assert!(
+                !parsed.descendants().any(|node| is_field_part(&node))
+                    && !shown_text(&parsed).contains(shown),
+                "{context}: accepting {field_id} leaves field parts: {accepted}"
+            );
+            let rejected = first_paragraph(&decided(&bytes, false, Some(&field_id)));
+            let parsed = parse(&rejected);
+            assert!(
+                parsed
+                    .descendants()
+                    .filter(|node| is_field_part(node))
+                    .all(|node| deletion_id(node).is_none())
+                    && !parsed
+                        .descendants()
+                        .any(|node| node.has_tag_name("delInstrText"))
+                    && shown_text(&parsed).contains(shown),
+                "{context}: rejecting {field_id} leaves field parts deleted: {rejected}"
+            );
+        }
     }
 
     session.undo();
@@ -208,32 +301,60 @@ fn check_whole_field(field: &str, wrap: Wrap) {
 
 #[test]
 fn a_whole_complex_field_is_deleted_with_its_code() {
-    check_whole_field(COMPLEX, Wrap::None);
+    check_whole_field(COMPLEX, Wrap::None, " REF Target ", "0123");
 }
 
 #[test]
 fn a_whole_simple_field_is_deleted_with_its_code() {
-    check_whole_field(SIMPLE, Wrap::None);
+    check_whole_field(SIMPLE, Wrap::None, " REF Target ", "0123");
 }
 
 #[test]
 fn a_whole_complex_field_in_a_hyperlink_is_deleted_with_its_code() {
-    check_whole_field(COMPLEX, Wrap::Hyperlink);
+    check_whole_field(COMPLEX, Wrap::Hyperlink, " REF Target ", "0123");
 }
 
 #[test]
 fn a_whole_simple_field_in_a_hyperlink_is_deleted_with_its_code() {
-    check_whole_field(SIMPLE, Wrap::Hyperlink);
+    check_whole_field(SIMPLE, Wrap::Hyperlink, " REF Target ", "0123");
 }
 
 #[test]
 fn a_whole_complex_field_in_a_content_control_is_deleted_with_its_code() {
-    check_whole_field(COMPLEX, Wrap::Sdt);
+    check_whole_field(COMPLEX, Wrap::Sdt, " REF Target ", "0123");
 }
 
 #[test]
 fn a_whole_simple_field_in_a_content_control_is_deleted_with_its_code() {
-    check_whole_field(SIMPLE, Wrap::Sdt);
+    check_whole_field(SIMPLE, Wrap::Sdt, " REF Target ", "0123");
+}
+
+#[test]
+fn a_whole_computed_simple_field_is_deleted_with_its_code() {
+    check_whole_field(PAGE, Wrap::None, " PAGE ", "7");
+}
+
+/// A complex field Word computes keeps its result run in the deletion: it
+/// is not authored again as a simple field outside it.
+#[test]
+fn a_whole_computed_complex_field_is_deleted_with_its_code() {
+    let page = COMPLEX
+        .replace(" REF Target ", " PAGE ")
+        .replace("0123", "7");
+    check_whole_field(&page, Wrap::None, " PAGE ", "7");
+    check_whole_field(&page, Wrap::Hyperlink, " PAGE ", "7");
+}
+
+#[test]
+fn a_whole_field_with_proofing_marks_and_bookmarks_is_deleted_with_its_code() {
+    check_whole_field(SIMPLE_PROOFING, Wrap::None, " REF Target ", "0123");
+    check_whole_field(SIMPLE_BOOKMARK, Wrap::None, " REF Target ", "0123");
+    check_whole_field(COMPLEX_MARKS, Wrap::None, " REF Target ", "0123");
+}
+
+#[test]
+fn a_whole_simple_field_with_a_linked_result_is_deleted_with_its_code() {
+    check_whole_field(SIMPLE_LINK, Wrap::None, " REF Target ", "0123");
 }
 
 /// Deleting inside the result leaves the field's code alone.
@@ -252,9 +373,149 @@ fn a_deletion_inside_the_result_keeps_the_field() {
             let after = export(&session.document);
             let saved = first_paragraph(&common::part(&after, "word/document.xml"));
             assert!(!saved.contains("delInstrText"), "{context}: {saved}");
-            let accepted = first_paragraph(&decided(&after, true));
+            let accepted = first_paragraph(&decided(&after, true, None));
             assert!(accepted.contains("REF Target"), "{context}: {accepted}");
             assert!(!accepted.contains("12"), "{context}: {accepted}");
         }
     }
+}
+
+/// Another author's tracked insertion holds the whole result: deleting it
+/// keeps that insertion around the deletion, and accepting every change
+/// leaves neither the field nor its text.
+#[test]
+fn a_whole_field_whose_result_is_another_authors_insertion() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" REF Target "><w:ins w:id="50" w:author="Other" w:date="2026-01-01T00:00:00Z">"#,
+        r#"<w:r><w:t>0123</w:t></w:r></w:ins></w:fldSimple>"#,
+    );
+    let source = common::package(&body(field, Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let before = export(&session.document);
+    let range = whole_field_range(&session.document, 0);
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    assert!(saved.contains("w:author=\"Other\""), "{saved}");
+    for bytes in [after.clone(), export(&common::load(&after))] {
+        check_accepted(&first_paragraph(&decided(&bytes, true, None)), "accept");
+        // Rejecting every change rejects the insertion too.
+        let rejected = first_paragraph(&decided(&bytes, false, None));
+        assert_eq!(shown_text(&parse(&rejected)), "XabY", "{rejected}");
+    }
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+}
+
+/// A package whose footnote 1 is "Xa", `field`, "bY".
+fn footnote_package(field: &str) -> Vec<u8> {
+    let w = format!(r#"xmlns:w="{W}""#);
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body><w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:sectPr/></w:body></w:document>"#
+    );
+    let footnotes = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {w}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>Xa</w:t></w:r>{field}<w:r><w:t>bY</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    );
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        let mut file = |name: &str, bytes: &[u8]| {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        };
+        file(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+        );
+        file(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        file("word/document.xml", document.as_bytes());
+        file("word/footnotes.xml", footnotes.as_bytes());
+        file(
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+        );
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// The footnote's paragraph, from the saved package. An edit of a field's
+/// result marks the field to update (`w:dirty`), which undo leaves.
+fn footnote_paragraph(bytes: &[u8]) -> String {
+    let xml = common::part(bytes, "word/footnotes.xml");
+    let start = xml.find(r#"<w:footnote w:id="1">"#).unwrap();
+    first_paragraph(&xml[start..]).replace(r#" w:dirty="true""#, "")
+}
+
+/// Undo of an edit in a footnote's field gives the footnote back byte for
+/// byte, tracked or not: Backspace inside the result, or a deletion of the
+/// whole field.
+#[test]
+fn undo_restores_a_footnotes_field() {
+    let mut failures = Vec::new();
+    // A complex field in a note comes back as a simple one, whatever the
+    // edit (#1424).
+    for field in [SIMPLE] {
+        for tracked in [false, true] {
+            for whole in [false, true] {
+                if whole && !tracked {
+                    // Untracked, undo of the whole field adds an empty
+                    // simple field to the note (#1424).
+                    continue;
+                }
+                let context = format!("tracked {tracked}, whole {whole}: {field}");
+                let mut document = common::load(&footnote_package(field));
+                if tracked {
+                    start_tracking(&mut document);
+                }
+                let index = document.footnote_paragraph_index("1").unwrap();
+                let mut session = common::Session::new(document);
+                let before = footnote_paragraph(&export(&session.document));
+                let range = if whole {
+                    whole_field_range(&session.document, index)
+                } else {
+                    let text: String = session
+                        .document
+                        .paragraph(index)
+                        .unwrap()
+                        .runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect();
+                    // The caret after "1".
+                    let at = session
+                        .document
+                        .model_to_rendered_text_position(TextPosition::new(
+                            index,
+                            text.find("0123").unwrap() + 2,
+                        ));
+                    SelectionRange::collapsed(at)
+                };
+                session.run(Box::new(DeleteTextCommand::new(
+                    range,
+                    DeleteDirection::Backward,
+                )));
+                let after = footnote_paragraph(&export(&session.document));
+                assert_ne!(after, before, "{context}");
+                session.undo();
+                let undone = footnote_paragraph(&export(&session.document));
+                if undone != before {
+                    failures.push(format!("{context}: undo\n{undone}\n{before}"));
+                }
+                session.redo();
+                let redone = footnote_paragraph(&export(&session.document));
+                if redone != after {
+                    failures.push(format!("{context}: redo\n{redone}\n{after}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

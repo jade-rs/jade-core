@@ -831,7 +831,13 @@ impl DeleteTextCommand {
                     .document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| {
-                        deletes_field_code(paragraph, delete_start, delete_end, &zero_width)
+                        deletes_field_code(
+                            paragraph,
+                            delete_start,
+                            delete_end,
+                            &zero_width,
+                            recording && ctx.document.rewrites_simple_fields(start.paragraph),
+                        )
                     }) {
                 Some(ParagraphRangeUndo::begin(
                     ctx,
@@ -1467,19 +1473,21 @@ impl DeleteTextCommand {
 }
 
 /// Whether deleting `start..end` can take a zero-width run of field code with
-/// it: one at either edge goes when its whole field does, and a simple field
+/// it: one at either edge goes when its whole field does. With
+/// `simple_fields`, a tracked deletion in the main document, a simple field
 /// whose result it covers becomes a complex field first.
 fn deletes_field_code(
     paragraph: &Paragraph,
     start: usize,
     end: usize,
     zero_width: &ZeroWidthRuns,
+    simple_fields: bool,
 ) -> bool {
     let mut position = 0;
     paragraph.runs.iter().any(|run| {
         let to = position + run.text.len();
         let deleted = (zero_width.keeps(run) && (start..=end).contains(&position))
-            || (run.field.is_some() && position < end && start < to);
+            || (simple_fields && run.field.is_some() && position <= end && start <= to);
         position = to;
         deleted
     })

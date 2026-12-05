@@ -1090,7 +1090,7 @@ impl ZeroWidthRuns {
     }
 
     /// The `w:fldChar`s of `run` when it is one of the zero-width runs kept.
-    fn field_chars(&self, run: &Run) -> Option<FieldChars> {
+    pub(crate) fn field_chars(&self, run: &Run) -> Option<FieldChars> {
         if !run.text.is_empty() {
             return None;
         }
