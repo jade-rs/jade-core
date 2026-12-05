@@ -48938,14 +48938,19 @@ impl WordDocument {
             })
         }
         fn hollow(element: &XmlElement) -> bool {
-            element.children.iter().all(|node| match node {
-                XmlNode::Element(child) => {
-                    WordDocument::run_container_property(&element.name, node).is_some()
-                        || (!is_revision_wrapper(&child.name) && hollow(child))
-                }
-                XmlNode::Text(text) => text.trim().is_empty(),
-                XmlNode::CData(_) | XmlNode::Comment(_) => false,
-            })
+            // Range markers are payload even when they have no children.
+            // An empty simple field can also carry its entire instruction
+            // in an attribute.
+            is_transparent_run_container(&element.name)
+                && element.name != "w:fldSimple"
+                && element.children.iter().all(|node| match node {
+                    XmlNode::Element(child) => {
+                        WordDocument::run_container_property(&element.name, node).is_some()
+                            || hollow(child)
+                    }
+                    XmlNode::Text(text) => text.trim().is_empty(),
+                    XmlNode::CData(_) | XmlNode::Comment(_) => false,
+                })
         }
         if has_run(&element) {
             vec![XmlNode::Element(element)]
