@@ -1158,6 +1158,53 @@ fn a_whole_field_i_inserted_goes_outright() {
 }
 
 #[test]
+fn editing_next_to_an_inserted_complex_field_keeps_its_single_wrapper() {
+    for author in ["Me", "Other"] {
+        let inserted = ins(50, author, COMPLEX);
+        let input = format!(
+            r#"<w:p><w:r><w:t>Xa</w:t></w:r>{inserted}<w:r><w:t>bY</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+        );
+        let mut session = common::Session::new(tracking(&common::package(&input, &[])));
+        let before = export(&session.document);
+        session.run(Box::new(InsertTextCommand::new(
+            SelectionRange::collapsed(TextPosition::new(0, 1)),
+            "k".into(),
+            None,
+        )));
+        let edited = export(&session.document);
+        session.undo();
+        let undone = export(&session.document);
+        let original = common::part(&before, "word/document.xml");
+        let restored = common::part(&undone, "word/document.xml");
+        assert_eq!(
+            restored, original,
+            "undo of an edit beside {author}'s field"
+        );
+        assert!(undone == before, "undo changed other package parts");
+
+        let edited_xml = common::part(&edited, "word/document.xml");
+        let parsed = roxmltree::Document::parse(&edited_xml).unwrap();
+        let original_insertion = parsed
+            .descendants()
+            .find(|node| node.has_tag_name("ins") && node.attribute((W, "id")) == Some("50"))
+            .unwrap();
+        assert_eq!(
+            original_insertion
+                .descendants()
+                .filter(is_field_part)
+                .count(),
+            4,
+            "{edited_xml}"
+        );
+        session.redo();
+        assert!(
+            export(&session.document) == edited,
+            "redo changes the field wrapper"
+        );
+    }
+}
+
+#[test]
 fn a_whole_field_inside_a_container_i_inserted_goes_outright() {
     for wrap in [Wrap::Hyperlink, Wrap::Sdt] {
         let inserted = ins(50, "Me", &wrapped(SIMPLE, wrap));
