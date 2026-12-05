@@ -39621,20 +39621,24 @@ impl WordDocument {
                 continue;
             }
             for field in self.wholly_deleted_fields(index) {
-                let named: Vec<_> = field
+                let named: HashSet<_> = field
                     .iter()
                     .filter(|(_, _, mark)| filter.matches(mark.id.as_deref()))
-                    .map(|(_, _, mark)| *mark)
+                    .map(|(_, _, mark)| change_author_and_time(mark))
                     .collect();
                 widened.extend(
                     field
                         .iter()
-                        .filter(|(_, _, mark)| named.iter().any(|named| same_change(named, mark)))
-                        .filter_map(|(_, _, mark)| mark.id.clone()),
+                        .filter_map(|(_, _, mark)| {
+                            let id = mark.id.as_deref()?;
+                            (!filter.matches(Some(id))
+                                && named.contains(&change_author_and_time(mark)))
+                            .then(|| id.to_owned())
+                        }),
                 );
             }
         }
-        if widened.iter().all(|id| filter.matches(Some(id))) {
+        if widened.is_empty() {
             return None;
         }
         // The IDs the filter names elsewhere stay named.
@@ -39656,15 +39660,15 @@ impl WordDocument {
         let mut changed = false;
         for &index in targets.runs.keys() {
             for field in self.wholly_deleted_fields(index) {
-                let named: Vec<_> = field
+                let named: HashSet<_> = field
                     .iter()
                     .filter(|(start, end, mark)| {
                         targets.contains_run(index, *start, *end, mark.id.as_deref())
                     })
-                    .map(|(_, _, mark)| *mark)
+                    .map(|(_, _, mark)| change_author_and_time(mark))
                     .collect();
                 for (start, end, mark) in &field {
-                    if named.iter().any(|named| same_change(named, mark))
+                    if named.contains(&change_author_and_time(mark))
                         && !widened.contains_run(index, *start, *end, mark.id.as_deref())
                     {
                         widened.add_run(index, *start, *end, mark.id.clone());
@@ -49824,11 +49828,14 @@ fn goes_with_field_deletion(node: &XmlNode) -> bool {
     }
 }
 
-/// Whether two deletions are one change: by the same author at the same
-/// time. Saving splits one change into several IDs where its wrappers are
-/// apart.
-fn same_change(a: &RevisionMark, b: &RevisionMark) -> bool {
-    a.author == b.author && a.date == b.date && a.date_utc == b.date_utc
+/// Saving can give parts of the same change separate IDs. Match those
+/// parts by the recorded author and timestamps.
+fn change_author_and_time(mark: &RevisionMark) -> (Option<&str>, Option<&str>, Option<&str>) {
+    (
+        mark.author.as_deref(),
+        mark.date.as_deref(),
+        mark.date_utc.as_deref(),
+    )
 }
 
 /// Whether a run of a field, of its code or its result, can go into a
