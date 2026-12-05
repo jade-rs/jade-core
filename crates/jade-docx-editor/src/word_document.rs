@@ -43168,7 +43168,19 @@ impl WordDocument {
         };
         let same_boxes = !another_box_follows
             && current.iter().zip(&hosted).all(|pair| match pair {
-                (ParagraphSurface::Math { .. }, ParagraphSurface::Math { .. }) => true,
+                (
+                    ParagraphSurface::Math {
+                        text_box: Some(current),
+                        ..
+                    },
+                    ParagraphSurface::Math {
+                        text_box: Some(updated),
+                        ..
+                    },
+                ) => {
+                    current.host_path == updated.host_path
+                        && current.block_path == updated.block_path
+                }
                 (
                     ParagraphSurface::TextBox {
                         host_path: current_host,
