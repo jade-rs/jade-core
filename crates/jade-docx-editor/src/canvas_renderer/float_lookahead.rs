@@ -26,6 +26,7 @@ pub(super) struct LookaheadObject {
     layout: RunImageLayout,
     allow_overlap: Option<bool>,
     grouped_square_picture: bool,
+    anchor_column: Option<(f64, f64)>,
 }
 
 /// The floating objects of the next body paragraph, offered to the paragraph
@@ -148,6 +149,16 @@ pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     top_bottom_drawing(layout) && page_positioned(layout)
 }
 
+pub(super) fn column_relative_page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+    page_top_bottom_drawing(layout)
+        && layout.simple_position.is_none()
+        && layout
+            .position_h
+            .as_ref()
+            .and_then(|position| position.relative_from.as_deref())
+            == Some("column")
+}
+
 /// Advance within a section's columns and report whether the break ends a
 /// physical page. Non-break characters end the leading break sequence.
 pub(super) fn advance_leading_break(
@@ -174,16 +185,7 @@ fn first_leading_page_end(
     column_count: usize,
 ) -> Option<(usize, usize)> {
     for (run_index, run) in paragraph.runs.iter().enumerate() {
-        if run.math.is_some()
-            || run
-                .image
-                .as_ref()
-                .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
-            || run
-                .text_box
-                .as_ref()
-                .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
-        {
+        if run_has_inline_drawing(run) {
             return None;
         }
         for (offset, ch) in run.text.char_indices() {
@@ -193,6 +195,43 @@ fn first_leading_page_end(
         }
     }
     None
+}
+
+fn run_has_inline_drawing(run: &jade_docx_reader::Run) -> bool {
+    run.math.is_some()
+        || run
+            .image
+            .as_ref()
+            .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
+        || run
+            .text_box
+            .as_ref()
+            .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
+}
+
+fn leading_drawing_column(
+    paragraph: &Paragraph,
+    drawing_run: usize,
+    mut column: usize,
+    column_count: usize,
+) -> Option<usize> {
+    for (index, run) in paragraph.runs[..=drawing_run].iter().enumerate() {
+        if run_has_inline_drawing(run) {
+            return None;
+        }
+        let before_drawing = if index == drawing_run {
+            run.text
+                .get(..run.object_offsets().last().copied().unwrap_or(0))?
+        } else {
+            &run.text
+        };
+        for ch in before_drawing.chars() {
+            if advance_leading_break(ch, &mut column, column_count)? {
+                return None;
+            }
+        }
+    }
+    Some(column)
 }
 
 pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
@@ -398,6 +437,21 @@ where
                 let on_earlier_page = |layout: &RunImageLayout| {
                     first_break.is_none() || page_top_bottom_drawing(layout)
                 };
+                let drawing_column = |layout: &RunImageLayout| {
+                    if !windows
+                        || column_count <= 1
+                        || anchor_column >= column_count
+                        || !column_relative_page_top_bottom_drawing(layout)
+                    {
+                        return None;
+                    }
+                    let column =
+                        leading_drawing_column(anchor, run_index, anchor_column, column_count)?;
+                    Some((
+                        self.column_layout.start_x(column),
+                        self.column_layout.width(column),
+                    ))
+                };
                 if let Some(text_box) = run.text_box.as_ref() {
                     if !on_earlier_page(&text_box.layout) {
                         return None;
@@ -410,6 +464,7 @@ where
                         layout: text_box.layout.clone(),
                         allow_overlap: self.windows_shape_overlap_option(text_box),
                         grouped_square_picture: false,
+                        anchor_column: drawing_column(&text_box.layout),
                     });
                 }
                 let image = run.image.as_ref()?;
@@ -421,6 +476,7 @@ where
                     layout: image.layout.clone(),
                     allow_overlap: self.windows_picture_overlap_option(image),
                     grouped_square_picture: line_wrap_companion && line_square_picture(image),
+                    anchor_column: drawing_column(&image.layout),
                 })
             })
             .collect::<Vec<_>>();
@@ -663,7 +719,7 @@ where
                         height: region.height,
                         rotation_deg: region.rotation_deg,
                     },
-                    column,
+                    object.anchor_column.or(column),
                 )?;
                 if object.grouped_square_picture {
                     bounds.top = square_picture_wrap_top(bounds.top, trailing_auto_leading);
@@ -883,7 +939,9 @@ where
                             object.kind,
                             &object.layout,
                             transform,
-                            Some((self.current_column_x(), self.current_column_width())),
+                            object
+                                .anchor_column
+                                .or(Some((self.current_column_x(), self.current_column_width()))),
                         )
                         .map(|bounds| (bounds, true, page_vertical));
                 }
@@ -899,7 +957,7 @@ where
                 } else {
                     line_height
                 };
-                self.floating_object_wrap_exclusion(
+                self.floating_object_wrap_exclusion_in_column(
                     FloatingObjectTarget {
                         paragraph_index: paragraph_index + 1,
                         run_index: object.run_index,
@@ -910,6 +968,8 @@ where
                     &object.layout,
                     anchor_top,
                     object_line_height,
+                    object.anchor_column,
+                    None,
                 )
                 .map(|bounds| (bounds, false, page_vertical))
             })
@@ -1024,6 +1084,7 @@ mod tests {
                 layout: text_box.layout.clone(),
                 allow_overlap: None,
                 grouped_square_picture: false,
+                anchor_column: None,
             }],
         };
         renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);
