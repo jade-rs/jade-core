@@ -1416,6 +1416,30 @@ def check_fixed_picture_column_page_flow(output_dir, native_executable, system_f
     )
 
 
+def check_fixed_picture_leading_column_positions(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_column_relative_flow_variants, fixed_picture_same_run_column_flow_variants,
+        fixed_picture_three_column_flow_variants,
+    )
+
+    groups = (
+        ('fixed-top-bottom-leading-column-controls', '4c93aba03815cd8c44eceb2f64dc7cc48df62585e00e2b28630b1d76e7053f47',
+         (*fixed_picture_same_run_column_flow_variants(), *fixed_picture_three_column_flow_variants())),
+        ('fixed-top-bottom-leading-column-relative', '1c055402fbbd2484bb56a7fb0ef8ed38982657ce8f51342480e022c62af441e9', fixed_picture_column_relative_flow_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1930,6 +1954,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts)
     check_fixed_picture_page_then_column(output_dir, native_executable, system_fonts)
     check_fixed_picture_column_page_flow(output_dir, native_executable, system_fonts)
+    check_fixed_picture_leading_column_positions(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
