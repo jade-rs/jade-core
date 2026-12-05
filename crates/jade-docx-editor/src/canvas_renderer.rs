@@ -34311,6 +34311,13 @@ where
                     }))
                 })
                 .flatten();
+            let first_print_picture_end = if self.page_export_mode && !inline_images.is_empty() {
+                wrapped_line.clusters.iter().find_map(|cluster| {
+                    inline_images.contains_key(&cluster.start).then_some(cluster.end)
+                })
+            } else {
+                None
+            };
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
@@ -34483,6 +34490,17 @@ where
                         }
                     }
                 }
+                let print_steps = first_print_picture_end
+                    .filter(|&end| end <= prepared.segment.start)
+                    .and_then(|_| {
+                        crate::draw_command::executor::windows_pdf_text::inline_picture_following_steps(
+                            &context,
+                            &prepared.segment.text,
+                            &text_style,
+                            &prepared.glyph_steps,
+                        )
+                    });
+                let glyph_steps = print_steps.as_deref().unwrap_or(&prepared.glyph_steps);
                 if let Some(buf) = commands_out.as_deref_mut() {
                     self.push_text_commands_for_plan(
                         buf,
@@ -34490,7 +34508,7 @@ where
                         text_y,
                         &text_style,
                         (&prepared.segment.text, prepared.has_soft_hyphen),
-                        &prepared.glyph_steps,
+                        glyph_steps,
                     );
                 }
                 self.draw_planned_text(
@@ -34503,7 +34521,7 @@ where
                         style.resolved.as_ref(),
                         prepared.has_soft_hyphen,
                     ),
-                    &prepared.glyph_steps,
+                    glyph_steps,
                 )
                 .map_err(PainterError::into_js_value)?;
                 // Paint the line-end hyphen in the final cluster's run style.
