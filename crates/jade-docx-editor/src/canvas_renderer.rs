@@ -26971,6 +26971,8 @@ where
             // continued from the previous page, or the first line whose
             // references were renumbered on the page they moved to.
             let mut resume_from = note_resume_from.min(layout_text.len());
+            let mixed_picture_breaks = layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                && layout_text.contains(jade_docx_reader::PAGE_BREAK_CHAR);
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
@@ -27024,7 +27026,7 @@ where
                     painted_leading_break_offset = resume_from;
                 }
                 let resuming = resume_from > paragraph_offset;
-                let after_leading_picture_column_break = resuming
+                let after_leading_picture_break = resuming
                     && first_border_flow.is_none()
                     && paragraph_box_borders.is_some()
                     && !inline_images.is_empty()
@@ -27033,8 +27035,11 @@ where
                     && self.column_layout.count() > 1
                     && layout_text[..resume_from]
                         .chars()
-                        .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR);
-                let after_leading_breaks = after_leading_picture_column_break
+                        .all(|ch| {
+                            ch == jade_docx_reader::COLUMN_BREAK_CHAR
+                                || mixed_picture_breaks && ch == jade_docx_reader::PAGE_BREAK_CHAR
+                        });
+                let after_leading_breaks = after_leading_picture_break
                     || (facing_indent.is_some() || replan_fixed_breaks)
                         && resuming
                         && resume_from == leading_break_bytes;
@@ -27449,7 +27454,8 @@ where
                     section_consumes_final_break,
                     replan_fixed_breaks,
                     split_widow_at_authored_breaks,
-                    after_leading_picture_column_break,
+                    after_leading_picture_break,
+                    mixed_picture_breaks,
                     keep_fixed_leading_columns && resume_from < leading_break_bytes,
                     promoted_fixed_columns,
                     pinned_clearance_page == Some(self.current_page_number),
@@ -27476,7 +27482,7 @@ where
                                 border_box_continues_from_previous,
                                 border_box_continues,
                                 windows_grouped_border,
-                                incoming_border.filter(|_| !resuming || after_leading_picture_column_break),
+                                incoming_border.filter(|_| !resuming || after_leading_picture_break),
                                 outgoing_border,
                             )
                         })
@@ -30691,7 +30697,8 @@ where
         section_consumes_final_break: bool,
         replan_fixed_breaks: bool,
         split_widow_at_authored_breaks: bool,
-        after_leading_picture_column_break: bool,
+        after_leading_picture_break: bool,
+        mixed_picture_breaks: bool,
         keep_fixed_leading_columns: bool,
         promoted_fixed_columns: usize,
         keeps_pinned_page_clearance: bool,
@@ -31050,23 +31057,28 @@ where
             Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak) => true,
             _ => false,
         };
-        let authored_picture_column_break = plan_break_columns
+        let is_picture_break = |kind| {
+            kind == LineBreakKind::Column || mixed_picture_breaks && kind == LineBreakKind::Page
+        };
+        let authored_picture_break = plan_break_columns
             && rewrap_after_column_move
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_borders.is_some()
             && !inline_images.is_empty()
-            && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
-        let raster_leading_column_break = authored_picture_column_break
-            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+            && (text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                || mixed_picture_breaks && text.contains(jade_docx_reader::PAGE_BREAK_CHAR));
+        let leading_picture_break = authored_picture_break
+            && (text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
+                || mixed_picture_breaks && text.starts_with(jade_docx_reader::PAGE_BREAK_CHAR));
         let placed_leading_column_break = (keeps_column || keep_fixed_leading_columns
-            || raster_leading_column_break)
+            || leading_picture_break)
             && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let opening_split = self.continuous_anchor_advance
             == Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak)
             && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
         let before_content =
-            section_break_without_content || placed_leading_column_break || opening_split;
+            section_break_without_content || placed_leading_column_break || leading_picture_break || opening_split;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         let keep_next_enabled = keep_next_enabled && !before_content;
         let widow_control_enabled = widow_control_enabled && !before_content;
@@ -31395,7 +31407,7 @@ where
         }
         // The restart handles each authored flow boundary independently.
         // Widow control must count only the bands being placed before it.
-        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_column_break {
+        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break {
             lines
                 .iter()
                 .position(|line| {
@@ -31428,8 +31440,8 @@ where
             && !text.contains('\t');
         let picture_bands_fit =
             |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
-                let prefix = if authored_picture_column_break {
-                    wrapped.iter().position(|line| line.break_kind == LineBreakKind::Column)
+                let prefix = if authored_picture_break {
+                    wrapped.iter().position(|line| is_picture_break(line.break_kind))
                 } else {
                     None
                 };
@@ -31491,7 +31503,7 @@ where
             // A leading break can leave the first visible band at the top of
             // a later column. Try its successors before allowing an orphan.
             let can_split_here =
-                at_top && !(after_leading_picture_column_break && self.column_index > 0);
+                at_top && !(after_leading_picture_break && self.column_index > 0);
             let will_move = !can_split_here && self.current_y + fit > self.effective_body_bottom() + epsilon;
             let measure_destinations = || -> Result<Option<Vec<f64>>, JsValue> {
                 let mut fits = Vec::new();
@@ -32853,10 +32865,10 @@ where
                         && *column == self.column_index
                 })
                 .map(|(_, _, top, bottom)| (top, bottom));
-            let column_break_marker = placed_leading_column_break
-                && line_index == 0
-                && break_kind == LineBreakKind::Column;
-            let mut skipped_float_height = if column_break_marker {
+            let opening_break_marker = line_index == 0
+                && (placed_leading_column_break && break_kind == LineBreakKind::Column
+                    || leading_picture_break && is_picture_break(break_kind));
+            let mut skipped_float_height = if opening_break_marker {
                 0.0
             } else {
                 paragraph_style.skipped_float_height_before(line_index, line_height)
@@ -32985,7 +32997,7 @@ where
                     && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
             });
             let authored_column_fit = flexible_word_line.filter(|_| {
-                authored_picture_column_break && break_kind == LineBreakKind::Column
+                authored_picture_break && is_picture_break(break_kind)
             });
             let flexible_fit_line = flexible_raster_line
                 .or(kept_raster_final_line)
@@ -33007,12 +33019,12 @@ where
             };
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
-            let section_only_mark = column_break_marker
+            let section_only_mark = opening_break_marker
                 || self.rendering_endnote_section_mark
                 || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
             let needs_vertical_space = !self.rendering_endnote_section_mark
-                && !column_break_marker
+                && !opening_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             let mut closing_fit_height = None;
             if !already_positioned && needs_vertical_space {
@@ -33449,16 +33461,16 @@ where
             // existing DrawCommand cache. Verticals (left/right) are drawn on
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
-            let bare_raster_column_break = raster_leading_column_break && column_break_marker;
-            let empty_picture_column_break = authored_picture_column_break
-                && break_kind == LineBreakKind::Column
+            let bare_picture_break = leading_picture_break && opening_break_marker;
+            let empty_picture_break = authored_picture_break
+                && is_picture_break(break_kind)
                 && prepared_segments.is_empty()
                 && !has_inline_object;
             let border_spans_empty_column =
-                (bare_raster_column_break && after_leading_picture_column_break)
-                    || (empty_picture_column_break && first_border_flow.is_some());
+                (bare_picture_break && after_leading_picture_break)
+                    || (empty_picture_break && first_border_flow.is_some());
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
-                !bare_raster_column_break
+                !bare_picture_break
                     || border_spans_empty_column
                     || borders.top.is_some() && borders.incoming.is_some_and(|join| {
                         join.flow == (self.current_page_number, self.column_index)
@@ -33511,7 +33523,7 @@ where
                 let first_border_band = line_index == 0
                     && !border_spans_empty_column
                     && (!windows_box || first_border_flow.is_none());
-                if windows_box && !bare_raster_column_break {
+                if windows_box && !bare_picture_break {
                     first_border_flow.get_or_insert(flow);
                 }
                 let incoming = if !first_border_band {
@@ -33536,7 +33548,7 @@ where
                         .zip(auto_line_multiple)
                         .map_or(line_box_height, |(pitch, multiple)| pitch * multiple);
                     (self.current_column_top(), break_band_height)
-                } else if bare_raster_column_break {
+                } else if bare_picture_break {
                     // End the old column at its between rule. The visible
                     // paragraph band and its opening rule go in the next one.
                     (incoming.zip(borders.top.as_ref()).map_or(top, |(join, edge)| {
@@ -33732,7 +33744,7 @@ where
                 if !defer_page_advance {
                     self.advance_after_empty_prepared_line(break_kind)?;
                 }
-                if bare_raster_column_break {
+                if bare_picture_break {
                     // The break has a caret in the old column. Carry the
                     // opening border only until the first visible band paints it.
                     if let Some(borders) = paragraph_borders
@@ -33743,7 +33755,11 @@ where
                     }
                     self.band_redraw_in_edited_paragraph = saved_band_in_edited;
                     return Ok(Some(ColumnWrapRestart {
-                        offset: base_offset + jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8(),
+                        offset: base_offset + if break_kind == LineBreakKind::Page {
+                            jade_docx_reader::PAGE_BREAK_CHAR.len_utf8()
+                        } else {
+                            jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8()
+                        },
                         first_line_positioned: false,
                     }));
                 }
