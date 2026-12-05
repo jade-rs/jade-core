@@ -34493,12 +34493,28 @@ where
                 let print_steps = first_print_picture_end
                     .filter(|&end| end <= prepared.segment.start)
                     .and_then(|_| {
-                        crate::draw_command::executor::windows_pdf_text::inline_picture_following_steps(
+                        let text = prepared.segment.text.as_str();
+                        let steps = &prepared.glyph_steps;
+                        if steps.len() != text.len()
+                            || !steps.iter().enumerate().all(|(index, step)| {
+                                step.font_slot == ResolvedFontSlot::LatinAscii
+                                    && step.text_start as usize == index
+                                    && step.text_end as usize == index + 1
+                            })
+                        {
+                            return None;
+                        }
+                        let scale = crate::draw_command::executor::windows_pdf_text::inline_picture_advance_scale(
                             &context,
-                            &prepared.segment.text,
+                            text,
                             &text_style,
-                            &prepared.glyph_steps,
-                        )
+                        )?;
+                        let first = steps.first()?.x_offset;
+                        let mut print_steps = steps.to_vec();
+                        for step in &mut print_steps {
+                            step.x_offset = first + (step.x_offset - first) * scale;
+                        }
+                        Some(print_steps)
                     });
                 let glyph_steps = print_steps.as_deref().unwrap_or(&prepared.glyph_steps);
                 if let Some(buf) = commands_out.as_deref_mut() {
