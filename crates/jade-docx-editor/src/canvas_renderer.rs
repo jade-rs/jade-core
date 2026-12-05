@@ -25845,9 +25845,18 @@ where
         // and wraps only what follows it around the box.
         let mac = paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        let leading_fixed_page_breaks = layout_text
+            .chars()
+            .take_while(|&ch| ch == PAGE_BREAK_CHAR)
+            .count();
+        let starts_with_surface_break = leading_fixed_page_breaks != 0
+            || layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let mut current_float_exclusions = paragraph_float_exclusions
             .iter()
             .filter_map(|(bounds, line_anchored, grouped_square)| {
+                if starts_with_surface_break && bounds.fixed_wrap_span.is_some() {
+                    return None;
+                }
                 if *grouped_square {
                     return Some(FloatExclusion {
                         top: float_lookahead::square_picture_wrap_top(
@@ -26099,6 +26108,7 @@ where
         // in the next paragraph (see `float_lookahead`), judged
         // from the lines it takes without them.
         let mut float_lookahead_applied = None;
+        let mut fixed_column_lookahead = Vec::new();
         let spacing_eligible = !layout_text.is_empty()
             && note_resume_from == 0
             && paragraph_style.drop_cap.is_none()
@@ -26415,6 +26425,14 @@ where
                         section_index,
                     )?;
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
+                    if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
+                        fixed_column_lookahead.extend(
+                            lookahead_exclusions
+                                .iter()
+                                .filter(|bounds| bounds.fixed_wrap_span.is_some())
+                                .cloned(),
+                        );
+                    }
                     exclusions.extend(lookahead_exclusions);
                     float_lookahead_applied = Some(float_lookahead::FloatLookaheadApplied {
                         anchor_element: lookahead.anchor_element(),
@@ -26436,6 +26454,10 @@ where
                 );
             }
         }
+        let replan_fixed_breaks = paragraph_float_exclusions
+            .iter()
+            .any(|bounds| bounds.fixed_wrap_span.is_some())
+            || !fixed_column_lookahead.is_empty();
         self.active_float_exclusions
             .extend(
                 paragraph_float_exclusions
@@ -26443,7 +26465,12 @@ where
                     .cloned()
                     .map(|bounds| PageFloatExclusion {
                         is_table: false,
-                        page_number: self.current_page_number,
+                        page_number: self.current_page_number
+                            + if bounds.fixed_wrap_span.is_some() {
+                                leading_fixed_page_breaks
+                            } else {
+                                0
+                            },
                         bounds,
                     }),
             );
@@ -26598,12 +26625,19 @@ where
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
-            let leading_break_bytes =
-                paragraph_style.leading_page_breaks * PAGE_BREAK_CHAR.len_utf8();
+            let leading_break_bytes = if replan_fixed_breaks {
+                layout_text.len()
+                    - layout_text
+                        .trim_start_matches([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+                        .len()
+            } else {
+                paragraph_style.leading_page_breaks * PAGE_BREAK_CHAR.len_utf8()
+            };
             loop {
                 let resuming = resume_from > paragraph_offset;
-                let after_leading_breaks =
-                    facing_indent.is_some() && resuming && resume_from == leading_break_bytes;
+                let after_leading_breaks = (facing_indent.is_some() || replan_fixed_breaks)
+                    && resuming
+                    && resume_from == leading_break_bytes;
                 if resuming {
                     paragraph_style.leading_page_breaks = 0;
                 }
@@ -26647,6 +26681,29 @@ where
                     wrap_x += indent.x_shift;
                     style.right_indent += indent.right_indent_shift;
                     style.tab_origin_offset -= indent.x_shift;
+                }
+                if replan_fixed_breaks
+                    && continuing_in_column
+                    && (self.current_page_number, self.column_index)
+                        != (lines_start.0, lines_start.2)
+                {
+                    let style = adjusted_style.get_or_insert_with(|| paragraph_style.clone());
+                    let nearby = if self.current_page_number == lines_start.0 {
+                        fixed_column_lookahead.as_slice()
+                    } else {
+                        &[]
+                    };
+                    style.float_line_segments = self.plan_paragraph_float_segments(
+                        self.current_y,
+                        line_height,
+                        wrap_x,
+                        column_right - style.right_indent,
+                        nearby,
+                        contour_font_box,
+                        style.word_grid_line_sizing.is_none(),
+                        None,
+                        float_line_bottom_leading,
+                    );
                 }
                 let wrap_style = adjusted_style.as_ref().unwrap_or(&paragraph_style);
                 self.pending_change_marks = (paragraph_index, Vec::new());
@@ -26724,6 +26781,7 @@ where
                     spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
+                    replan_fixed_breaks,
                     if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
                     } else {
@@ -29787,6 +29845,7 @@ where
         spacing_advanced_page: bool,
         first_line_positioned: bool,
         section_consumes_final_break: bool,
+        replan_fixed_breaks: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
         windows_shading_continuation: bool,
@@ -29806,6 +29865,7 @@ where
         // keep or widow rule below may move the whole paragraph on to the
         // next column before its lines are placed; it is carried there
         // whole, its indents with it.
+        let entry_flow = (self.current_page_number, self.column_index);
         let entry_column_x = self.current_column_x();
         let entry_column_width = self.current_column_width();
         let facing_entry_even = reapply_facing_indent.then(|| {
@@ -31057,6 +31117,29 @@ where
                     offset,
                     first_line_positioned: false,
                 }));
+            }
+            if replan_fixed_breaks
+                && line_index > 0
+                && (self.current_page_number, self.column_index) != entry_flow
+            {
+                let previous = &lines[line_index - 1];
+                if let Some((_, offset)) = previous.break_range.filter(|_| {
+                    matches!(
+                        previous.break_kind,
+                        LineBreakKind::Page | LineBreakKind::Column
+                    )
+                }) {
+                    if offset > base_offset && offset <= base_offset + text.len() {
+                        if line_index == leading_page_breaks {
+                            self.current_y += spacing_after_leading_breaks;
+                        }
+                        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                        return Ok(Some(ColumnWrapRestart {
+                            offset,
+                            first_line_positioned: false,
+                        }));
+                    }
+                }
             }
             if plan_break_columns && line_index > 0 && paragraph_style.drop_cap.is_none() {
                 if let Some(offset) = paragraph_style.wrap_restart_after_break(
@@ -47609,6 +47692,9 @@ where
                 left: f64::NEG_INFINITY,
                 right: f64::INFINITY,
                 wrap_text: WrapTextSide::BothSides,
+                fixed_wrap_span: (windows_layout
+                    && float_lookahead::page_top_bottom_drawing(layout))
+                .then_some((box_left, box_right)),
                 square_drawing: false,
                 polygon: None,
             });
@@ -47734,6 +47820,7 @@ where
             left,
             right,
             wrap_text,
+            fixed_wrap_span: None,
             square_drawing: layout.wrap == WrapMode::Square,
             polygon,
         })
@@ -47826,10 +47913,12 @@ where
         line_bottom_leading: f64,
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         let current_page_number = self.current_page_number;
+        let multiple_columns = self.column_layout.count() > 1;
         self.active_float_exclusions.retain(|entry| {
             entry.page_number > current_page_number
                 || (entry.page_number == current_page_number
-                    && entry.bounds.bottom > first_line_top)
+                    && (entry.bounds.bottom > first_line_top
+                        || (multiple_columns && entry.bounds.fixed_wrap_span.is_some())))
         });
         let mut exclusions = self
             .active_float_exclusions
@@ -47861,6 +47950,14 @@ where
         )
     }
 
+    fn float_affects_current_column(&self, bounds: &FloatExclusion) -> bool {
+        self.column_layout.count() <= 1
+            || bounds.fixed_wrap_span.is_none_or(|(left, right)| {
+                let x = self.current_column_x();
+                x < right && x + self.current_column_width() > left
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_float_segments(
         &self,
@@ -47873,6 +47970,7 @@ where
         exact_clearance: bool,
         line_bottom_leading: f64,
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
+        exclusions.retain(|bounds| self.float_affects_current_column(bounds));
         if line_bottom_leading.is_finite() && line_bottom_leading > 0.0 {
             for bounds in &mut exclusions {
                 if bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY {
@@ -88634,6 +88732,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                fixed_wrap_span: None,
                 square_drawing: false,
                 polygon: None,
             },
@@ -88647,6 +88746,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                fixed_wrap_span: None,
                 square_drawing: false,
                 polygon: None,
             },
@@ -88660,6 +88760,7 @@ mod tests {
                 left: 100.0,
                 right: 250.0,
                 wrap_text: WrapTextSide::BothSides,
+                fixed_wrap_span: None,
                 square_drawing: false,
                 polygon: None,
             },
@@ -88695,6 +88796,7 @@ mod tests {
             left: 400.0,
             right: 500.0,
             wrap_text: WrapTextSide::BothSides,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         };
@@ -88804,6 +88906,7 @@ mod tests {
                     left: 400.0,
                     right: 500.0,
                     wrap_text: WrapTextSide::BothSides,
+                    fixed_wrap_span: None,
                     square_drawing: false,
                     polygon: None,
                 },

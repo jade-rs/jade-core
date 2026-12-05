@@ -2,6 +2,7 @@ from itertools import product
 import re
 
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_picture_stack_cases import set_offset
 from generate_windows_script_cases import write
 
 DRAWING_RUN=r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor></w:drawing></w:r>'
@@ -62,3 +63,31 @@ def fixed_picture_flow_control_variants():
     for case in fixed_picture_column_variants():
         if case[1] == 'column-same':
             yield case
+
+
+def fixed_picture_explicit_flow_variants():
+    for case in fixed_picture_hard_page_variants():
+        if case[1] == 'page-leading':
+            yield case
+    for case in fixed_picture_column_variants():
+        if case[1] != 'column-same':
+            yield case
+
+
+def fixed_picture_column_span_variants():
+    for timing, (ending, x) in product(('column-leading', 'column-trailing'), (('other-column', 375), ('gutter', 280))):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-{timing}-compat15'
+        yield seed + '-' + ending, seed, x
+
+
+def generate_fixed_picture_explicit_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_flow_cases(output, fixed_picture_explicit_flow_variants, fixtures)
+    for name, seed, x in fixed_picture_column_span_variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        anchor = re.search(DRAWING_RUN, text)
+        assert anchor is not None, name
+        changed = set_offset('H', 'page', x, anchor[0])
+        parts['word/document.xml'] = (text[:anchor.start()] + changed + text[anchor.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name

@@ -63346,6 +63346,46 @@
     {
       "fixture": "word-windows-edge-fixed-top-bottom-flow-page-trailing-compat15",
       "docx_sha256": "1f1b708d5ecda21cd5fba4359fc1287aca3b40ebf52566e4c463933d3b3e4513"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat14",
+      "docx_sha256": "367afe26a54ee561d610f9d9474175b50895009c01f1de9172f53717a82b9427"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat15-gutter",
+      "docx_sha256": "90862f5ee909706c238cb515aba67efdefe46b04aaabfe8b706d046d3a051700"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat15-other-column",
+      "docx_sha256": "69b6ba11d9b78ba31c4ecda94950594d44fd8543439a0bbf2b1095535d5676f1"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-leading-compat15",
+      "docx_sha256": "2af66be291845608a9bf0b000c41d69553f843be1f399a0ddccc50567c0d2166"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-trailing-compat14",
+      "docx_sha256": "77c93c951271bd53351700ddec43c4f70b676994de1689f8f7d3aaea93c58894"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-trailing-compat15-gutter",
+      "docx_sha256": "f6dc8f0013b9e9c0097ae73e789f2cd94d90d80a6790fcc672760dd770f7bfc4"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-trailing-compat15-other-column",
+      "docx_sha256": "8815d16f9477a856f5aa234cb65169762cd92ddaef8e1396f1ede2efe82f6c00"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-column-trailing-compat15",
+      "docx_sha256": "2390ce4642ae9ae04efa8e6c220ddc2acdf544556bd5e5d25e9b68a76927f16e"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-leading-compat14",
+      "docx_sha256": "4043947c3d66ebdfca3e5d410ac5db39502ea327559f29fa104694b511a5b72e"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-leading-compat15",
+      "docx_sha256": "e62b99458a6b6f068203db618672f04fdf1f939c92a15735bcd5de2eb73755f6"
     }
   ]
 }

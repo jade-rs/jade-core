@@ -42,6 +42,7 @@ pub(super) struct FloatLookahead {
     section_end: usize,
     space_after: f64,
     modern: bool,
+    preceding_column_break: bool,
     objects: Vec<LookaheadObject>,
 }
 
@@ -95,7 +96,10 @@ struct LookaheadExclusion {
     page_top_bottom: bool,
 }
 
-fn select_lookahead_exclusions(candidates: Vec<LookaheadExclusion>) -> Option<Vec<FloatExclusion>> {
+fn select_lookahead_exclusions(
+    candidates: Vec<LookaheadExclusion>,
+    preceding_column_break: bool,
+) -> Option<Vec<FloatExclusion>> {
     // Clearing a fixed full-width drawing can move this paragraph into the
     // wrap bands of the other drawings anchored in the next paragraph.
     let clears_page_drawing = candidates
@@ -104,7 +108,10 @@ fn select_lookahead_exclusions(candidates: Vec<LookaheadExclusion>) -> Option<Ve
     let exclusions = candidates
         .into_iter()
         .filter_map(|candidate| {
-            (clears_page_drawing || candidate.overlaps).then_some(candidate.bounds)
+            (clears_page_drawing
+                || candidate.overlaps
+                || (preceding_column_break && candidate.page_top_bottom))
+                .then_some(candidate.bounds)
         })
         .collect::<Vec<_>>();
     (!exclusions.is_empty()).then_some(exclusions)
@@ -366,6 +373,10 @@ where
             section_end,
             space_after: after,
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
+            preceding_column_break: paragraph
+                .runs
+                .iter()
+                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)),
             objects,
         })
     }
@@ -595,13 +606,18 @@ where
                     0.0
                 };
                 Some(LookaheadExclusion {
-                    overlaps: bounds.top + edge_tolerance < wrap_end && bounds.bottom > saved_y,
+                    overlaps: self.float_affects_current_column(&bounds)
+                        && bounds.top + edge_tolerance < wrap_end
+                        && bounds.bottom > saved_y,
                     page_top_bottom: page_top_bottom_drawing(&object.layout),
                     bounds,
                 })
             })
             .collect::<Vec<_>>();
-        Ok(select_lookahead_exclusions(exclusions))
+        Ok(select_lookahead_exclusions(
+            exclusions,
+            lookahead.preceding_column_break,
+        ))
     }
 
     /// Reserve the same indivisible leading bands (and keepNext group) as
@@ -739,7 +755,8 @@ where
         // Legacy touch detection needs visible text on the final line. In
         // mode 15 an earlier line may overlap even if a manual break leaves
         // the final line empty.
-        if !lookahead.modern && text_width.is_none() {
+        let has_visible_text = text_width.is_some();
+        if !lookahead.modern && !has_visible_text && !lookahead.has_page_top_bottom() {
             return None;
         }
         let text_width = text_width.unwrap_or(0.0);
@@ -820,16 +837,16 @@ where
                         && line_right > bounds.left
                         && line_left < bounds.right
                 } else {
-                    text_right > bounds.left && text_left < bounds.right
+                    has_visible_text && text_right > bounds.left && text_left < bounds.right
                 };
                 LookaheadExclusion {
+                    overlaps: overlaps && self.float_affects_current_column(&bounds),
                     bounds,
-                    overlaps,
                     page_top_bottom: page_vertical,
                 }
             })
             .collect::<Vec<_>>();
-        select_lookahead_exclusions(exclusions)
+        select_lookahead_exclusions(exclusions, lookahead.preceding_column_break)
     }
 
     /// Where the anchor paragraph at `body_element_index` places its floating
@@ -907,6 +924,7 @@ mod tests {
             section_end: 2,
             space_after: 0.0,
             modern: true,
+            preceding_column_break: false,
             objects: vec![LookaheadObject {
                 run_index: 0,
                 kind: FloatingObjectKind::TextBox,
@@ -914,6 +932,7 @@ mod tests {
                 height: text_box.height_px,
                 layout: text_box.layout.clone(),
                 allow_overlap: None,
+                grouped_square_picture: false,
             }],
         };
         renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);

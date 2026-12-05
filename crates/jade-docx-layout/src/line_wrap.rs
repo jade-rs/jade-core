@@ -5927,6 +5927,8 @@ pub struct FloatExclusion {
     pub wrap_text: WrapTextSide,
     /// This exclusion came from a drawing's `wp:wrapSquare`.
     pub square_drawing: bool,
+    /// Physical horizontal extent of a page-fixed full-width wrap.
+    pub fixed_wrap_span: Option<(f64, f64)>,
     /// Absolute contour for tight/through wrapping. Invalid contours fall back
     /// to the rectangular bounds above.
     pub polygon: Option<FloatWrapPolygon>,
@@ -14779,6 +14781,7 @@ mod float_exclusion_tests {
             left,
             right,
             wrap_text: WrapTextSide::BothSides,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         }
@@ -14797,6 +14800,7 @@ mod float_exclusion_tests {
             left,
             right,
             wrap_text,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         }
@@ -14819,6 +14823,7 @@ mod float_exclusion_tests {
         set_word_layout_platform(WordLayoutPlatform::Windows);
         let table = excl(0.0, 48.0, 36.0, 160.0);
         let drawing = FloatExclusion {
+            fixed_wrap_span: None,
             square_drawing: true,
             ..table.clone()
         };
@@ -19527,6 +19532,7 @@ mod tests {
                     left: 100.0,
                     right: 200.0,
                     wrap_text: WrapTextSide::BothSides,
+                    fixed_wrap_span: None,
                     square_drawing: false,
                     polygon: None,
                 }],
