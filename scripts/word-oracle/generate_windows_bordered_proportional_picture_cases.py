@@ -61,7 +61,29 @@ def column_picture_border_variants(layout, heights=(147, 153, 163, 173, 190)):
         yield f'{seed}-border-{mode}-{layout}-page-{height}', seed, mode, height
 
 
-def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None):
+UNEQUAL_PICTURE_COLUMN_WIDTHS = {
+    'narrow-wide': (4440, 7440),
+    'wide-narrow': (7440, 4440),
+    'narrow-medium': (4440, 4560),
+}
+
+
+def unequal_picture_column_variants(*, controls):
+    for layout, widths in UNEQUAL_PICTURE_COLUMN_WIDTHS.items():
+        for case in column_picture_border_variants(layout, (147, 153, 173, 190)):
+            _, _, mode, height = case
+            if layout == 'wide-narrow':
+                matches = height >= 173 or (mode == 'bottom' and height == 153)
+            else:
+                matches = (mode == 'join-before' and height >= 173
+                           or mode == 'bottom' and (height == 173 or (layout == 'narrow-wide' and height == 153)))
+            if matches == controls:
+                yield case, widths
+
+
+def generate_bordered_pictures(
+    output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
+):
     if cases is None:
         cases = bordered_picture_variants()
     for name, seed, mode, height in cases:
@@ -86,7 +108,19 @@ def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2
             r'(<w:pgSz w:w="12240" w:h=")\d+(")', lambda m: m[1] + str(height * 20) + m[2], xml
         )
         assert count == 1, name
-        if column_layout is not None:
+        if column_widths is not None:
+            columns = '<w:cols w:space="720"/>'
+            assert xml.count(columns) == 1, name
+            children = ''.join(
+                f'<w:col w:w="{width}" w:space="{720 if index + 1 < len(column_widths) else 0}"/>'
+                for index, width in enumerate(column_widths)
+            )
+            column_count = len(column_widths)
+            replacement = f'<w:cols w:num="{column_count}" w:equalWidth="0" w:space="720">{children}</w:cols>'
+            page_width = sum(column_widths) + 2640 + 720 * (column_count - 1)
+            xml = xml.replace(columns, replacement)
+            xml = xml.replace('<w:pgSz w:w="12240"', f'<w:pgSz w:w="{page_width}"', 1)
+        elif column_layout is not None:
             columns = '<w:cols w:space="720"/>'
             assert xml.count(columns) == 1, name
             count = 3 if column_layout == 'three-columns' else 2
