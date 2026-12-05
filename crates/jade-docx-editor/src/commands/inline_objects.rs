@@ -103,6 +103,10 @@ fn is_marked_deleted(document: &WordDocument, object: FloatingObjectTarget) -> b
 /// Right after the inline `object`'s character, when deleting it marks it
 /// deleted rather than removing it: where a tracked Delete leaves the caret,
 /// as Word steps over what it marks.
+#[allow(
+    dead_code,
+    reason = "The canvas uses this; the renderer-free crate shares this module"
+)]
 pub(crate) fn caret_after_marking(
     document: &WordDocument,
     object: FloatingObjectTarget,
