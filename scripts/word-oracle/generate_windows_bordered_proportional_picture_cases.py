@@ -162,11 +162,19 @@ def authored_picture_column_flow_variants():
             yield (name, seed, mode, height), widths, where
 
 
+def consecutive_picture_column_break_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    layouts = (('equal', (5520, 5520, 5520)), ('wide-end', (4440, 4560, 7440)))
+    for (layout, widths), mode, height in product(layouts, ('box', 'join-before'), (156, 205)):
+        name = f'word-windows-picture-{mode}-{layout}-double-lead-page-{height}'
+        yield (name, seed, mode, height), widths
+
+
 def insert_picture_column_break(xml, where):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
     paragraph_end = xml.index('</w:p>', picture_text)
-    if where == 'leading':
+    if where in ('leading', 'double-leading'):
         offset = property_end
     else:
         pictures = tuple(re.finditer(r'<wp:inline(?=[\s>])', xml[picture_text:paragraph_end]))
@@ -175,7 +183,8 @@ def insert_picture_column_break(xml, where):
             offset = xml.rindex('<w:r>', property_end, picture_text + pictures[1].start())
         else:
             offset = xml.rindex('<w:r>', property_end, xml.index(' Closing ', picture_text, paragraph_end))
-    return xml[:offset] + '<w:r><w:br w:type="column"/></w:r>' + xml[offset:]
+    mark = '<w:r><w:br w:type="column"/></w:r>'
+    return xml[:offset] + mark * (2 if where == 'double-leading' else 1) + xml[offset:]
 
 
 def generate_bordered_pictures(
