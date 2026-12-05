@@ -491,6 +491,39 @@ fn a_tracked_deletion_entering_a_simple_field_keeps_it_reviewable() {
     }
 }
 
+#[test]
+fn tracking_a_deletion_beside_an_empty_tc_keeps_the_entry() {
+    let text = "<w:r><w:t>Heading</w:t></w:r>";
+    let field = r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "/>"#;
+    for (content, start, end) in [
+        (format!("{text}{field}"), 6, 7),
+        (format!("{field}{text}"), 0, 1),
+    ] {
+        let source = common::package(&format!("<w:p>{content}</w:p>"), &[]);
+        let mut session = common::Session::new(tracking(&source));
+        let before = export(&session.document);
+        session.run(Box::new(DeleteTextCommand::new(
+            SelectionRange::new(TextPosition::new(0, start), TextPosition::new(0, end)),
+            DeleteDirection::Backward,
+        )));
+        let after = export(&session.document);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        assert!(saved.contains("<w:del "), "{saved}");
+        let rejected = first_paragraph(&decided(&after, false, None));
+        let xml = parse(&rejected);
+        assert_eq!(shown_text(&xml), "Heading", "{rejected}");
+        assert!(
+            xml.descendants().any(|node| {
+                node.has_tag_name("fldSimple")
+                    && node.attribute((W, "instr")) == Some(r#" TC "Heading" \l 1 "#)
+            }),
+            "{rejected}"
+        );
+        session.undo();
+        assert_eq!(export(&session.document), before);
+    }
+}
+
 /// Another author's tracked insertion holds the whole result: deleting it
 /// keeps that insertion around the deletion, and accepting every change
 /// leaves neither the field nor its text.
