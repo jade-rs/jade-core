@@ -36920,23 +36920,50 @@ impl WordDocument {
         };
         let mut positions = HashMap::new();
         // Each run's container (the paragraph, a hyperlink, a content
-        // control) and its place there.
+        // control) and its place there, with the place of the insertion it
+        // sits in. Saving splits one insertion into one per run around a
+        // field, and those insertions together are one container.
+        type Place<'a> = (&'a XmlElement, usize, Option<(&'a XmlElement, usize)>);
         fn place_runs<'a>(
             container: &'a XmlElement,
-            places: &mut HashMap<XmlNodeId, (&'a XmlElement, usize)>,
+            insertion: Option<(&'a XmlElement, usize)>,
+            places: &mut HashMap<XmlNodeId, Place<'a>>,
         ) {
             for (index, node) in container.children.iter().enumerate() {
                 match node {
                     XmlNode::Element(run) if run.name == "w:r" => {
-                        places.insert(run.id, (container, index));
+                        places.insert(run.id, (container, index, insertion));
                     }
-                    XmlNode::Element(child) => place_runs(child, places),
+                    XmlNode::Element(child) if child.name == "w:ins" => {
+                        place_runs(child, Some((container, index)), places)
+                    }
+                    XmlNode::Element(child) => place_runs(child, None, places),
                     _ => {}
                 }
             }
         }
+        // Whether the nodes from a field's first code run to its last, in
+        // one container or across sibling insertions, can all go with it.
+        fn goes_between(first: Place<'_>, last: Place<'_>) -> bool {
+            let all = |nodes: Option<&[XmlNode]>| {
+                nodes.is_some_and(|nodes| nodes.iter().all(goes_with_field_deletion))
+            };
+            let ((container, from, outer), (last_container, to, last_outer)) = (first, last);
+            if container.id == last_container.id {
+                return all(container.children.get(from..=to));
+            }
+            let (Some((parent, outer_from)), Some((last_parent, outer_to))) = (outer, last_outer)
+            else {
+                return false;
+            };
+            parent.id == last_parent.id
+                && outer_from < outer_to
+                && all(container.children.get(from..))
+                && all(parent.children.get(outer_from + 1..outer_to))
+                && all(last_container.children.get(..=to))
+        }
         let mut xml_positions = HashMap::new();
-        place_runs(element, &mut xml_positions);
+        place_runs(element, None, &mut xml_positions);
         let mut offset = 0;
         for (index, run) in paragraph.runs.iter().enumerate() {
             if let Some(id) = run.node_id.filter(|_| zero_width.protects_field_code(run)) {
@@ -36990,24 +37017,20 @@ impl WordDocument {
                 ) else {
                     return false;
                 };
-                let (Some(&(container, xml_first)), Some(&(last_container, xml_last))) =
+                let (Some(&first_place), Some(&last_place)) =
                     (xml_positions.get(&first), xml_positions.get(&last))
                 else {
                     return false;
                 };
-                // The field's code runs are siblings, in the paragraph or in
-                // one hyperlink or content control, with nothing between
-                // them a deletion cannot take along.
+                // The field's code runs are siblings, in the paragraph, in
+                // one hyperlink or content control or in sibling insertions,
+                // with nothing between them a deletion cannot take along.
                 event_counts.get(&first) == Some(&1)
                     && event_counts.get(&last) == Some(&1)
-                    && container.id == last_container.id
                     && paragraph.runs[span.clone()]
                         .iter()
                         .all(field_result_run_is_deletable)
-                    && container
-                        .children
-                        .get(xml_first..=xml_last)
-                        .is_some_and(|nodes| nodes.iter().all(goes_with_field_deletion))
+                    && goes_between(first_place, last_place)
             })
             .flat_map(|span| paragraph.runs[span].iter())
             .filter_map(|run| run.node_id.filter(|_| zero_width.protects_field_code(run)))
@@ -37159,10 +37182,16 @@ impl WordDocument {
         // accepting the deletion took it out of the model alone. Nor is a
         // note's own number, which takes no text offset, part of a deletion
         // that starts right after it: it goes only with its note.
+        //
+        // Another change's deletion inside the range stays that change.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
             let keep_source = preserves_source(run);
             if (zero_width.keeps(run) && !keep_source)
+                || run
+                    .revision
+                    .as_ref()
+                    .is_some_and(|mark| mark.is_deletion() && !matches_session(mark))
                 || is_note_own_number(run)
                 || (index < before_text && is_empty_field_result(run))
             {
@@ -47777,11 +47806,25 @@ impl WordDocument {
                 {
                     run.node_id = Some(run_id);
                     run.text_node_id = text_id;
-                    run.revision_node_id = None;
                     if let Some(field) = run.field.as_mut() {
                         field.source_field_id = Some(field_element.id);
                     }
-                    new_children.push(XmlNode::Element(field_element));
+                    // A piece of a field that is a tracked insertion (the
+                    // rest of an inserted field after deleting text inside
+                    // it) stays in that insertion.
+                    let node = match run.revision.as_ref() {
+                        Some(mark) if !mark.is_deletion() => {
+                            let wrapper =
+                                Self::revision_wrapper(doc, mark, XmlNode::Element(field_element));
+                            run.revision_node_id = Some(wrapper.id);
+                            wrapper
+                        }
+                        _ => {
+                            run.revision_node_id = None;
+                            field_element
+                        }
+                    };
+                    new_children.push(XmlNode::Element(node));
                     run_index += 1;
                     continue;
                 }

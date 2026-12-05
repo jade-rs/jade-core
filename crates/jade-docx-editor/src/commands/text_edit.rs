@@ -60,6 +60,17 @@ pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(
     spans
 }
 
+/// The stretch from the first of `spans` to the last, for a tracked
+/// deletion, which leaves the deletions between them as they are. Deleted
+/// piece by piece, a field with no text next to one of them (PAGE) sat at
+/// the edge of a piece and stayed out.
+pub(super) fn joined_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    match (spans.first(), spans.last()) {
+        (Some(&(start, _)), Some(&(_, end))) => vec![(start, end)],
+        _ => Vec::new(),
+    }
+}
+
 fn append_text(run: &mut Run, insert: &str) {
     run.text.push_str(insert);
 }
