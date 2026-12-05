@@ -1228,6 +1228,62 @@ fn decide_span(
         .unwrap();
 }
 
+#[test]
+fn accepting_part_of_an_inserted_control_is_preserved_on_reopen() {
+    let inserted = r#"<w:ins w:id="1" w:author="O"><w:sdt><w:sdtPr><w:alias w:val="Inner"/><w:id w:val="77"/></w:sdtPr><w:sdtContent><w:r><w:t>abcdef</w:t></w:r></w:sdtContent></w:sdt></w:ins>"#;
+    for body in [
+        format!("<w:p>{inserted}</w:p>"),
+        format!(r#"<w:p><w:hyperlink w:anchor="x">{inserted}</w:hyperlink></w:p>"#),
+        format!(
+            r#"<w:p><w:hyperlink w:anchor="x"><w:sdt><w:sdtPr/><w:sdtContent>{inserted}</w:sdtContent></w:sdt></w:hyperlink></w:p>"#
+        ),
+    ] {
+        let source = common::package(&body, &[]);
+        for (span, expected) in [
+            ((0, 2), [("ab", false), ("cdef", true)].as_slice()),
+            ((2, 4), [("ab", true), ("cd", false), ("ef", true)].as_slice()),
+            ((4, 6), [("abcd", true), ("ef", false)].as_slice()),
+        ] {
+            let mut document = common::load(&source);
+            decide_span(&mut document, true, RevisionKind::Inserted, "1", span);
+            let saved = export(&document);
+            let xml = document_xml(&saved);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(text, inserted)| {
+                    (
+                        text.to_string(),
+                        inserted.then_some(RevisionKind::Inserted),
+                        false,
+                    )
+                })
+                .collect();
+            assert_eq!(reopened_marks(&saved), expected, "{span:?}: {xml}");
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            for node in parsed.descendants().filter(|node| node.has_tag_name((W, "t"))) {
+                let control = node
+                    .ancestors()
+                    .find(|parent| parent.has_tag_name((W, "sdt")))
+                    .unwrap_or_else(|| panic!("{span:?}: {xml}"));
+                let label = control
+                    .children()
+                    .find(|child| child.has_tag_name((W, "sdtPr")))
+                    .and_then(|properties| {
+                        properties.children().find(|child| child.has_tag_name((W, "alias")))
+                    })
+                    .and_then(|alias| alias.attribute((W, "val")));
+                assert_eq!(label, Some("Inner"), "{span:?}: {xml}");
+                assert!(
+                    node.ancestors()
+                        .filter(|parent| parent.has_tag_name((W, "ins")))
+                        .count() <= 1,
+                    "{span:?}: {xml}"
+                );
+            }
+        }
+    }
+}
+
 /// Deciding one run's revision in a container takes only that run out of
 /// the wrapper it no longer belongs in, not the wrapper's other runs with it.
 #[test]
