@@ -5149,7 +5149,7 @@ impl DocumentParser {
         section_ranges
     }
 
-    fn split_run_by_soft_breaks(run: Run) -> Vec<Run> {
+    fn split_run_by_soft_breaks(mut run: Run) -> Vec<Run> {
         if !run.text.contains('\n') {
             return vec![run];
         }
@@ -5159,38 +5159,33 @@ impl DocumentParser {
         }
 
         let mut segments = Vec::new();
-        let mut template = run.clone();
-        template.node_id = None;
-        template.text_node_id = None;
+        run.node_id = None;
+        run.text_node_id = None;
 
         let mut start = 0;
         for (offset, ch) in run.text.char_indices() {
             if ch == '\n' {
                 if start < offset {
-                    segments.push(template.with_text_range(start..offset));
+                    segments.push(run.with_text_range(start..offset));
                 }
                 let end = offset + ch.len_utf8();
-                segments.push(template.with_text_range(offset..end));
+                segments.push(run.with_text_range(offset..end));
                 start = end;
             }
         }
 
         if start < run.text.len() {
-            segments.push(template.with_text_range(start..run.text.len()));
+            segments.push(run.with_text_range(start..run.text.len()));
         }
 
-        if segments.is_empty() {
-            vec![run]
-        } else {
-            for segment in segments.iter_mut().skip(1) {
-                segment.comment_reference_ids.clear();
-                segment.footnote_reference_ids.clear();
-                segment.endnote_reference_ids.clear();
-                segment.has_footnote_ref = false;
-                segment.has_endnote_ref = false;
-            }
-            segments
+        for segment in segments.iter_mut().skip(1) {
+            segment.comment_reference_ids.clear();
+            segment.footnote_reference_ids.clear();
+            segment.endnote_reference_ids.clear();
+            segment.has_footnote_ref = false;
+            segment.has_endnote_ref = false;
         }
+        segments
     }
 
     fn parse_hyperlink_attributes(attrs: Attributes<'_>) -> RunHyperlink {
