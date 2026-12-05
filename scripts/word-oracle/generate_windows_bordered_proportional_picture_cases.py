@@ -193,6 +193,15 @@ def consecutive_inline_picture_column_border_variants():
         yield (name, seed, mode, height), where, count
 
 
+def consecutive_wide_picture_column_border_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, where, count, height in product(
+        ('bottom', 'join-before'), ('between', 'closing'), (2, 3), (168, 205),
+    ):
+        name = f'word-windows-picture-{mode}-wide-{where}-{count}-page-{height}'
+        yield (name, seed, mode, height), where, count
+
+
 def insert_picture_column_break(xml, where, count=1):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
