@@ -15088,11 +15088,27 @@ impl WordDocument {
                 }
             }
             let zero_width = (!cuts.is_empty()).then(|| self.zero_width_runs(paragraph_index));
+            let reviews_note_field = self.is_note_paragraph_surface(paragraph_index)
+                && self.paragraph(paragraph_index).is_some_and(|paragraph| {
+                    paragraph.runs.iter().any(|run| {
+                        run.revision.as_ref().is_some_and(|mark| {
+                            id_filter.is_none_or(|filter| filter.matches(mark.id.as_deref()))
+                                || mark.insertion_layer().is_some_and(|insertion| {
+                                    id_filter.is_none_or(|filter| {
+                                        filter.matches(insertion.id.as_deref())
+                                    })
+                                })
+                        })
+                    })
+                });
+            let note_runs = reviews_note_field
+                .then(|| self.bind_note_field_runs(paragraph_index))
+                .flatten();
             {
                 let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
                     continue;
                 };
-                if let Some(zero_width) = &zero_width {
+                if let Some(zero_width) = note_runs.as_ref().or(zero_width.as_ref()) {
                     for cut in cuts.iter().rev() {
                         let tail =
                             split_runs_at_preserving_source(&mut paragraph.runs, *cut, zero_width);
@@ -15134,7 +15150,9 @@ impl WordDocument {
                                 RevisionDecision::Reject => *properties = change.previous,
                             }
                         }
-                        restyled_runs.extend(run.node_id);
+                        if note_runs.is_none() {
+                            restyled_runs.extend(run.node_id);
+                        }
                         paragraph_changed = true;
                         changed_runs = changed_runs.saturating_add(1);
                     }
@@ -15266,6 +15284,9 @@ impl WordDocument {
                         self.apply_theme_fonts_at(paragraph_index, &theme);
                     }
                 }
+            }
+            if note_runs.is_some() {
+                self.clear_note_run_bindings(paragraph_index);
             }
         }
 
@@ -36381,7 +36402,17 @@ impl WordDocument {
         start: usize,
         length: usize,
     ) -> bool {
-        let text = self.apply_text_deletion_revision(paragraph_index, start, length);
+        self.apply_deletion_revision_with_note_runs(paragraph_index, start, length, None)
+    }
+
+    pub(crate) fn apply_deletion_revision_with_note_runs(
+        &mut self,
+        paragraph_index: usize,
+        start: usize,
+        length: usize,
+        note_runs: Option<&ZeroWidthRuns>,
+    ) -> bool {
+        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_runs);
         let objects = self.mark_covered_objects_deleted(paragraph_index);
         text || objects
     }
@@ -36466,6 +36497,10 @@ impl WordDocument {
         start: usize,
         end: usize,
     ) -> impl Iterator<Item = (usize, Vec<MixedRunDrawing>)> + '_ {
+        let raw = self
+            .raw_document
+            .as_ref()
+            .filter(|_| !self.is_note_paragraph_surface(paragraph_index));
         let mut seen = 0;
         self.paragraph(paragraph_index)
             .into_iter()
@@ -36479,7 +36514,7 @@ impl WordDocument {
             .take_while(move |&(_, offset, _, _)| offset < end)
             .filter(move |&(_, _, run_end, _)| start <= run_end)
             .filter_map(move |(index, _, _, run)| {
-                let drawings = Self::mixed_floating_drawings(self.raw_document.as_ref(), run)?;
+                let drawings = Self::mixed_floating_drawings(raw, run)?;
                 Some((index, drawings))
             })
     }
@@ -37019,6 +37054,7 @@ impl WordDocument {
         paragraph_index: usize,
         start: usize,
         length: usize,
+        note_runs: Option<&ZeroWidthRuns>,
     ) -> bool {
         if length == 0 {
             return false;
@@ -37029,13 +37065,24 @@ impl WordDocument {
 
         self.separate_mixed_floating_drawings(paragraph_index, start, start.saturating_add(length));
         self.expand_simple_fields_within(paragraph_index, start, start.saturating_add(length));
-        let zero_width = self.zero_width_runs(paragraph_index);
-        let covered_field_runs = self.covered_complex_field_runs(
-            paragraph_index,
-            start,
-            start.saturating_add(length),
-            &zero_width,
-        );
+        let main_runs;
+        let zero_width = match note_runs {
+            Some(note_runs) => note_runs,
+            None => {
+                main_runs = self.zero_width_runs(paragraph_index);
+                &main_runs
+            }
+        };
+        let covered_field_runs = if note_runs.is_some() {
+            HashSet::new()
+        } else {
+            self.covered_complex_field_runs(
+                paragraph_index,
+                start,
+                start.saturating_add(length),
+                zero_width,
+            )
+        };
         // Some runs have no editable text but should still be marked
         // deleted with their drawing or field.
         let deletes_zero_width_source = |run: &Run| {
@@ -37046,9 +37093,9 @@ impl WordDocument {
         let (mut left, mut middle, mut tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
-                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
+                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, zero_width);
                 let middle =
-                    split_runs_at_preserving_source(&mut paragraph.runs, start, &zero_width);
+                    split_runs_at_preserving_source(&mut paragraph.runs, start, zero_width);
                 let left = std::mem::take(&mut paragraph.runs);
                 (left, middle, tail)
             }
@@ -37418,19 +37465,26 @@ impl WordDocument {
     /// Left out, a text box paragraph lost a complex field's code runs on any
     /// formatting edit, and its result was saved as plain text.
     pub(crate) fn zero_width_runs(&self, index: usize) -> ZeroWidthRuns {
-        let mut zero_width = ZeroWidthRuns::default();
         if !matches!(
             self.paragraph_surfaces.get(index),
             Some(ParagraphSurface::Body { .. } | ParagraphSurface::TextBox { .. })
         ) {
-            return zero_width;
+            return ZeroWidthRuns::default();
         }
         let (Some(raw), Some(paragraph)) = (self.raw_document.as_ref(), self.paragraph(index))
         else {
-            return zero_width;
+            return ZeroWidthRuns::default();
         };
-        let in_instructions = paragraph
-            .node_id
+        Self::zero_width_runs_in(raw, paragraph, paragraph.node_id)
+    }
+
+    fn zero_width_runs_in(
+        raw: &DocxXmlDocument,
+        paragraph: &Paragraph,
+        paragraph_id: Option<XmlNodeId>,
+    ) -> ZeroWidthRuns {
+        let mut zero_width = ZeroWidthRuns::default();
+        let in_instructions = paragraph_id
             .and_then(|id| raw.element(id))
             .map(|element| Self::runs_in_field_instructions(&element.children))
             .unwrap_or_default();
@@ -37752,6 +37806,39 @@ impl WordDocument {
         update(&mut raw, id);
         self.upsert_xml_part_content(&part, raw.to_string().map_err(|error| error.to_string())?);
         Ok(())
+    }
+
+    /// Keep runs and split field results attached to their original note
+    /// XML until the revision edit is written to the notes part.
+    pub(crate) fn bind_note_field_runs(&mut self, index: usize) -> Option<ZeroWidthRuns> {
+        if !self.is_note_paragraph_surface(index) {
+            return None;
+        }
+        let paragraph = self.paragraph(index)?;
+        if !paragraph.runs.iter().any(|run| run.field.is_some()) {
+            return None;
+        }
+        let (_, raw, id) = self.note_paragraph_xml(index)?;
+        let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
+        let zero_width = Self::zero_width_runs_in(&raw, &bound, Some(id));
+        // The paragraph itself has no ID in the main document part.
+        self.paragraph_mut(index)?.runs = bound.runs;
+        Some(zero_width)
+    }
+
+    /// Notes are parsed again on the next edit. Their IDs are local to the
+    /// notes part and must not be used to resolve nodes in the main part.
+    pub(crate) fn clear_note_run_bindings(&mut self, index: usize) {
+        if let Some(paragraph) = self.paragraph_mut(index) {
+            for run in &mut paragraph.runs {
+                run.node_id = None;
+                run.text_node_id = None;
+                run.revision_node_id = None;
+                if let Some(field) = &mut run.field {
+                    field.source_field_id = None;
+                }
+            }
+        }
     }
 
     /// The `w:p` backing paragraph `index` in each copy of its text box (the
