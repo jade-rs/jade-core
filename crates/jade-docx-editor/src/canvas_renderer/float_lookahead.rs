@@ -496,7 +496,14 @@ where
                 } else {
                     natural_end
                 };
-                (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
+                    // Touching the preceding band does not require moving it.
+                    let edge_tolerance = if object.layout.wrap == WrapMode::TopAndBottom {
+                        jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                    } else {
+                        0.0
+                    };
+                    (bounds.top + edge_tolerance < wrap_end && bounds.bottom > saved_y)
+                        .then_some(bounds)
             })
             .collect::<Vec<_>>();
         Ok((!exclusions.is_empty()).then_some(exclusions))
