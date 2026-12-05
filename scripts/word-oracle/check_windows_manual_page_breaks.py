@@ -2017,7 +2017,7 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
 def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
     from generate_windows_bordered_proportional_picture_cases import (
         aligned_picture_border_variants, bordered_picture_variants, is_border_fit_regression,
-        kept_picture_border_variants, picture_border_padding_variants,
+        keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
     )
 
     for group, digest, cases in (
@@ -2029,6 +2029,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         ('proportional-picture-border-padding', 'fd517f8f5470f956340fcc33f67e9df05b142c8d9fb77b4c5408f9ebe2b12763',
          (case for space in (0, 4) for case in picture_border_padding_variants(space))),
         ('proportional-picture-border-keep-lines', '43b67bca76448acbfd859d4950bd79c416e615f87bc61b4ccc13c70a93b6f12d', kept_picture_border_variants()),
+        ('proportional-picture-border-keep-next', 'a052997cea345151bf1e7b998b8273400ee4d7e0cc6efeb713aff0837a975949', keep_next_picture_border_variants()),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',

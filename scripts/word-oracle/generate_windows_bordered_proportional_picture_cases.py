@@ -39,6 +39,14 @@ def kept_picture_border_variants():
         yield f'{base}-keep-lines-border-{mode}-page-{height}', f'{base}-keep-lines-page-153', mode, height
 
 
+def keep_next_picture_border_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for position, height in product(('before', 'after'), (153, 163, 173, 190)):
+        mode = f'join-{position}'
+        seed = f'{base}-keep-next-{position}-page-153'
+        yield f'{base}-keep-next-border-{mode}-page-{height}', seed, mode, height
+
+
 def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2):
     if cases is None:
         cases = bordered_picture_variants()
@@ -53,9 +61,10 @@ def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2
         borders = '<w:pBdr>' + ''.join(BORDER.format(edge, space, BORDER_INK) for edge in edges) + '</w:pBdr>'
         for index in reversed(targets[mode]):
             paragraph = paragraphs[index]
-            anchor = '<w:widowControl w:val="0"/>'
-            if anchor not in paragraph[0]:
-                anchor = '<w:pPr>'
+            anchor = next(
+                (tag for tag in ('<w:widowControl w:val="0"/>', '<w:keepNext/>') if tag in paragraph[0]),
+                '<w:pPr>',
+            )
             changed = paragraph[0].replace(anchor, anchor + borders, 1)
             assert changed != paragraph[0], name
             xml = xml[:paragraph.start()] + changed + xml[paragraph.end():]
