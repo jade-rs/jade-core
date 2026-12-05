@@ -110,7 +110,7 @@ fn map_body_elements(elements: &mut [BodyElement], xml_parent: &XmlElement, doc:
                 if is_math_wrapper {
                     let xml_paragraph = iter.next().expect("peeked math wrapper");
                     let mut slots = Vec::new();
-                    collect_run_slots(&xml_paragraph.children, None, doc, &mut slots);
+                    collect_run_slots(&xml_paragraph.children, None, None, doc, &mut slots);
                     let retains_comments = elements
                         .peek()
                         .and_then(|block| block.as_paragraph())
@@ -140,13 +140,14 @@ pub fn attach_paragraph_xml_ids(
         run.node_id = None;
         run.text_node_id = None;
         run.revision_node_id = None;
+        run.set_source_alternate(None);
         if let Some(field) = run.field.as_mut() {
             field.source_field_id = None;
         }
     }
 
     let mut slots = Vec::new();
-    collect_run_slots(&xml_paragraph.children, None, doc, &mut slots);
+    collect_run_slots(&xml_paragraph.children, None, None, doc, &mut slots);
     let mut complex_fields = Vec::new();
     let mut slots = slots.into_iter().map(|slot| {
         let source = complex_field_source(&slot, &mut complex_fields);
@@ -176,7 +177,7 @@ pub fn attach_paragraph_xml_ids(
         // rest have none of their own, as after a split in the editor.
         // Paired a `w:r` each, every later run in the paragraph took the
         // next run's element.
-        if let RunSlot::Element(xml_run, _) = &slot {
+        if let RunSlot::Element(xml_run, _, _) = &slot {
             let run = &paragraph.runs[index];
             // The parser keeps fields, images and text boxes whole, even
             // when their source run contains a soft break.
@@ -193,10 +194,15 @@ pub fn attach_paragraph_xml_ids(
                     .all(|(run, &is_break)| (run.text == "\n") == is_break)
             {
                 next_run = index + pieces.len();
+                if let RunSlot::Element(_, _, Some(alternate)) = &slot {
+                    for run in &mut paragraph.runs[index + 1..next_run] {
+                        run.set_source_alternate(Some(*alternate));
+                    }
+                }
             }
         }
         let run = &mut paragraph.runs[index];
-        let RunSlot::Element(xml_run, wrapper_id) = slot else {
+        let RunSlot::Element(xml_run, wrapper_id, alternate) = slot else {
             // Bare content has no `w:r`. Empty fields still name their
             // source container so the writer can reuse it exactly once.
             if let RunSlot::Bare(BareRun::Field { container, .. }) = slot {
@@ -207,6 +213,7 @@ pub fn attach_paragraph_xml_ids(
             continue;
         };
         map_run(run, xml_run);
+        run.set_source_alternate(alternate);
         if let Some(field) = run.field.as_mut() {
             let mut ancestor = doc.parent_id(xml_run.id);
             field.source_field_id = complex_source;
@@ -316,7 +323,7 @@ fn map_run(run: &mut Run, xml_run: &XmlElement) {
 /// otherwise every later run takes its left neighbour's `w:r`.
 enum RunSlot<'a> {
     /// A `w:r` element, with the `w:ins`/`w:del` that wraps it.
-    Element(&'a XmlElement, Option<XmlNodeId>),
+    Element(&'a XmlElement, Option<XmlNodeId>, Option<XmlNodeId>),
     /// Content the parser models as a run of its own with no `w:r`.
     Bare(BareRun),
 }
@@ -329,7 +336,7 @@ fn complex_field_source(
     slot: &RunSlot<'_>,
     fields: &mut Vec<(XmlNodeId, bool)>,
 ) -> Option<XmlNodeId> {
-    let RunSlot::Element(run, _) = slot else {
+    let RunSlot::Element(run, _, _) = slot else {
         return None;
     };
     let mut source = fields
@@ -398,6 +405,7 @@ impl BareRun {
 fn collect_run_slots<'a>(
     nodes: &'a [XmlNode],
     wrapper: Option<XmlNodeId>,
+    alternate: Option<XmlNodeId>,
     doc: &DocxXmlDocument,
     out: &mut Vec<RunSlot<'a>>,
 ) {
@@ -418,23 +426,30 @@ fn collect_run_slots<'a>(
             "w:r" if is_ruby_run(element) => {
                 for ruby in element_children(element).filter(|child| child.name == "w:ruby") {
                     for base in element_children(ruby).filter(|child| child.name == "w:rubyBase") {
-                        collect_run_slots(&base.children, wrapper, doc, out);
+                        collect_run_slots(&base.children, wrapper, alternate, doc, out);
                     }
                 }
             }
-            "w:r" => out.push(RunSlot::Element(element, wrapper)),
+            "w:r" => out.push(RunSlot::Element(element, wrapper, alternate)),
             // A move is a revision wrapper like an insertion or deletion:
             // its runs are model runs. Passed over, each one took the next
             // run's `w:r`, so an edit wrote the moved text's formatting there
             // and moved the move's range markers off its text.
             "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" => {
-                collect_run_slots(&element.children, Some(element.id), doc, out)
+                collect_run_slots(&element.children, Some(element.id), alternate, doc, out)
+            }
+            "mc:AlternateContent" => {
+                if let Some(XmlNode::Element(branch)) = super::selected_run_alternate(doc, element)
+                    .and_then(|index| element.children.get(index))
+                {
+                    collect_run_slots(&branch.children, wrapper, Some(branch.id), doc, out);
+                }
             }
             "m:oMath" => out.push(RunSlot::Bare(BareRun::Math)),
             "w:object" => out.push(RunSlot::Bare(BareRun::Object)),
             name if is_transparent_run_container(name) => {
                 let start = out.len();
-                collect_run_slots(&element.children, wrapper, doc, out);
+                collect_run_slots(&element.children, wrapper, alternate, doc, out);
                 if name == "w:fldSimple" && out.len() == start {
                     if let Some(kind) = simple_field_kind(element) {
                         out.push(RunSlot::Bare(BareRun::Field {
@@ -668,6 +683,7 @@ fn clear_block_ids(blocks: &mut [BodyElement]) {
                 paragraph.node_id = None;
                 for run in &mut paragraph.runs {
                     run.node_id = None;
+                    run.set_source_alternate(None);
                     run.text_node_id = None;
                     run.revision_node_id = None;
                     if let Some(field) = run.field.as_mut() {
