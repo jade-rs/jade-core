@@ -38213,11 +38213,21 @@ impl WordDocument {
     /// DrawingML box, then its VML fallback), `None` in a copy without it;
     /// else the paragraph's own.
     pub(crate) fn paragraph_xml_copies(&self, index: usize) -> Vec<Option<ParagraphXmlCopy>> {
+        if self.is_note_paragraph_surface(index) {
+            let note = self.note_paragraph_xml(index);
+            return vec![note.as_ref().and_then(|(_, raw, id)| {
+                Some(ParagraphXmlCopy {
+                    inline: Self::inline_children(raw.element(*id)?),
+                    runs: None,
+                })
+            })];
+        }
         if !self.is_text_box_paragraph_surface(index) {
             return vec![self
-                .paragraph_xml_element(index)
+                .paragraph(index)
+                .and_then(|paragraph| self.raw_document.as_ref()?.element(paragraph.node_id?))
                 .map(|paragraph| ParagraphXmlCopy {
-                    inline: Self::inline_children(&paragraph),
+                    inline: Self::inline_children(paragraph),
                     runs: None,
                 })];
         }
