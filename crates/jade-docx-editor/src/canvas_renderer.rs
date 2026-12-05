@@ -32276,12 +32276,22 @@ where
             } else {
                 0.0
             };
-            // Retain Windows' object-line anchor: a tall picture can establish
-            // the baseline even when its authored exact pitch is smaller.
+            // Ordinary raster pictures use the authored exact baseline.
+            // Other inline objects keep their existing anchor calculation.
             let exact_line_baseline_share = exact_line_baseline_share.filter(|_| {
                 paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     || !has_inline_object
+                    || wrapped_line.clusters.iter().all(|cluster| {
+                        cluster.inline_object.is_none()
+                            || inline_images.get(&cluster.start).is_some_and(|(_, image)| {
+                                image.data_uri.is_some()
+                                    && image.shape_group.is_none()
+                                    && !has_ink_strokes(image)
+                                    && image.layout.rotation_deg.unwrap_or(0.0) == 0.0
+                                    && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
+                            })
+                    })
             });
             let top_leading = match exact_line_baseline_share {
                 Some(share) => line_height * share + min_top_offset,

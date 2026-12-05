@@ -1889,6 +1889,19 @@ def check_mixed_picture_run_vml(output_dir, native_executable, system_fonts):
     )
 
 
+def check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_picture_run_cases import inline_choice_variants, inline_height_variants
+
+    for group, digest, cases in (
+        ('mixed-picture-inline-choice', '54ae47d601fd16bdea9bbb9921218769f8805f318790bc294fca587ebb455652', inline_choice_variants()),
+        ('mixed-picture-inline-exact-heights', '10bf9b65d799e6d45739e8b84de4a7a420d794d03d1b89f8c8ab40a0c6fc443a', inline_height_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=2,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2434,6 +2447,7 @@ def check(output_dir, native_executable, system_fonts):
     check_paired_fixed_anchor_mixed_runs(output_dir, native_executable, system_fonts)
     check_mixed_picture_run_controls(output_dir, native_executable, system_fonts)
     check_mixed_picture_run_vml(output_dir, native_executable, system_fonts)
+    check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)

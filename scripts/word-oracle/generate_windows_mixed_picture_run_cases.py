@@ -47,7 +47,7 @@ def object_xml(kind, picture, index, left, top):
     return ('<mc:AlternateContent><mc:Choice Requires="wp14">' + picture
             + '</mc:Choice><mc:Fallback>' + fallback + '</mc:Fallback></mc:AlternateContent>')
 
-def generate(output, cases, fixtures=FIXTURES):
+def generate(output, cases, fixtures=FIXTURES, *, object_builder=object_xml):
     seed = 'word-windows-edge-picture-overlap-none-fixed-first-page-flags11'
     for name, kind_first, kind_last, form in cases:
         parts = read_seed(fixtures, seed)
@@ -57,12 +57,68 @@ def generate(output, cases, fixtures=FIXTURES):
         before = '<w:t xml:space="preserve"> Opening </w:t>'
         between = '<w:t xml:space="preserve"> With pictures </w:t>'
         after = '<w:t xml:space="preserve"> Closing </w:t>'
-        first = object_xml(kind_first, pictures[0][0], 1, 117, 130)
-        last = object_xml(kind_last, pictures[1][0], 2, 230, 145)
+        first = object_builder(kind_first, pictures[0][0], 1, 117, 130)
+        last = object_builder(kind_last, pictures[1][0], 2, 230, 145)
         if form == 'shared':
             content = '<w:r>' + before + first + between + last + after + '</w:r>'
         else:
             content = ''.join('<w:r>' + child + '</w:r>' for child in (before, first, between, last, after))
         parts['word/document.xml'] = (xml[:pictures[0].start()] + content + xml[pictures[1].end():]).encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+
+def inline_choice_variants():
+    for (first, last), form in product(
+        (('inline', 'vml'), ('vml', 'inline'), ('alternate', 'vml'), ('vml', 'alternate'),
+         ('inline', 'alternate'), ('alternate', 'inline')),
+        ('separate', 'shared')
+    ):
+        yield f'word-windows-mixed-picture-inline-{first}-{last}-{form}', first, last, form
+
+def inline_choice_object(kind, original, index, left, top):
+    if kind == 'inline':
+        extent = original.index('<wp:extent')
+        end = original.index('</wp:anchor>')
+        body = original[extent:end].replace('<wp:wrapNone/>', '')
+        return '<w:drawing><wp:inline>' + body + '</wp:inline></w:drawing>'
+    if kind == 'alternate':
+        modern = object_xml('modern', original, index, left, top)
+        relation = re.search(r'r:embed="([^"]+)"', modern)[1]
+        fallback = legacy(index, left + 70, top + 45, relation)
+        return ('<mc:AlternateContent><mc:Choice Requires="wp14">' + modern
+                + '</mc:Choice><mc:Fallback>' + fallback + '</mc:Fallback></mc:AlternateContent>')
+    return object_xml(kind, original, index, left, top)
+
+def generate_inline_choice_runs(output, fixtures=FIXTURES):
+    yield from generate(output, inline_choice_variants(), fixtures, object_builder=inline_choice_object)
+
+
+def inline_height_variants():
+    for height, content in product((8, 18, 28), ('text', 'objects')):
+        yield f'word-windows-mixed-picture-inline-exact-{content}-{height}pt', height, content
+
+def generate_inline_heights(output, fixtures=FIXTURES):
+    seed = 'word-windows-mixed-picture-inline-inline-alternate-separate'
+    for name, height, content in inline_height_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        pattern = r'<wp:inline>.*?</wp:inline>'
+        inline = re.search(pattern, xml)
+        assert inline is not None, name
+        shape = re.sub(
+            r'(<(?:wp:extent|a:ext) cx="\d+" cy=")\d+(")',
+            lambda m: m[1] + str(height * 12700) + m[2],
+            inline[0],
+        )
+        assert shape.count(f'cy="{height*12700}"') == 2, name
+        xml = xml[:inline.start()] + shape + xml[inline.end():]
+        if content == 'objects':
+            xml, count = re.subn(
+                r'<w:r>(?:<w:rPr>.*?</w:rPr>)?<w:t(?: xml:space="preserve")?>(?:Paint order sample line 2| Opening | With pictures | Closing )</w:t></w:r>',
+                '', xml,
+            )
+            assert count == 4, name
+        parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
