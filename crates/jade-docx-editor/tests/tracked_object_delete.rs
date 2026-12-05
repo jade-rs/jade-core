@@ -1080,3 +1080,367 @@ fn deleting_a_selected_picture_in_a_link_is_saved_in_a_deletion() {
         assert!(export(&session.document) == after, "{name}: redo");
     }
 }
+
+const PICTURE_CHAR: usize = '\u{fffc}'.len_utf8();
+
+/// A picture marked deleted by another author, `<w:del>` around its run.
+fn deleted_picture(id: u32, embed: &str) -> String {
+    format!(
+        r#"<w:del w:id="9{id}" w:author="Other" w:date="2026-01-01T00:00:00Z">{}</w:del>"#,
+        inline_picture(id, embed)
+    )
+}
+
+/// Untracked, Backspace and Delete remove a picture marked deleted as any
+/// other: struck text is stepped over only while changes are tracked, and so
+/// is a struck picture. Stepping over it deleted the text beyond instead.
+#[test]
+fn untracked_keys_remove_a_picture_marked_deleted() {
+    let body = format!(
+        "<w:p>{}{}{}</w:p>",
+        text("AB"),
+        deleted_picture(1, "rId10"),
+        text("CD")
+    );
+    let bytes = common::package(&body, &[("m0.png", common::png())]);
+    for (offset, direction) in [(2, "forward"), (2 + PICTURE_CHAR, "backward")] {
+        let mut session = common::Session::new(common::load(&bytes));
+        assert_eq!(objects(&session.document).len(), 1);
+        delete_key(&mut session, 0, offset, direction).expect(direction);
+        assert!(
+            objects(&session.document).is_empty(),
+            "{direction}: removed"
+        );
+        assert_eq!(kept_text(&session.document), "ABCD", "{direction}");
+    }
+    let document = common::load(&bytes);
+    let target = objects(&document)[0].0;
+    let found = jade_docx_editor::canvas_view::OffscreenDocumentView::inline_image_delete_target(
+        &document,
+        jade_selection::SelectionRange::collapsed(jade_selection::TextPosition::new(0, 2)),
+        jade_docx_editor::commands::delete_text::DeleteDirection::Forward,
+    );
+    assert_eq!(found.map(|(object, _)| object), Some(target), "canvas");
+}
+
+/// Tracked, the caret steps over every picture already marked deleted, not
+/// just the first, and takes the next one still there, as Word does.
+#[test]
+fn the_caret_steps_over_consecutive_deleted_pictures() {
+    let media = [("m0.png", common::png()), ("m1.png", common::png())];
+    // Delete before [P1 deleted][P2] marks P2.
+    let body = format!(
+        "<w:p>{}{}{}{}</w:p>",
+        text("AB"),
+        deleted_picture(1, "rId10"),
+        inline_picture(2, "rId11"),
+        text("CD")
+    );
+    let bytes = common::package(&body, &media);
+    let mut session = common::Session::new(tracking(&bytes));
+    delete_key(&mut session, 0, 2, "forward").expect("Delete");
+    let marked: Vec<bool> = objects(&session.document).iter().map(|o| o.1).collect();
+    assert_eq!(marked, [true, true], "P2 marked");
+    assert_eq!(kept_text(&session.document), "ABCD");
+    // The canvas pre-check: Backspace at AB| does not reach P2 after it.
+    let document = tracking(&bytes);
+    let found = jade_docx_editor::canvas_view::OffscreenDocumentView::inline_image_delete_target(
+        &document,
+        jade_selection::SelectionRange::collapsed(jade_selection::TextPosition::new(0, 2)),
+        jade_docx_editor::commands::delete_text::DeleteDirection::Backward,
+    );
+    assert_eq!(found, None, "canvas Backspace");
+
+    // Backspace after [P1][P2 deleted] marks P1.
+    let body = format!(
+        "<w:p>{}{}{}{}</w:p>",
+        text("AB"),
+        inline_picture(1, "rId10"),
+        deleted_picture(2, "rId11"),
+        text("CD")
+    );
+    let bytes = common::package(&body, &media);
+    let mut session = common::Session::new(tracking(&bytes));
+    delete_key(&mut session, 0, 2 + 2 * PICTURE_CHAR, "backward").expect("Backspace");
+    let marked: Vec<bool> = objects(&session.document).iter().map(|o| o.1).collect();
+    assert_eq!(marked, [true, true], "P1 marked");
+    assert_eq!(kept_text(&session.document), "ABCD");
+}
+
+/// The revision marks of paragraph 0's runs, reopened, as (text, kind,
+/// whether a deletion keeps an insertion layer).
+fn reopened_marks(bytes: &[u8]) -> Vec<(String, Option<RevisionKind>, bool)> {
+    common::load(bytes)
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .filter(|run| !run.text.is_empty())
+        .map(|run| {
+            (
+                run.text.clone(),
+                run.revision.as_ref().map(|mark| mark.kind.clone()),
+                run.revision
+                    .as_ref()
+                    .is_some_and(|mark| mark.is_deletion() && mark.insertion.is_some()),
+            )
+        })
+        .collect()
+}
+
+/// Decides the revision `id` of `kind` on the model `span` of paragraph 0.
+fn decide_span(
+    document: &mut WordDocument,
+    accept: bool,
+    kind: RevisionKind,
+    id: &str,
+    span: (usize, usize),
+) {
+    let mut targets = jade_docx_editor::word_document::RevisionTargets::default();
+    targets.add_run(0, span.0, span.1, Some(id.into()));
+    document
+        .decide_revisions(accept, Some(kind), None, None, None, Some(&targets))
+        .unwrap();
+}
+
+/// Deciding one run's revision in a container takes only that run out of
+/// the wrapper it no longer belongs in, not the wrapper's other runs with it.
+#[test]
+fn deciding_one_run_in_a_container_leaves_its_neighbours_revisions() {
+    // (A) Accepting the insertion of a1 alone: a2 is still inserted.
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:ins w:id="1" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>a1</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a2</w:delText></w:r></w:del></w:ins></w:hyperlink></w:p>"#;
+    let mut document = common::load(&common::package(body, &[]));
+    decide_span(&mut document, true, RevisionKind::Inserted, "1", (1, 3));
+    let live: Vec<_> = document
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| {
+            (
+                run.text.clone(),
+                run.revision.as_ref().map(|mark| mark.kind.clone()),
+                run.revision
+                    .as_ref()
+                    .is_some_and(|mark| mark.is_deletion() && mark.insertion.is_some()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reopened_marks(&export(&document)),
+        live,
+        "(A): {}",
+        document_xml(&export(&document))
+    );
+
+    // (B) Rejecting the deletion of a alone: b is still deleted.
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:smartTag w:uri="u" w:element="e"><w:r><w:delText>b</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a</w:delText></w:r></w:smartTag></w:del></w:hyperlink></w:p>"#;
+    let mut document = common::load(&common::package(body, &[]));
+    decide_span(&mut document, false, RevisionKind::Deleted, "2", (1, 2));
+    let saved = export(&document);
+    assert_eq!(
+        reopened_marks(&saved),
+        [
+            ("b".to_string(), Some(RevisionKind::Deleted), false),
+            ("a".to_string(), None, false)
+        ],
+        "(B): {}",
+        document_xml(&saved)
+    );
+}
+
+/// A decided wrapper left with no runs, only markers, goes; the markers stay.
+#[test]
+fn a_decided_wrapper_keeps_no_markers_alone() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:r><w:t>link</w:t></w:r><w:del w:id="3" w:author="O" w:date="2026-01-01T00:00:00Z"><w:bookmarkStart w:id="0" w:name="bm"/><w:r><w:delText>gone</w:delText></w:r><w:bookmarkEnd w:id="0"/></w:del></w:hyperlink></w:p>"#;
+    let mut document = common::load(&common::package(body, &[]));
+    document
+        .reject_revisions(Some(RevisionKind::Deleted), None, None, None)
+        .unwrap();
+    let xml = document_xml(&export(&document));
+    assert!(!xml.contains("<w:del "), "{xml}");
+    assert!(
+        xml.contains(r#"<w:bookmarkStart w:id="0" w:name="bm"/>"#),
+        "{xml}"
+    );
+    assert!(xml.contains(r#"<w:bookmarkEnd w:id="0"/>"#), "{xml}");
+}
+
+#[test]
+fn deciding_one_run_preserves_the_properties_of_both_smart_tag_fragments() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:smartTag w:uri="u" w:element="e"><w:smartTagPr><w:attr w:name="role" w:val="definition"/></w:smartTagPr><w:r><w:delText>b</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a</w:delText></w:r></w:smartTag></w:del></w:hyperlink></w:p>"#;
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&common::package(body, &[]));
+        decide_span(
+            &mut document,
+            false,
+            RevisionKind::Deleted,
+            "2",
+            (start, end),
+        );
+        let xml = common::document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let tags: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "smartTag")))
+            .collect();
+        assert_eq!(tags.len(), 2, "{xml}");
+        for tag in tags {
+            let properties = tag.first_element_child().unwrap();
+            assert!(properties.has_tag_name((W, "smartTagPr")), "{xml}");
+            let attr = properties.first_element_child().unwrap();
+            assert!(attr.has_tag_name((W, "attr")), "{xml}");
+            assert_eq!(attr.attribute((W, "val")), Some("definition"), "{xml}");
+        }
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, "smartTagPr")))
+                .count(),
+            2,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn deciding_one_run_preserves_inline_content_control_properties() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:sdt><w:sdtPr><w:id w:val="17"/><w:alias w:val="Legend"/></w:sdtPr><w:sdtContent><w:r><w:delText>b</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a</w:delText></w:r></w:sdtContent></w:sdt></w:del></w:hyperlink></w:p>"#;
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&common::package(body, &[]));
+        decide_span(
+            &mut document,
+            false,
+            RevisionKind::Deleted,
+            "2",
+            (start, end),
+        );
+        let xml = common::document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let tags: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "sdt")))
+            .collect();
+        assert_eq!(tags.len(), 2, "{xml}");
+        for tag in tags {
+            let properties = tag.first_element_child().unwrap();
+            assert!(properties.has_tag_name((W, "sdtPr")), "{xml}");
+            let alias = properties
+                .children()
+                .find(|node| node.has_tag_name((W, "alias")))
+                .unwrap();
+            assert_eq!(alias.attribute((W, "val")), Some("Legend"), "{xml}");
+        }
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, "sdtPr")))
+                .count(),
+            2,
+            "{xml}"
+        );
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(
+                    |node| node.has_tag_name((W, "id")) && node.attribute((W, "val")) == Some("17")
+                )
+                .count(),
+            1,
+            "{xml}"
+        );
+    }
+}
+
+mod grouping_revisions {
+    use super::*;
+    use jade_docx_editor::word::group::WordGroups;
+    use jade_docx_editor::word::picture::PlacedObject;
+
+    fn floating(id: u32, embed: &str, x: i64) -> String {
+        floating_picture(id, embed).replace(
+            "<wp:posOffset>0</wp:posOffset></wp:positionH>",
+            &format!("<wp:posOffset>{x}</wp:posOffset></wp:positionH>"),
+        )
+    }
+
+    fn placed(session: &common::Session) -> Vec<PlacedObject> {
+        objects(&session.document)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (target, _))| PlacedObject {
+                target,
+                page: 0,
+                x: 96.0 + 160.0 * index as f64,
+                y: 96.0,
+                width: 100.0,
+                height: 50.0,
+            })
+            .collect()
+    }
+
+    /// A member, or a group, still carrying a revision is not grouped or
+    /// ungrouped: removing it outright dropped the revision silently.
+    #[test]
+    fn objects_with_a_revision_are_not_grouped_or_ungrouped() {
+        let media = [("m0.png", common::png()), ("m1.png", common::png())];
+        for (name, second) in [
+            (
+                "inserted",
+                format!(
+                    r#"<w:ins w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">{}</w:ins>"#,
+                    floating(2, "rId11", 1500000)
+                ),
+            ),
+            (
+                "deleted",
+                format!(
+                    r#"<w:del w:id="7" w:author="Other" w:date="2026-01-01T00:00:00Z">{}</w:del>"#,
+                    floating(2, "rId11", 1500000)
+                ),
+            ),
+        ] {
+            let body = format!(
+                "<w:p>{}{second}{}</w:p>",
+                floating(1, "rId10", 0),
+                text("t")
+            );
+            for tracked in [false, true] {
+                let bytes = common::package(&body, &media);
+                let document = if tracked {
+                    tracking(&bytes)
+                } else {
+                    common::load(&bytes)
+                };
+                let mut session = common::Session::new(document);
+                let before = export(&session.document);
+                let members = placed(&session);
+                assert_eq!(members.len(), 2, "{name}");
+                assert!(
+                    session.group_objects(&members).is_err(),
+                    "{name}, tracked {tracked}: refused"
+                );
+                assert!(export(&session.document) == before, "{name}: unchanged");
+            }
+        }
+
+        // A group marked deleted is not ungrouped.
+        let body = format!(
+            "<w:p>{}{}{}</w:p>",
+            floating(1, "rId10", 0),
+            floating(2, "rId11", 1500000),
+            text("t")
+        );
+        let mut session = common::Session::new(common::load(&common::package(&body, &media)));
+        let members = placed(&session);
+        session.group_objects(&members).expect("group");
+        let grouped = export(&session.document);
+        let mut session = common::Session::new(tracking(&grouped));
+        let group = placed(&session)[0];
+        session.run(Box::new(DeleteObjectCommand::new(group.target)));
+        assert!(objects(&session.document)[0].1, "marked deleted");
+        let before = export(&session.document);
+        assert!(session.ungroup_object(group).is_err(), "ungroup refused");
+        assert!(export(&session.document) == before, "unchanged");
+    }
+}

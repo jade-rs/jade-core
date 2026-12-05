@@ -48732,48 +48732,6 @@ impl WordDocument {
                     });
                     return Some((container, updated_id, text_id));
                 }
-                // And the other way: a revision element that holds just this
-                // run, which no longer carries it (its deletion rejected, its
-                // insertion accepted), goes, leaving the run in whatever
-                // still holds it.
-                let stale = match child_element.name.as_str() {
-                    "w:del" | "w:moveFrom" => deleted_mark.is_none(),
-                    "w:ins" | "w:moveTo" => run.revision.is_none() && !enclosing.any(),
-                    _ => false,
-                };
-                let lone_run = stale
-                    && match child_element
-                        .children
-                        .iter()
-                        .filter_map(|node| match node {
-                            XmlNode::Element(element) => Some(element),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()[..]
-                    {
-                        [only] => only.name == "w:r" && only.id == run_id,
-                        _ => false,
-                    };
-                if lone_run {
-                    let existing = child_element
-                        .children
-                        .iter()
-                        .find_map(|node| match node {
-                            XmlNode::Element(element) => Some(element.clone()),
-                            _ => None,
-                        })
-                        .expect("the revision element holds the run");
-                    let (updated, text_id) = Self::update_run_element(
-                        doc,
-                        existing,
-                        run,
-                        preserve_drawings,
-                        in_field_instruction,
-                    )?;
-                    let updated_id = updated.id;
-                    *child = XmlNode::Element(updated);
-                    return Some((container, updated_id, text_id));
-                }
                 if Self::element_contains_run_id(child_element, run_id) {
                     let existing = child_element.clone();
                     let (updated_container, updated_id, text_id) =
@@ -48793,12 +48751,15 @@ impl WordDocument {
         None
     }
 
-    /// Takes what holds `run` out of a revision wrapper among `container`'s
-    /// children that its mark no longer calls for, as a rejected deletion or
-    /// an accepted insertion leaves it. The wrapper keeps the runs before it,
-    /// and a copy of it the runs after it. A paragraph's own wrappers are
-    /// rebuilt from the marks on every sync; a container's are kept as
-    /// written, and a decided one stayed around its run.
+    /// Takes `run` out of a revision wrapper among `container`'s children
+    /// that its mark no longer calls for, as a rejected deletion or an
+    /// accepted insertion leaves it (a run a wrapper holds alone too). A
+    /// paragraph's own wrappers are rebuilt from the marks on every sync; a
+    /// container's are kept as written, and a decided one stayed around its
+    /// run. Only the run comes out: the wrapper keeps what is before it, a
+    /// copy of it what is after, and the elements between the two (a smart
+    /// tag, another revision) are split the same way, so no neighbour leaves
+    /// its own revision with the run.
     fn lift_run_out_of_decided_revision(
         doc: &mut DocxXmlDocument,
         container: &mut XmlElement,
@@ -48806,10 +48767,6 @@ impl WordDocument {
     ) {
         let Some(run_id) = run.node_id else {
             return;
-        };
-        let holds = |node: &XmlNode| {
-            matches!(node, XmlNode::Element(element)
-                if element.id == run_id || Self::element_contains_run_id(element, run_id))
         };
         loop {
             let Some(index) = container.children.iter().position(|child| {
@@ -48830,30 +48787,123 @@ impl WordDocument {
             }) else {
                 return;
             };
-            let XmlNode::Element(mut wrapper) = container.children.remove(index) else {
+            let XmlNode::Element(wrapper) = container.children.remove(index) else {
                 unreachable!("the wrapper is an element");
             };
-            let Some(held) = wrapper.children.iter().position(holds) else {
-                unreachable!("the wrapper holds the run");
-            };
-            let after = wrapper.children.split_off(held + 1);
-            let held = wrapper.children.pop().expect("the run's holder");
-            let has_element =
-                |nodes: &[XmlNode]| nodes.iter().any(|node| matches!(node, XmlNode::Element(_)));
-            let mut replacement = Vec::new();
-            let after = has_element(&after).then(|| {
-                doc.create_element_preserving_child_ids(
-                    wrapper.name.clone(),
-                    wrapper.attributes.clone(),
-                    after,
-                )
-            });
-            if has_element(&wrapper.children) {
-                replacement.push(XmlNode::Element(wrapper));
-            }
+            let (before, held, after) = Self::split_around_run(doc, wrapper, run_id);
+            let mut replacement = Self::unless_runless(before);
             replacement.push(held);
-            replacement.extend(after.map(XmlNode::Element));
+            replacement.extend(Self::unless_runless(after));
             container.children.splice(index..index, replacement);
+        }
+    }
+
+    /// `element`, which holds the run `run_id` somewhere inside, split
+    /// around it: itself with what comes before the run, the run inside
+    /// copies of the elements between, and a copy of it with what comes
+    /// after.
+    fn split_around_run(
+        doc: &mut DocxXmlDocument,
+        mut element: XmlElement,
+        run_id: XmlNodeId,
+    ) -> (XmlElement, XmlNode, XmlElement) {
+        let held = element
+            .children
+            .iter()
+            .position(|node| {
+                matches!(node, XmlNode::Element(child)
+                    if child.id == run_id || Self::element_contains_run_id(child, run_id))
+            })
+            .expect("the element holds the run");
+        let after = element.children.split_off(held + 1);
+        let Some(XmlNode::Element(holder)) = element.children.pop() else {
+            unreachable!("the run's holder is an element");
+        };
+        let mut after_children = Self::copy_run_container_properties(doc, &element);
+        let after_content_start = after_children.len();
+        after_children.extend(after);
+        let mut after = doc.create_element_preserving_child_ids(
+            element.name.clone(),
+            element.attributes.clone(),
+            after_children,
+        );
+        let middle = if holder.id == run_id {
+            holder
+        } else {
+            let (mut inner_before, inner_middle, inner_after) =
+                Self::split_around_run(doc, holder, run_id);
+            let mut middle_children = if Self::element_contains_any_run(&inner_before) {
+                Self::copy_run_container_properties(doc, &inner_before)
+            } else {
+                // Keep the original control ID on the first surviving
+                // fragment, which is the middle when the head has no runs.
+                let name = &inner_before.name;
+                let (properties, children) = std::mem::take(&mut inner_before.children)
+                    .into_iter()
+                    .partition(|node| Self::run_container_property(name, node).is_some());
+                inner_before.children = children;
+                properties
+            };
+            middle_children.push(inner_middle);
+            let middle = doc.create_element_preserving_child_ids(
+                inner_before.name.clone(),
+                inner_before.attributes.clone(),
+                middle_children,
+            );
+            element.children.extend(Self::unless_runless(inner_before));
+            after.children.splice(
+                after_content_start..after_content_start,
+                Self::unless_runless(inner_after),
+            );
+            middle
+        };
+        (element, XmlNode::Element(middle), after)
+    }
+
+    fn run_container_property<'a>(name: &str, node: &'a XmlNode) -> Option<&'a XmlElement> {
+        let XmlNode::Element(element) = node else {
+            return None;
+        };
+        matches!(
+            (name, element.name.as_str()),
+            ("w:smartTag", "w:smartTagPr")
+                | ("w:customXml", "w:customXmlPr")
+                | ("w:sdt", "w:sdtPr" | "w:sdtEndPr")
+        )
+        .then_some(element)
+    }
+
+    fn copy_run_container_properties(
+        doc: &mut DocxXmlDocument,
+        container: &XmlElement,
+    ) -> Vec<XmlNode> {
+        container
+            .children
+            .iter()
+            .filter_map(|child| Self::run_container_property(&container.name, child))
+            .map(|properties| {
+                let mut copy = Self::clone_element_fresh(doc, properties);
+                if copy.name == "w:sdtPr" {
+                    copy.children.retain(
+                        |child| !matches!(child, XmlNode::Element(id) if id.name == "w:id"),
+                    );
+                }
+                XmlNode::Element(copy)
+            })
+            .collect()
+    }
+
+    /// `element`, or its content (such as bookmark markers) when it
+    /// holds no run, so a split leaves no wrapper around nothing.
+    fn unless_runless(mut element: XmlElement) -> Vec<XmlNode> {
+        if Self::element_contains_any_run(&element) {
+            vec![XmlNode::Element(element)]
+        } else {
+            let name = &element.name;
+            element
+                .children
+                .retain(|node| Self::run_container_property(name, node).is_none());
+            element.children
         }
     }
 
@@ -49625,10 +49675,6 @@ impl EnclosingRevisions {
             inserted: self.inserted || matches!(name, "w:ins" | "w:moveTo"),
             deleted: self.deleted || matches!(name, "w:del" | "w:moveFrom"),
         }
-    }
-
-    fn any(self) -> bool {
-        self.inserted || self.deleted
     }
 }
 
