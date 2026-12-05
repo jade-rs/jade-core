@@ -923,6 +923,7 @@ mod section_revisions;
 mod signature_lines;
 #[path = "word_document/table_breaks.rs"]
 mod table_breaks;
+#[path = "word_document/table_clipboard.rs"]
 mod table_clipboard;
 pub use table_clipboard::NestedTableClipboard;
 #[path = "word_document/table_revisions.rs"]

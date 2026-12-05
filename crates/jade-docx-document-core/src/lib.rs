@@ -85,7 +85,7 @@ pub mod word_document;
 
 /// Logical selection primitives shared with the visual layout layer.
 pub mod selection {
-    pub use jade_selection::{SelectionRange, TextPosition};
+    pub use jade_selection::{CellRectSelection, GridCell, SelectionRange, TextPosition};
 }
 
 // Page-setup validation uses the same pure geometry rules as rendering. Share

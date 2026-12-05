@@ -1,6 +1,6 @@
 use crate::line_geometry::{logical_source_range, LineHorizontalMetrics};
 use jade_docx_reader::document::PAGE_BREAK_STR;
-pub use jade_selection::{SelectionRange, TextPosition};
+pub use jade_selection::{CellRectSelection, GridCell, SelectionRange, TextPosition};
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -360,80 +360,6 @@ impl CellLayout {
             column: self.column,
             column_span: self.column_span,
         }
-    }
-}
-
-/// A cell's place in its table's grid: `row_span` rows from `row` and
-/// `column_span` grid columns from `column` (a span of 0 counts as 1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GridCell {
-    pub row: usize,
-    pub row_span: usize,
-    pub column: usize,
-    pub column_span: usize,
-}
-
-impl GridCell {
-    /// First and last row, inclusive.
-    fn rows(&self) -> (usize, usize) {
-        (self.row, self.row + self.row_span.max(1) - 1)
-    }
-
-    /// First and last grid column, inclusive.
-    fn columns(&self) -> (usize, usize) {
-        (self.column, self.column + self.column_span.max(1) - 1)
-    }
-}
-
-/// The row x column region of a rectangular cell selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CellRectSelection {
-    pub table_id: usize,
-    /// First and last row, inclusive.
-    pub rows: (usize, usize),
-    /// First and last grid column, inclusive.
-    pub columns: (usize, usize),
-}
-
-impl CellRectSelection {
-    /// Word's rectangle of cells between cells `a` and `b` of table
-    /// `table_id`, whose cells are `cells`: the rows and grid columns between
-    /// them, grown until no merged cell straddles its edge. A cell spanning
-    /// grid columns widens it; a vertically merged cell, whose continuations
-    /// belong to it, lengthens it. The canvas highlight and the editor's
-    /// edits (Delete, typing over, Cut and Copy) both take their cells from
-    /// it, so an edit never reaches a cell that was not highlighted.
-    pub fn between(table_id: usize, cells: &[GridCell], a: GridCell, b: GridCell) -> Self {
-        let union = |x: (usize, usize), y: (usize, usize)| (x.0.min(y.0), x.1.max(y.1));
-        let overlaps = |x: (usize, usize), y: (usize, usize)| x.0 <= y.1 && y.0 <= x.1;
-        let mut rows = union(a.rows(), b.rows());
-        let mut columns = union(a.columns(), b.columns());
-        loop {
-            let before = (rows, columns);
-            for cell in cells {
-                if overlaps(cell.rows(), rows) && overlaps(cell.columns(), columns) {
-                    rows = union(rows, cell.rows());
-                    columns = union(columns, cell.columns());
-                }
-            }
-            if (rows, columns) == before {
-                return Self {
-                    table_id,
-                    rows,
-                    columns,
-                };
-            }
-        }
-    }
-
-    /// Whether a cell at `row` spanning `column_span` grid columns from
-    /// `column` in table `table_id` lies in the selection.
-    pub fn contains(&self, table_id: usize, row: usize, column: usize, column_span: usize) -> bool {
-        let last = column + column_span.max(1) - 1;
-        table_id == self.table_id
-            && (self.rows.0..=self.rows.1).contains(&row)
-            && column <= self.columns.1
-            && last >= self.columns.0
     }
 }
 

@@ -498,10 +498,7 @@ impl OwnedMathPlan {
                         .rendered_text
                         .unwrap_or_else(|| &self.text[glyph.text_range.clone()]);
                     let origin = (x + glyph.x, baseline + glyph.baseline);
-                    if let Some(program) = prepared
-                        .font_program
-                        .as_ref()
-                        .filter(|_| vector_glyphs)
+                    if let Some(program) = prepared.font_program.as_ref().filter(|_| vector_glyphs)
                     {
                         let font = (glyph.family.as_str(), glyph.size_px);
                         if last_font != Some(font) {
@@ -668,11 +665,7 @@ pub fn paint_boxed_math<P: Painter>(
                 }
                 let text = glyph.display_text(&plan.text);
                 let origin = (x + glyph.x, baseline + glyph.baseline);
-                if let Some(program) = prepared
-                    .font_program
-                    .as_ref()
-                    .filter(|_| vector_glyphs)
-                {
+                if let Some(program) = prepared.font_program.as_ref().filter(|_| vector_glyphs) {
                     let font = (glyph.style.family, glyph.style.size_px);
                     if last_font != Some(font) {
                         painter.set_font(&styled_font(glyph.style));
