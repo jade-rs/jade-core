@@ -6010,7 +6010,7 @@ impl WordDocument {
             &mut emitted_footnotes,
         );
         for (note_id, note) in &doc.footnotes {
-            if !emitted_footnotes.insert(note_id.clone()) {
+            if !emitted_footnotes.insert(note_id.as_str()) {
                 continue;
             }
             path.clear();
@@ -6170,12 +6170,12 @@ impl WordDocument {
         self.paragraph_surfaces = surfaces;
     }
 
-    fn enumerate_body_surfaces(
-        elements: &[BodyElement],
+    fn enumerate_body_surfaces<'a>(
+        elements: &'a [BodyElement],
         path: &mut Vec<PathEntry>,
         out: &mut Vec<ParagraphSurface>,
         footnotes: &BTreeMap<String, crate::document::Note>,
-        emitted_footnotes: &mut HashSet<String>,
+        emitted_footnotes: &mut HashSet<&'a str>,
     ) {
         for (idx, element) in elements.iter().enumerate() {
             match element {
@@ -6184,16 +6184,16 @@ impl WordDocument {
                     out.push(ParagraphSurface::Body { path: path.clone() });
                     Self::enumerate_paragraph_text_boxes(paragraph.as_ref(), path, out);
                     for note_id in Self::paragraph_footnote_reference_ids(paragraph.as_ref()) {
-                        if !emitted_footnotes.insert(note_id.clone()) {
+                        if !emitted_footnotes.insert(note_id) {
                             continue;
                         }
-                        let Some(note) = footnotes.get(&note_id) else {
+                        let Some(note) = footnotes.get(note_id) else {
                             continue;
                         };
                         let mut note_path = Vec::new();
                         Self::enumerate_note_surfaces(
                             NoteKind::Footnote,
-                            &note_id,
+                            note_id,
                             &note.body,
                             &mut note_path,
                             out,
@@ -6234,16 +6234,11 @@ impl WordDocument {
         }
     }
 
-    fn paragraph_footnote_reference_ids(paragraph: &Paragraph) -> Vec<String> {
-        let mut ids = Vec::new();
-        for run in &paragraph.runs {
-            for id in &run.footnote_reference_ids {
-                if !ids.contains(id) {
-                    ids.push(id.clone());
-                }
-            }
-        }
-        ids
+    fn paragraph_footnote_reference_ids(paragraph: &Paragraph) -> impl Iterator<Item = &str> {
+        paragraph
+            .runs
+            .iter()
+            .flat_map(|run| run.footnote_reference_ids.iter().map(String::as_str))
     }
 
     fn enumerate_note_surfaces(
@@ -41041,7 +41036,7 @@ impl WordDocument {
         // reload.
         if [original_paragraph, new_paragraph]
             .iter()
-            .any(|paragraph| !Self::paragraph_footnote_reference_ids(paragraph).is_empty())
+            .any(|paragraph| Self::paragraph_footnote_reference_ids(paragraph).next().is_some())
         {
             return false;
         }
@@ -78102,6 +78097,33 @@ mod tests {
         assert_eq!(doc.rendered_note_marker_len(earlier_surface), 1);
         assert!(!doc.paragraphs_share_a_container(later_surface, footnote_surface));
         assert!(!doc.paragraphs_share_a_container(earlier_surface, later_surface));
+    }
+
+    #[test]
+    fn footnote_surfaces_follow_first_references_and_keep_unreferenced_notes() {
+        let bytes = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let later = doc.insert_footnote_at(0, 1, "later").unwrap();
+        let earlier = doc.insert_footnote_at(0, 0, "earlier").unwrap();
+        let orphan = doc.insert_footnote_at(0, 0, "orphan").unwrap();
+        for run in &mut doc.paragraph_mut(0).unwrap().runs {
+            run.footnote_reference_ids.retain(|id| id != &orphan);
+            if run.footnote_reference_ids.contains(&earlier) {
+                run.footnote_reference_ids.push(earlier.clone());
+            }
+        }
+        doc.rebuild_paragraph_surfaces();
+
+        let expected = [earlier, later, orphan];
+        let actual: Vec<_> = (0..doc.paragraph_count())
+            .filter_map(|index| match doc.paragraph_story(index) {
+                Some(ParagraphStory::Footnote { note_id, .. }) if expected.contains(&note_id) => {
+                    Some(note_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
