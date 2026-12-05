@@ -72,14 +72,10 @@ pub(super) fn bind_note_paragraph(
     raw: &DocxXmlDocument,
     id: XmlNodeId,
 ) -> Paragraph {
-    let mut parent = raw.element(id).expect("note paragraph XML").clone();
-    parent.children = vec![XmlNode::Element(parent.clone())];
-    let mut blocks = vec![BodyElement::Paragraph(Box::new(paragraph.clone()))];
-    attach_block_xml_ids(&mut blocks, &parent, raw);
-    let BodyElement::Paragraph(paragraph) = blocks.remove(0) else {
-        unreachable!()
-    };
-    *paragraph
+    let xml = raw.element(id).expect("note paragraph XML");
+    let mut bound = paragraph.clone();
+    attach_paragraph_xml_ids(&mut bound, xml, raw);
+    bound
 }
 
 fn record_paragraph_changes(
