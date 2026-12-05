@@ -38377,6 +38377,7 @@ impl WordDocument {
                 if let (Some(id), Some(inline)) = (id, inline) {
                     if let Some(paragraph) = raw.element_mut(id) {
                         paragraph.children.extend(inline);
+                        raw.rebuild_index_for_subtree(id);
                     }
                 }
             }
@@ -38420,6 +38421,8 @@ impl WordDocument {
         {
             if let Some(raw) = self.raw_document.as_mut() {
                 insert(raw, id);
+                // Restyling the moved runs looks up their original XML IDs.
+                raw.rebuild_index_for_subtree(id);
             }
         }
         Ok(())
