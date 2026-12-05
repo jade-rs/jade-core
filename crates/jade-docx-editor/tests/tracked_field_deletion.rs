@@ -9,6 +9,7 @@
 
 use jade_docx_editor::commands::delete_text::{DeleteDirection, DeleteTextCommand};
 use jade_docx_editor::commands::insert_text::InsertTextCommand;
+use jade_docx_editor::commands::HistoryRenderFootprint;
 use jade_docx_editor::word_document::{RevisionSession, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::io::Write as _;
@@ -2760,6 +2761,127 @@ fn an_edit_beside_a_link_with_an_empty_run_and_tc_undoes_exactly() {
         assert!(
             export(&session.document) == after,
             "tracked={tracked}: redo"
+        );
+    }
+}
+
+#[test]
+fn undo_restores_authored_link_and_content_control_runs() {
+    let tc =
+        r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#;
+    let text = "<w:r><w:t>L</w:t></w:r>";
+    let line_break = "<w:r><w:br/></w:r>";
+    let sdt = |content: &str| {
+        format!(
+            r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#
+        )
+    };
+    let link = |content: &str| format!(r#"<w:hyperlink w:anchor="Target">{content}</w:hyperlink>"#);
+    let cases = [
+        (
+            "link with break and text",
+            link(&format!("{line_break}{text}")),
+        ),
+        ("link with break and TC", link(&format!("{line_break}{tc}"))),
+        ("link with text before TC", link(&format!("{text}{tc}"))),
+        ("link with text after TC", link(&format!("{tc}{text}"))),
+        (
+            "content control with text and TC",
+            sdt(&format!("{text}{tc}")),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, container) in cases {
+        for tracked in [false, true] {
+            for range_start in [6, 7] {
+                let content =
+                    format!("<w:r><w:t>Heading</w:t></w:r>{container}<w:r><w:t>Tail</w:t></w:r>");
+                let source = empty_field_package(&content);
+                let document = if tracked {
+                    tracking(&source)
+                } else {
+                    common::load(&source)
+                };
+                let mut session = common::Session::new(document);
+                let before = export(&session.document);
+                let context = format!("{label}, tracked={tracked}, selection={range_start}..8");
+                session.run(Box::new(DeleteTextCommand::new(
+                    SelectionRange::new(TextPosition::new(0, range_start), TextPosition::new(0, 8)),
+                    DeleteDirection::Backward,
+                )));
+                let after = export(&session.document);
+                assert_ne!(after, before, "{context}: delete changed no XML");
+                session.undo();
+                let restored = export(&session.document);
+                if restored != before {
+                    let restored_xml = common::part(&restored, "word/document.xml");
+                    failures.push(format!(
+                        "{context} undo: {}",
+                        first_paragraph(&restored_xml)
+                    ));
+                }
+                session.redo();
+                if export(&session.document) != after {
+                    failures.push(format!("{context} redo"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn undo_restores_link_break_and_field_after_insertion_then_deletion() {
+    let content = concat!(
+        r#"<w:hyperlink w:anchor="Target"><w:r><w:br/></w:r>"#,
+        r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#,
+        "</w:hyperlink><w:r><w:t>Tail</w:t></w:r>",
+    );
+    let source = common::package(&format!("<w:p>{content}</w:p>"), &[]);
+    for tracked in [false, true] {
+        let document = if tracked {
+            tracking(&source)
+        } else {
+            common::load(&source)
+        };
+        let mut session = common::Session::new(document);
+        let before = export(&session.document);
+        session.run(Box::new(InsertTextCommand::new(
+            SelectionRange::collapsed(TextPosition::new(0, 0)),
+            "New".into(),
+            None,
+        )));
+        let inserted = export(&session.document);
+        let inserted_xml = common::part(&inserted, "word/document.xml");
+        let saved = first_paragraph(&inserted_xml);
+        assert!(has_live_field(&saved, r#" TC "Heading" \l 1 "#), "{saved}");
+        session.run(Box::new(DeleteTextCommand::new(
+            SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 4)),
+            DeleteDirection::Backward,
+        )));
+        let deleted = export(&session.document);
+        let footprint = Some(HistoryRenderFootprint::SingleParagraph { index: 0 });
+        assert_eq!(session.executor.next_undo_render_footprint(), footprint);
+        session.undo();
+        assert!(
+            export(&session.document) == inserted,
+            "tracked={tracked}: undo delete"
+        );
+        session.undo();
+        assert!(
+            export(&session.document) == before,
+            "tracked={tracked}: undo insert"
+        );
+        session.redo();
+        assert!(
+            export(&session.document) == inserted,
+            "tracked={tracked}: redo insert"
+        );
+        assert_eq!(session.executor.next_redo_render_footprint(), footprint);
+        session.redo();
+        assert!(
+            export(&session.document) == deleted,
+            "tracked={tracked}: redo delete"
         );
     }
 }
