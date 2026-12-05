@@ -4,6 +4,7 @@ use crate::document::{
     PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::XmlNodeId;
+use crate::word_document::WordDocument;
 use std::collections::{HashMap, HashSet};
 
 fn clamp_to_char_boundary(text: &str, idx: usize) -> usize {
@@ -99,6 +100,35 @@ pub(super) fn joined_spans(
         }
     }
     vec![(from, to)]
+}
+
+pub(super) fn record_cross_paragraph_deletion(
+    document: &mut WordDocument,
+    index: usize,
+    from: usize,
+    to: usize,
+    field_code: &HashSet<XmlNodeId>,
+) -> Result<(), &'static str> {
+    let mut changed = false;
+    if from < to {
+        let paragraph = document
+            .paragraph(index)
+            .ok_or("selected paragraph is unavailable")?;
+        let spans = unprotected_spans(&paragraph.runs, from, to);
+        for (start, end) in joined_spans(&paragraph.runs, &spans, from, to) {
+            if !document.apply_deletion_revision(index, start, end - start) {
+                return Err("could not record cross-paragraph deletion");
+            }
+            changed = true;
+        }
+    } else {
+        changed = document.mark_covered_objects_deleted(index);
+    }
+    let fields = document.mark_cross_paragraph_field_code_deleted(index, field_code);
+    if changed || fields {
+        document.sync_paragraph_text_preserving_drawings(index);
+    }
+    Ok(())
 }
 
 fn append_text(run: &mut Run, insert: &str) {

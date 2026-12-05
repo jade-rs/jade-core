@@ -841,9 +841,8 @@ impl WordDocument {
                     continue;
                 }
                 if defer_by_row {
-                    // A row with a note or text box needs its own surface
-                    // rebuilds, but neighboring plain rows can still defer
-                    // their removals together.
+                    // A row whose joins move hosted stories needs its own
+                    // surface rebuilds. Other rows can defer removals together.
                     let row_batch = row
                         .iter()
                         .all(|&count| count > 0)
@@ -879,24 +878,25 @@ impl WordDocument {
     }
 
     /// These joins touch only adjacent body paragraphs under one XML parent.
-    /// Sections, nested surfaces and note references can change other surfaces
-    /// during a join, so materialize their removals immediately.
+    /// Sections and moved hosted stories require immediate removals. Note
+    /// references in the first paragraph of the range stay with their host.
     fn defer_table_join_removals(
         &self,
         start: usize,
         end: usize,
     ) -> Option<DeferredBodyParagraphRemovals> {
-        if start >= end || self.revision_session().is_some() {
+        if end.saturating_sub(start) < 2 || self.revision_session().is_some() {
             return None;
         }
         let first = self.surface_of_top_level_element(start)?;
         let last = self.surface_of_top_level_element(end - 1)?;
-        if last - first != end - start - 1 {
+        let second = self.story_neighbor(first, true)?;
+        if last.checked_sub(second)? != end - start - 2 {
             return None;
         }
         let raw = self.raw_document.as_ref()?;
         let raw_parent = raw.parent_id(self.paragraph(first)?.node_id?)?;
-        for index in first..=last {
+        for index in std::iter::once(first).chain(second..=last) {
             let paragraph = self.paragraph(index)?;
             if raw.parent_id(paragraph.node_id?) != Some(raw_parent)
                 || paragraph
@@ -905,8 +905,9 @@ impl WordDocument {
                     .is_some_and(|props| props.section.is_some())
                 || paragraph.runs.iter().any(|run| {
                     run.text_box.is_some()
-                        || !run.footnote_reference_ids.is_empty()
-                        || !run.endnote_reference_ids.is_empty()
+                        || (index != first
+                            && (!run.footnote_reference_ids.is_empty()
+                                || !run.endnote_reference_ids.is_empty()))
                 })
             {
                 return None;
@@ -3132,6 +3133,59 @@ mod tests {
             walks
         };
         assert_eq!(qualify(24), qualify(72));
+    }
+
+    #[test]
+    fn rows_that_keep_their_note_hosts_batch_without_rebuilding_each_row() {
+        let qualify = |rows| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            let notes: Vec<_> = (0..rows)
+                .rev()
+                .map(|row| {
+                    let text = format!("Note for row {row}");
+                    let id = document.insert_footnote_at(1 + 3 * row, 1, &text).unwrap();
+                    (id, text)
+                })
+                .collect();
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                for boundary in [2 + 3 * row, 1 + 3 * row] {
+                    sequential
+                        .join_body_paragraphs_with(boundary, "\t", None)
+                        .unwrap();
+                }
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            apply(&mut batched, convert_first_table_with_tabs());
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            let saved = batched.export_docx().unwrap();
+            assert!(
+                saved == expected,
+                "sequential conversion differs for {rows} rows"
+            );
+            for (row, (id, expected)) in notes.iter().rev().enumerate() {
+                let surface = batched.footnote_paragraph_index(id).unwrap();
+                assert_eq!(
+                    surface,
+                    batched.surface_of_top_level_element(1 + row).unwrap() + 1
+                );
+                assert_eq!(
+                    paragraph_plain_text(batched.paragraph(surface).unwrap()),
+                    format!(" {expected}")
+                );
+            }
+            walks
+        };
+        assert_eq!(qualify(12), qualify(36));
     }
 
     // No timing thresholds in CI: run this ignored probe with an optimized
