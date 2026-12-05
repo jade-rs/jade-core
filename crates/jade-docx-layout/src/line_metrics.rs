@@ -4159,6 +4159,26 @@ pub fn word_font_vertical_metrics_px(font_descriptor: &str) -> Option<(f64, f64)
     Some((f64::from(ascent) * size_px, f64::from(descent) * size_px))
 }
 
+/// The Windows font box used to align text on an exact line.
+pub fn word_windows_exact_alignment_font_box_px(font_descriptor: &str) -> Option<(f64, f64)> {
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    let family = family.trim().trim_matches(['\'', '"']);
+    let (ascent, descent) = match family.to_ascii_lowercase().as_str() {
+        "arial" => (1854.0, 434.0),
+        "calibri" | "calibri light" => (1950.0, 550.0),
+        "cambria" => (1946.0, 455.0),
+        "times new roman" => (1825.0, 443.0),
+        _ => return None,
+    };
+    let em_dots = (f64::from(size_pt) * 600.0 / 72.0).round();
+    let device_units = em_dots / 2048.0;
+    let px_per_dot = 96.0 / 600.0;
+    Some((
+        (ascent * device_units).floor() * px_per_dot,
+        descent * device_units * px_per_dot,
+    ))
+}
+
 /// The top offset and thickness of a Windows Word note separator rule.
 /// Word 16.0.19127.20936 uses the requested face's OS/2 strikeout position
 /// and size, relative to its normal line baseline. These are font-table
