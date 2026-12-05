@@ -48279,13 +48279,13 @@ impl WordDocument {
                         }
                         XmlNode::Element(element)
                             if Self::element_contains_any_run(element)
-                                && !Self::holds_only_zero_width_fields(element)
+                                && !Self::holds_only_empty_result_fields(element)
                                 && !Self::element_contains_any_remaining_run(
                                     element, runs, run_index,
                                 ) =>
                         {
                             // Its runs are gone; a TC entry in it stays.
-                            if let Some(left) = Self::zero_width_fields_left(element) {
+                            if let Some(left) = Self::empty_result_fields_left(element) {
                                 new_children.push(XmlNode::Element(left));
                             }
                         }
@@ -49068,10 +49068,10 @@ impl WordDocument {
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
-                            && !Self::holds_only_zero_width_fields(element) =>
+                            && !Self::holds_only_empty_result_fields(element) =>
                     {
                         // Its runs are gone; a TC entry in it stays.
-                        if let Some(left) = Self::zero_width_fields_left(element) {
+                        if let Some(left) = Self::empty_result_fields_left(element) {
                             new_children.push(XmlNode::Element(left));
                         }
                     }
@@ -50576,14 +50576,7 @@ impl WordDocument {
             // An empty saved result may have no run in the model. The
             // original field is still present even if we updated another run
             // in its container.
-            if element.name == "w:fldSimple"
-                && element.children.iter().all(|child| match child {
-                    XmlNode::Element(child) => {
-                        child.name == "w:fldData" || Self::is_contentless_run_element(child)
-                    }
-                    _ => true,
-                })
-            {
+            if Self::has_empty_saved_field_result(element) {
                 return true;
             }
             if element.name == "mc:AlternateContent" {
@@ -50937,12 +50930,12 @@ impl WordDocument {
     /// that holds one and no run with content (a link or content control
     /// around a TC entry). The runs in it may have no model run, but it is
     /// kept: it holds a field instruction and nothing to duplicate.
-    fn holds_only_zero_width_fields(element: &XmlElement) -> bool {
+    fn holds_only_empty_result_fields(element: &XmlElement) -> bool {
         /// Whether every run in `element` is empty or in a result-less
         /// field, and one such field is there.
         fn only_fields(element: &XmlElement, found: &mut bool) -> bool {
             element.children.iter().all(|child| match child {
-                XmlNode::Element(child) if WordDocument::is_zero_width_field_container(child) => {
+                XmlNode::Element(child) if WordDocument::has_empty_saved_field_result(child) => {
                     *found = true;
                     true
                 }
@@ -50955,7 +50948,7 @@ impl WordDocument {
                 _ => true,
             })
         }
-        if Self::is_zero_width_field_container(element) {
+        if Self::has_empty_saved_field_result(element) {
             return true;
         }
         let mut found = false;
@@ -50966,8 +50959,8 @@ impl WordDocument {
     /// markers) left: the runs around them, and containers left with none,
     /// go. `None` when it holds no such field. A link or content control
     /// whose text is gone keeps a TC entry in it this way.
-    fn zero_width_fields_left(element: &XmlElement) -> Option<XmlElement> {
-        if Self::is_zero_width_field_container(element) {
+    fn empty_result_fields_left(element: &XmlElement) -> Option<XmlElement> {
+        if Self::has_empty_saved_field_result(element) {
             return Some(element.clone());
         }
         let mut found = false;
@@ -50977,7 +50970,7 @@ impl WordDocument {
             .filter_map(|child| match child {
                 XmlNode::Element(child) if child.name == "w:r" => None,
                 XmlNode::Element(child) if Self::element_contains_any_run(child) => {
-                    let left = Self::zero_width_fields_left(child)?;
+                    let left = Self::empty_result_fields_left(child)?;
                     found = true;
                     Some(XmlNode::Element(left))
                 }
@@ -50990,6 +50983,30 @@ impl WordDocument {
             attributes: element.attributes.clone(),
             children,
         })
+    }
+
+    /// Whether the saved field result is empty. An inline object or break
+    /// takes no text offset but is content that a decided deletion can remove.
+    fn has_empty_saved_field_result(element: &XmlElement) -> bool {
+        fn only_empty_results(element: &XmlElement) -> bool {
+            element.children.iter().all(|child| match child {
+                XmlNode::Element(child) => match child.name.as_str() {
+                    "w:r" => WordDocument::is_contentless_run_element(child),
+                    "w:fldData" | "w:bookmarkStart" | "w:bookmarkEnd" | "w:proofErr"
+                    | "w:sdtPr" | "w:customXmlPr" => true,
+                    name if is_transparent_run_container(name)
+                        || matches!(name, "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") =>
+                    {
+                        only_empty_results(child)
+                    }
+                    _ => false,
+                },
+                XmlNode::Text(text) | XmlNode::CData(text) => text.trim().is_empty(),
+                XmlNode::Comment(_) => true,
+            })
+        }
+
+        element.name == "w:fldSimple" && only_empty_results(element)
     }
 
     fn is_zero_width_field_container(element: &XmlElement) -> bool {
