@@ -1527,6 +1527,15 @@ pub struct XmlElement {
 }
 
 impl XmlElement {
+    /// Whether writing this subtree can participate in revision ID allocation.
+    pub fn contains_revision_elements(&self) -> bool {
+        schema::is_revision_element(&self.name)
+            || self.children.iter().any(|child| match child {
+                XmlNode::Element(element) => element.contains_revision_elements(),
+                _ => false,
+            })
+    }
+
     /// Whether the serializer writes this element's immediate children in
     /// their current order. Descendants and write-time metadata are separate.
     pub fn children_follow_schema_order(&self, parent: Option<&str>) -> bool {

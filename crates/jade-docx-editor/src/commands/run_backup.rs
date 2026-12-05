@@ -69,23 +69,34 @@ pub(crate) fn restore_paragraph_runs(
     ctx: &mut CommandContext<'_>,
     backups: Vec<ParagraphRunsBackup>,
 ) -> CommandResult<()> {
-    for backup in backups {
-        let paragraph = ctx
-            .document
-            .paragraph_mut(backup.paragraph_index)
-            .ok_or(CommandError::ParagraphUnavailable)?;
+    let mut backups = backups.into_iter().peekable();
+    let mut note_runs = None;
+    while let Some(backup) = backups.next() {
+        let Some(paragraph) = ctx.document.paragraph_mut(backup.paragraph_index) else {
+            ctx.document.save_restored_note_runs(note_runs);
+            return Err(CommandError::ParagraphUnavailable);
+        };
         // Formatting edits keep run ids, so a restored run can land on an
         // element whose `w:rPr` the edit rewrote; rebuild those. Drawings are
         // not changed by these edits and keep their source XML.
         let restyled = restyled_run_ids(&paragraph.runs, &backup.runs);
         paragraph.runs = backup.runs;
-        ctx.document
-            .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
-        // The sync already wrote the note part. Reopen it only when the
-        // backup has source XML to restore.
         if backup.run_xml.is_empty() {
+            let next = backups
+                .peek()
+                .filter(|next| next.run_xml.is_empty())
+                .map(|next| next.paragraph_index);
+            ctx.document.sync_restored_run_properties(
+                backup.paragraph_index,
+                next,
+                &restyled,
+                &mut note_runs,
+            );
             continue;
         }
+        ctx.document.save_restored_note_runs(note_runs.take());
+        ctx.document
+            .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
         // The model normalizes some authored properties (for example, a font
         // name shadowed by its theme). Undo must restore that source XML too.
         if ctx
@@ -101,12 +112,16 @@ pub(crate) fn restore_paragraph_runs(
             restore_run_xml(raw, backup.run_xml);
         }
     }
+    ctx.document.save_restored_note_runs(note_runs);
     Ok(())
 }
 
 fn restyled_run_ids(current: &[Run], restored: &[Run]) -> Vec<XmlNodeId> {
     // Short paragraphs cost less to scan. In long ones, reuse the first
     // binding for each id, just as the ordered search does after a run split.
+    if !restored.iter().any(|run| run.node_id.is_some()) {
+        return Vec::new();
+    }
     let current_by_id = (current.len().min(restored.len()) > 48).then(|| {
         let mut by_id = FxHashMap::with_capacity_and_hasher(current.len(), Default::default());
         for run in current {
