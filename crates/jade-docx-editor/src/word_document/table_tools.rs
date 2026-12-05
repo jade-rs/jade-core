@@ -948,7 +948,7 @@ impl WordDocument {
     /// Move the joined paragraph's stories ahead of its empty body slot.
     /// Text boxes come before either paragraph's notes, and their run
     /// indices must point at the merged runs.
-    fn move_joined_table_stories(&mut self, host: usize, source: usize, notes: &[String]) {
+    fn move_joined_table_stories(&mut self, host: usize, source: usize, notes: &HashSet<String>) {
         let ParagraphSurface::Body { path: source_path } = &self.paragraph_surfaces[source] else {
             return;
         };
@@ -1134,10 +1134,14 @@ impl WordDocument {
         let batch = deferred.is_some();
         let moved_footnotes = if batch {
             self.paragraph(next)
-                .map(Self::paragraph_footnote_reference_ids)
+                .map(|paragraph| {
+                    Self::paragraph_footnote_reference_ids(paragraph)
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            HashSet::new()
         };
         let length = self
             .paragraph(surface)
