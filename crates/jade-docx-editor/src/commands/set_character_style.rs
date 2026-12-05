@@ -83,13 +83,16 @@ impl Command for SetCharacterStyleCommand {
             None => None,
         };
 
-        self.previous_runs = Some(capture_paragraph_runs(ctx, start.paragraph, end.paragraph)?);
+        let backups =
+            self.previous_runs
+                .insert(capture_paragraph_runs(ctx, start.paragraph, end.paragraph)?);
         self.previous_selection = *ctx.selection;
         self.previous_mark_properties.clear();
 
         let style: Option<Rc<str>> = resolved.map(|id| Rc::from(id.as_str()));
 
-        for paragraph_index in start.paragraph..=end.paragraph {
+        for backup in backups {
+            let paragraph_index = backup.paragraph_index;
             let zero_width = ctx.document.zero_width_runs(paragraph_index);
             let paragraph = ctx
                 .document
@@ -129,24 +132,6 @@ impl Command for SetCharacterStyleCommand {
                 continue;
             }
 
-            // Each piece's character style before, by where it starts.
-            let mut offset = 0;
-            let previous: Vec<(usize, usize, Option<Rc<str>>)> = paragraph
-                .runs
-                .iter()
-                .map(|run| {
-                    let start = offset;
-                    offset += run.text.len();
-                    (
-                        start,
-                        offset,
-                        run.properties
-                            .as_ref()
-                            .and_then(|props| props.style.clone()),
-                    )
-                })
-                .collect();
-
             let style = style.clone();
             let restyled = mutate_run_properties(
                 &mut paragraph.runs,
@@ -157,6 +142,20 @@ impl Command for SetCharacterStyleCommand {
                     props.style = style.clone();
                 },
             );
+            // A split fragment keeps the old style of the run covering its
+            // first byte. The undo backup has those runs in text order.
+            let mut previous = backup
+                .runs
+                .iter()
+                .scan(0, |end, run| {
+                    *end += run.text.len();
+                    let style = run
+                        .properties
+                        .as_ref()
+                        .and_then(|props| props.style.as_ref());
+                    Some((*end, style))
+                })
+                .peekable();
             let mut offset = 0;
             let mut changes = Vec::new();
             for (index, run) in paragraph.runs.iter().enumerate() {
@@ -165,17 +164,17 @@ impl Command for SetCharacterStyleCommand {
                 if run.text.is_empty() || start < range_start || start >= range_end {
                     continue;
                 }
-                let before = previous
-                    .iter()
-                    .find(|(from, to, _)| *from <= start && start < *to)
-                    .and_then(|(_, _, style)| style.clone());
+                while previous.peek().is_some_and(|(end, _)| *end <= start) {
+                    previous.next();
+                }
+                let before = previous.peek().and_then(|(_, style)| *style);
                 if before
                     != run
                         .properties
                         .as_ref()
-                        .and_then(|props| props.style.clone())
+                        .and_then(|props| props.style.as_ref())
                 {
-                    changes.push((index, before));
+                    changes.push((index, before.cloned()));
                 }
             }
             ctx.document
