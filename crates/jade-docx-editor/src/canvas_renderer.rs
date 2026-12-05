@@ -57574,7 +57574,7 @@ mod tests {
                 .font_vertical_metrics_cached(font, 0.0, 0.0)
                 .unwrap()
         };
-        let measure_box = |font| renderer.vertical_font_sample_cached(font).unwrap();
+        let measure_box = |font| renderer.font_line_box_height_cached(font).unwrap();
 
         assert_eq!(measure_ink("12pt serif"), (8.0, 2.0));
         assert_eq!(measure_box("12pt serif"), Some(10.0));
@@ -57587,7 +57587,7 @@ mod tests {
 
         renderer.clear_text_measure_cache();
         assert_eq!(
-            renderer.vertical_font_sample_cached("12pt serif").unwrap(),
+            renderer.font_line_box_height_cached("12pt serif").unwrap(),
             Some(10.0)
         );
         assert_eq!(measurements.get(), 3);
