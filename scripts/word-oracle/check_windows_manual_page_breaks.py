@@ -2003,6 +2003,11 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
         (case for case in kept_picture_line_variants() if not is_keep_lines_regression(case)),
         output_dir, native_executable, system_fonts, total_pictures=2,
     )
+    check_continuous_text_break_capture(
+        'proportional-picture-keep-lines', '15a3b029a5576828f343289487a82640b9977ed0f87635430fa4322aecc7b3fa',
+        (case for case in kept_picture_line_variants() if is_keep_lines_regression(case)),
+        output_dir, native_executable, system_fonts, total_pictures=2,
+    )
 
 
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):

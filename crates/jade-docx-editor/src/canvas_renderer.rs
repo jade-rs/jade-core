@@ -31177,6 +31177,34 @@ where
             paragraph_height - last_height + last_fit + divider
         });
 
+        let kept_raster_height = flexible_word_lines
+            .as_ref()
+            .filter(|planned| {
+                keep_lines_enabled
+                    && band_count > 1
+                    && paragraph_borders.is_none()
+                    && !self.rendering_header_footer_story
+                    && !self.rendering_note_story
+                    && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
+                    && lines.iter().zip(planned.iter()).any(|(line, bounds)| {
+                        bounds.is_some()
+                            && line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    })
+            })
+            .map(|planned| {
+                let last_band = band_count - 1;
+                let last_height = band_height(last_band);
+                let last_fit = planned[band_starts[last_band]..]
+                    .iter()
+                    .map(|bounds| {
+                        bounds.map_or(last_height, |bounds| {
+                            bounds.height - bounds.trailing_leading
+                        })
+                    })
+                    .fold(0.0, f64::max);
+                paragraph_height - last_height + last_fit
+            });
+
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
         // on one page. This is stronger than widow/orphan control, so when it
         // forces a page advance we skip the widow split logic below.
@@ -31185,7 +31213,12 @@ where
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             let full_body_height = (bottom_limit - self.effective_body_top()).max(0.0);
-            let total_height = kept_auto_height.unwrap_or(paragraph_height);
+            // An oversized Word raster paragraph starts on a fresh page
+            // even when it will still need to split there.
+            let total_height = kept_raster_height
+                .map(|height| height.min(full_body_height))
+                .or(kept_auto_height)
+                .unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
                 self.ensure_space(total_height)?;
                 keep_lines_handled = true;
