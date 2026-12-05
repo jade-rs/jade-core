@@ -36485,7 +36485,10 @@ impl WordDocument {
                         // break, the original element still describes the tail.
                         // Its binding keeps the break in its original container.
                         if inserted.text.len() == length
-                            && matches!(existing.text.as_str(), "\n" | PAGE_BREAK_STR | COLUMN_BREAK_STR)
+                            && matches!(
+                                existing.text.as_str(),
+                                "\n" | PAGE_BREAK_STR | COLUMN_BREAK_STR
+                            )
                             && inserted.field.is_none()
                             && inserted.image.is_none()
                             && inserted.text_box.is_none()
@@ -50575,7 +50578,9 @@ impl WordDocument {
             // in its container.
             if element.name == "w:fldSimple"
                 && element.children.iter().all(|child| match child {
-                    XmlNode::Element(child) => Self::is_contentless_run_element(child),
+                    XmlNode::Element(child) => {
+                        child.name == "w:fldData" || Self::is_contentless_run_element(child)
+                    }
                     _ => true,
                 })
             {

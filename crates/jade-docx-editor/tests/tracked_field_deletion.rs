@@ -2859,6 +2859,43 @@ fn typing_in_a_link_with_an_empty_tc_result_keeps_the_field_after_the_text() {
 }
 
 #[test]
+fn tracked_typing_keeps_authored_breaks_and_empty_field_metadata_in_order() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 " w:dirty="true">"#,
+        "<w:fldData>AQID</w:fldData><w:r><w:rPr><w:b/></w:rPr><w:t/></w:r></w:fldSimple>",
+    );
+    for line_break in [
+        "<w:cr/>",
+        r#"<w:br w:clear="all"/>"#,
+        r#"<w:br w:type="page"/>"#,
+        r#"<w:br w:type="column"/>"#,
+    ] {
+        let body = format!(
+            r#"<w:hyperlink w:anchor="Target"><w:r>{line_break}</w:r>{field}</w:hyperlink><w:r><w:t>Tail</w:t></w:r>"#,
+        );
+        let mut session = common::Session::new(tracking(&empty_field_package(&body)));
+        let original = first_paragraph(&session.xml());
+        session.run(Box::new(InsertTextCommand::new(
+            SelectionRange::collapsed(TextPosition::new(0, 0)),
+            "New".into(),
+            None,
+        )));
+        let inserted = export(&session.document);
+        let saved = first_paragraph(&common::part(&inserted, "word/document.xml"));
+        assert!(
+            saved.contains(&format!("{line_break}</w:r>{field}")),
+            "{saved}"
+        );
+        assert!(
+            saved.find("New").unwrap() < saved.find(line_break).unwrap(),
+            "{saved}"
+        );
+        let rejected = decided(&inserted, false, None);
+        assert_eq!(first_paragraph(&rejected), original, "{line_break}");
+    }
+}
+
+#[test]
 fn undo_restores_link_break_and_field_after_insertion_then_deletion() {
     let content = concat!(
         r#"<w:hyperlink w:anchor="Target"><w:r><w:br/></w:r>"#,
