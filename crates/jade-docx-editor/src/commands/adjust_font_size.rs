@@ -6,7 +6,9 @@
 //! above it. The old behaviour (flattening the whole selection to one size
 //! derived from the toolbar label) is exactly what this command replaces.
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::{merge_run_properties, mutate_run_property_segments};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties, RunProperties};
@@ -171,130 +173,137 @@ impl Command for AdjustFontSizeCommand {
         self.previous_selection = *ctx.selection;
         self.previous_mark_properties.clear();
 
-        for paragraph_index in start.paragraph..=end.paragraph {
-            // Resolve all per-run sizes before splitting the selection endpoints.
-            let segments: Vec<(usize, usize, f32)> = {
-                let paragraph = ctx
-                    .document
-                    .paragraph(paragraph_index)
-                    .ok_or(CommandError::ParagraphUnavailable)?;
-                let paragraph_len = paragraph_len(paragraph);
-                let range_start = if paragraph_index == start.paragraph {
-                    start.offset.min(paragraph_len)
-                } else {
-                    0
-                };
-                let range_end = if paragraph_index == end.paragraph {
-                    end.offset.min(paragraph_len)
-                } else {
-                    paragraph_len
-                };
-                let para_style_id = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.style.as_deref());
+        format_paragraph_runs(
+            ctx.document,
+            start.paragraph..=end.paragraph,
+            |document, paragraph_index, notes| {
+                // Resolve all per-run sizes before splitting the selection endpoints.
+                let segments: Vec<(usize, usize, f32)> = {
+                    let paragraph = document
+                        .paragraph(paragraph_index)
+                        .ok_or(CommandError::ParagraphUnavailable)?;
+                    let paragraph_len = paragraph_len(paragraph);
+                    let range_start = if paragraph_index == start.paragraph {
+                        start.offset.min(paragraph_len)
+                    } else {
+                        0
+                    };
+                    let range_end = if paragraph_index == end.paragraph {
+                        end.offset.min(paragraph_len)
+                    } else {
+                        paragraph_len
+                    };
+                    let para_style_id = paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|props| props.style.as_deref());
 
-                let mut segments = Vec::new();
-                let mut run_start = 0usize;
-                for run in &paragraph.runs {
-                    let run_end = run_start + run.text.len();
-                    let seg_start = run_start.max(range_start);
-                    let seg_end = run_end.min(range_end);
-                    if seg_start < seg_end {
-                        let effective_size = run
-                            .properties
-                            .as_ref()
-                            .and_then(|props| props.font_size)
-                            .or_else(|| {
-                                ctx.document.styles_part.as_ref().and_then(|styles| {
-                                    styles
-                                        .resolve_effective_run_properties(
-                                            para_style_id,
-                                            run.properties.as_ref(),
-                                        )
-                                        .and_then(|props| props.font_size)
+                    let mut segments = Vec::new();
+                    let mut run_start = 0usize;
+                    for run in &paragraph.runs {
+                        let run_end = run_start + run.text.len();
+                        let seg_start = run_start.max(range_start);
+                        let seg_end = run_end.min(range_end);
+                        if seg_start < seg_end {
+                            let effective_size = run
+                                .properties
+                                .as_ref()
+                                .and_then(|props| props.font_size)
+                                .or_else(|| {
+                                    document.styles_part.as_ref().and_then(|styles| {
+                                        styles
+                                            .resolve_effective_run_properties(
+                                                para_style_id,
+                                                run.properties.as_ref(),
+                                            )
+                                            .and_then(|props| props.font_size)
+                                    })
                                 })
-                            })
-                            .unwrap_or(DEFAULT_FONT_SIZE_PT);
-                        segments.push((seg_start, seg_end, self.step(effective_size)));
+                                .unwrap_or(DEFAULT_FONT_SIZE_PT);
+                            segments.push((seg_start, seg_end, self.step(effective_size)));
+                        }
+                        run_start = run_end;
                     }
-                    run_start = run_end;
-                }
-                segments
-            };
+                    segments
+                };
 
-            if paragraph_index < end.paragraph {
-                let paragraph = ctx
-                    .document
-                    .paragraph(paragraph_index)
-                    .ok_or(CommandError::ParagraphUnavailable)?;
-                let paragraph_properties = paragraph.properties.as_ref();
-                let mark_properties = paragraph_properties
-                    .and_then(|properties| properties.mark_run_properties.as_ref());
-                let effective_size = mark_properties
-                    .and_then(|properties| properties.font_size)
-                    .or_else(|| {
-                        ctx.document.styles_part.as_ref().and_then(|styles| {
-                            styles
-                                .resolve_effective_run_properties(
-                                    paragraph_properties.and_then(|p| p.style.as_deref()),
-                                    mark_properties,
-                                )
-                                .and_then(|properties| properties.font_size)
+                let selects_mark = paragraph_index < end.paragraph;
+                let batches_mark = selects_mark
+                    && !segments.is_empty()
+                    && document.is_note_paragraph_surface(paragraph_index);
+                if selects_mark {
+                    let paragraph = document
+                        .paragraph(paragraph_index)
+                        .ok_or(CommandError::ParagraphUnavailable)?;
+                    let paragraph_properties = paragraph.properties.as_ref();
+                    let mark_properties = paragraph_properties
+                        .and_then(|properties| properties.mark_run_properties.as_ref());
+                    let effective_size = mark_properties
+                        .and_then(|properties| properties.font_size)
+                        .or_else(|| {
+                            document.styles_part.as_ref().and_then(|styles| {
+                                styles
+                                    .resolve_effective_run_properties(
+                                        paragraph_properties.and_then(|p| p.style.as_deref()),
+                                        mark_properties,
+                                    )
+                                    .and_then(|properties| properties.font_size)
+                            })
                         })
-                    })
-                    .unwrap_or(DEFAULT_FONT_SIZE_PT);
-                let new_size = self.step(effective_size);
-                self.previous_mark_properties
-                    .push((paragraph_index, paragraph.properties.clone()));
-                let mark_properties = ctx
-                    .document
-                    .paragraph_mut(paragraph_index)
-                    .ok_or(CommandError::ParagraphUnavailable)?
-                    .properties
-                    .get_or_insert_with(Default::default)
-                    .mark_run_properties
-                    .get_or_insert_with(Default::default);
-                // Use the same direct size patch as text runs, including szCs.
-                merge_run_properties(
-                    mark_properties,
-                    &RunProperties {
-                        font_size: Some(new_size),
-                        ..Default::default()
-                    },
-                );
-                super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                    ctx.document,
-                    paragraph_index,
-                );
-            }
-
-            if segments.is_empty() {
-                continue;
-            }
-
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
-                .paragraph_mut(paragraph_index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            let restyled = mutate_run_property_segments(
-                &mut paragraph.runs,
-                &segments,
-                &zero_width,
-                |target, size| {
+                        .unwrap_or(DEFAULT_FONT_SIZE_PT);
+                    let new_size = self.step(effective_size);
+                    self.previous_mark_properties
+                        .push((paragraph_index, paragraph.properties.clone()));
+                    let mark_properties = document
+                        .paragraph_mut(paragraph_index)
+                        .ok_or(CommandError::ParagraphUnavailable)?
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .mark_run_properties
+                        .get_or_insert_with(Default::default);
+                    // Use the same direct size patch as text runs, including szCs.
                     merge_run_properties(
-                        target,
+                        mark_properties,
                         &RunProperties {
-                            font_size: Some(size),
+                            font_size: Some(new_size),
                             ..Default::default()
                         },
                     );
-                },
-            );
-            ctx.document
-                .sync_paragraph_run_properties(paragraph_index, &restyled);
-        }
+                    if !batches_mark {
+                        document.flush_note_run_batch(notes.take());
+                        super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            document,
+                            paragraph_index,
+                        );
+                    }
+                }
+
+                if segments.is_empty() {
+                    return Ok(());
+                }
+
+                let zero_width = document.zero_width_runs(paragraph_index);
+                let paragraph = document
+                    .paragraph_mut(paragraph_index)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                let restyled = mutate_run_property_segments(
+                    &mut paragraph.runs,
+                    &segments,
+                    &zero_width,
+                    |target, size| {
+                        merge_run_properties(
+                            target,
+                            &RunProperties {
+                                font_size: Some(size),
+                                ..Default::default()
+                            },
+                        );
+                    },
+                );
+                document.sync_font_size_runs(paragraph_index, &restyled, batches_mark, notes);
+                Ok(())
+            },
+        )?;
 
         *ctx.selection = Some(self.range);
         Ok(())
