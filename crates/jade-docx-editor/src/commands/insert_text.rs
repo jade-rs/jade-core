@@ -982,8 +982,11 @@ impl InsertTextCommand {
                 // The raw tail nodes moved as well, so retain their source IDs.
                 let moved = paragraph.runs.len()..paragraph.runs.len() + suffix_runs.len();
                 paragraph.runs.extend(suffix_runs);
-                ctx.document
-                    .restyle_runs_from(start.paragraph, moved, tail_style.as_deref());
+                ctx.document.restyle_joined_runs_from(
+                    start.paragraph,
+                    moved,
+                    tail_style.as_deref(),
+                );
             }
 
             if !self.text.is_empty() {

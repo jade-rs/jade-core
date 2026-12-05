@@ -38377,7 +38377,6 @@ impl WordDocument {
                 if let (Some(id), Some(inline)) = (id, inline) {
                     if let Some(paragraph) = raw.element_mut(id) {
                         paragraph.children.extend(inline);
-                        raw.rebuild_index_for_subtree(id);
                     }
                 }
             }
@@ -38421,8 +38420,6 @@ impl WordDocument {
         {
             if let Some(raw) = self.raw_document.as_mut() {
                 insert(raw, id);
-                // Restyling the moved runs looks up their original XML IDs.
-                raw.rebuild_index_for_subtree(id);
             }
         }
         Ok(())
@@ -42910,25 +42907,54 @@ impl WordDocument {
         runs: std::ops::Range<usize>,
         previous_style: Option<&str>,
     ) {
+        self.restyle_runs(paragraph_index, runs, previous_style, false);
+    }
+
+    pub(crate) fn restyle_joined_runs_from(
+        &mut self,
+        paragraph_index: usize,
+        runs: std::ops::Range<usize>,
+        previous_style: Option<&str>,
+    ) {
+        self.restyle_runs(paragraph_index, runs, previous_style, true);
+    }
+
+    fn restyle_runs(
+        &mut self,
+        paragraph_index: usize,
+        runs: std::ops::Range<usize>,
+        previous_style: Option<&str>,
+        joined: bool,
+    ) {
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
+            return;
+        };
+        let style = crate::commands::delete_text::style_of(paragraph);
+        let default_style = styles.default_paragraph_style_id();
+        if style.or(default_style) == previous_style.or(default_style) {
+            return;
+        }
+        let paragraph_id = paragraph.node_id;
+        if joined {
+            // Joined runs moved in the XML tree. Refresh only when their
+            // direct properties will be read for a different style.
+            if let (Some(raw), Some(id)) = (self.raw_document.as_mut(), paragraph_id) {
+                raw.rebuild_index_for_subtree(id);
+            }
+        }
         // A run's fonts hold the theme's font names, resolved at load; the
         // styles name the theme's fonts by key. Compared unresolved, a run's
         // fonts never matched the old style's, so a heading turned body text
         // kept the heading's fonts on screen only.
         let theme = self.loaded_theme_part();
-        let Some(styles) = self.styles_part.as_ref() else {
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
             return;
         };
-        let Some(paragraph) = self.paragraph(paragraph_index) else {
-            return;
-        };
-        let style = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.style.as_deref());
-        let default_style = styles.default_paragraph_style_id();
-        if style.or(default_style) == previous_style.or(default_style) {
-            return;
-        }
+        let style = crate::commands::delete_text::style_of(paragraph);
         let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
         let raw = note_raw.as_ref().or(self.raw_document.as_ref());
         let mut restyled = Vec::new();
