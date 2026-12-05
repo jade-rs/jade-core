@@ -37083,11 +37083,9 @@ impl WordDocument {
                 zero_width,
             )
         };
-        // Keep unmodeled drawings bound to the source when marking their
-        // runs deleted, so rejecting the change can restore them.
-        // Keep a whole field's result bound too, so its hyperlink and the
-        // cached text of a computed field stay in their source containers.
-        let preserves_source = |run: &Run| {
+        // Some runs have no editable text but should still be marked
+        // deleted with their drawing or field.
+        let deletes_zero_width_source = |run: &Run| {
             run.node_id.is_some_and(|id| covered_field_runs.contains(&id))
                 || zero_width.holds_opaque_drawing(run)
                 || (run.text.is_empty() && run.field.is_some() && run.node_id.is_some())
@@ -37124,7 +37122,7 @@ impl WordDocument {
         let mut removed = Vec::new();
         middle.retain(|run| {
             let end = offset + run.text.len();
-            let cancel = (!zero_width.keeps(run) || preserves_source(run))
+            let cancel = (!zero_width.keeps(run) || deletes_zero_width_source(run))
                 && !is_note_own_number(run)
                 && run.revision.as_ref().is_some_and(|mark| {
                     mark.kind == RevisionKind::Inserted && mark.author == session.author
@@ -37142,7 +37140,10 @@ impl WordDocument {
         }
         if middle
             .iter()
-            .all(|run| (zero_width.keeps(run) && !preserves_source(run)) || is_note_own_number(run))
+            .all(|run| {
+                (zero_width.keeps(run) && !deletes_zero_width_source(run))
+                    || is_note_own_number(run)
+            })
         {
             left.extend(middle);
             left.extend(tail);
@@ -37205,18 +37206,16 @@ impl WordDocument {
         // that starts right after it: it goes only with its note.
         let before_text = middle.iter().take_while(|run| run.text.is_empty()).count();
         for (index, run) in middle.iter_mut().enumerate() {
-            let keep_source = preserves_source(run);
-            if (zero_width.keeps(run) && !keep_source)
+            if (zero_width.keeps(run) && !deletes_zero_width_source(run))
                 || is_note_own_number(run)
                 || (index < before_text && is_empty_field_result(run))
             {
                 continue;
             }
+            // A tracked deletion leaves the source run at its authored
+            // position. Losing its XML ID detaches bookmark boundaries and
+            // other markers from the runs on either side of them.
             run.revision = Some(deleted_over(run.revision.take(), &revision_mark));
-            if !keep_source {
-                run.node_id = None;
-                run.text_node_id = None;
-            }
             run.revision_node_id = None;
         }
 

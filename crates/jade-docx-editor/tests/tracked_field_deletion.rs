@@ -374,6 +374,57 @@ fn a_whole_simple_field_with_a_linked_result_is_deleted_with_its_code() {
     }
 }
 
+#[test]
+fn tracked_deletion_keeps_an_interior_bookmark_boundary() {
+    let start = r#"<w:bookmarkStart w:id="5" w:name="Span"/>"#;
+    let end = r#"<w:bookmarkEnd w:id="5"/>"#;
+    for (before, inside, after, marker, field) in [
+        ("", start, end, "bookmarkStart", false),
+        (start, end, "", "bookmarkEnd", false),
+        ("", start, end, "bookmarkStart", true),
+    ] {
+        let result = format!("<w:r><w:t>01</w:t></w:r>{inside}<w:r><w:t>23</w:t></w:r>");
+        let result = if field {
+            format!(r#"<w:fldSimple w:instr=" REF Target ">{result}</w:fldSimple>"#)
+        } else {
+            result
+        };
+        let body = format!(
+            r#"<w:p>{before}<w:r><w:t>Xa</w:t></w:r>{result}<w:r><w:t>bY</w:t></w:r>{after}</w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+        );
+        let mut session = common::Session::new(tracking(&common::package(&body, &[])));
+        let original = export(&session.document);
+        let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 7));
+        session.run(Box::new(DeleteTextCommand::new(
+            range,
+            DeleteDirection::Backward,
+        )));
+        let deleted = export(&session.document);
+        let saved = common::part(&deleted, "word/document.xml");
+        let rejected = decided(&deleted, false, None);
+        for (xml, text_tag) in [(&saved, "delText"), (&rejected, "t")] {
+            let first = xml
+                .find(&format!("<w:{text_tag}>01</w:{text_tag}>"))
+                .expect(xml);
+            let boundary = xml.find(&format!("<w:{marker} ")).expect(xml);
+            let following = xml
+                .find(&format!("<w:{text_tag}>23</w:{text_tag}>"))
+                .expect(xml);
+            assert!(first < boundary && boundary < following, "{xml}");
+        }
+        session.undo();
+        assert!(
+            export(&session.document) == original,
+            "{marker} field={field}: undo"
+        );
+        session.redo();
+        assert!(
+            export(&session.document) == deleted,
+            "{marker} field={field}: redo"
+        );
+    }
+}
+
 /// Deleting inside the result leaves the field's code alone.
 #[test]
 fn a_deletion_inside_the_result_keeps_the_field() {
