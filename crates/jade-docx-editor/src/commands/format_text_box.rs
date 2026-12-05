@@ -5,7 +5,7 @@ use crate::document::{
     AnchorWrapDistances, ImagePosition, Run, RunImageKind, TextBoxBorderStyle,
     TextBoxVerticalAlignment, WrapMode, WrapTextSide,
 };
-use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
+use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// One edit of a selected text box or shape: colors, and Word's 図形の書式
@@ -118,6 +118,7 @@ pub struct FormatTextBoxCommand {
     target: FloatingObjectTarget,
     spec: TextBoxFormatSpec,
     previous_runs: Option<Vec<Run>>,
+    stack_undo: Option<WordDocumentSnapshot>,
     previous_selection: Option<SelectionRange>,
     raw_xml_undo: RawXmlUndo,
 }
@@ -128,6 +129,7 @@ impl FormatTextBoxCommand {
             target,
             spec,
             previous_runs: None,
+            stack_undo: None,
             previous_selection: None,
             raw_xml_undo: RawXmlUndo::default(),
         }
@@ -154,10 +156,13 @@ impl Command for FormatTextBoxCommand {
             || self.spec.horizontal_align.is_some()
             || self.spec.vertical_align.is_some();
         let front = if makes_floating {
-            ctx.document.front_relative_height_if_inline(
-                self.target,
-                self.spec.layout == Some(ImageLayoutPreset::BehindText),
-            )
+            ctx.document
+                .reserve_floating_height_if_inline(
+                    self.target,
+                    self.spec.layout == Some(ImageLayoutPreset::BehindText),
+                    &mut self.stack_undo,
+                )
+                .map_err(CommandError::Custom)?
         } else {
             None
         };
@@ -303,9 +308,10 @@ impl Command for FormatTextBoxCommand {
             text_box.layout.relative_height = Some(front);
         }
 
-        if !ctx
-            .document
-            .is_note_paragraph_surface(self.target.paragraph_index)
+        if self.stack_undo.is_none()
+            && !ctx
+                .document
+                .is_note_paragraph_surface(self.target.paragraph_index)
         {
             // Restore the source frame and fallback XML when undoing a format.
             self.raw_xml_undo.begin(ctx);
@@ -322,6 +328,11 @@ impl Command for FormatTextBoxCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        if let Some(snapshot) = self.stack_undo.take() {
+            ctx.document.restore_snapshot(snapshot);
+            *ctx.selection = self.previous_selection;
+            return Ok(());
+        }
         let undo = std::mem::take(&mut self.raw_xml_undo);
         let restores_xml = undo.restores_xml();
         undo.undo(ctx, |ctx| {

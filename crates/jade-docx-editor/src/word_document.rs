@@ -17073,7 +17073,17 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
         offset: usize,
+        spec: ShapeInsertSpec,
+    ) -> Result<usize, String> {
+        self.insert_shape_with_stack_undo(paragraph_index, offset, spec, &mut None)
+    }
+
+    pub(crate) fn insert_shape_with_stack_undo(
+        &mut self,
+        paragraph_index: usize,
+        offset: usize,
         mut spec: ShapeInsertSpec,
+        stack_undo: &mut Option<WordDocumentSnapshot>,
     ) -> Result<usize, String> {
         self.reject_shape_inside_text_box(paragraph_index)?;
         let paragraph_text = self
@@ -17179,7 +17189,10 @@ impl WordDocument {
             .map(f64::from)
             .unwrap_or(72.0);
         // Word stacks a new shape in front of every other object.
-        let relative_height = Some(self.front_relative_height(false));
+        let relative_height = self
+            .reserve_floating_heights(false, 1, stack_undo)?
+            .into_iter()
+            .next();
 
         let text_box = RunTextBox {
             width_px: Some(spec.width_px),
@@ -22150,17 +22163,12 @@ impl WordDocument {
             }
         }
 
-        // Only the first new drawing needs to look up the current front.
-        let mut next_relative_height = None;
-        for (annotation, bytes, data_uri) in validated {
+        let heights = self
+            .reserve_floating_heights(false, validated.len(), &mut None)?
+            .into_iter();
+        for ((annotation, bytes, data_uri), relative_height) in validated.into_iter().zip(heights) {
             let relationship =
                 self.add_image_media_part(&bytes, InlineImageMime::Png, "aidocsink")?;
-            // Word puts new ink in front of the objects in front of the
-            // text; after the first, each steps on from the one before.
-            let relative_height =
-                next_relative_height.unwrap_or_else(|| self.front_relative_height(false));
-            next_relative_height =
-                Some(relative_height.saturating_add(objects::RELATIVE_HEIGHT_STEP));
             let run = Run {
                 text: String::new(),
                 properties: None,
