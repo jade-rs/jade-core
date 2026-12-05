@@ -1909,6 +1909,14 @@ impl FloatingPaintObject<'_> {
         }
     }
 
+    fn anchor_offset(&self) -> usize {
+        match self {
+            Self::Image { anchor_offset, .. } | Self::TextBox { anchor_offset, .. } => {
+                *anchor_offset
+            }
+        }
+    }
+
     fn layout(&self) -> &RunImageLayout {
         match self {
             Self::Image { image, .. } => &image.layout,
@@ -25668,7 +25676,61 @@ where
                 }
             },
         )?;
+        let can_paint_at_leading_break = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none();
+        // A leading column break ends a page only in the final column.
+        // Record those boundaries in layout-text offsets to place both the
+        // drawing and its exclusion on the same physical page.
+        let mut leading_page_end_offsets = Vec::new();
+        if can_paint_at_leading_break && !floating_paint_objects.is_empty() {
+            let mut column = self.column_index;
+            for (offset, ch) in layout_text.char_indices() {
+                let Some(page_end) = float_lookahead::advance_leading_break(
+                    ch,
+                    &mut column,
+                    self.column_layout.count(),
+                ) else {
+                    break;
+                };
+                if page_end {
+                    leading_page_end_offsets.push(offset);
+                }
+            }
+        }
+        let leading_fixed_page_breaks = if can_paint_at_leading_break {
+            leading_page_end_offsets.len()
+        } else {
+            layout_text
+                .chars()
+                .take_while(|&ch| ch == PAGE_BREAK_CHAR)
+                .count()
+        };
+        let earlier_page_offset = |anchor_offset, layout: &RunImageLayout| {
+            leading_page_end_offsets
+                .last()
+                .filter(|&&boundary| {
+                    anchor_offset <= boundary && float_lookahead::page_top_bottom_drawing(layout)
+                })
+                .map(|_| {
+                    leading_page_end_offsets.partition_point(|&boundary| boundary < anchor_offset)
+                })
+        };
+        let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
+        let mut add_wrap_exclusion = |anchor_offset,
+                                      layout: &RunImageLayout,
+                                      bounds,
+                                      grouped_square| {
+            if let Some(page_offset) = earlier_page_offset(anchor_offset, layout) {
+                before_break_exclusions.push((page_offset, bounds));
+            } else {
+                paragraph_float_exclusions.push((bounds, anchored_to_line(layout), grouped_square));
+            }
+        };
         let mut text_anchored_picture_exclusions = HashMap::new();
         let mut early_picture_anchor = None;
         let grouped_square_pictures = pin_line_anchors
@@ -25784,14 +25846,10 @@ where
                 let grouped_square = grouped_square_pictures
                     && collision_transforms.contains_key(run_index)
                     && float_lookahead::line_square_picture(image);
-                paragraph_float_exclusions.push((
-                    bounds,
-                    anchored_to_line(&image.layout),
-                    grouped_square,
-                ));
+                add_wrap_exclusion(*anchor_offset, &image.layout, bounds, grouped_square);
             }
         }
-        for (run_index, text_box, _) in &floating_text_boxes {
+        for (run_index, text_box, anchor_offset) in &floating_text_boxes {
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
@@ -25804,11 +25862,7 @@ where
                     transform,
                     float_anchor_column,
                 ) {
-                    paragraph_float_exclusions.push((
-                        bounds,
-                        anchored_to_line(&text_box.layout),
-                        false,
-                    ));
+                    add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
                 }
                 continue;
             }
@@ -25833,11 +25887,7 @@ where
                 float_anchor_column,
                 None,
             ) {
-                paragraph_float_exclusions.push((
-                    bounds,
-                    anchored_to_line(&text_box.layout),
-                    false,
-                ));
+                add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
             }
         }
         // An object placed from its anchor line does not move that line:
@@ -25845,12 +25895,8 @@ where
         // and wraps only what follows it around the box.
         let mac = paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-        let leading_fixed_page_breaks = layout_text
-            .chars()
-            .take_while(|&ch| ch == PAGE_BREAK_CHAR)
-            .count();
-        let starts_with_surface_break = leading_fixed_page_breaks != 0
-            || layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let starts_with_surface_break =
+            layout_text.starts_with([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]);
         let mut current_float_exclusions = paragraph_float_exclusions
             .iter()
             .filter_map(|(bounds, line_anchored, grouped_square)| {
@@ -26109,6 +26155,7 @@ where
         // from the lines it takes without them.
         let mut float_lookahead_applied = None;
         let mut fixed_column_lookahead = Vec::new();
+        let mut defer_fixed_anchor_from_page = None;
         let spacing_eligible = !layout_text.is_empty()
             && note_resume_from == 0
             && paragraph_style.drop_cap.is_none()
@@ -26411,12 +26458,49 @@ where
                         &next_transforms,
                     )
                 };
-                // Most next-paragraph shapes never overlap this paragraph. Only
-                // measure anchor pagination when geometry could change its wrap.
+                let fixed_page_clearance = self.column_layout.count() == 1
+                    && !layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    && lookahead_exclusions.as_deref().is_some_and(|bounds| {
+                        bounds.iter().any(|bounds| bounds.fixed_wrap_span.is_some())
+                    });
+                let preceding_height = if fixed_page_clearance {
+                    let mut cleared = paragraph_style.clone();
+                    let mut proposed = exclusions.clone();
+                    proposed.extend(lookahead_exclusions.iter().flatten().cloned());
+                    cleared.float_line_segments = self.plan_paragraph_float_segments(
+                        self.current_y,
+                        line_height,
+                        x,
+                        column_right - cleared.right_indent,
+                        &proposed,
+                        contour_font_box,
+                        cleared.word_grid_line_sizing.is_none(),
+                        table_spacing,
+                        float_line_bottom_leading,
+                    );
+                    let lines = self.wrap_text_into_lines_cached(
+                        &layout_text,
+                        &run_styles,
+                        x,
+                        &cleared,
+                        paragraph_offset,
+                        column_right,
+                    )?;
+                    WrappedLine::physical_height_px(
+                        &lines,
+                        &cleared,
+                        line_height,
+                        paragraph_mark_font_box,
+                        object_line_extra_px,
+                        numbering_ascent,
+                    )
+                } else {
+                    natural_height
+                };
                 let same_flow = lookahead_exclusions.is_some()
                     && self.lookahead_anchor_stays_in_flow(
                         &lookahead,
-                        natural_height,
+                        preceding_height,
                         bottom_border,
                         options,
                         numbering_part,
@@ -26424,6 +26508,11 @@ where
                         deleted_numbering_offsets,
                         section_index,
                     )?;
+                if fixed_page_clearance && !same_flow {
+                    // If the cleared bands cannot share the page with the
+                    // anchor, Word moves the anchor and keeps this paragraph.
+                    defer_fixed_anchor_from_page = Some(self.current_page_number);
+                }
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
                     if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
                         fixed_column_lookahead.extend(
@@ -26454,10 +26543,22 @@ where
                 );
             }
         }
-        let replan_fixed_breaks = paragraph_float_exclusions
+        let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
-            .any(|bounds| bounds.fixed_wrap_span.is_some())
+            .any(|bounds| bounds.fixed_wrap_span.is_some());
+        let replan_fixed_breaks = owns_fixed_clearance
+            || !before_break_exclusions.is_empty()
             || !fixed_column_lookahead.is_empty();
+        self.active_float_exclusions
+            .extend(
+                before_break_exclusions
+                    .into_iter()
+                    .map(|(page_offset, bounds)| PageFloatExclusion {
+                        is_table: false,
+                        page_number: self.current_page_number + page_offset,
+                        bounds,
+                    }),
+            );
         self.active_float_exclusions
             .extend(
                 paragraph_float_exclusions
@@ -26546,51 +26647,29 @@ where
             immediate_objects.push((object, sequence));
         }
 
-        for (object, sequence) in immediate_objects
-            .iter()
-            .filter(|(object, _)| object.layout().behind_doc)
-        {
-            let layer = self.begin_float_layer_in_order(object.layout(), *sequence);
-            match object {
-                FloatingPaintObject::Image {
-                    run_index, image, ..
-                } => {
-                    let _ = self.render_floating_image(
-                        image,
-                        paragraph_index,
-                        *run_index,
-                        FloatingImageAnchors {
-                            paragraph_top: float_anchor_top,
-                            line_height,
-                            column: float_anchor_column,
-                            text: None,
-                            resolved: (self.current_page_number == float_anchor_page)
-                                .then(|| collision_transforms.get(run_index).copied())
-                                .flatten(),
-                        },
-                        Some(&mut cache_hyperlink_regions),
-                    )?;
-                }
-                FloatingPaintObject::TextBox {
-                    run_index,
-                    text_box,
-                    ..
-                } => {
-                    let _ = self.render_floating_text_box_in_column(
-                        text_box,
-                        paragraph_index,
-                        *run_index,
-                        float_anchor_top,
-                        line_height,
-                        render_changes,
-                        float_anchor_column,
-                        (self.current_page_number == float_anchor_page)
-                            .then(|| collision_transforms.get(run_index).copied())
-                            .flatten(),
-                    )?;
-                }
-            }
-            self.end_float_layer(layer);
+        let earlier_object_page = |object: &FloatingPaintObject<'_>| {
+            earlier_page_offset(object.anchor_offset(), object.layout())
+        };
+        for (object, sequence) in immediate_objects.iter().filter(|(object, _)| {
+            earlier_object_page(object)
+                .map_or(object.layout().behind_doc, |_| object.anchor_offset() == 0)
+        }) {
+            self.paint_floating_object_on_current_page(
+                object,
+                *sequence,
+                paragraph_index,
+                FloatingImageAnchors {
+                    paragraph_top: float_anchor_top,
+                    line_height,
+                    column: float_anchor_column,
+                    text: None,
+                    resolved: (self.current_page_number == float_anchor_page)
+                        .then(|| collision_transforms.get(&object.run_index()).copied())
+                        .flatten(),
+                },
+                render_changes,
+                &mut cache_hyperlink_regions,
+            )?;
         }
 
         if !layout_text.is_empty() {
@@ -26633,7 +26712,40 @@ where
             } else {
                 paragraph_style.leading_page_breaks * PAGE_BREAK_CHAR.len_utf8()
             };
+            let mut painted_leading_break_offset = 0;
             loop {
+                // Each leading break restarts wrapping on its destination.
+                // Paint drawings between consecutive breaks while that page
+                // is still open, even if it has no text lines.
+                if resume_from > painted_leading_break_offset
+                    && leading_page_end_offsets
+                        .last()
+                        .is_some_and(|&end| resume_from <= end)
+                {
+                    for (object, sequence) in immediate_objects.iter().filter(|(object, _)| {
+                        object.anchor_offset() == resume_from
+                            && earlier_object_page(object).is_some()
+                    }) {
+                        self.paint_floating_object_on_current_page(
+                            object,
+                            *sequence,
+                            paragraph_index,
+                            FloatingImageAnchors {
+                                paragraph_top: self.current_y,
+                                line_height,
+                                column: Some((
+                                    self.current_column_x(),
+                                    self.current_column_width(),
+                                )),
+                                text: None,
+                                resolved: None,
+                            },
+                            render_changes,
+                            &mut cache_hyperlink_regions,
+                        )?;
+                    }
+                    painted_leading_break_offset = resume_from;
+                }
                 let resuming = resume_from > paragraph_offset;
                 let after_leading_breaks = (facing_indent.is_some() || replan_fixed_breaks)
                     && resuming
@@ -26782,6 +26894,7 @@ where
                     first_line_positioned,
                     section_consumes_final_break,
                     replan_fixed_breaks,
+                    owns_fixed_clearance,
                     if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
                     } else {
@@ -27171,10 +27284,9 @@ where
             Some(&mut cache_hyperlink_regions),
         )?;
 
-        for (object, sequence) in immediate_objects
-            .into_iter()
-            .filter(|(object, _)| !object.layout().behind_doc)
-        {
+        for (object, sequence) in immediate_objects.into_iter().filter(|(object, _)| {
+            !object.layout().behind_doc && earlier_object_page(object).is_none()
+        }) {
             let layer = self.begin_float_layer_in_order(object.layout(), sequence);
             match object {
                 FloatingPaintObject::Image {
@@ -27662,6 +27774,9 @@ where
             self.register_styled_paragraph(paragraph, paragraph_index, start_page, style);
         }
         self.place_remaining_footnote_references(paragraph_index)?;
+        if defer_fixed_anchor_from_page == Some(self.current_page_number) {
+            self.force_page_break()?;
+        }
         Ok(())
     }
 
@@ -29846,6 +29961,7 @@ where
         first_line_positioned: bool,
         section_consumes_final_break: bool,
         replan_fixed_breaks: bool,
+        owns_fixed_clearance: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
         windows_shading_continuation: bool,
@@ -31585,13 +31701,26 @@ where
                         && *column == self.column_index
                 })
                 .map(|(_, _, top, bottom)| (top, bottom));
+            let skipped_float_height =
+                paragraph_style.skipped_float_height_before(line_index, line_height);
+            // The first line can clear its own fixed anchor at the top of a
+            // fresh page, even if the line box extends below the body margin.
+            let keeps_fixed_anchor_line = owns_fixed_clearance
+                && line_index == 0
+                && leading_page_breaks == 0
+                && self.column_layout.count() == 1
+                && skipped_float_height > 0.0
+                && self.current_y
+                    <= self.current_column_top()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                && self.current_y + skipped_float_height + line_box_height <= self.page_height;
             if let Some((band_top, _)) = continued_band {
                 self.current_y = band_top;
             } else {
-                let skipped_float_height =
-                    paragraph_style.skipped_float_height_before(line_index, line_height);
                 if skipped_float_height > 0.0 {
-                    self.ensure_space(skipped_float_height)?;
+                    if !keeps_fixed_anchor_line {
+                        self.ensure_space(skipped_float_height)?;
+                    }
                     self.current_y += skipped_float_height;
                 }
                 // Reserve the whole band before its first segment so both
@@ -31752,7 +31881,9 @@ where
                     })
                     .unwrap_or(0.0);
                 let fit_height = fit_height + outgoing_extent;
-                self.ensure_space(fit_height)?;
+                if !keeps_fixed_anchor_line {
+                    self.ensure_space(fit_height)?;
+                }
                 if line_index == 0 && leading_page_breaks == 0 {
                     let flow = (self.current_page_number, self.column_index);
                     if let Some(borders) = paragraph_borders
@@ -33740,6 +33871,50 @@ where
                 base_x + first_line_offset
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_floating_object_on_current_page(
+        &mut self,
+        object: &FloatingPaintObject<'_>,
+        sequence: Option<usize>,
+        paragraph_index: usize,
+        anchors: FloatingImageAnchors,
+        render_changes: bool,
+        hyperlinks: &mut Vec<CachedHyperlinkRegion>,
+    ) -> Result<(), JsValue> {
+        let layer = self.begin_float_layer_in_order(object.layout(), sequence);
+        let rendered = match object {
+            FloatingPaintObject::Image {
+                run_index, image, ..
+            } => self
+                .render_floating_image(
+                    image,
+                    paragraph_index,
+                    *run_index,
+                    anchors,
+                    Some(hyperlinks),
+                )
+                .map(|_| ()),
+            FloatingPaintObject::TextBox {
+                run_index,
+                text_box,
+                ..
+            } => self
+                .render_floating_text_box_in_column(
+                    text_box,
+                    paragraph_index,
+                    *run_index,
+                    anchors.paragraph_top,
+                    anchors.line_height,
+                    render_changes,
+                    anchors.column,
+                    anchors.resolved,
+                )
+                .map(|_| ()),
+        };
+        self.end_float_layer(layer);
+        rendered
     }
 
     /// Paints a floating image (anchored via `wp:anchor`) at an absolute

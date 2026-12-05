@@ -216,7 +216,33 @@ struct RegisteredTypeface {
 struct TextSegment<'a> {
     font: Font,
     text: &'a str,
-    color_glyph: Option<ColorGlyph>,
+    glyph: Option<ClusterGlyph>,
+}
+
+#[derive(Clone, Copy)]
+enum ClusterGlyph {
+    Color(ColorGlyph),
+    Variation(u16),
+}
+
+impl ClusterGlyph {
+    fn id(self) -> u16 {
+        match self {
+            Self::Color(glyph) => glyph.id,
+            Self::Variation(id) => id,
+        }
+    }
+
+    fn advance(self, font: &Font, paint: &Paint) -> f32 {
+        match self {
+            Self::Color(glyph) => glyph.advance,
+            Self::Variation(id) => font.measure_text(&[id][..], Some(paint)).0,
+        }
+    }
+}
+
+fn is_ideographic_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{e0100}'..='\u{e01ef}')
 }
 
 #[derive(Clone, Copy)]
@@ -858,6 +884,12 @@ impl SkiaPainter {
         if text.is_empty() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(ch) = text.chars().next().filter(|ch| ch.len_utf8() == text.len()) {
+            let glyph = Self::glyph_for_char(&font.typeface(), ch);
+            self.draw_glyphs(text, &[glyph], font, (x, y), paint, None);
+            return;
+        }
         let glyphs = font.str_to_glyphs_vec(text);
         self.draw_glyphs(text, &glyphs, font, (x, y), paint, None);
     }
@@ -970,18 +1002,21 @@ impl SkiaPainter {
         font: &Font,
         origin: (f32, f32),
         paint: &Paint,
-        color_glyph: Option<ColorGlyph>,
+        cluster_glyph: Option<ClusterGlyph>,
     ) {
         let (x, baseline) = origin;
+        let color_glyph = match cluster_glyph {
+            Some(ClusterGlyph::Color(glyph)) => Some(glyph),
+            _ => None,
+        };
         let recording_scale = match &*self.shared.surface.borrow() {
             PaintSurface::Recording { raster_scale, .. } => Some(*raster_scale),
             _ => None,
         };
         let editor_scale = recording_scale.flatten();
         let vector_pdf = recording_scale == Some(None);
-        let printed_color = color_glyph.filter(|_| {
-            vector_pdf && self.shared.pdf_color_glyphs_at_text_size.get()
-        });
+        let printed_color =
+            color_glyph.filter(|_| vector_pdf && self.shared.pdf_color_glyphs_at_text_size.get());
         let print_font = printed_color.map(|glyph| {
             let mut printed = font.clone();
             printed.set_size(glyph.text_size);
@@ -1038,13 +1073,16 @@ impl SkiaPainter {
         } else {
             None
         };
+        // With a single variation glyph the blob carries the complete source
+        // cluster. Skia can encode it in reading order in the visible PDF run.
+        let variation = matches!(cluster_glyph, Some(ClusterGlyph::Variation(_)));
         let path_text = vector_pdf
             && (contour_path.is_some()
                 || color_glyph.is_some()
                 || glyphs.contains(&0)
                 // Skia's PDF cmap can map a substituted glyph back to its
                 // presentation character instead of the original Unicode.
-                || glyphs != font.str_to_glyphs_vec(text).as_slice()
+                || (!variation && glyphs != font.str_to_glyphs_vec(text).as_slice())
                 || paint.style() != skia_safe::paint::Style::Fill
                 || paint.image_filter().is_some()
                 || paint.mask_filter().is_some());
@@ -1116,14 +1154,15 @@ impl SkiaPainter {
             let mut widths = vec![0.0; glyphs.len()];
             font.get_widths(glyphs, &mut widths);
             if !decorative {
-                let recorded_widths = if let Some(glyph) = color_glyph {
-                    pdf_text::Widths::Cluster(glyph.advance)
-                } else if glyphs.len() == 1 && text.chars().count() > 1 {
-                    let mut scalar_widths = vec![0.0; text.chars().count()];
-                    scalar_widths[0] = widths[0];
-                    pdf_text::Widths::Scalars(scalar_widths)
-                } else {
-                    pdf_text::Widths::Scalars(widths.clone())
+                let recorded_widths = match cluster_glyph {
+                    Some(ClusterGlyph::Color(glyph)) => pdf_text::Widths::Cluster(glyph.advance),
+                    Some(ClusterGlyph::Variation(_)) => pdf_text::Widths::Cluster(widths[0]),
+                    None if glyphs.len() == 1 && text.chars().count() > 1 => {
+                        let mut scalar_widths = vec![0.0; text.chars().count()];
+                        scalar_widths[0] = widths[0];
+                        pdf_text::Widths::Scalars(scalar_widths)
+                    }
+                    None => pdf_text::Widths::Scalars(widths.clone()),
                 };
                 self.record_pdf_text(canvas, font, text, origin, editor_scale, recorded_widths);
             }
@@ -1295,6 +1334,35 @@ impl SkiaPainter {
         })
     }
 
+    fn glyph_for_char(typeface: &Typeface, ch: char) -> u16 {
+        #[cfg(target_os = "macos")]
+        {
+            // CoreText repeats the character map lookup when the same face
+            // is used on another page. The glyph ID is independent of size.
+            const MAX_CACHED_GLYPHS: usize = 8192;
+            thread_local! {
+                static GLYPHS: RefCell<HashMap<(u32, char), u16>> = RefCell::default();
+            }
+            GLYPHS.with(|glyphs| {
+                let mut glyphs = glyphs.borrow_mut();
+                let key = (typeface.unique_id(), ch);
+                if let Some(&glyph) = glyphs.get(&key) {
+                    return glyph;
+                }
+                let glyph = typeface.unichar_to_glyph(ch as i32);
+                if glyphs.len() >= MAX_CACHED_GLYPHS {
+                    glyphs.clear();
+                }
+                glyphs.insert(key, glyph);
+                glyph
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            typeface.unichar_to_glyph(ch as i32)
+        }
+    }
+
     fn matches_font_program(typeface: &Typeface, program: &FontProgram) -> bool {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1358,7 +1426,7 @@ impl SkiaPainter {
         // character with fallback.
         if text
             .chars()
-            .any(|ch| typeface.unichar_to_glyph(ch as i32) == 0)
+            .any(|ch| Self::glyph_for_char(&typeface, ch) == 0)
         {
             return false;
         }
@@ -1781,7 +1849,7 @@ impl SkiaPainter {
         let Some(first) = text.chars().next() else {
             return font;
         };
-        if font.typeface().unichar_to_glyph(first as i32) != 0 {
+        if Self::glyph_for_char(&font.typeface(), first) != 0 {
             return font;
         }
         let style = self.shared.style.borrow();
@@ -1789,7 +1857,7 @@ impl SkiaPainter {
         let covers = |index: usize| {
             fonts
                 .get(index)
-                .is_some_and(|entry| entry.typeface.unichar_to_glyph(first as i32) != 0)
+                .is_some_and(|entry| Self::glyph_for_char(&entry.typeface, first) != 0)
         };
         // The descriptor's later families first, then whichever registered
         // face has the character, nearest the weight and style asked for.
@@ -1843,17 +1911,14 @@ impl SkiaPainter {
             let mut segments = Vec::new();
             for (offset, cluster) in text.grapheme_indices(true) {
                 let shaped = color_emoji::shape(cluster, size, |ch| {
-                    self.font_covering(cluster)
-                        .typeface()
-                        .unichar_to_glyph(ch as i32)
-                        != 0
+                    Self::glyph_for_char(&self.font_covering(cluster).typeface(), ch) != 0
                 });
                 if let Some((font, glyph)) = shaped {
                     segments.extend(self.plain_segments(&text[start..offset]));
                     segments.push(TextSegment {
                         font,
                         text: cluster,
-                        color_glyph: Some(glyph),
+                        glyph: Some(ClusterGlyph::Color(glyph)),
                     });
                     start = offset + cluster.len();
                 }
@@ -1866,8 +1931,45 @@ impl SkiaPainter {
         self.plain_segments(text)
     }
 
-    /// Finds an available face for each scalar and groups shaping runs.
+    /// Keep an ideograph and its supplementary variation selector in one
+    /// cluster. The selector selects a glyph in the base's face.
     fn plain_segments<'t>(&self, text: &'t str) -> Vec<TextSegment<'t>> {
+        if text.len() < 5 || !text.as_bytes().contains(&0xf3) {
+            return self.scalar_segments(text);
+        }
+        let mut segments = Vec::new();
+        let mut start = 0;
+        for (at, selector) in text.char_indices() {
+            if !is_ideographic_variation_selector(selector) {
+                continue;
+            }
+            let Some((offset, base)) = text[start..at].char_indices().next_back() else {
+                continue;
+            };
+            let base_at = start + offset;
+            let end = at + selector.len_utf8();
+            let sequence = &text[base_at..end];
+            let font = self.font_covering(sequence);
+            let typeface = font.typeface();
+            let variation = Self::shaping_data(&typeface).and_then(|data| {
+                let face = rustybuzz::ttf_parser::Face::parse(&data.0, data.1).ok()?;
+                face.glyph_variation_index(base, selector).map(|id| id.0)
+            });
+            let id = variation.unwrap_or_else(|| Self::glyph_for_char(&typeface, base));
+            segments.extend(self.scalar_segments(&text[start..base_at]));
+            segments.push(TextSegment {
+                font,
+                text: sequence,
+                glyph: Some(ClusterGlyph::Variation(id)),
+            });
+            start = end;
+        }
+        segments.extend(self.scalar_segments(&text[start..]));
+        segments
+    }
+
+    /// Finds an available face for each scalar and groups shaping runs.
+    fn scalar_segments<'t>(&self, text: &'t str) -> Vec<TextSegment<'t>> {
         let mut segments: Vec<TextSegment<'t>> = Vec::new();
         let mut start = 0;
         let mut script = (false, false);
@@ -1893,7 +1995,7 @@ impl SkiaPainter {
                     segments.push(TextSegment {
                         font,
                         text: &text[at..end],
-                        color_glyph: None,
+                        glyph: None,
                     });
                     script = next;
                 }
@@ -1915,19 +2017,19 @@ impl SkiaPainter {
         for TextSegment {
             font,
             text: run,
-            color_glyph,
+            glyph,
         } in segments
         {
-            if let Some(glyph) = color_glyph {
+            if let Some(glyph) = glyph {
                 self.draw_glyphs(
                     run,
-                    &[glyph.id],
+                    &[glyph.id()],
                     &font,
                     (pen, baseline_y),
                     paint,
                     Some(glyph),
                 );
-                pen += glyph.advance;
+                pen += glyph.advance(&font, paint);
             } else if let Some(shaped) = contextual_text::shape(&font, run) {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
@@ -2605,6 +2707,11 @@ impl Painter for SkiaPainter {
         let Some(glyph) = Self::upright_glyph(&font, text) else {
             return self.fill_text(text, x, y);
         };
+        let cluster = text
+            .chars()
+            .nth(1)
+            .filter(|&ch| is_ideographic_variation_selector(ch))
+            .map(|_| ClusterGlyph::Variation(glyph));
         self.shared
             .fill_text_calls
             .set(self.shared.fill_text_calls.get() + 1);
@@ -2614,7 +2721,7 @@ impl Painter for SkiaPainter {
             &font,
             (x as f32, self.baseline_y(&font, y)),
             &self.fill_paint(),
-            None,
+            cluster,
         );
         Ok(())
     }
@@ -2695,22 +2802,16 @@ impl Painter for SkiaPainter {
         Ok(text
             .iter()
             .flat_map(|run| self.segments(run))
-            .map(
-                |TextSegment {
-                     font,
-                     text,
-                     color_glyph,
-                 }| {
-                    f64::from(if let Some(glyph) = color_glyph {
-                        glyph.advance
-                    } else {
-                        contextual_text::shape(&font, text).map_or_else(
-                            || font.measure_str(text, Some(&paint)).0,
-                            |shaped| shaped.advance(&font),
-                        )
-                    })
-                },
-            )
+            .map(|TextSegment { font, text, glyph }| {
+                f64::from(if let Some(glyph) = glyph {
+                    glyph.advance(&font, &paint)
+                } else {
+                    contextual_text::shape(&font, text).map_or_else(
+                        || font.measure_str(text, Some(&paint)).0,
+                        |shaped| shaped.advance(&font),
+                    )
+                })
+            })
             .sum())
     }
 
@@ -2750,19 +2851,26 @@ impl Painter for SkiaPainter {
         for TextSegment {
             font: segment_font,
             text: run,
-            color_glyph,
+            glyph,
         } in text.iter().flat_map(|run| self.segments(run))
         {
-            let (advance, ink) = if let Some(glyph) = color_glyph {
-                let ink = segment_font.measure_text(&[glyph.id][..], Some(&paint)).1;
-                (glyph.advance, ink.with_offset((0.0, -glyph.baseline_shift)))
-            } else if let Some(shaped) = contextual_text::shape(&segment_font, run) {
-                (
-                    shaped.advance(&segment_font),
-                    shaped.bounds(&segment_font, &paint),
-                )
-            } else {
-                segment_font.measure_str(run, Some(&paint))
+            let (advance, ink) = match glyph {
+                Some(ClusterGlyph::Color(glyph)) => {
+                    let ink = segment_font.measure_text(&[glyph.id][..], Some(&paint)).1;
+                    (glyph.advance, ink.with_offset((0.0, -glyph.baseline_shift)))
+                }
+                Some(ClusterGlyph::Variation(id)) => {
+                    segment_font.measure_text(&[id][..], Some(&paint))
+                }
+                None => contextual_text::shape(&segment_font, run).map_or_else(
+                    || segment_font.measure_str(run, Some(&paint)),
+                    |shaped| {
+                        (
+                            shaped.advance(&segment_font),
+                            shaped.bounds(&segment_font, &paint),
+                        )
+                    },
+                ),
             };
             top = top.min(ink.top);
             bottom = bottom.max(ink.bottom);
@@ -3198,6 +3306,29 @@ mod print_target_tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_single_glyphs_match_skia_per_face() {
+        let plain = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        let script = include_bytes!("../../jade-docx-layout/tests/fixtures/math-script-font.ttf");
+        let plain = SkiaPainter::load_typeface(plain, 0).unwrap();
+        let script = SkiaPainter::load_typeface(script, 0).unwrap();
+        assert_eq!(plain.unichar_to_glyph('s' as i32), 0);
+        assert_ne!(script.unichar_to_glyph('s' as i32), 0);
+        for typeface in [&plain, &script] {
+            for size in [12.0, 24.0] {
+                let font = Font::from_typeface(typeface.clone(), size);
+                for text in ["s", "x", "∫", "𠮷", "\u{fe0f}"] {
+                    let ch = text.chars().next().unwrap();
+                    assert_eq!(
+                        [SkiaPainter::glyph_for_char(typeface, ch)],
+                        font.str_to_glyphs_vec(text).as_slice()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn invalid_pdf_paper_dimensions_are_rejected() {
         let painter = SkiaPainter::new_recording(8.0, 8.0).unwrap();
@@ -3386,5 +3517,45 @@ mod print_target_tests {
         assert!(sink.borrow().is_empty());
         painter.set_text_output_dpi(Some(f64::NAN));
         assert_eq!(routed.text_output_dpi(), None);
+    }
+
+    #[test]
+    fn ideographic_variation_draws_the_selected_glyph_and_copies_the_sequence() {
+        const TEXT: &str = "禰\u{e0100}";
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf"
+        ))
+        .unwrap();
+        let face = rustybuzz::ttf_parser::Face::parse(&bytes, 0).unwrap();
+        let base = face.glyph_index('禰').unwrap().0;
+        let variant = face.glyph_variation_index('禰', '\u{e0100}').unwrap().0;
+        assert_ne!(base, variant);
+
+        let register = |painter: &SkiaPainter| {
+            painter.register_font_bytes("Fixture", 400, &bytes).unwrap();
+            painter.set_font("24px Fixture");
+        };
+        let pdf = SkiaPainter::new_recording(112.0, 64.0).unwrap();
+        register(&pdf);
+        let line = format!("前{TEXT}後");
+        pdf.fill_text(&line, 8.0, 40.0).unwrap();
+        let bytes = SkiaPainter::encode_pdf(&[pdf]).unwrap();
+        let pdf = lopdf_text_reader::Document::load_mem(&bytes).unwrap();
+        let searchable = pdf.extract_text(&[1]).unwrap();
+        assert_eq!(searchable.lines().collect::<String>(), line);
+
+        let actual = SkiaPainter::new(64, 64).unwrap();
+        let expected = SkiaPainter::new(64, 64).unwrap();
+        register(&actual);
+        register(&expected);
+        actual.fill_text(TEXT, 8.0, 40.0).unwrap();
+        let font = expected.font();
+        let paint = expected.fill_paint();
+        expected.draw_glyphs(TEXT, &[variant], &font, (8.0, 40.0), &paint, None);
+        assert!(actual.read_bgra_premultiplied() == expected.read_bgra_premultiplied());
+        let width = f64::from(font.measure_text(&[variant][..], Some(&paint)).0);
+        assert_eq!(actual.measure_text_width(TEXT).unwrap(), width);
+        assert_eq!(actual.measure_text_metrics(TEXT).unwrap().width, width);
     }
 }

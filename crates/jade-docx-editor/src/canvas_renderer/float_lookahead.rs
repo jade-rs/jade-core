@@ -43,6 +43,7 @@ pub(super) struct FloatLookahead {
     space_after: f64,
     modern: bool,
     preceding_column_break: bool,
+    anchor_starts_with_page_break: bool,
     objects: Vec<LookaheadObject>,
 }
 
@@ -145,6 +146,53 @@ pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
 
 pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     top_bottom_drawing(layout) && page_positioned(layout)
+}
+
+/// Advance within a section's columns and report whether the break ends a
+/// physical page. Non-break characters end the leading break sequence.
+pub(super) fn advance_leading_break(
+    ch: char,
+    column: &mut usize,
+    column_count: usize,
+) -> Option<bool> {
+    match ch {
+        jade_docx_reader::COLUMN_BREAK_CHAR if *column + 1 < column_count => {
+            *column += 1;
+            Some(false)
+        }
+        PAGE_BREAK_CHAR | jade_docx_reader::COLUMN_BREAK_CHAR => {
+            *column = 0;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn first_leading_page_end(
+    paragraph: &Paragraph,
+    mut column: usize,
+    column_count: usize,
+) -> Option<(usize, usize)> {
+    for (run_index, run) in paragraph.runs.iter().enumerate() {
+        if run.math.is_some()
+            || run
+                .image
+                .as_ref()
+                .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
+            || run
+                .text_box
+                .as_ref()
+                .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
+        {
+            return None;
+        }
+        for (offset, ch) in run.text.char_indices() {
+            if advance_leading_break(ch, &mut column, column_count)? {
+                return Some((run_index, offset));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
@@ -298,7 +346,6 @@ where
                 .any(|run| run.text.contains(PAGE_BREAK_CHAR))
         };
         if page_break(paragraph)
-            || page_break(anchor)
             || paragraph
                 .properties
                 .as_ref()
@@ -309,14 +356,52 @@ where
         {
             return None;
         }
-        let line_wrap_companion = windows_modern && has_line_wrap_companion(anchor);
-        let objects = anchor
+        let preceding_column_breaks = paragraph
             .runs
             .iter()
+            .flat_map(|run| run.text.chars())
+            .filter(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+            .count();
+        let column_count = self.column_layout.count();
+        let anchor_column = self.column_index + preceding_column_breaks;
+        let first_break = windows
+            .then(|| first_leading_page_end(anchor, anchor_column % column_count, column_count))
+            .flatten();
+        // Compatibility with ordinary nonleading page breaks, which cannot
+        // offer the next paragraph's drawings to this paragraph.
+        if first_break.is_none() && page_break(anchor) {
+            return None;
+        }
+        let anchor_runs = if let Some((run_index, _)) = first_break {
+            if anchor_column >= column_count {
+                return None;
+            }
+            &anchor.runs[..=run_index]
+        } else {
+            &anchor.runs
+        };
+        let line_wrap_companion = windows_modern && has_line_wrap_companion(anchor);
+        let objects = anchor_runs
+            .iter()
             .enumerate()
-            .filter(|(_, run)| run.revision.is_none())
+            .filter(|(run_index, run)| {
+                run.revision.is_none()
+                    && first_break.is_none_or(|(break_run, break_offset)| {
+                        *run_index < break_run
+                            || run
+                                .object_offsets()
+                                .last()
+                                .is_some_and(|&offset| offset <= break_offset)
+                    })
+            })
             .filter_map(|(run_index, run)| {
+                let on_earlier_page = |layout: &RunImageLayout| {
+                    first_break.is_none() || page_top_bottom_drawing(layout)
+                };
                 if let Some(text_box) = run.text_box.as_ref() {
+                    if !on_earlier_page(&text_box.layout) {
+                        return None;
+                    }
                     return shape_wraps(&text_box.layout).then(|| LookaheadObject {
                         run_index,
                         kind: FloatingObjectKind::TextBox,
@@ -328,7 +413,7 @@ where
                     });
                 }
                 let image = run.image.as_ref()?;
-                picture_wraps(image).then(|| LookaheadObject {
+                (on_earlier_page(&image.layout) && picture_wraps(image)).then(|| LookaheadObject {
                     run_index,
                     kind: FloatingObjectKind::Image,
                     width: image.width_px,
@@ -373,10 +458,8 @@ where
             section_end,
             space_after: after,
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
-            preceding_column_break: paragraph
-                .runs
-                .iter()
-                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)),
+            preceding_column_break: preceding_column_breaks != 0,
+            anchor_starts_with_page_break: first_break.is_some(),
             objects,
         })
     }
@@ -635,7 +718,9 @@ where
         deleted: &HashMap<String, Vec<u32>>,
         section: usize,
     ) -> Result<bool, JsValue> {
-        if !lookahead.modern {
+        if !(lookahead.modern
+            || (self.column_layout.count() == 1 && lookahead.has_page_top_bottom()))
+        {
             return Ok(true);
         }
         let natural_end = self.current_y + natural_height + bottom_border;
@@ -644,6 +729,11 @@ where
             // The earlier paragraph itself continues onto a different flow
             // surface; these exclusions describe only its current surface.
             return Ok(false);
+        }
+        if lookahead.anchor_starts_with_page_break {
+            // The anchor's text starts on the next page; only the preceding
+            // paragraph and the fixed wrap band have to fit on this one.
+            return Ok(true);
         }
         // The body loop sets last_document before constructing lookahead.
         // Borrow its existing elements only after geometry overlaps, avoiding
@@ -925,6 +1015,7 @@ mod tests {
             space_after: 0.0,
             modern: true,
             preceding_column_break: false,
+            anchor_starts_with_page_break: false,
             objects: vec![LookaheadObject {
                 run_index: 0,
                 kind: FloatingObjectKind::TextBox,
