@@ -66718,6 +66718,166 @@
     {
       "fixture": "word-windows-inline-pair-auto-480-align-baseline-8-border-join-before-page-172",
       "docx_sha256": "33d55343adede952f01dfbfcc031072ec27e34709d37db8a9f7252adbe421737"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-wide-columns-page-147",
+      "docx_sha256": "a3e406a916ac113e929fbe4b43f9f4c88330cc0520bf01237a7cb886a5e34a80"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-wide-columns-page-153",
+      "docx_sha256": "547d4ddb74bc271c4a3435c605c24eb047f89b7fb7964bd8dcb25f4ea77f9a98"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-wide-columns-page-163",
+      "docx_sha256": "24b6e7ce69a66a363b7b32acf19297b31a4e12ebbc7b0fe264728fe5a3b7a183"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-wide-columns-page-173",
+      "docx_sha256": "f277dc47b59a1d39f64799aecb6eb0c48aa7ab6bd792f4939a72c238fa4c981b"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-wide-columns-page-190",
+      "docx_sha256": "17e07c16c159457ee08182b21d22a0ea52bb20911063698c4a5234a09cff78bc"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-wide-columns-page-147",
+      "docx_sha256": "cb9453010bd8c17f70382a8043830225d0df003eafc1f9ac8a6fff876121920f"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-wide-columns-page-153",
+      "docx_sha256": "14f907eeb7b05ab8133fa28cf7535f1d9be1e65b876474522f6eaada15b404f1"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-wide-columns-page-163",
+      "docx_sha256": "84df7639ffab2d39e85c151ec594ba277e527b51c5aa1b566081d64ee5166d48"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-wide-columns-page-173",
+      "docx_sha256": "fab921d50fb70ad6f0f91bba7d52a4624024a94510627770eb772e0f3115986a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-wide-columns-page-190",
+      "docx_sha256": "d6f3464632974504f2a36c0051df7144bbea857e11dae46907dbb21b8505772d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-columns-page-147",
+      "docx_sha256": "2876fde7108521c7ecb475a7a9e8477ff1ba13a74293a83fb98755e02dbaeb30"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-columns-page-153",
+      "docx_sha256": "a500980e80382f9416d99c4d22a44f90f6bd25087f285f6f1573133a8d573af8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-columns-page-163",
+      "docx_sha256": "bb3ae33be3aef7ea94e16be57e5594ff2dbf30c30c02114a45a06f97bb330ffe"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-columns-page-173",
+      "docx_sha256": "738a84b82230a7b924b03e2d7301b2a4353c2439f4c130856a3bc23eb56c564d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-wide-columns-page-190",
+      "docx_sha256": "1ce0f8c631773b8cc53defe7db3ce20c3f0ad3aee705939fc9ffc7bbcb485b66"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-wide-columns-page-147",
+      "docx_sha256": "64aa8f1cd129867f467d19934559343afc9e5818a033d2c41139578d3a34e376"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-wide-columns-page-153",
+      "docx_sha256": "5ea745092558e04effed464be02e75ce43a5f45e021b57f2b93bdf2598fba9b9"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-wide-columns-page-163",
+      "docx_sha256": "1aae2c18db11b3a667859087e671d7260338b59a2c86ffb18b5fcc05f952db85"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-wide-columns-page-173",
+      "docx_sha256": "e18c40f0343049bb0a5b365d9d3948a8055f6fbc6363661a1abd49f03b828989"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-wide-columns-page-190",
+      "docx_sha256": "2126e7083219f7702a3acc9ddb112cfdd53303e78195bd64555e61dba2847f9f"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-split-columns-page-147",
+      "docx_sha256": "9c60f4fb33cd945af673112f3cfd4c5ac80e73469cfaf52bf2f4a137cabc783c"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-split-columns-page-153",
+      "docx_sha256": "2ec035c5e14fedd4aff0477ce9dbfa760dc30105bed6c4f32b8103b3051e2450"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-split-columns-page-163",
+      "docx_sha256": "65a9cc1ead7194e40156ab90fdd0c8ab8a0662916a972bd701c940e8989ff062"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-split-columns-page-173",
+      "docx_sha256": "ccbbc0c929900308468b2d0e2f89215f818e811b6206ac08186c5337ac018273"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-bottom-split-columns-page-190",
+      "docx_sha256": "bd027cb070828d39b5fb2fd36a3356274d18caed8a050abde4238c99ceea616a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-split-columns-page-147",
+      "docx_sha256": "ca0f76a10ae492c0d590c06632a7a07da96487a7b96426cdcfdac9a682d832a0"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-split-columns-page-153",
+      "docx_sha256": "3a69b6091f320599e0d5dcb070b6c83a2f537a8042d7c448bb29d871b994d3d8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-split-columns-page-163",
+      "docx_sha256": "fc5c893554b875fec544e35b8e14ab43c53b6de9338bc3ddab5c38e541cf9c26"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-split-columns-page-173",
+      "docx_sha256": "a71175a1e5d960c6ef462b709421477d61dc9814f4404523617d8720c1d38d1f"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-box-split-columns-page-190",
+      "docx_sha256": "e43bce281a35c040355bdf102b2ea3d0686f5a03ca3be22301850841ec4e0d6d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-split-columns-page-147",
+      "docx_sha256": "5b06e360dbd20f27614ee8c62ea6894f96a7109d807974355981136e19591bcf"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-split-columns-page-153",
+      "docx_sha256": "d357ec6e784b9479957ceb0156de0fb8675b65a82e3faaad69aea061a9c33b5d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-split-columns-page-163",
+      "docx_sha256": "e518e5d306c35b7e44be1e1085cdefa6e36b96c5171715198a646798c35dda17"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-split-columns-page-173",
+      "docx_sha256": "12ac61a66d91e5e9c7f6732d1a85040d42008818fb7ba6af1a468b83502949f4"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-after-split-columns-page-190",
+      "docx_sha256": "d22a20d1e33ee3a483de2ba02eed7adc3df0b64dafe33e71a5f53e3ccc267eb0"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-147",
+      "docx_sha256": "2c151964e48c1c07e1cfae9e3ed06b8d391820d1afbdb40701784e1bf07ead1a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-153",
+      "docx_sha256": "67c51d08ae55e85a7313017c0571cc8627588a45cefc7c82606c49d0c7f129c3"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-163",
+      "docx_sha256": "4928fb4ebf80fba2ffdacbeaf374d930483520bf0718cb783013eb440d5968f8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-173",
+      "docx_sha256": "3cd287f406536812ddade790a6152845b4654e869985da3368c35c7446244e8a"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-border-join-before-split-columns-page-190",
+      "docx_sha256": "0c37a39c96882610b4479ca16c2bc0ced07cc9373defde0a01f8549309b937d9"
     }
   ]
 }
