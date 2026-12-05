@@ -8,8 +8,8 @@
 //! arguments did.
 use super::{
     child, children_of, collect_text, has_content, is_skipped, on, on_unless_off, property,
-    property_element, shapes, AtomClass, Builder, Mark, MathConstants, MathPathCommand, MathRule,
-    MathShape, StyledMathMeasure,
+    property_element, run_properties, shapes, AtomClass, Builder, Mark, MathConstants,
+    MathPathCommand, MathRule, MathShape, StyledMathMeasure,
 };
 use crate::math_layout::{nary_symbol, MathMetrics};
 use jade_docx_reader::document::{MathElement, MathElementKind};
@@ -811,8 +811,13 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
         let grow = on(pr, "grow");
         // The operator: the face's display variant in display math, or a
         // larger glyph centred on the axis when no face is bound.
-        let bound = self.font_bound();
         let saved_style = self.style;
+        // The operator's ctrlPr formats its control character. Each
+        // argument keeps the properties on its own runs.
+        if let Some(control) = pr.and_then(|properties| property_element(properties, "ctrlPr")) {
+            self.style = run_properties(control, self.style, self.options.text_family).style;
+        }
+        let bound = self.font_bound();
         let enlarge = if self.display && !bound && !self.options.uniform {
             if integral {
                 1.6
