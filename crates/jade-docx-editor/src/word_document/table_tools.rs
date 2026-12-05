@@ -831,13 +831,36 @@ impl WordDocument {
             .all(|&count| count > 0)
             .then(|| self.defer_table_join_removals(body_index, end))
             .flatten();
+        let defer_by_row = deferred.is_none() && self.revision_session().is_none();
         let result = (|| {
             let mut row_start = end;
             for row in counts.iter().rev() {
+                let row_end = row_start;
                 row_start -= row.iter().sum::<usize>();
+                if row.len() < 2 {
+                    continue;
+                }
+                if defer_by_row {
+                    // A row with a note or text box needs its own surface
+                    // rebuilds, but neighboring plain rows can still defer
+                    // their removals together.
+                    let row_batch = row
+                        .iter()
+                        .all(|&count| count > 0)
+                        .then(|| self.defer_table_join_removals(row_start, row_end))
+                        .flatten();
+                    if deferred.as_ref().map(|batch| batch.raw_parent)
+                        != row_batch.as_ref().map(|batch| batch.raw_parent)
+                    {
+                        if let Some(previous) = deferred.take() {
+                            self.finish_deferred_body_paragraph_removals(previous)?;
+                        }
+                        deferred = row_batch;
+                    }
+                }
                 let mut boundary = row_start;
                 let mut boundaries = Vec::new();
-                for count in &row[..row.len().saturating_sub(1)] {
+                for count in &row[..row.len() - 1] {
                     boundary += count;
                     // The last paragraph of this cell, joined to the next one's
                     // first. An empty cell has one empty paragraph.
@@ -3066,6 +3089,49 @@ mod tests {
         for tracked in [false, true] {
             assert_eq!(walks(50, tracked), walks(200, tracked));
         }
+    }
+
+    #[test]
+    fn a_note_row_does_not_stop_batching_the_surrounding_table_rows() {
+        let qualify = |rows| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            let id = document
+                .insert_footnote_at(2 + 3 * (rows / 2), 1, "Middle note")
+                .unwrap();
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                let first = 1 + 3 * row;
+                sequential
+                    .join_body_paragraphs_with(first + 1, "\t", None)
+                    .unwrap();
+                sequential
+                    .join_body_paragraphs_with(first, "\t", None)
+                    .unwrap();
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            apply(&mut batched, convert_first_table_with_tabs());
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            let saved = batched.export_docx().unwrap();
+            assert!(saved == expected, "sequential conversion differs for {rows} rows");
+            let reopened = load(&saved);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(note.contains("Middle note"));
+            walks
+        };
+        assert_eq!(qualify(24), qualify(72));
     }
 
     // No timing thresholds in CI: run this ignored probe with an optimized
