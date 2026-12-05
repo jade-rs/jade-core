@@ -2019,7 +2019,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         aligned_picture_border_variants, bordered_picture_variants, column_picture_border_variants,
         is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
-        small_picture_border_variants, unequal_picture_column_boundary_variants,
+        small_picture_border_variants, three_unequal_picture_column_variants,
+        unequal_picture_column_boundary_variants,
         unequal_picture_column_split_variants, unequal_picture_column_variants,
     )
 
@@ -2049,6 +2050,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _ in unequal_picture_column_boundary_variants())),
         ('proportional-picture-border-unequal-split', '154e7f8b5b851926520dc12d59eabe8c5a83741a7bcc0bf771a55fd5cf159c4e',
          (case for case, _ in unequal_picture_column_split_variants())),
+        ('proportional-picture-border-unequal-three-controls', '360690d591efb2076052e7146ad80b2a2fcfa53889bc3de309098de584a435d7',
+         (case for case, _ in three_unequal_picture_column_variants(controls=True))),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
