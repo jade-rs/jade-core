@@ -6686,25 +6686,11 @@ mod tests {
                     | 0x20000..=0x2FFFD
             )
         };
-        let mut decoded = std::collections::BTreeSet::new();
-        for lead in (0x81..=0x9F_u8).chain(0xE0..=0xFC) {
-            for trail in (0x40..=0x7E_u8).chain(0x80..=0xFC) {
-                let bytes = [lead, trail];
-                let Some(text) = encoding_rs::SHIFT_JIS
-                    .decode_without_bom_handling_and_without_replacement(&bytes)
-                else {
-                    continue;
-                };
-                let mut chars = text.chars();
-                let (Some(ch), None) = (chars.next(), chars.next()) else {
-                    continue;
-                };
-                let scalar = ch as u32;
-                if !(0xE000..=0xF8FF).contains(&scalar) && !in_cjk_ranges(scalar) {
-                    decoded.insert(scalar);
-                }
-            }
-        }
+        let decoded: std::collections::BTreeSet<u32> =
+            super::monospace_tests::decoded_cp932_double_byte_scalars()
+                .into_iter()
+                .filter(|&scalar| !in_cjk_ranges(scalar))
+                .collect();
         let table: std::collections::BTreeSet<u32> = CP932_DOUBLE_BYTE_SYMBOLS
             .iter()
             .flat_map(|&(start, end)| start..=end)
