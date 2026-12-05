@@ -27464,7 +27464,13 @@ where
                                 border_box_continues_from_previous,
                                 border_box_continues,
                                 windows_grouped_border,
-                                incoming_border.filter(|_| !resuming),
+                                incoming_border.filter(|_| {
+                                    !resuming
+                                        || first_border_flow.is_none()
+                                            && windows_grouped_border
+                                            && !inline_images.is_empty()
+                                            && layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
+                                }),
                                 outgoing_border,
                             )
                         })
@@ -31037,7 +31043,17 @@ where
             Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak) => true,
             _ => false,
         };
-        let placed_leading_column_break = (keeps_column || keep_fixed_leading_columns)
+        let authored_picture_column_break = plan_break_columns
+            && rewrap_after_column_move
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_borders.is_some()
+            && !inline_images.is_empty()
+            && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let raster_leading_column_break = authored_picture_column_break
+            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let placed_leading_column_break = (keeps_column || keep_fixed_leading_columns
+            || raster_leading_column_break)
             && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let opening_split = self.continuous_anchor_advance
             == Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak)
@@ -31372,7 +31388,7 @@ where
         }
         // The restart handles each authored flow boundary independently.
         // Widow control must count only the bands being placed before it.
-        let widow_band_count = if split_widow_at_authored_breaks {
+        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_column_break {
             lines
                 .iter()
                 .position(|line| {
@@ -31405,21 +31421,33 @@ where
             && !text.contains('\t');
         let picture_bands_fit =
             |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
+                let prefix = if authored_picture_column_break {
+                    wrapped.iter().position(|line| line.break_kind == LineBreakKind::Column)
+                } else {
+                    None
+                };
+                let limit = prefix.map_or(wrapped.len(), |line| line + 1);
+                let wrapped = &wrapped[..limit];
                 let (last_line, preceding) = wrapped.split_last()?;
+                let has_picture = |line: &WrappedLine| {
+                    line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                };
                 if preceding.len() > 1
                     || preceding.is_empty() && !can_probe_unequal_columns
-                    || !matches!(last_line.break_kind, LineBreakKind::ParagraphEnd)
+                    || prefix.is_none() && !matches!(last_line.break_kind, LineBreakKind::ParagraphEnd)
                     || preceding.iter().any(|line| !matches!(line.break_kind, LineBreakKind::Soft))
-                    || !wrapped.iter().all(|line| {
-                        line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
-                    })
+                    || if prefix.is_some() {
+                        !wrapped.iter().any(has_picture)
+                    } else {
+                        !wrapped.iter().all(has_picture)
+                    }
                 {
                     return None;
                 }
-                let (last, earlier) = planned.split_last()?;
+                let (last, earlier) = planned[..limit].split_last()?;
                 let last = (*last)?;
                 let earlier = earlier.iter().try_fold(0.0, |sum, band| Some(sum + (*band)?.height))?;
-                Some(earlier + last.height - last.trailing_leading)
+                Some((earlier + last.height - last.trailing_leading, prefix.is_some()))
             };
         let picture_widow_fit = flexible_word_lines
             .as_ref()
@@ -31436,12 +31464,16 @@ where
             })
             .and_then(|planned| {
                 let borders = paragraph_borders.as_ref()?;
-                let fit = picture_bands_fit(&lines, planned)?;
-                let edge = borders
-                    .outgoing
-                    .and_then(ParagraphBorderAfter::divider_fit_extent)
-                    .or_else(|| borders.closing_edge_extent())
-                    .unwrap_or(0.0);
+                let (fit, ends_at_column_break) = picture_bands_fit(&lines, planned)?;
+                let edge = if ends_at_column_break {
+                    0.0
+                } else {
+                    borders
+                        .outgoing
+                        .and_then(ParagraphBorderAfter::divider_fit_extent)
+                        .or_else(|| borders.closing_edge_extent())
+                        .unwrap_or(0.0)
+                };
                 Some((fit + edge, edge, borders))
             });
         let picture_widow_move = if let Some((fit, edge, borders)) = picture_widow_fit {
@@ -31470,7 +31502,7 @@ where
                                 .iter()
                                 .map(|line| measure_flexible_word_line(self, line))
                                 .collect();
-                            let Some(height) = picture_bands_fit(&wrapped, &measured) else {
+                            let Some((height, _)) = picture_bands_fit(&wrapped, &measured) else {
                                 return Ok(None);
                             };
                             height + edge
@@ -32941,7 +32973,12 @@ where
                     && line_index + 1 == lines_len
                     && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
             });
-            let flexible_fit_line = flexible_raster_line.or(kept_raster_final_line);
+            let authored_column_fit = flexible_word_line.filter(|_| {
+                authored_picture_column_break && break_kind == LineBreakKind::Column
+            });
+            let flexible_fit_line = flexible_raster_line
+                .or(kept_raster_final_line)
+                .or(authored_column_fit);
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
             } else if let Some(bounds) = flexible_fit_line {
@@ -33401,7 +33438,10 @@ where
             // existing DrawCommand cache. Verticals (left/right) are drawn on
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
-            if let Some(borders) = paragraph_borders.as_deref() {
+            if let Some(borders) = paragraph_borders
+                .as_deref()
+                .filter(|_| !(raster_leading_column_break && column_break_marker))
+            {
                 let horizontal_only = borders.left.is_none() && borders.right.is_none();
                 let windows_box_edge = |edge: &ResolvedBorderEdge| {
                     matches!(edge.kind, BorderKind::Single | BorderKind::Double)
@@ -34991,6 +35031,18 @@ where
 
             if !defer_page_advance {
                 self.advance_after_break(break_kind)?;
+            }
+            if raster_leading_column_break && column_break_marker {
+                // The break has a caret position in the old column. The box
+                // begins with the first visible band in the destination.
+                if let Some(borders) = paragraph_borders.as_ref().filter(|borders| borders.incoming.is_none()) {
+                    self.current_y += borders.incoming_divider_extent();
+                }
+                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                return Ok(Some(ColumnWrapRestart {
+                    offset: base_offset + jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8(),
+                    first_line_positioned: false,
+                }));
             }
         }
 
