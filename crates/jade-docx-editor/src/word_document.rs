@@ -42582,14 +42582,27 @@ impl WordDocument {
         self.sync_paragraph_run_properties_with_mark(paragraph_index, restyled_runs, false);
     }
 
-    /// Undo can keep one XML tree for adjacent note paragraphs whose runs
-    /// rebuild without source IDs, new namespaces, or revision elements.
-    pub(crate) fn sync_restored_run_properties(
+    /// Keep one XML tree for adjacent note paragraphs whose formatting
+    /// rebuilds without source IDs, new namespaces, or revision elements.
+    pub(crate) fn sync_batched_run_properties(
         &mut self,
         index: usize,
         next: Option<usize>,
         restyled: &[XmlNodeId],
-        pending: &mut Option<RestoredNoteRuns>,
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) {
+        self.sync_formatted_runs(index, next, restyled, selects_mark, pending, None);
+    }
+
+    fn sync_formatted_runs(
+        &mut self,
+        index: usize,
+        next: Option<usize>,
+        restyled: &[XmlNodeId],
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+        mut character_styles: Option<&[CharacterStyleChange]>,
     ) {
         let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
             Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
@@ -42608,7 +42621,7 @@ impl WordDocument {
                     && paragraph.runs.iter().all(Self::can_defer_note_run_write)
             });
         if !joins_batch || !can_defer {
-            self.save_restored_note_runs(pending.take());
+            self.flush_note_run_batch(pending.take());
         }
         let continuing = pending.is_some();
         let batch = pending.take().or_else(|| {
@@ -42617,9 +42630,12 @@ impl WordDocument {
             #[cfg(test)]
             NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
             let raw = DocxXmlDocument::parse(&self.parts.get(&part)?.content).ok()?;
-            Some(RestoredNoteRuns { kind, part, raw })
+            Some(NoteRunBatch { kind, part, raw })
         });
-        let mut sync = NoteParagraphSync::default();
+        let mut sync = NoteParagraphSync {
+            source: None,
+            mark: selects_mark.then_some(index),
+        };
         if let Some(mut batch) = batch {
             let id = self.note_paragraph_xml_id(index, &batch.raw);
             let canonical = continuing
@@ -42637,8 +42653,11 @@ impl WordDocument {
                         .element(id)
                         .is_some_and(|paragraph| !paragraph.contains_revision_elements())
             }) {
-                // The guard excludes ruby, drawings and main-part bindings,
-                // so this note only needs its XML run children rebuilt.
+                // Style inheritance reads the original direct properties of
+                // this paragraph from the same tree that will be written.
+                if let Some(changes) = character_styles.take() {
+                    self.restyle_runs_character_style(index, changes, Some((&batch.raw, id)));
+                }
                 let mut runs = self.paragraph(index).unwrap().runs.clone();
                 if Self::rebuild_note_paragraph_children(
                     &mut batch.raw,
@@ -42648,17 +42667,37 @@ impl WordDocument {
                 )
                 .is_ok()
                 {
-                    batch.raw.rebuild_index_for_subtree(id);
-                    *pending = Some(batch);
+                    let mark_written =
+                        selects_mark && self.try_sync_note_mark_in(&mut batch.raw, id, index);
+                    if !mark_written {
+                        batch.raw.rebuild_index_for_subtree(id);
+                    }
+                    if selects_mark && !mark_written {
+                        // The normal writer saves these runs first, then
+                        // reopens the part for a mark with special metadata.
+                        self.flush_note_run_batch(Some(batch));
+                        crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            self, index,
+                        );
+                    } else {
+                        *pending = Some(batch);
+                    }
                     return;
                 }
             }
 
             if continuing {
-                self.save_restored_note_runs(Some(batch));
+                self.flush_note_run_batch(Some(batch));
             } else if let Some(id) = id {
                 sync.source = Some((batch.part, batch.raw, id));
             }
+        }
+        if let Some(changes) = character_styles {
+            if sync.source.is_none() && !changes.is_empty() && self.styles_part.is_some() {
+                sync.source = self.note_paragraph_xml(index);
+            }
+            let source = sync.source.as_ref().map(|(_, raw, id)| (raw, *id));
+            self.restyle_runs_character_style(index, changes, source);
         }
         self.sync_paragraph_run_properties_in(index, restyled, sync);
     }
@@ -42704,7 +42743,7 @@ impl WordDocument {
             && !element.contains_revision_elements()
     }
 
-    pub(crate) fn save_restored_note_runs(&mut self, pending: Option<RestoredNoteRuns>) {
+    pub(crate) fn flush_note_run_batch(&mut self, pending: Option<NoteRunBatch>) {
         if let Some(batch) = pending {
             if let Ok(xml) = self.serialize_story_part(&batch.raw) {
                 self.upsert_xml_part_content(&batch.part, xml);
@@ -43107,9 +43146,20 @@ impl WordDocument {
     ) -> Option<(NoteParagraphXml, Vec<Option<XmlNodeId>>)> {
         let source = self.note_paragraph_xml(index)?;
         let (_, raw, id) = &source;
-        let bound = formatting_revisions::bind_note_paragraph(paragraph, raw, *id);
-        let ids = bound.runs.iter().map(|run| run.node_id).collect();
+        let ids = Self::bind_note_run_xml_ids(paragraph, raw, *id);
         Some((source, ids))
+    }
+
+    fn bind_note_run_xml_ids(
+        paragraph: &Paragraph,
+        raw: &DocxXmlDocument,
+        id: XmlNodeId,
+    ) -> Vec<Option<XmlNodeId>> {
+        formatting_revisions::bind_note_paragraph(paragraph, raw, id)
+            .runs
+            .iter()
+            .map(|run| run.node_id)
+            .collect()
     }
 
     /// Gives the runs at `runs` of `paragraph_index`, which were styled by
@@ -43258,23 +43308,24 @@ impl WordDocument {
     fn restyle_runs_character_style(
         &mut self,
         paragraph_index: usize,
-        changes: &[(usize, Option<Rc<str>>)],
-    ) -> Option<NoteParagraphXml> {
+        changes: &[CharacterStyleChange],
+        note: Option<(&DocxXmlDocument, XmlNodeId)>,
+    ) {
         if changes.is_empty() {
-            return None;
+            return;
         }
         let theme = self.loaded_theme_part();
-        let styles = self.styles_part.as_ref()?;
-        let paragraph = self.paragraph(paragraph_index)?;
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
+            return;
+        };
         let paragraph_style = paragraph
             .properties
             .as_ref()
             .and_then(|props| props.style.as_deref());
-        let note = self.note_run_xml_ids(paragraph_index, paragraph);
-        let raw = note
-            .as_ref()
-            .map(|((_, raw, _), _)| raw)
-            .or(self.raw_document.as_ref());
+        let ids = note.map(|(raw, id)| Self::bind_note_run_xml_ids(paragraph, raw, id));
+        let raw = note.map(|(raw, _)| raw).or(self.raw_document.as_ref());
         let resolve_inherited = |style| {
             let character = RunProperties {
                 style,
@@ -43316,7 +43367,7 @@ impl WordDocument {
                 uncached = resolve_pair();
                 &uncached
             };
-            let id = note.as_ref().map_or(run.node_id, |(_, ids)| ids[*index]);
+            let id = ids.as_ref().map_or(run.node_id, |ids| ids[*index]);
             let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
             rebase_run_style_properties(&mut props, old, new, declared);
@@ -43332,7 +43383,6 @@ impl WordDocument {
         if let Some(theme) = theme.as_ref() {
             self.apply_theme_fonts_at(paragraph_index, theme);
         }
-        note.map(|(source, _)| source)
     }
 
     /// Resolves the new style and writes the runs. The notes part that
@@ -43340,15 +43390,19 @@ impl WordDocument {
     pub(crate) fn sync_character_style_runs(
         &mut self,
         paragraph_index: usize,
-        changes: &[(usize, Option<Rc<str>>)],
+        changes: &[CharacterStyleChange],
         restyled_runs: &[XmlNodeId],
         selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
     ) {
-        let note = NoteParagraphSync {
-            source: self.restyle_runs_character_style(paragraph_index, changes),
-            mark: selects_mark.then_some(paragraph_index),
-        };
-        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, note);
+        self.sync_formatted_runs(
+            paragraph_index,
+            selects_mark.then(|| paragraph_index + 1),
+            restyled_runs,
+            selects_mark,
+            pending,
+            Some(changes),
+        );
     }
 
     /// Reads `styles.xml` again after an edit added to it, resolving theme
@@ -44194,17 +44248,8 @@ impl WordDocument {
         mark: &mut Option<usize>,
     ) -> Result<(), String> {
         Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, &mut runs, drawings)?;
-        let mark_written = mark.is_some_and(|index| {
-            let properties = self
-                .paragraph(index)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|properties| properties.mark_run_properties.as_ref());
-            crate::commands::paragraph_property_sync::try_sync_note_paragraph_mark(
-                notes_doc,
-                paragraph_id,
-                properties,
-            )
-        });
+        let mark_written =
+            mark.is_some_and(|index| self.try_sync_note_mark_in(notes_doc, paragraph_id, index));
         if !mark_written {
             notes_doc.rebuild_index_for_subtree(paragraph_id);
         }
@@ -44214,6 +44259,21 @@ impl WordDocument {
             *mark = None;
         }
         Ok(())
+    }
+
+    fn try_sync_note_mark_in(
+        &self,
+        raw: &mut DocxXmlDocument,
+        paragraph: XmlNodeId,
+        index: usize,
+    ) -> bool {
+        let properties = self
+            .paragraph(index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|properties| properties.mark_run_properties.as_ref());
+        crate::commands::paragraph_property_sync::try_sync_note_paragraph_mark(
+            raw, paragraph, properties,
+        )
     }
 
     fn rebuild_note_paragraph_children(
@@ -53103,8 +53163,11 @@ pub(crate) struct NoteParts {
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
 }
 
-/// A notes part with adjacent formatting undo writes pending.
-pub(crate) struct RestoredNoteRuns {
+/// Run index and its previous character style.
+pub(crate) type CharacterStyleChange = (usize, Option<Rc<str>>);
+
+/// A notes part with adjacent character-formatting writes pending.
+pub(crate) struct NoteRunBatch {
     kind: NoteKind,
     part: String,
     raw: DocxXmlDocument,

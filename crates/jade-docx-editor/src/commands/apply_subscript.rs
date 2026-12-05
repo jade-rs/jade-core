@@ -5,7 +5,9 @@
 //! keeps paragraph-run backups, matching the superscript/bold workflow, to guarantee
 //! undo/redo can restore the original structure.
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::mutate_run_properties;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties};
@@ -61,72 +63,79 @@ impl Command for ApplySubscriptCommand {
         self.previous_selection = *ctx.selection;
         self.previous_mark_properties.clear();
 
-        for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
-                .paragraph_mut(paragraph_index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            let paragraph_len = paragraph_len(paragraph);
-            let range_start = if paragraph_index == start.paragraph {
-                start.offset.min(paragraph_len)
-            } else {
-                0
-            };
-            let range_end = if paragraph_index == end.paragraph {
-                end.offset.min(paragraph_len)
-            } else {
-                paragraph_len
-            };
-
-            let selects_mark = paragraph_index < end.paragraph;
-            if selects_mark {
-                self.previous_mark_properties
-                    .push((paragraph_index, paragraph.properties.clone()));
-                let properties = paragraph
-                    .properties
-                    .get_or_insert_with(Default::default)
-                    .mark_run_properties
-                    .get_or_insert_with(Default::default);
-                properties.baseline = Some(if self.enabled {
-                    "subscript".into()
+        format_paragraph_runs(
+            ctx.document,
+            start.paragraph..=end.paragraph,
+            |document, paragraph_index, notes| {
+                let zero_width = document.zero_width_runs(paragraph_index);
+                let paragraph = document
+                    .paragraph_mut(paragraph_index)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                let paragraph_len = paragraph_len(paragraph);
+                let range_start = if paragraph_index == start.paragraph {
+                    start.offset.min(paragraph_len)
                 } else {
-                    "baseline".into()
-                });
-            }
-            if range_start >= range_end {
-                if selects_mark {
-                    super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
-                        paragraph_index,
-                    );
-                }
-                continue;
-            }
+                    0
+                };
+                let range_end = if paragraph_index == end.paragraph {
+                    end.offset.min(paragraph_len)
+                } else {
+                    paragraph_len
+                };
 
-            // Split runs at the selection boundaries and apply only the baseline override.
-            let restyled = mutate_run_properties(
-                &mut paragraph.runs,
-                range_start,
-                range_end,
-                &zero_width,
-                |properties| {
+                let selects_mark = paragraph_index < end.paragraph;
+                if selects_mark {
+                    self.previous_mark_properties
+                        .push((paragraph_index, paragraph.properties.clone()));
+                    let properties = paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .mark_run_properties
+                        .get_or_insert_with(Default::default);
                     properties.baseline = Some(if self.enabled {
                         "subscript".into()
                     } else {
-                        // Preserve an explicit baseline override so Word does not
-                        // reapply subscript inherited from a character style.
                         "baseline".into()
                     });
-                },
-            );
-            // Keep OpenXML nodes in sync so subsequent rendering and export use the new property.
-            ctx.document.sync_paragraph_run_properties_with_mark(
-                paragraph_index,
-                &restyled,
-                selects_mark,
-            );
-        }
+                }
+                if range_start >= range_end {
+                    document.flush_note_run_batch(notes.take());
+                    if selects_mark {
+                        super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            document,
+                            paragraph_index,
+                        );
+                    }
+                    return Ok(());
+                }
+
+                // Split runs at the selection boundaries and apply only the baseline override.
+                let restyled = mutate_run_properties(
+                    &mut paragraph.runs,
+                    range_start,
+                    range_end,
+                    &zero_width,
+                    |properties| {
+                        properties.baseline = Some(if self.enabled {
+                            "subscript".into()
+                        } else {
+                            // Preserve an explicit baseline override so Word does not
+                            // reapply subscript inherited from a character style.
+                            "baseline".into()
+                        });
+                    },
+                );
+                // Keep OpenXML nodes in sync so subsequent rendering and export use the new property.
+                document.sync_batched_run_properties(
+                    paragraph_index,
+                    selects_mark.then(|| paragraph_index + 1),
+                    &restyled,
+                    selects_mark,
+                    notes,
+                );
+                Ok(())
+            },
+        )?;
 
         *ctx.selection = Some(self.range);
         Ok(())
