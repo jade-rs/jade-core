@@ -41,3 +41,15 @@ def generate_three_column_controls(output, fixtures=FIXTURES):
 
 def generate_three_column_clipped_controls(output, fixtures=FIXTURES):
     yield from generate(output, control_variants(True), fixtures)
+
+
+def fit_variants(clipped):
+    return (case for case in variants(clipped) if '-after-column-' in case[0] and case[-1] != 238)
+
+
+def generate_three_column_fit(output, fixtures=FIXTURES):
+    yield from generate(output, fit_variants(False), fixtures)
+
+
+def generate_three_column_clipped_fit(output, fixtures=FIXTURES):
+    yield from generate(output, fit_variants(True), fixtures)

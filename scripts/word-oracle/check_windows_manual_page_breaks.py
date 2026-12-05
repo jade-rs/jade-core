@@ -1703,6 +1703,19 @@ def check_three_column_text_page_controls(output_dir, native_executable, system_
         )
 
 
+def check_three_column_text_page_fit(output_dir, native_executable, system_fonts):
+    from generate_windows_three_column_text_page_cases import fit_variants
+
+    for group, digest, clipped in (
+        ('three-column-text-page-fit', 'a3b224a5871221cc3830e876544049ec409b47566dd4f5f7aa156f6ddac065e4', False),
+        ('three-column-text-page-clipped-fit', 'adbbbf04bd9562eb1c9f41dc689e4367e2ad85eb609f1378a64b089a04ab7530', True),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, fit_variants(clipped), output_dir, native_executable, system_fonts,
+            total_pictures=1 if clipped else 2,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2234,6 +2247,7 @@ def check(output_dir, native_executable, system_fonts):
     check_continuous_short_page_column_overflow(output_dir, native_executable, system_fonts)
     check_continuous_short_page_boundaries(output_dir, native_executable, system_fonts)
     check_three_column_text_page_controls(output_dir, native_executable, system_fonts)
+    check_three_column_text_page_fit(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
