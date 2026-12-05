@@ -2551,6 +2551,8 @@ enum FieldEvent {
     End,
 }
 
+type DeletedFieldRun<'a> = (usize, usize, usize, &'a RevisionMark);
+
 /// A paragraph's XML in one copy of a text box, as
 /// [`WordDocument::paragraph_xml_copies`] gives it.
 pub(crate) struct ParagraphXmlCopy {
@@ -37168,6 +37170,163 @@ impl WordDocument {
             .collect()
     }
 
+    /// Find the source runs of whole complex fields whose endpoints are in
+    /// different selected paragraphs of the main document part.
+    pub(crate) fn cross_paragraph_field_code(
+        &self,
+        paragraphs: impl IntoIterator<Item = usize>,
+        start: TextPosition,
+        end: TextPosition,
+    ) -> HashSet<XmlNodeId> {
+        let mut code = HashSet::new();
+        let Some(raw) = self.raw_document.as_ref() else {
+            return code;
+        };
+        let mut selected = Vec::new();
+        let mut open = Vec::new();
+        for index in paragraphs {
+            if open.is_empty() {
+                selected.clear();
+            }
+            let Some((paragraph, element)) = self
+                .paragraph(index)
+                .filter(|_| self.rewrites_simple_fields(index))
+                .and_then(|paragraph| Some((paragraph, raw.element(paragraph.node_id?)?)))
+            else {
+                open.clear();
+                continue;
+            };
+            let position = selected.len();
+            let zero_width = Self::zero_width_runs_in(raw, paragraph, Some(element.id));
+            selected.push((paragraph, element, zero_width));
+            let zero_width = &selected[position].2;
+            let mut offset = 0;
+            for (run_index, run) in paragraph.runs.iter().enumerate() {
+                if let Some(chars) = zero_width
+                    .field_chars(run)
+                    .filter(|chars| chars.opens > 0 || chars.closes > 0)
+                {
+                    let boundary = run.node_id.and_then(|id| {
+                        let (parent, child) = raw.parent_with_child_position(id)?;
+                        (parent.id == element.id && zero_width.protects_field_code(run))
+                            .then_some((position, run_index, child))
+                    });
+                    for _ in 0..chars.closes {
+                        let Some(Some((first, first_run, first_child))) = open.pop() else {
+                            continue;
+                        };
+                        let Some((_, last_run, last_child)) = boundary else {
+                            continue;
+                        };
+                        if first == position
+                            || chars.closes != 1
+                            || chars.opens != 0
+                            || (index == end.paragraph && offset > end.offset)
+                        {
+                            continue;
+                        }
+                        let span = &selected[first..=position];
+                        let slices =
+                            span.iter()
+                                .enumerate()
+                                .map(|(part, (paragraph, xml, widths))| {
+                                    let run_from = if part == 0 { first_run } else { 0 };
+                                    let child_from = if part == 0 { first_child } else { 0 };
+                                    let run_to = if part + 1 == span.len() {
+                                        last_run + 1
+                                    } else {
+                                        paragraph.runs.len()
+                                    };
+                                    let child_to = if part + 1 == span.len() {
+                                        last_child + 1
+                                    } else {
+                                        xml.children.len()
+                                    };
+                                    (
+                                        &paragraph.runs[run_from..run_to],
+                                        &xml.children[child_from..child_to],
+                                        widths,
+                                    )
+                                });
+                        if slices.clone().all(|(runs, nodes, _)| {
+                            runs.iter().all(field_result_run_is_deletable)
+                                && nodes.iter().all(|node| {
+                                    matches!(node, XmlNode::Element(element) if element.name == "w:pPr")
+                                        || goes_with_field_deletion(node)
+                                })
+                        }) {
+                            for (runs, _, widths) in slices {
+                                code.extend(runs.iter().filter_map(|run| {
+                                    run.node_id.filter(|_| widths.protects_field_code(run))
+                                }));
+                            }
+                        }
+                    }
+                    let begins_in_range = chars.opens == 1
+                        && chars.closes == 0
+                        && (index != start.paragraph || start.offset <= offset);
+                    for _ in 0..chars.opens {
+                        open.push(boundary.filter(|_| begins_in_range));
+                    }
+                }
+                offset += run.text.len();
+            }
+        }
+        code
+    }
+
+    /// Marks field code identified over the entire selection, including code
+    /// at a paragraph edge where the selected text span can be empty.
+    pub(crate) fn mark_cross_paragraph_field_code_deleted(
+        &mut self,
+        index: usize,
+        code: &HashSet<XmlNodeId>,
+    ) -> bool {
+        let covered = |run: &Run| {
+            run.text.is_empty()
+                && run.node_id.is_some_and(|id| code.contains(&id))
+                && run
+                    .revision
+                    .as_ref()
+                    .is_none_or(|mark| mark.kind == RevisionKind::Inserted)
+        };
+        if code.is_empty()
+            || !self
+                .paragraph(index)
+                .is_some_and(|p| p.runs.iter().any(covered))
+        {
+            return false;
+        }
+        let Some(session) = self.recording_revision_session() else {
+            return false;
+        };
+        let mark = RevisionMark {
+            kind: RevisionKind::Deleted,
+            id: Some(self.allocate_revision_id().to_string()),
+            author: session.author.clone(),
+            date: session.date,
+            date_utc: session.date_utc,
+            insertion: None,
+        };
+        let Some(paragraph) = self.paragraph_mut(index) else {
+            return false;
+        };
+        paragraph.runs.retain_mut(|run| {
+            if !covered(run) {
+                return true;
+            }
+            if run.revision.as_ref().is_some_and(|mark| {
+                mark.kind == RevisionKind::Inserted && mark.author == session.author
+            }) {
+                return false;
+            }
+            run.revision = Some(deleted_over(run.revision.take(), &mark));
+            run.revision_node_id = None;
+            true
+        });
+        true
+    }
+
     fn apply_text_deletion_revision(
         &mut self,
         paragraph_index: usize,
@@ -39822,7 +39981,7 @@ impl WordDocument {
         &self,
         index: usize,
         note_parts: &mut NoteParts,
-    ) -> Vec<Vec<(usize, usize, &RevisionMark)>> {
+    ) -> Vec<Vec<DeletedFieldRun<'_>>> {
         let mut fields = Vec::new();
         let Some(paragraph) = self.paragraph(index) else {
             return fields;
@@ -39863,7 +40022,7 @@ impl WordDocument {
                 let field: Option<Vec<_>> = (first..=at)
                     .map(|run| {
                         let (start, end) = offsets[run];
-                        deletion(&paragraph.runs[run]).map(|mark| (start, end, mark))
+                        deletion(&paragraph.runs[run]).map(|mark| (index, start, end, mark))
                     })
                     .collect();
                 fields.extend(field);
@@ -39877,6 +40036,73 @@ impl WordDocument {
         fields
     }
 
+    /// Visit completely deleted fields that continue into another paragraph.
+    /// A field can continue past hosted stories listed between its siblings.
+    fn visit_wholly_deleted_cross_paragraph_fields(
+        &self,
+        mut visit: impl FnMut(&[DeletedFieldRun<'_>]),
+    ) {
+        let mut continuations = HashMap::new();
+        for index in 0..self.paragraph_count() {
+            if !self.rewrites_simple_fields(index) {
+                continue;
+            }
+            let Some(paragraph) = self.paragraph(index) else {
+                continue;
+            };
+            let deletion = |run: &Run| {
+                run.revision
+                    .as_ref()
+                    .is_some_and(|mark| mark.kind == RevisionKind::Deleted && mark.id.is_some())
+            };
+            let (mut depth, mut parts): (usize, Vec<DeletedFieldRun<'_>>) =
+                continuations.remove(&index).unwrap_or_default();
+            if depth == 0
+                && !paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.is_empty() && run.node_id.is_some() && deletion(run))
+            {
+                continue;
+            }
+            let zero_width = self.zero_width_runs(index);
+            let mut start = 0;
+            for run in &paragraph.runs {
+                let end = start + run.text.len();
+                let chars = zero_width.field_chars(run).unwrap_or_default();
+                if let Some(mark) = run.revision.as_ref().filter(|_| deletion(run)) {
+                    if depth == 0 && chars.opens == 1 && chars.closes == 0 {
+                        depth = 1;
+                        parts.push((index, start, end, mark));
+                    } else if depth > 0 {
+                        parts.push((index, start, end, mark));
+                        if chars.closes >= depth {
+                            if chars.closes == 1 && chars.opens == 0 && parts[0].0 != index {
+                                visit(&parts);
+                            }
+                            depth = 0;
+                            parts.clear();
+                        } else {
+                            depth = depth - chars.closes + chars.opens;
+                        }
+                    }
+                } else if depth > 0 {
+                    depth = 0;
+                    parts.clear();
+                }
+                start = end;
+            }
+            if depth > 0 {
+                if let Some(next) = self
+                    .story_neighbor(index, true)
+                    .filter(|&next| self.paragraphs_share_a_container(index, next))
+                {
+                    continuations.insert(next, (depth, parts));
+                }
+            }
+        }
+    }
+
     /// The review IDs `filter` names, with those of every other deletion of
     /// a field deleted whole that the named deletions are part of and that
     /// is the same change: by the same author at the same time. Deciding one
@@ -39885,6 +40111,18 @@ impl WordDocument {
     /// field widens the filter.
     fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
         let mut widened = HashSet::new();
+        let mut widen = |field: &[DeletedFieldRun<'_>]| {
+            let named: HashSet<_> = field
+                .iter()
+                .filter(|(_, _, _, mark)| filter.matches(mark.id.as_deref()))
+                .map(|(_, _, _, mark)| change_author_and_time(mark))
+                .collect();
+            widened.extend(field.iter().filter_map(|(_, _, _, mark)| {
+                let id = mark.id.as_deref()?;
+                (!filter.matches(Some(id)) && named.contains(&change_author_and_time(mark)))
+                    .then(|| id.to_owned())
+            }));
+        };
         let mut note_parts = NoteParts::default();
         for index in 0..self.paragraph_count() {
             let names_a_revision = self.paragraph(index).is_some_and(|paragraph| {
@@ -39898,23 +40136,10 @@ impl WordDocument {
                 continue;
             }
             for field in self.wholly_deleted_fields(index, &mut note_parts) {
-                let named: HashSet<_> = field
-                    .iter()
-                    .filter(|(_, _, mark)| filter.matches(mark.id.as_deref()))
-                    .map(|(_, _, mark)| change_author_and_time(mark))
-                    .collect();
-                widened.extend(
-                    field
-                        .iter()
-                        .filter_map(|(_, _, mark)| {
-                            let id = mark.id.as_deref()?;
-                            (!filter.matches(Some(id))
-                                && named.contains(&change_author_and_time(mark)))
-                            .then(|| id.to_owned())
-                        }),
-                );
+                widen(&field);
             }
         }
+        self.visit_wholly_deleted_cross_paragraph_fields(widen);
         if widened.is_empty() {
             return None;
         }
@@ -39935,26 +40160,30 @@ impl WordDocument {
     fn whole_field_deletion_targets(&self, targets: &RevisionTargets) -> Option<RevisionTargets> {
         let mut widened = targets.clone();
         let mut changed = false;
+        let mut widen = |field: &[DeletedFieldRun<'_>]| {
+            let named: HashSet<_> = field
+                .iter()
+                .filter(|(index, start, end, mark)| {
+                    targets.contains_run(*index, *start, *end, mark.id.as_deref())
+                })
+                .map(|(_, _, _, mark)| change_author_and_time(mark))
+                .collect();
+            for &(index, start, end, mark) in field {
+                if named.contains(&change_author_and_time(mark))
+                    && !widened.contains_run(index, start, end, mark.id.as_deref())
+                {
+                    widened.add_run(index, start, end, mark.id.clone());
+                    changed = true;
+                }
+            }
+        };
         let mut note_parts = NoteParts::default();
         for &index in targets.runs.keys() {
             for field in self.wholly_deleted_fields(index, &mut note_parts) {
-                let named: HashSet<_> = field
-                    .iter()
-                    .filter(|(start, end, mark)| {
-                        targets.contains_run(index, *start, *end, mark.id.as_deref())
-                    })
-                    .map(|(_, _, mark)| change_author_and_time(mark))
-                    .collect();
-                for (start, end, mark) in &field {
-                    if named.contains(&change_author_and_time(mark))
-                        && !widened.contains_run(index, *start, *end, mark.id.as_deref())
-                    {
-                        widened.add_run(index, *start, *end, mark.id.clone());
-                        changed = true;
-                    }
-                }
+                widen(&field);
             }
         }
+        self.visit_wholly_deleted_cross_paragraph_fields(widen);
         changed.then_some(widened)
     }
 
