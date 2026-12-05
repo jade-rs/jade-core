@@ -9345,17 +9345,15 @@ where
         x: f64,
         line_top: f64,
         line_height: f64,
-    ) -> Result<f64, JsValue> {
+    ) -> Result<(), JsValue> {
         let Some(symbol) =
             table_formatting_mark_symbol(self.table_show_formatting_marks.get(), line.break_kind)
         else {
-            return Ok(0.0);
+            return Ok(());
         };
 
-        let style = self.apply_run_style(line.break_properties.as_deref())?;
-        let width = self.measure_text_cached(symbol, style.control_mark_descriptor())?;
-        self.draw_control_mark(&self.host.painter(), symbol, x, line_top + line_height, &style)?;
-        Ok(width)
+        let style = self.resolve_applied_run_style_cached(line.break_properties.as_deref());
+        self.draw_control_mark(&self.host.painter(), symbol, x, line_top + line_height, &style)
     }
 
     fn draw_lr_tbv_line(
