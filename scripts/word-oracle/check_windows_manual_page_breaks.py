@@ -1869,6 +1869,16 @@ def check_paired_fixed_anchor_mixed_runs(output_dir, native_executable, system_f
         )
 
 
+def check_mixed_picture_run_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_picture_run_cases import mixed_picture_run_controls
+
+    check_continuous_text_break_capture(
+        'mixed-picture-run-controls', '01dc68feb2cc70ff2072c24e92f5ac806f26107440a3af9f6c3b90252d59f483',
+        mixed_picture_run_controls(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2412,6 +2422,7 @@ def check(output_dir, native_executable, system_fonts):
     check_paired_fixed_anchor_column_controls(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_column_contact(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_mixed_runs(output_dir, native_executable, system_fonts)
+    check_mixed_picture_run_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
