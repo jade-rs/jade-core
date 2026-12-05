@@ -1,4 +1,5 @@
 use super::Run;
+use crate::docx_xml::XmlNodeId;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -26,6 +27,9 @@ pub struct RunTextControls {
     /// Authored `w:sym` glyphs, ordered by their byte offsets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<RunSymbol>,
+    /// Source branch for a fragment that no longer owns the original run ID.
+    #[serde(skip)]
+    pub source_alternate: Option<XmlNodeId>,
 }
 
 /// A glyph whose Word symbol font and code are part of the source markup.
@@ -79,10 +83,28 @@ impl RunTextControls {
             && self.object_offsets.is_empty()
             && !self.trailing_floating_drawing
             && self.symbols.is_empty()
+            && self.source_alternate.is_none()
     }
 }
 
 impl Run {
+    pub fn source_alternate(&self) -> Option<XmlNodeId> {
+        self.text_controls.as_ref()?.source_alternate
+    }
+
+    pub fn set_source_alternate(&mut self, branch: Option<XmlNodeId>) {
+        if let Some(branch) = branch {
+            self.text_controls
+                .get_or_insert_with(Default::default)
+                .source_alternate = Some(branch);
+        } else if let Some(controls) = self.text_controls.as_mut() {
+            controls.source_alternate = None;
+            if controls.is_empty() {
+                self.text_controls = None;
+            }
+        }
+    }
+
     pub fn keeps_trailing_floating_drawing(&self) -> bool {
         self.text.is_empty()
             && self
@@ -327,6 +349,7 @@ impl Run {
                 object_offsets,
                 trailing_floating_drawing: controls.trailing_floating_drawing,
                 symbols,
+                source_alternate: controls.source_alternate,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -426,6 +449,7 @@ impl Run {
                         ..symbol.clone()
                     })
                     .collect(),
+                source_alternate: controls.source_alternate,
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });

@@ -16,12 +16,14 @@ thread_local! {
     static FULL_INDEX_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub use alternate::{paragraph_run_alternates, selected_run_alternate};
 pub use mapping::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids, attach_table_xml_ids,
     attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
     normalized_legacy_horizontal_merge_cell, DocxMappingError,
 };
 
+pub(crate) mod alternate;
 mod mapping;
 mod schema;
 
