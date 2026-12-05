@@ -2205,6 +2205,9 @@ fn paragraph_inline_xml_after_offset(
     first_inline_xml: &[XmlNode],
 ) -> (Vec<XmlNode>, std::collections::HashSet<String>) {
     deleted_range_markers.extend(before);
+    if deleted_range_markers.is_empty() {
+        return (after, std::collections::HashSet::new());
+    }
     // A range may cross the cut in either direction: its start can be deleted
     // while its end survives, or its start can survive while its end is deleted.
     // Move the missing marker to the cut, preserving deleted-marker order.
