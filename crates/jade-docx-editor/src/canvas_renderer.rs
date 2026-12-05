@@ -19729,6 +19729,13 @@ where
                 if seek_snapshot.as_ref().map(|s| s.section_index) != Some(index) {
                     self.update_doc_grid(section.properties.as_ref(), document);
                 }
+                let continuous_floats = if horizontal_float_wrap {
+                    sections.get(index + 1).and_then(|next| {
+                        self.continuous_section_floats(document, section, next, index + 1)
+                    })
+                } else {
+                    None
+                };
                 // Word balances a section's columns on its last page when a
                 // continuous section follows (§17.18.77 `continuous`).
                 self.column_balance = None;
@@ -19841,6 +19848,13 @@ where
                     // preceding text. Ordinary documents skip this scan.
                     self.float_lookahead = if horizontal_float_wrap {
                         self.float_lookahead_for(&body.elements, body_element_index, end)
+                            .or_else(|| {
+                                self.float_lookahead_into_continuous_section(
+                                    &body.elements,
+                                    body_element_index,
+                                    continuous_floats.as_ref()?,
+                                )
+                            })
                             .map(|mut lookahead| {
                                 self.fit_lookahead_text_boxes(&mut lookahead, &body.elements);
                                 lookahead
@@ -22348,7 +22362,11 @@ where
         paragraph_style.apply_doc_grid_character_settings(doc_grid, snap_to_grid);
     }
 
-    fn apply_columns(&mut self, section_props: Option<&SectionProperties>, document: &Document) {
+    fn column_layout_for_section(
+        &self,
+        section_props: Option<&SectionProperties>,
+        document: &Document,
+    ) -> ColumnLayout {
         let available_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
         let mut new_layout =
             if let Some(columns) = Self::resolve_section_columns(section_props, document) {
@@ -22363,8 +22381,12 @@ where
             new_layout.mirror_offsets(self.margin_left, available_width);
         }
 
+        new_layout
+    }
+
+    fn apply_columns(&mut self, section_props: Option<&SectionProperties>, document: &Document) {
         let previous_count = self.column_layout.count();
-        self.column_layout = new_layout;
+        self.column_layout = self.column_layout_for_section(section_props, document);
 
         if previous_count != self.column_layout.count() {
             self.column_index = 0;
@@ -26525,7 +26547,7 @@ where
                         deleted_numbering_offsets,
                         section_index,
                     )?;
-                if fixed_page_clearance && !same_flow {
+                if fixed_page_clearance && !same_flow && !lookahead.crosses_section() {
                     // If the cleared bands cannot share the page with the
                     // anchor, Word moves the anchor and keeps this paragraph.
                     defer_fixed_anchor_from_page = Some(self.current_page_number);
@@ -26543,6 +26565,7 @@ where
                     float_lookahead_applied = Some(float_lookahead::FloatLookaheadApplied {
                         anchor_element: lookahead.anchor_element(),
                         natural_height,
+                        pin_anchor: !lookahead.crosses_section(),
                     });
                 }
             }
@@ -27000,8 +27023,9 @@ where
                     self.current_y = self.current_y.max(floor);
                 }
             }
-            if let Some(applied) = float_lookahead_applied.filter(|_| {
-                restarts == 0
+            if let Some(applied) = float_lookahead_applied.filter(|applied| {
+                applied.pin_anchor
+                    && restarts == 0
                     && self.current_page_number == lines_start.0
                     && self.column_index == lines_start.2
             }) {
