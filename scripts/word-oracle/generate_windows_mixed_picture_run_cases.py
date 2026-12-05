@@ -18,6 +18,10 @@ def mixed_picture_run_controls():
     return (case for case in variants() if case[-1] == 'separate' or 'vml' not in case[1:3])
 
 
+def mixed_picture_run_vml_variants():
+    return (case for case in variants() if case[-1] == 'shared' and 'vml' in case[1:3])
+
+
 def legacy(index, left, top, relation):
     return (
         f'<w:pict><v:shapetype id="_x0000_t{75+index}" coordsize="21600,21600" o:spt="75" '
