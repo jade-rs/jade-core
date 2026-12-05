@@ -1167,6 +1167,31 @@ fn the_caret_steps_over_consecutive_deleted_pictures() {
     assert_eq!(kept_text(&session.document), "ABCD");
 }
 
+#[test]
+fn a_tracked_delete_finds_the_picture_across_a_deleted_paragraph_mark() {
+    use jade_docx_editor::commands::inline_objects::inline_object_beside_caret;
+    use jade_selection::TextPosition;
+
+    let body = format!(
+        r#"<w:p><w:pPr><w:rPr><w:del w:id="20" w:author="B" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>{}{}</w:p><w:p>{}{}</w:p>"#,
+        text("AB"),
+        inline_picture(1, "rId10"),
+        inline_picture(2, "rId11"),
+        text("CD"),
+    );
+    let session = open_tracking(&body, 2);
+    let document = &session.document;
+    let found = objects(document);
+    assert_eq!(
+        inline_object_beside_caret(document, TextPosition::new(0, 2 + PICTURE_CHAR), false),
+        Some((found[1].0, TextPosition::new(1, PICTURE_CHAR))),
+    );
+    assert_eq!(
+        inline_object_beside_caret(document, TextPosition::new(1, 0), true),
+        Some((found[0].0, TextPosition::new(0, 2))),
+    );
+}
+
 /// The revision marks of paragraph 0's runs, reopened, as (text, kind,
 /// whether a deletion keeps an insertion layer).
 fn reopened_marks(bytes: &[u8]) -> Vec<(String, Option<RevisionKind>, bool)> {
