@@ -224,6 +224,7 @@ impl WordDocument {
             let mut crop = TableCrop::from_selection(source, cells)?;
             if keep_grid_width {
                 crop.columns = 0..crop.source_columns;
+                crop.keep_row_layout = true;
             }
             let grid = crop.copy_grid(raw, &mut slots)?;
             (crop.copy_table(source), grid)
@@ -244,6 +245,7 @@ struct TableCrop {
     first_row: usize,
     columns: Range<usize>,
     source_columns: usize,
+    keep_row_layout: bool,
     rows: Vec<RowCrop>,
 }
 
@@ -291,6 +293,7 @@ impl TableCrop {
             first_row,
             columns,
             source_columns,
+            keep_row_layout: false,
             rows,
         })
     }
@@ -308,11 +311,13 @@ impl TableCrop {
                 let mut row = source.clone();
                 row.cells.truncate(crop.cells.end);
                 row.cells.drain(..crop.cells.start);
-                let (before, after) = self.omissions(crop);
-                row.grid_before = (before != 0).then_some(before as u32);
-                row.grid_after = (after != 0).then_some(after as u32);
-                row.width_before = None;
-                row.width_after = None;
+                if !self.keep_row_layout {
+                    let (before, after) = self.omissions(crop);
+                    row.grid_before = (before != 0).then_some(before as u32);
+                    row.grid_after = (after != 0).then_some(after as u32);
+                    row.width_before = None;
+                    row.width_after = None;
+                }
                 row
             })
             .collect();
@@ -452,29 +457,31 @@ impl TableCrop {
         if cells.len() != crop.cells.len() {
             return None;
         }
-        properties.children.retain(|node| {
-            !["w:gridBefore", "w:gridAfter", "w:wBefore", "w:wAfter"]
-                .iter()
-                .any(|name| is_element(node, name))
-        });
-        let at = properties
-            .children
-            .iter()
-            .take_while(|node| is_element(node, "w:cnfStyle") || is_element(node, "w:divId"))
-            .count();
-        let (before, after) = self.omissions(crop);
-        let omissions = [("w:gridBefore", before), ("w:gridAfter", after)]
-            .into_iter()
-            .filter(|&(_, count)| count > 0)
-            .map(|(name, count)| {
-                let mut element = empty_element(name);
-                element.attributes.push(crate::docx_xml::XmlAttribute {
-                    name: String::from("w:val"),
-                    value: count.to_string(),
-                });
-                XmlNode::Element(element)
+        if !self.keep_row_layout {
+            properties.children.retain(|node| {
+                !["w:gridBefore", "w:gridAfter", "w:wBefore", "w:wAfter"]
+                    .iter()
+                    .any(|name| is_element(node, name))
             });
-        properties.children.splice(at..at, omissions);
+            let at = properties
+                .children
+                .iter()
+                .take_while(|node| is_element(node, "w:cnfStyle") || is_element(node, "w:divId"))
+                .count();
+            let (before, after) = self.omissions(crop);
+            let omissions = [("w:gridBefore", before), ("w:gridAfter", after)]
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .map(|(name, count)| {
+                    let mut element = empty_element(name);
+                    element.attributes.push(crate::docx_xml::XmlAttribute {
+                        name: String::from("w:val"),
+                        value: count.to_string(),
+                    });
+                    XmlNode::Element(element)
+                });
+            properties.children.splice(at..at, omissions);
+        }
         if !properties.children.is_empty() || !properties.attributes.is_empty() {
             row.children.push(XmlNode::Element(properties));
         }
