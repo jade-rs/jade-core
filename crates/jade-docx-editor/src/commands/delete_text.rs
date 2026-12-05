@@ -820,13 +820,12 @@ impl DeleteTextCommand {
             // position of a floating drawing inside a text run.
             // (Note paragraphs keep their XML in their own part.)
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
-            let tracked_note_field = recording
-                && ctx.document.is_note_paragraph_surface(start.paragraph)
+            let note_has_field = ctx.document.is_note_paragraph_surface(start.paragraph)
                 && ctx
                     .document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| paragraph.runs.iter().any(|run| run.field.is_some()));
-            let mut anchored = if tracked_note_field {
+            let mut anchored = if note_has_field {
                 Some(ParagraphRangeUndo::begin_with_package(
                     ctx,
                     Some((start.paragraph, start.paragraph)),
@@ -874,7 +873,7 @@ impl DeleteTextCommand {
                 if spans.is_empty() {
                     self.no_op = true;
                 } else if recording {
-                    let mut note_xml = tracked_note_field
+                    let mut note_xml = note_has_field
                         .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                         .flatten();
                     let recorded = spans.iter().rev().all(|&(from, to)| {
@@ -941,7 +940,7 @@ impl DeleteTextCommand {
 
             if recording {
                 let length = delete_end.saturating_sub(delete_start);
-                let mut note_xml = (length > 0 && tracked_note_field)
+                let mut note_xml = (length > 0 && note_has_field)
                     .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                     .flatten();
                 let recorded = length > 0
