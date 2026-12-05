@@ -508,11 +508,16 @@ mod tests {
                 futures::executor::block_on(WordDocument::load(&data, &crate::Options::default()))
                     .unwrap();
             let target = text_box_target(&word_doc);
-            assert!(
-                word_doc.paragraph(target.paragraph_index).unwrap().runs[target.run_index]
-                    .text
-                    .contains(host_text)
-            );
+            let runs = &word_doc.paragraph(target.paragraph_index).unwrap().runs;
+            // Two `w:pict` elements give each picture its own run, and text
+            // before the first one stays with it: the host text then shares
+            // the sibling's run instead of the box's.
+            let host_run = if with_vml_sibling && text_before_box {
+                target.run_index - 1
+            } else {
+                target.run_index
+            };
+            assert!(runs[host_run].text.contains(host_text));
             let mut selection = None;
             CommandExecutor::new()
                 .execute(
