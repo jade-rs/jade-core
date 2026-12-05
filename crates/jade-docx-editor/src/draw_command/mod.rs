@@ -28,6 +28,35 @@ use jade_docx_layout::layout_cache::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
+/// The paragraph-end formatting mark.
+pub(crate) const PARAGRAPH_MARK_SYMBOL: &str = "\u{21B5}";
+
+/// Faces named ahead of a run's own for [`PARAGRAPH_MARK_SYMBOL`].
+///
+/// None of the faces documents name for body text carries ↵: not Times New
+/// Roman, Arial or Hiragino on macOS, not ＭＳ 明朝 / ＭＳ ゴシック, not the
+/// bundled Noto Sans JP. So every mark sent the browser on a search for a
+/// fallback face, 1–20 ms in headless Chromium on a Mac the first time a run
+/// font list met it (once per list, the CJK lists the slowest). On macOS that
+/// search ends at Lucida Grande, whose ↵ has the same advance and ink, so
+/// naming it first draws the same mark without the search. Segoe UI Symbol
+/// carries it on Windows. Where neither is installed, the run's faces and the
+/// browser's fallback apply as before.
+const PARAGRAPH_MARK_FAMILIES: &str = "'Lucida Grande', 'Segoe UI Symbol', ";
+
+/// `descriptor` (`"[style ]<size>pt <families>"`) with
+/// [`PARAGRAPH_MARK_FAMILIES`] ahead of its families. A descriptor without a
+/// size is returned unchanged.
+pub(crate) fn paragraph_mark_font_descriptor(descriptor: &str) -> String {
+    match descriptor.find("pt ") {
+        Some(index) => {
+            let (head, families) = descriptor.split_at(index + 3);
+            format!("{head}{PARAGRAPH_MARK_FAMILIES}{families}")
+        }
+        None => descriptor.to_owned(),
+    }
+}
+
 /// Immutable command text with drawing flags resolved at construction, including
 /// when loading the legacy string-only wire representation.
 #[derive(Clone, PartialEq, Eq)]
@@ -1362,6 +1391,15 @@ impl ParagraphCommandCacheStats {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paragraph_mark_faces_go_ahead_of_the_runs_own() {
+        assert_eq!(
+            super::paragraph_mark_font_descriptor("bold 9.00pt 'ＭＳ 明朝', 'MS Mincho', serif"),
+            "bold 9.00pt 'Lucida Grande', 'Segoe UI Symbol', 'ＭＳ 明朝', 'MS Mincho', serif"
+        );
+        assert_eq!(super::paragraph_mark_font_descriptor("serif"), "serif");
+    }
+
     use super::*;
 
     #[test]

@@ -151,6 +151,51 @@ fn warm_and_cloned_mark_styles_emit_the_uncached_painter_trace() {
     }
 }
 
+#[test]
+fn the_paragraph_mark_names_faces_that_carry_it() {
+    let (renderer, painter) = renderer();
+    let mut props = properties(12.0, true, false, false);
+    props.fonts.as_mut().unwrap().ascii = Some("Times New Roman".into());
+    let style = renderer.resolve_applied_run_style_uncached(Some(&props));
+    let fonts = |symbol: &str| {
+        painter.clear();
+        renderer
+            .draw_control_mark(&painter, symbol, 10.0, 100.0, &style)
+            .unwrap();
+        painter
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::SetFont(font) => Some(font),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let faces = "pt 'Lucida Grande', 'Segoe UI Symbol', ";
+    let mark = fonts(PARAGRAPH_MARK_SYMBOL);
+    assert_eq!(
+        mark.first().map(String::as_str),
+        Some("bold 9.00pt 'Lucida Grande', 'Segoe UI Symbol', 'Times New Roman', 'Times New Roman', serif")
+    );
+    assert!(mark.iter().all(|font| font.contains(faces)), "{mark:?}");
+    // Other marks keep the run's faces, and so does the run itself.
+    let page_break = fonts("\u{21D3}");
+    assert!(!page_break.is_empty());
+    assert!(
+        page_break.iter().all(|font| !font.contains(faces)),
+        "{page_break:?}"
+    );
+    assert_eq!(
+        style.control_mark_descriptor(),
+        "bold 9.00pt 'Times New Roman', 'Times New Roman', serif"
+    );
+    // The mark's style is built once and survives a clone.
+    assert!(Rc::ptr_eq(
+        style.for_paragraph_mark(),
+        style.clone().for_paragraph_mark()
+    ));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]

@@ -2,7 +2,8 @@ use crate::document::*;
 use crate::docx_xml::XmlNodeId;
 use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
 use crate::draw_command::{
-    DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
+    paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
+    TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
 };
 use crate::number_format::{format_note_marker, format_number};
 use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingPart};
@@ -43367,6 +43368,7 @@ where
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_style: OnceCell::new(),
             font_hint,
             resolved,
         }
@@ -46129,6 +46131,14 @@ where
             return Ok(0.0);
         }
         self.note_control_mark_font(style);
+        // The band guards above and below bound the mark by its run's faces;
+        // only its measurement and drawing move to faces that carry it.
+        let run_style = style;
+        let style = if symbol == PARAGRAPH_MARK_SYMBOL {
+            run_style.for_paragraph_mark().as_ref()
+        } else {
+            run_style
+        };
         // An undrawn line still needs the mark's width for its line end. The
         // width depends only on `style`, so skip the painter state the mark
         // would borrow: the save, colour, font and restore, and the tracker
@@ -46143,7 +46153,7 @@ where
         // Only a noted mark can reach past its line's ink, which the band
         // covers.
         if self.band_guard_control_marks.get() && self.band_note_control_marks.get() {
-            self.band_guard_control_mark(baseline_y, style);
+            self.band_guard_control_mark(baseline_y, run_style);
         }
 
         context.save();
@@ -52854,6 +52864,9 @@ struct AppliedRunStyle {
     /// Font inputs are fixed when this cached style is constructed. Resolve the
     /// mark descriptor only if it is drawn; clones share the resulting string.
     control_mark_font: OnceCell<Rc<str>>,
+    /// This style with faces that carry the paragraph mark ahead of its own
+    /// ([`Self::for_paragraph_mark`]), built the first time a mark is drawn.
+    paragraph_mark_style: OnceCell<Rc<AppliedRunStyle>>,
     font_hint: Option<FontHint>,
     /// Pre-computed `ResolvedRunStyle` to avoid re-creating it per segment.
     resolved: Rc<ResolvedRunStyle>,
@@ -52887,6 +52900,30 @@ impl AppliedRunStyle {
         self.control_mark_font.get_or_init(|| {
             let size = (f64::from(self.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
             Rc::from(self.descriptor_with_size(ScriptCategory::Latin, size))
+        })
+    }
+
+    /// This style with [`paragraph_mark_font_descriptor`]'s faces ahead of
+    /// every slot's own, for measuring and drawing the paragraph mark.
+    fn for_paragraph_mark(&self) -> &Rc<AppliedRunStyle> {
+        self.paragraph_mark_style.get_or_init(|| {
+            let resolved = &self.resolved;
+            let mut style = self.clone();
+            style.resolved = Rc::new(ResolvedRunStyle::new(
+                paragraph_mark_font_descriptor(&resolved.font_descriptor_latin_ascii),
+                paragraph_mark_font_descriptor(&resolved.font_descriptor_latin_hansi),
+                paragraph_mark_font_descriptor(&resolved.font_descriptor_east_asia),
+                paragraph_mark_font_descriptor(&resolved.font_descriptor_complex),
+                resolved.letter_spacing_px,
+                resolved.text_scale_x,
+                resolved.enable_pair_kerning,
+                resolved.font_hint.clone(),
+            ));
+            style.control_mark_font = OnceCell::from(Rc::from(paragraph_mark_font_descriptor(
+                self.control_mark_descriptor(),
+            )));
+            style.paragraph_mark_style = OnceCell::new();
+            Rc::new(style)
         })
     }
 }
@@ -53626,7 +53663,7 @@ fn formatting_mark_symbol(kind: LineBreakKind) -> Option<&'static str> {
     match kind {
         LineBreakKind::Hard(_) => Some("\u{2193}"),
         LineBreakKind::Page | LineBreakKind::Column => Some("\u{21D3}"),
-        LineBreakKind::ParagraphEnd => Some("\u{21B5}"),
+        LineBreakKind::ParagraphEnd => Some(PARAGRAPH_MARK_SYMBOL),
         LineBreakKind::Soft => None,
     }
 }
@@ -62725,7 +62762,10 @@ mod tests {
                 let expected: Vec<_> = [
                     (mask & 1 != 0, "·", 12.0, primary.as_deref()),
                     (mask & 1 != 0, "·", 32.0, primary.as_deref()),
-                    (mask & 1 != 0, "□", 52.0, Some(secondary.as_ref())),
+                    // MS Mincho sets the CP932 symbol in a full 1em cell
+                    // (20px at the mark's 15pt), wider than its 14px glyph box,
+                    // so it starts at the box rather than centred in it.
+                    (mask & 1 != 0, "□", 50.0, Some(secondary.as_ref())),
                     (mask & 2 != 0, "¬", 72.0, Some(secondary.as_ref())),
                     (mask & 4 != 0, "→", 115.0, primary.as_deref()),
                     (mask & 4 != 0, "→", 140.0, primary.as_deref()),
@@ -67455,6 +67495,7 @@ mod tests {
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_style: OnceCell::new(),
             font_hint: None,
             resolved,
         }

@@ -46,6 +46,7 @@ struct ReplayGlyphBatchStats {
 struct ControlMarkFont {
     source: Rc<str>,
     size_bits: u32,
+    paragraph_mark: bool,
     scaled: Rc<str>,
 }
 
@@ -2579,8 +2580,11 @@ fn execute_control_mark_with_font_state<P: Painter>(
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
 
     let scaled_font_size_pt = (style.font_size_pt as f64 * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
-    let scaled_descriptor =
-        control_mark_font(&style.font_descriptor_latin_ascii, scaled_font_size_pt);
+    let scaled_descriptor = control_mark_font(
+        &style.font_descriptor_latin_ascii,
+        scaled_font_size_pt,
+        symbol == super::PARAGRAPH_MARK_SYMBOL,
+    );
     font_state.set_font_if_changed(context, &scaled_descriptor);
 
     let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
@@ -2594,31 +2598,39 @@ fn execute_control_mark_with_font_state<P: Painter>(
     Ok(width)
 }
 
-fn control_mark_font(source: &Rc<str>, scaled_size: f32) -> Rc<str> {
+fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -> Rc<str> {
     // Release the cache borrow before calling any Painter methods, which may
     // themselves replay commands. This cache contains no painter state.
     CONTROL_MARK_FONTS.with_borrow_mut(|cache| {
         let size_bits = scaled_size.to_bits();
         if let Some(entry) = &cache.recent {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.paragraph_mark == paragraph_mark
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 return Rc::clone(&entry.scaled);
             }
         }
         if let Some(entry) = &cache.previous {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.paragraph_mark == paragraph_mark
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 let scaled = Rc::clone(&entry.scaled);
                 std::mem::swap(&mut cache.recent, &mut cache.previous);
                 return scaled;
             }
         }
-        let scaled: Rc<str> = Rc::from(format!(
-            "{:0.2}pt {}",
-            scaled_size,
-            extract_font_family(source)
-        ));
+        let scaled = format!("{:0.2}pt {}", scaled_size, extract_font_family(source));
+        let scaled: Rc<str> = if paragraph_mark {
+            Rc::from(super::paragraph_mark_font_descriptor(&scaled))
+        } else {
+            Rc::from(scaled)
+        };
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,
+            paragraph_mark,
             scaled: Rc::clone(&scaled),
         });
         scaled
