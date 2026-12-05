@@ -1,6 +1,6 @@
 use unicode_segmentation::UnicodeSegmentation;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::document::{Paragraph, RevisionKind, RevisionMark, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
@@ -2157,7 +2157,12 @@ pub(super) fn range_tail_inline_xml(
         .map(|index| ctx.document.paragraph_xml_copies(index))
         .collect();
     let lasts = ctx.document.paragraph_xml_copies(end_paragraph);
-    let (char_offset, run_lens) = model_cut(ctx, end_paragraph, end_offset);
+    let runs = ctx
+        .document
+        .paragraph(end_paragraph)
+        .map(|paragraph| paragraph.runs.as_slice())
+        .unwrap_or_default();
+    let (char_offset, run_lens) = model_cut(runs, end_offset);
     let mut tails = Vec::with_capacity(lasts.len());
     let mut transferred_comment_reference_ids = None;
     for (slot, last) in lasts.into_iter().enumerate() {
@@ -2176,14 +2181,16 @@ pub(super) fn range_tail_inline_xml(
             })
             .cloned()
             .collect();
-        let run_lens = run_lens
-            .iter()
-            .filter_map(|(&id, &len)| Some((last.run(id)?, len)))
-            .collect();
+        let copy_run_lens = last.runs.as_ref().map(|copy_ids| {
+            run_lens
+                .iter()
+                .filter_map(|(id, &len)| Some((*copy_ids.get(id)?, len)))
+                .collect()
+        });
         let (before, after) = WordDocument::split_paragraph_children_at_model_offset(
             last.inline,
             char_offset,
-            &run_lens,
+            copy_run_lens.as_ref().unwrap_or(&run_lens),
         );
         let (tail, ids) =
             paragraph_inline_xml_after_offset(before, after, deleted_range_markers, &first.inline);
@@ -2298,34 +2305,29 @@ fn paragraph_inline_xml_after_offset(
     (after, transferred_comment_reference_ids)
 }
 
-/// Where the run model cuts paragraph `paragraph_index` at `byte_offset`:
-/// the characters before the cut, and the characters of model text each
-/// bound `w:r` holds.
-fn model_cut(
-    ctx: &CommandContext<'_>,
-    paragraph_index: usize,
-    byte_offset: usize,
-) -> (usize, std::collections::HashMap<XmlNodeId, usize>) {
-    let mut run_lens = std::collections::HashMap::new();
-    let Some(paragraph) = ctx.document.paragraph(paragraph_index) else {
+/// The characters before the cut at `byte_offset` and the characters of model
+/// text each bound `w:r` holds. A cut at the start needs no run lengths.
+fn model_cut(runs: &[Run], byte_offset: usize) -> (usize, HashMap<XmlNodeId, usize>) {
+    let mut run_lens = HashMap::new();
+    if byte_offset == 0 {
         return (0, run_lens);
-    };
-    let text = paragraph
-        .runs
-        .iter()
-        .map(|run| run.text.as_str())
-        .collect::<String>();
-    // Selection offsets are UTF-8 bytes; raw OOXML splitting counts characters.
-    let mut boundary = byte_offset.min(text.len());
-    while !text.is_char_boundary(boundary) {
-        boundary -= 1;
     }
-    let char_offset = text[..boundary].chars().count();
-    // The runs after the cut move with this XML and stay bound to it, so it
-    // has to be cut where they were.
-    for run in &paragraph.runs {
+
+    let mut remaining_bytes = byte_offset;
+    let mut char_offset = 0;
+    for run in runs {
+        let text = &run.text;
+        let char_len = text.chars().count();
+        if remaining_bytes >= text.len() {
+            char_offset += char_len;
+        } else if remaining_bytes > 0 {
+            let boundary = text.floor_char_boundary(remaining_bytes);
+            char_offset += text[..boundary].chars().count();
+        }
+        remaining_bytes = remaining_bytes.saturating_sub(text.len());
+
         if let Some(id) = run.node_id {
-            *run_lens.entry(id).or_insert(0) += run.text.chars().count();
+            *run_lens.entry(id).or_insert(0) += char_len;
         }
     }
     (char_offset, run_lens)
@@ -6228,7 +6230,7 @@ mod tests {
     fn cross_paragraph_selection_preserves_unicode_hyperlink_suffix() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
 <w:p><w:r><w:t>Hello</w:t></w:r></w:p>
-<w:p><w:r><w:t>あ</w:t></w:r><w:hyperlink w:anchor="target"><w:r><w:t>World</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:r><w:t>あ</w:t></w:r><w:hyperlink w:anchor="target"><w:r><w:t>🦀World</w:t></w:r></w:hyperlink></w:p>
 </w:body></w:document>"#;
         let mut document = jade_docx_reader::DocumentParser::new()
             .parse_document_xml(xml)
@@ -6238,7 +6240,8 @@ mod tests {
         let mut word_doc = WordDocument::from_document(document);
         word_doc.raw_document = Some(raw);
 
-        let range = SelectionRange::new(TextPosition::new(0, 5), TextPosition::new(1, 3));
+        let range =
+            SelectionRange::new(TextPosition::new(0, 5), TextPosition::new(1, "あ🦀".len()));
         let mut selection = Some(range);
         let mut executor = CommandExecutor::new();
         let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
@@ -6256,7 +6259,7 @@ mod tests {
             .to_string()
             .expect("serialize raw xml");
         assert_eq!(word_doc.paragraph_count(), 1);
-        assert!(!merged_xml.contains("あ"), "{merged_xml}");
+        assert!(!merged_xml.contains(['あ', '🦀']), "{merged_xml}");
         assert!(merged_xml.contains("w:anchor=\"target\""), "{merged_xml}");
         assert_eq!(merged_xml.matches("World").count(), 1, "{merged_xml}");
     }
