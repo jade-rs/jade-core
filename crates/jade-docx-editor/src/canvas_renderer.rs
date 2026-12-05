@@ -3579,6 +3579,10 @@ impl ResolvedParagraphBorders {
             })
     }
 
+    fn closing_edge_extent(&self) -> Option<f64> {
+        self.bottom.as_ref().map(|edge| edge.space_px + edge.width_px)
+    }
+
     fn incoming_in_flow(
         &self,
         flow: (usize, usize),
@@ -27711,8 +27715,11 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width =
-                    self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
+                let mark_width = self.measure_text_cached(
+                    symbol,
+                    style.for_paragraph_mark().control_mark_descriptor(),
+                )?;
+                self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
                         symbol: Rc::from(symbol),
@@ -31247,7 +31254,6 @@ where
             .filter(|planned| {
                 keep_lines_enabled
                     && band_count > 1
-                    && paragraph_borders.is_none()
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                     && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
@@ -31267,7 +31273,18 @@ where
                         })
                     })
                     .fold(0.0, f64::max);
-                paragraph_height - last_height + last_fit
+                let edge_fit = lines
+                    .last()
+                    .filter(|line| matches!(line.break_kind, LineBreakKind::ParagraphEnd))
+                    .and(paragraph_borders.as_ref())
+                    .and_then(|borders| {
+                        borders
+                            .outgoing
+                            .and_then(ParagraphBorderAfter::divider_fit_extent)
+                            .or_else(|| borders.closing_edge_extent())
+                    })
+                    .unwrap_or(0.0);
+                paragraph_height - last_height + last_fit + edge_fit
             });
 
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
@@ -31285,7 +31302,20 @@ where
                 .or(kept_auto_height)
                 .unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
+                let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
+                if kept_raster_height.is_some()
+                    && flow != (self.current_page_number, self.column_index)
+                {
+                    if let Some(borders) = paragraph_borders
+                        .as_ref()
+                        .filter(|borders| borders.incoming.is_none())
+                    {
+                        // The opening edge was reserved before the whole
+                        // paragraph moved to this page or column.
+                        self.current_y += borders.incoming_divider_extent();
+                    }
+                }
                 keep_lines_handled = true;
             }
         }
@@ -32788,11 +32818,16 @@ where
             } else {
                 0.0
             };
+            let flexible_raster_line = flexible_word_line.filter(|_| has_inline_object);
+            let kept_raster_final_line = flexible_word_line.filter(|_| {
+                kept_raster_height.is_some()
+                    && line_index + 1 == lines_len
+                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
+            });
+            let flexible_fit_line = flexible_raster_line.or(kept_raster_final_line);
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
-            } else if let Some(bounds) = flexible_word_line
-                .filter(|_| has_inline_object && paragraph_borders.is_none())
-            {
+            } else if let Some(bounds) = flexible_fit_line {
                 // The raster and text must fit; trailing proportional leading
                 // can cross the page foot without moving the line.
                 line_box_height - bounds.trailing_leading
@@ -32862,12 +32897,16 @@ where
                             .outgoing
                             .and_then(ParagraphBorderAfter::divider_fit_extent)
                             .or_else(|| {
-                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
-                                    // A closing border fits beside the single-spaced
-                                    // band. Added automatic leading can extend past
-                                    // the body limit once the line has been placed.
-                                    edge.space_px + edge.width_px + single_spaced_fit() - fit_height
-                                })
+                                borders
+                                    .closing_edge_extent()
+                                    .filter(|_| {
+                                        borders.incoming.is_some() || flexible_fit_line.is_some()
+                                    })
+                                    .map(|extent| {
+                                        // Reserve the closing edge with the fitting
+                                        // band. Paint it after the authored advance.
+                                        extent + single_spaced_fit() - fit_height
+                                    })
                             })
                     })
                     .unwrap_or(0.0);
@@ -32891,6 +32930,14 @@ where
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;
+                    } else if flexible_raster_line.is_some()
+                        && flow != (page_before_space, column_before_space)
+                    {
+                        // An automatic advance resets the line position. Restore
+                        // the opening edge already reserved in the old flow.
+                        if let Some(borders) = paragraph_borders.as_ref() {
+                            self.current_y += borders.incoming_divider_extent();
+                        }
                     }
                 }
             }
@@ -33429,13 +33476,9 @@ where
                         let mark_properties = wrapped_line.break_properties.clone();
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();
-                        let mark_width = self.draw_control_mark(
-                            &context,
-                            symbol,
-                            line_start_x,
-                            baseline,
-                            &style,
-                        )?;
+                        let mark_width =
+                            self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                        self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                         if let Some(buf) = commands_out.as_deref_mut() {
                             buf.push(DrawCommand::ControlMark {
                                 symbol: Rc::from(symbol),
@@ -34780,8 +34823,7 @@ where
                     } else {
                         line_start_x
                     };
-                    let _mark_width =
-                        self.draw_control_mark(&context, symbol, mark_x, baseline, &style)?;
+                    self.draw_control_mark(&context, symbol, mark_x, baseline, &style)?;
                     if let Some(buf) = commands_out.as_deref_mut() {
                         buf.push(DrawCommand::ControlMark {
                             symbol: Rc::from(symbol),
@@ -44226,6 +44268,7 @@ where
 
     /// The width [`Self::draw_text_with_spacing`] returns for `text` with no
     /// neighbouring graphemes, without touching any painter.
+    #[cfg(test)]
     fn text_width_with_spacing(
         &self,
         text: &str,
@@ -46041,7 +46084,7 @@ where
         for (symbol, x, width, properties, fragment_shift) in marks {
             let style = self.resolve_applied_run_style_cached_rc(properties.as_ref());
             let command_style = self.cmd_control_mark_style(&style);
-            let font = control_mark_descriptor(&command_style);
+            let font = control_mark_descriptor(&command_style, false);
             let mark_width = self.measure_text_cached(symbol, &font)?;
             let mark_x = x + ((width - mark_width) / 2.0).max(0.0);
             let mark_baseline = baseline
@@ -46122,33 +46165,25 @@ where
         x: f64,
         baseline_y: f64,
         style: &AppliedRunStyle,
-    ) -> Result<f64, JsValue>
+    ) -> Result<(), JsValue>
     where
         P: Painter,
         P::Error: PainterError,
     {
         if symbol.is_empty() {
-            return Ok(0.0);
+            return Ok(());
         }
         self.note_control_mark_font(style);
-        // The band guards above and below bound the mark by its run's faces;
-        // only its measurement and drawing move to faces that carry it.
+        // The band guards below bound the mark by its run's faces; only its
+        // drawing moves to faces that carry it.
         let run_style = style;
         let style = if symbol == PARAGRAPH_MARK_SYMBOL {
             run_style.for_paragraph_mark().as_ref()
         } else {
             run_style
         };
-        // An undrawn line still needs the mark's width for its line end. The
-        // width depends only on `style`, so skip the painter state the mark
-        // would borrow: the save, colour, font and restore, and the tracker
-        // invalidation they force on the next run.
         if !self.should_draw_current_page_for_render() {
-            return self.text_width_with_spacing(
-                symbol,
-                style.letter_spacing_px * CONTROL_MARK_FONT_SCALE,
-                style,
-            );
+            return Ok(());
         }
         // Only a noted mark can reach past its line's ink, which the band
         // covers.
@@ -46158,32 +46193,14 @@ where
 
         context.save();
         context.set_fill_style_str(CONTROL_MARK_COLOR);
-
-        let scaled_letter_spacing = style.letter_spacing_px * CONTROL_MARK_FONT_SCALE;
-        let scaled_baseline_shift = style.baseline_shift_px * CONTROL_MARK_FONT_SCALE;
+        context.set_text_baseline("alphabetic");
         context.set_font(style.control_mark_descriptor());
-
         let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
         let baseline_lift = points_to_px(reduction_points);
-        let text_y = baseline_y + scaled_baseline_shift - baseline_lift;
-        let (width, _) = self.draw_text_with_spacing(
-            context,
-            symbol,
-            x,
-            text_y,
-            scaled_letter_spacing,
-            style,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
+        let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
+        let result = context.fill_text(symbol, x, text_y);
         context.restore();
-        // Font fallback inside `draw_text_with_spacing` goes through the
-        // tracker, and the restore just undid it.
-        self.invalidate_context_state_tracking();
-        Ok(width)
+        result.map_err(PainterError::into_js_value)
     }
 
     fn advance_page_offset(&mut self, previous_page_height: f64) {
@@ -63035,7 +63052,9 @@ mod tests {
 
     /// The font each `fill_text` actually drew with, replaying `save` /
     /// `restore` the way a canvas context does.
-    fn effective_fill_text_fonts(ops: &[jade_painter::recording::Op]) -> Vec<(String, String)> {
+    pub(super) fn effective_fill_text_fonts(
+        ops: &[jade_painter::recording::Op],
+    ) -> Vec<(String, String)> {
         use jade_painter::recording::Op;
         let mut font = String::new();
         let mut saved = Vec::new();
@@ -65960,7 +65979,7 @@ mod tests {
     }
 
     #[test]
-    fn control_mark_invalidates_known_and_unknown_painter_tracking() {
+    fn control_mark_preserves_known_and_unknown_painter_tracking() {
         use jade_painter::recording::Op;
         for known in [false, true] {
             let (renderer, painter) = recording_renderer();
@@ -65976,13 +65995,13 @@ mod tests {
             renderer
                 .draw_control_mark(&painter, "¶", 10.0, 100.0, &style)
                 .unwrap();
-            assert!(renderer.current_font.borrow().is_none());
-            assert!(renderer.current_fill_color.borrow().is_none());
+            assert_eq!(renderer.current_font.borrow().is_some(), known);
+            assert_eq!(renderer.current_fill_color.borrow().is_some(), known);
             let sets_before =
                 painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
             renderer.activate_applied_run_style(&style);
             let sets_after = painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
-            assert_eq!(sets_after - sets_before, 2);
+            assert_eq!(sets_after - sets_before, if known { 0 } else { 2 });
             painter.fill_text("next", 20.0, 100.0).unwrap();
             let drawn = effective_fill_text_fonts(&painter.ops());
             assert_eq!(
@@ -66029,15 +66048,13 @@ mod tests {
         assert!(renderer.edit_render_pending);
     }
 
-    /// A line the band cull (or an undrawn page) skips still needs its mark's
-    /// width for the line end, but none of the borrowed painter state.
     #[test]
-    fn an_undrawn_control_mark_reports_its_width_without_touching_the_painter() {
+    fn an_undrawn_control_mark_does_not_touch_its_painter() {
         use jade_painter::recording::RecordingPainter;
         let mut renderer = renderer_measuring(&[("\u{00b6}", 8.0)]);
         let style = test_applied_style(1.0);
         let drawn = RecordingPainter::new();
-        let drawn_width = renderer
+        renderer
             .draw_control_mark(&drawn, "\u{00b6}", 10.0, 100.0, &style)
             .expect("infallible");
         assert!(!drawn.ops().is_empty());
@@ -66046,10 +66063,9 @@ mod tests {
         renderer.pageless_mode = false;
         renderer.render_skip_draw = true;
         let skipped = RecordingPainter::new();
-        let skipped_width = renderer
+        renderer
             .draw_control_mark(&skipped, "\u{00b6}", 10.0, 100.0, &style)
             .expect("infallible");
-        assert_eq!(skipped_width, drawn_width);
         assert!(skipped.ops().is_empty(), "{:?}", skipped.ops());
     }
 
@@ -66126,12 +66142,11 @@ mod tests {
         let renderer = pageless_test_renderer();
         let painter = RecordingPainter::new();
 
-        let width = renderer
+        renderer
             .draw_control_mark(&painter, "", 10.0, 100.0, &test_applied_style(1.0))
             .expect("infallible");
 
         // Not even a save/restore pair: a run with no mark must cost nothing.
-        assert_eq!(width, 0.0);
         assert!(painter.ops().is_empty(), "{:?}", painter.ops());
     }
 

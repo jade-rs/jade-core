@@ -47,6 +47,7 @@ struct ControlMarkFont {
     source: Rc<str>,
     size_bits: u32,
     paragraph_mark: bool,
+    keep_style: bool,
     scaled: Rc<str>,
 }
 
@@ -2577,11 +2578,22 @@ fn execute_control_mark_with_font_state<P: Painter>(
 
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
 
-    let scaled_descriptor = control_mark_descriptor_for(style, symbol);
+    // Line-end marks use the same authored font style as the direct painter.
+    let line_end = matches!(symbol, "\u{21B5}" | "\u{2193}" | "\u{21D3}");
+    if line_end {
+        font_state.ensure_text_baseline_alphabetic(context);
+    }
+    let scaled_descriptor =
+        control_mark_descriptor_for(style, line_end, symbol == super::PARAGRAPH_MARK_SYMBOL);
     font_state.set_font_if_changed(context, &scaled_descriptor);
 
-    // Measure first (with caching), then draw
-    let width = font_state.measure_text_cached(context, symbol, &scaled_descriptor)?;
+    // Line-end commands already have their positions. Their width, when
+    // needed for an empty line, was measured while laying out that line.
+    let width = if line_end {
+        0.0
+    } else {
+        font_state.measure_text_cached(context, symbol, &scaled_descriptor)?
+    };
     context.fill_text(symbol, x, control_mark_baseline(baseline, style))?;
 
     Ok(width)
@@ -2589,18 +2601,23 @@ fn execute_control_mark_with_font_state<P: Painter>(
 
 const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
 
-pub(crate) fn control_mark_descriptor(style: &TextStyle) -> Rc<str> {
-    control_mark_descriptor_for(style, "")
+pub(crate) fn control_mark_descriptor(style: &TextStyle, keep_style: bool) -> Rc<str> {
+    control_mark_descriptor_for(style, keep_style, false)
 }
 
-/// [`control_mark_descriptor`] for `symbol`: the paragraph mark names faces
-/// that carry it ahead of the run's own.
-fn control_mark_descriptor_for(style: &TextStyle, symbol: &str) -> Rc<str> {
+/// [`control_mark_descriptor`], where the paragraph mark names faces that
+/// carry it ahead of the run's own.
+fn control_mark_descriptor_for(
+    style: &TextStyle,
+    keep_style: bool,
+    paragraph_mark: bool,
+) -> Rc<str> {
     let size = (f64::from(style.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
     control_mark_font(
         &style.font_descriptor_latin_ascii,
         size,
-        symbol == super::PARAGRAPH_MARK_SYMBOL,
+        keep_style,
+        paragraph_mark,
     )
 }
 
@@ -2623,13 +2640,19 @@ pub(crate) fn paint_measured_control_mark<P: Painter>(
     context.fill_text(symbol, x, control_mark_baseline(baseline, style))
 }
 
-fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -> Rc<str> {
+fn control_mark_font(
+    source: &Rc<str>,
+    scaled_size: f32,
+    keep_style: bool,
+    paragraph_mark: bool,
+) -> Rc<str> {
     // Release the cache borrow before calling any Painter methods, which may
     // themselves replay commands. This cache contains no painter state.
     CONTROL_MARK_FONTS.with_borrow_mut(|cache| {
         let size_bits = scaled_size.to_bits();
         if let Some(entry) = &cache.recent {
             if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
                 && entry.paragraph_mark == paragraph_mark
                 && Rc::ptr_eq(&entry.source, source)
             {
@@ -2638,6 +2661,7 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -
         }
         if let Some(entry) = &cache.previous {
             if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
                 && entry.paragraph_mark == paragraph_mark
                 && Rc::ptr_eq(&entry.source, source)
             {
@@ -2646,7 +2670,16 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -
                 return scaled;
             }
         }
-        let scaled = format!("{:0.2}pt {}", scaled_size, extract_font_family(source));
+        let prefix = if keep_style {
+            source
+                .split_once("pt ")
+                .and_then(|(before_size, _)| before_size.rfind(' '))
+                .map_or("", |end| &source[..=end])
+        } else {
+            ""
+        };
+        let family = extract_font_family(source);
+        let scaled = format!("{prefix}{scaled_size:0.2}pt {family}");
         let scaled: Rc<str> = if paragraph_mark {
             Rc::from(super::paragraph_mark_font_descriptor(&scaled))
         } else {
@@ -2655,6 +2688,7 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,
+            keep_style,
             paragraph_mark,
             scaled: Rc::clone(&scaled),
         });

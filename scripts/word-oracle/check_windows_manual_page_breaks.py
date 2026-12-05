@@ -2016,14 +2016,43 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
 
 def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
     from generate_windows_bordered_proportional_picture_cases import (
-        bordered_picture_variants, is_border_fit_regression,
+        aligned_picture_border_variants, bordered_picture_variants, is_border_fit_regression,
+        kept_picture_border_variants, picture_border_padding_variants,
     )
 
-    check_continuous_text_break_capture(
-        'proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
-        (case for case in bordered_picture_variants() if not is_border_fit_regression(case)),
-        output_dir, native_executable, system_fonts,
+    for group, digest, cases in (
+        ('proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
+         (case for case in bordered_picture_variants() if not is_border_fit_regression(case))),
+        ('proportional-picture-border-fit', '83b6df0780dd87e7879add13743293714d553fa5b16077f5c5ad5ac382149a70',
+         (case for case in bordered_picture_variants() if is_border_fit_regression(case))),
+        ('proportional-picture-border-aligned', 'eb55cbcd357ac4bc486b4ae7b7b3e19282a90377ec7f0b27e2f4ead974c41e1e', aligned_picture_border_variants()),
+        ('proportional-picture-border-padding', 'fd517f8f5470f956340fcc33f67e9df05b142c8d9fb77b4c5408f9ebe2b12763',
+         (case for space in (0, 4) for case in picture_border_padding_variants(space))),
+        ('proportional-picture-border-keep-lines', '43b67bca76448acbfd859d4950bd79c416e615f87bc61b4ccc13c70a93b6f12d', kept_picture_border_variants()),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
+        )
+
+
+def compare_bordered_picture_bounds(word_pdf, native_pdf, fixture):
+    from compare_windows_borders import compare as compare_border_geometry
+    from generate_windows_bordered_proportional_picture_cases import BORDER_INK
+
+    compare_facing_picture_bounds(
+        word_pdf, native_pdf, fixture, raster_grid=True, pictures_per_page=None,
+        total_pictures=2, allow_transparent_padding=True, grid_edge_tolerance=.06,
     )
+    pages = compare_border_geometry(
+        word_pdf, native_pdf, ink=tuple(channel / 255 for channel in bytes.fromhex(BORDER_INK)),
+        allow_raster=True,
+    )
+    require(any(page['word_rectangles'] for page in pages), f'{fixture}: Word PDF has no border ink')
+    unmatched = [page for page in pages if page['word_uncovered_count'] or page['native_uncovered_count']]
+    require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
 
 
 def check_mixed_line_alignment(output_dir, native_executable, system_fonts):
