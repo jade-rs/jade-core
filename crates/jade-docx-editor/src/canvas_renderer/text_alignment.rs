@@ -1,6 +1,21 @@
 use super::{Cow, InlineCluster, TextSegment};
 use std::rc::Rc;
 
+#[derive(Clone, Copy)]
+pub(super) struct FlexibleRasterLine {
+    pub(super) anchor: f64,
+    pub(super) height: f64,
+    pub(super) leading: f64,
+}
+
+pub(super) fn windows_baseline_offset(alignment: f64, ascent: f64, descent: f64) -> f64 {
+    if alignment == 1.0 {
+        -descent * 0.5
+    } else {
+        ascent * (1.0 - alignment) - descent * alignment
+    }
+}
+
 /// A run can switch font slots without changing its run properties. Give each
 /// distinct vertical font box its own baseline, retaining adjacent glyphs with
 /// equal boxes together so text shaping can still span them.
