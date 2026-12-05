@@ -40,9 +40,9 @@ def generate_page_break_drawing_pairs(output, fixtures=FIXTURES):
         yield name
 
 
-def anchor_variants():
+def anchor_variants(heights=(196, 238)):
     for marker, widths, height in product(
-        ('column', 'page', 'column-column'), ('equal', 'unequal'), (196, 238)
+        ('column', 'page', 'column-column'), ('equal', 'unequal'), heights
     ):
         seed = f'word-windows-text-page-three-columns-after-column-{widths}-{height}'
         name = f'word-windows-page-break-drawing-pair-anchor-{marker}-{widths}-{height}'
@@ -89,3 +89,7 @@ def generate_page_break_drawing_anchor_column_fit(output, fixtures=FIXTURES):
 
 def generate_page_break_drawing_anchor_across_page(output, fixtures=FIXTURES):
     yield from generate_anchors(output, anchor_across_page_variants(), fixtures)
+
+
+def generate_page_break_drawing_anchor_short_pages(output, fixtures=FIXTURES):
+    yield from generate_anchors(output, anchor_variants((182,)), fixtures)

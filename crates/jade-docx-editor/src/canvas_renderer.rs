@@ -25583,6 +25583,34 @@ where
                 layout_text.replace_range(offset..offset + 1, "\u{000C}");
             }
         }
+        let lookahead_pin = self.float_lookahead_pin.filter(|pin| {
+            pin.element == body_element_index
+                && pin.page_number == self.current_page_number
+                && pin.column_index == self.column_index
+        });
+        // An earlier suffix already used the last column while its
+        // drawing stayed behind. The anchor's leading column marks advance
+        // to fresh pages from that flow position.
+        let promoted_fixed_columns = if lookahead_pin
+            .is_some_and(|pin| pin.fixed_drawing_column.is_some())
+            && self.column_index + 1 == self.column_layout.count()
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+        {
+            layout_text.len()
+                - layout_text
+                    .trim_start_matches(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    .len()
+        } else {
+            0
+        };
+        if promoted_fixed_columns > 0 {
+            debug_text.get_or_insert_with(|| layout_text.clone());
+            layout_text.replace_range(
+                ..promoted_fixed_columns,
+                &jade_docx_reader::PAGE_BREAK_STR.repeat(promoted_fixed_columns),
+            );
+        }
         let model_decoration_text = self.has_active_decoration_plugins().then(|| {
             Rc::new(ModelDecorationText::from_runs(
                 paragraph_index,
@@ -25636,11 +25664,6 @@ where
         // anchor is in: the one this paragraph starts in, even when its lines
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
-        let lookahead_pin = self.float_lookahead_pin.filter(|pin| {
-            pin.element == body_element_index
-                && pin.page_number == self.current_page_number
-                && pin.column_index == self.column_index
-        });
         let keep_fixed_leading_columns = lookahead_pin.is_some_and(|pin| pin.keep_leading_columns);
         let fixed_drawing_column = lookahead_pin
             .and_then(|pin| pin.fixed_drawing_column)
@@ -26700,6 +26723,11 @@ where
         let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
             .any(|bounds| bounds.fixed_wrap_span.is_some());
+        let pinned_clearance_page = (lookahead_pin
+            .is_some_and(|pin| pin.fixed_drawing_column.is_some())
+            && leading_fixed_page_breaks > 0
+            && owns_fixed_clearance)
+            .then_some(float_anchor_page + leading_fixed_page_breaks);
         let split_widow_at_authored_breaks = destination_page_lookahead.is_some()
             && layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
         let replan_fixed_breaks = owns_fixed_clearance
@@ -26821,7 +26849,11 @@ where
                 FloatingImageAnchors {
                     paragraph_top: float_anchor_top,
                     line_height,
-                    column: float_anchor_column,
+                    column: column_for_anchor(
+                        object.anchor_offset(),
+                        object.layout(),
+                        &self.column_layout,
+                    ),
                     text: None,
                     resolved: (self.current_page_number == float_anchor_page)
                         .then(|| collision_transforms.get(&object.run_index()).copied())
@@ -27082,13 +27114,14 @@ where
                                 self.current_column_top() + height_of(first, style)
                                     <= bottom + epsilon
                             })
-                            && bounds.iter().all(|exclusion| {
-                                let x = self.column_layout.start_x(next_column);
-                                let width = self.column_layout.width(next_column);
-                                exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
-                                    x >= right || x + width <= left
-                                })
-                            })
+                            && (lookahead.anchor_drawings_follow_leading_columns()
+                                || bounds.iter().all(|exclusion| {
+                                    let x = self.column_layout.start_x(next_column);
+                                    let width = self.column_layout.width(next_column);
+                                    exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
+                                        x >= right || x + width <= left
+                                    })
+                                }))
                         {
                             // The suffix can use the free column while the
                             // following drawing retains its original column.
@@ -27224,6 +27257,8 @@ where
                     replan_fixed_breaks,
                     split_widow_at_authored_breaks,
                     keep_fixed_leading_columns && resume_from < leading_break_bytes,
+                    promoted_fixed_columns,
+                    pinned_clearance_page == Some(self.current_page_number),
                     owns_fixed_clearance,
                     if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
@@ -28119,10 +28154,12 @@ where
         }) {
             self.advance_preserving_fixed_drawing_column(anchor)?;
         }
-        if defer_fixed_anchor_from_page == Some(self.current_page_number)
+        let fixed_clearance_page_overflow = pinned_clearance_page == Some(self.current_page_number)
             || (self.continuous_anchor_advance
                 == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
-                && self.current_page_number == float_anchor_page + 1
+                && self.current_page_number == float_anchor_page + 1);
+        if defer_fixed_anchor_from_page == Some(self.current_page_number)
+            || (fixed_clearance_page_overflow
                 && self.column_index == 0
                 && self.current_y
                     > self.effective_body_bottom()
@@ -30321,6 +30358,8 @@ where
         replan_fixed_breaks: bool,
         split_widow_at_authored_breaks: bool,
         keep_fixed_leading_columns: bool,
+        promoted_fixed_columns: usize,
+        keeps_pinned_page_clearance: bool,
         owns_fixed_clearance: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
@@ -31743,7 +31782,10 @@ where
                     || (self.continuous_anchor_advance
                         == Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
                         && line_index == 0
-                        && text.starts_with(PAGE_BREAK_CHAR)))
+                        && text.starts_with(PAGE_BREAK_CHAR))
+                    || wrapped_line
+                        .break_range
+                        .is_some_and(|(start, _)| start < promoted_fixed_columns))
             {
                 LineBreakKind::Column
             } else {
@@ -32131,7 +32173,9 @@ where
             let keeps_fixed_anchor_line = owns_fixed_clearance
                 && line_index == 0
                 && leading_page_breaks == 0
-                && (self.column_layout.count() == 1 || moved_continuous_anchor)
+                && (self.column_layout.count() == 1
+                    || moved_continuous_anchor
+                    || keeps_pinned_page_clearance)
                 && skipped_float_height > 0.0
                 && self.current_y
                     <= self.current_column_top()
