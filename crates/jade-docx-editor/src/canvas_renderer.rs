@@ -32860,12 +32860,18 @@ where
                             .outgoing
                             .and_then(ParagraphBorderAfter::divider_fit_extent)
                             .or_else(|| {
-                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
-                                    // A closing border fits beside the single-spaced
-                                    // band. Added automatic leading can extend past
-                                    // the body limit once the line has been placed.
-                                    edge.space_px + edge.width_px + single_spaced_fit() - fit_height
-                                })
+                                borders
+                                    .bottom
+                                    .as_ref()
+                                    .filter(|_| {
+                                        borders.incoming.is_some() || flexible_raster_line.is_some()
+                                    })
+                                    .map(|edge| {
+                                        // Reserve the closing edge with the fitting
+                                        // band. Paint it after the authored advance.
+                                        edge.space_px + edge.width_px + single_spaced_fit()
+                                            - fit_height
+                                    })
                             })
                     })
                     .unwrap_or(0.0);
