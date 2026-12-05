@@ -270,6 +270,7 @@ struct SharedSurface {
     /// Interior mutability so faces can be registered through a clone; the
     /// renderer only ever reads them.
     fonts: RefCell<Vec<RegisteredTypeface>>,
+    font_choices: RefCell<HashMap<Rc<str>, FontChoice>>,
     outline_text_programs: RefCell<HashMap<u32, (FontProgram, bool)>>,
     images: RefCell<HashMap<String, skia_safe::Image>>,
     fill_text_calls: std::cell::Cell<u64>,
@@ -444,6 +445,7 @@ impl SkiaPainter {
                 stack: RefCell::new(Vec::new()),
                 path: RefCell::new(Path::new()),
                 fonts: RefCell::new(Vec::new()),
+                font_choices: RefCell::new(HashMap::new()),
                 outline_text_programs: RefCell::new(HashMap::new()),
                 images: RefCell::new(HashMap::new()),
                 fill_text_calls: std::cell::Cell::new(0),
@@ -820,6 +822,7 @@ impl SkiaPainter {
             typeface,
             document_font,
         });
+        self.shared.font_choices.borrow_mut().clear();
     }
 
     /// Calls to `fill_text` so far.
@@ -2156,6 +2159,7 @@ struct ResolvedFont {
 
 /// What a CSS font shorthand resolves to: the face of its first family that
 /// is registered, the faces of the later ones, and the weight and style asked.
+#[derive(Clone)]
 struct FontChoice {
     first: ResolvedFont,
     fallbacks: Rc<[ResolvedFont]>,
@@ -2387,7 +2391,22 @@ impl Painter for SkiaPainter {
     }
 
     fn set_font(&self, value: &str) {
-        let choice = self.resolve_font(value);
+        let (descriptor, choice) = {
+            // A page repeatedly switches between a small set of fonts. Keep
+            // the cache bounded for documents with many distinct descriptors.
+            const MAX_FONT_CHOICES: usize = 128;
+            let mut choices = self.shared.font_choices.borrow_mut();
+            if let Some((descriptor, choice)) = choices.get_key_value(value) {
+                (Rc::clone(descriptor), choice.clone())
+            } else {
+                let descriptor = Rc::from(value);
+                let choice = self.resolve_font(value);
+                if choices.len() < MAX_FONT_CHOICES {
+                    choices.insert(Rc::clone(&descriptor), choice.clone());
+                }
+                (descriptor, choice)
+            }
+        };
         let mut style = self.shared.style.borrow_mut();
         style.font_index = choice.first.index;
         style.font_size_px = choice.first.size_px;
@@ -2396,7 +2415,7 @@ impl Painter for SkiaPainter {
         style.font_fallbacks = choice.fallbacks;
         style.requested_weight = choice.weight;
         style.requested_italic = choice.italic;
-        style.font_descriptor = Rc::from(value);
+        style.font_descriptor = descriptor;
     }
 
     fn set_text_baseline(&self, value: &str) {
@@ -3121,6 +3140,38 @@ mod print_target_tests {
             assert_eq!(extracted.glyph_index('x'), original.glyph_index('x'));
             assert_eq!(extracted.units_per_em(), original.units_per_em());
         }
+    }
+
+    #[test]
+    fn font_choices_are_reused_and_refreshed_after_registration() {
+        let painter = SkiaPainter::new(8, 8).unwrap();
+        let font = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        let face = SkiaPainter::load_typeface(font, 0).unwrap();
+        painter.register_face("Fallback", 400, face.clone());
+        painter.register_face("Body", 400, face.clone());
+        let descriptor = "16px Body, Fallback";
+        painter.set_font(descriptor);
+        let first_descriptor = painter.font_descriptor();
+        assert_eq!(painter.shared.style.borrow().font_index, 1);
+
+        painter.set_font("12px Fallback");
+        painter.set_font(descriptor);
+        assert!(Rc::ptr_eq(&first_descriptor, &painter.font_descriptor()));
+
+        painter
+            .clone()
+            .register_document_face_styled("Body", 400, false, face);
+        painter.set_font(descriptor);
+        let style = painter.shared.style.borrow();
+        assert_eq!(style.font_index, 2);
+        assert_eq!(
+            style
+                .font_fallbacks
+                .iter()
+                .map(|fallback| fallback.index)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
     }
 
     #[test]
