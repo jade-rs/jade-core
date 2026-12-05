@@ -38369,20 +38369,14 @@ impl WordDocument {
         write: bool,
     ) -> Result<(), String> {
         let result = if write {
-            let runs = self
-                .paragraph(index)
-                .map(|paragraph| paragraph.runs.clone())
-                .ok_or_else(|| "note paragraph XML is missing".to_string());
-            runs.and_then(|runs| {
-                self.write_note_paragraph_xml(
-                    &note.part,
-                    &mut note.raw,
-                    note.paragraph,
-                    runs,
-                    DrawingsToUpdate::None,
-                    &mut None,
-                )
-            })
+            self.write_note_paragraph_xml(
+                &note.part,
+                &mut note.raw,
+                note.paragraph,
+                index,
+                DrawingsToUpdate::None,
+                &mut None,
+            )
         } else {
             Ok(())
         };
@@ -42772,11 +42766,11 @@ impl WordDocument {
                     Some((&batch.raw, id)),
                     std::mem::replace(&mut formatting_source, RunFormattingSource::None),
                 );
-                let mut runs = self.paragraph(index).unwrap().runs.clone();
+                let runs = &self.paragraph(index).unwrap().runs;
                 if Self::rebuild_note_paragraph_children(
                     &mut batch.raw,
                     id,
-                    &mut runs,
+                    runs,
                     DrawingsToUpdate::None,
                 )
                 .is_ok()
@@ -44131,32 +44125,8 @@ impl WordDocument {
                     Self::refresh_text_box_text(text_box);
                 }
             }
-            ParagraphSurface::Note {
-                kind,
-                note_id,
-                path,
-            } => {
-                let runs = match self.paragraph(paragraph_index) {
-                    Some(paragraph) => paragraph.runs.clone(),
-                    None => return,
-                };
-                let paragraph_ordinal = match self
-                    .document
-                    .as_ref()
-                    .and_then(|doc| kind.notes(doc).get(&note_id))
-                    .and_then(|note| Self::paragraph_ordinal_for_path(&note.body, &path))
-                {
-                    Some(value) => value,
-                    None => return,
-                };
-                let _ = self.sync_note_paragraph_xml(
-                    kind,
-                    &note_id,
-                    paragraph_ordinal,
-                    runs,
-                    drawings,
-                    note,
-                );
+            ParagraphSurface::Note { kind, .. } => {
+                let _ = self.sync_note_paragraph_xml(paragraph_index, kind, drawings, note);
             }
         }
 
@@ -44320,73 +44290,30 @@ impl WordDocument {
 
     fn sync_note_paragraph_xml(
         &mut self,
+        index: usize,
         kind: NoteKind,
-        note_id: &str,
-        paragraph_ordinal: usize,
-        runs: Vec<Run>,
         drawings: DrawingsToUpdate,
         note: &mut NoteParagraphSync,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
-        if let Some((_, mut raw, paragraph)) =
-            note.source.take().filter(|(part, _, _)| part == &part_path)
-        {
-            return self.write_note_paragraph_xml(
-                &part_path,
-                &mut raw,
-                paragraph,
-                runs,
-                drawings,
-                &mut note.mark,
-            );
-        }
-        let existing = self
-            .read_xml_part_content(&part_path)
-            .ok_or_else(|| format!("missing {part_path}"))?;
-        #[cfg(test)]
-        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
-        let mut notes_doc = DocxXmlDocument::parse(&existing).map_err(|err| err.to_string())?;
-        let note_element_id = notes_doc
-            .root()
-            .children
-            .iter()
-            .find_map(|child| match child {
-                XmlNode::Element(element)
-                    if element.name == kind.note_tag()
-                        && element
-                            .attributes
-                            .iter()
-                            .any(|attr| attr.name == "w:id" && attr.value == note_id) =>
-                {
-                    Some(element.id)
-                }
-                _ => None,
-            })
-            .ok_or_else(|| format!("{} {note_id} was not found", kind.story()))?;
-
-        let mut paragraph_ids = Vec::new();
-        if let Some(note_element) = notes_doc.element(note_element_id) {
-            paragraph_ids =
-                self.note_paragraph_element_ids(kind, note_id, note_element, &notes_doc);
-        }
-        let paragraph_id = paragraph_ids
-            .get(paragraph_ordinal)
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "{} paragraph {paragraph_ordinal} is out of range",
-                    kind.story()
-                )
-            })?;
-
-        self.write_note_paragraph_xml(
-            &part_path,
-            &mut notes_doc,
-            paragraph_id,
-            runs,
-            drawings,
-            &mut note.mark,
-        )
+        let (mut raw, id) = match note.source.take().filter(|(part, _, _)| part == &part_path) {
+            Some((_, raw, id)) => (raw, id),
+            None => {
+                let existing = self
+                    .parts
+                    .get(&part_path)
+                    .ok_or_else(|| format!("missing {part_path}"))?;
+                #[cfg(test)]
+                NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+                let raw =
+                    DocxXmlDocument::parse(&existing.content).map_err(|err| err.to_string())?;
+                let id = self
+                    .note_paragraph_xml_id(index, &raw)
+                    .ok_or_else(|| "note paragraph XML is missing".to_string())?;
+                (raw, id)
+            }
+        };
+        self.write_note_paragraph_xml(&part_path, &mut raw, id, index, drawings, &mut note.mark)
     }
 
     fn write_note_paragraph_xml(
@@ -44394,11 +44321,15 @@ impl WordDocument {
         part_path: &str,
         notes_doc: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
-        mut runs: Vec<Run>,
+        index: usize,
         drawings: DrawingsToUpdate,
         mark: &mut Option<usize>,
     ) -> Result<(), String> {
-        Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, &mut runs, drawings)?;
+        let runs = &self
+            .paragraph(index)
+            .ok_or("note paragraph is missing")?
+            .runs;
+        Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, runs, drawings)?;
         let mark_written =
             mark.is_some_and(|index| self.try_sync_note_mark_in(notes_doc, paragraph_id, index));
         if !mark_written {
@@ -44434,33 +44365,79 @@ impl WordDocument {
     fn rebuild_note_paragraph_children(
         notes_doc: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
-        runs: &mut [Run],
+        runs: &[Run],
         drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
-        let old_children = {
-            let paragraph_element = notes_doc
-                .element_mut(paragraph_id)
-                .ok_or_else(|| "failed to locate note paragraph".to_string())?;
-            std::mem::take(&mut paragraph_element.children)
-        };
-        let mut new_children =
-            Self::build_paragraph_children_in(notes_doc, old_children, runs, drawings, &[]);
+        let paragraph = notes_doc
+            .element_mut(paragraph_id)
+            .ok_or_else(|| "failed to locate note paragraph".to_string())?;
+        let old_children = std::mem::take(&mut paragraph.children);
+        let new_children =
+            Self::build_note_paragraph_children(notes_doc, old_children, runs, drawings);
+        if let Some(paragraph) = notes_doc.element_mut(paragraph_id) {
+            paragraph.children = new_children;
+        }
+        Ok(())
+    }
+
+    fn build_note_paragraph_children(
+        doc: &mut DocxXmlDocument,
+        mut old_children: Vec<XmlNode>,
+        runs: &[Run],
+        drawings: DrawingsToUpdate,
+    ) -> Vec<XmlNode> {
+        let properties_count = usize::from(matches!(
+            old_children.first(),
+            Some(XmlNode::Element(element)) if element.name == "w:pPr"
+        ));
+        // Plain note runs have no local bindings to retain. With only direct
+        // text runs in the source, the general writer emits these same runs
+        // and drops the old ones. Build them from borrowed model runs.
+        if runs.iter().any(|run| !run.text.is_empty())
+            && runs.iter().all(Self::can_defer_note_run_write)
+            && old_children[properties_count..]
+                .iter()
+                .all(Self::is_plain_note_run_element)
+        {
+            old_children.truncate(properties_count);
+            old_children.reserve(runs.len());
+            old_children.extend(runs.iter().filter_map(|run| {
+                let (element, _) = Self::create_run_element(doc, run)?;
+                Some(XmlNode::Element(element))
+            }));
+            return old_children;
+        }
+
+        // A note part's node IDs are local to this parse. The general writer
+        // attaches them to a temporary model while it matches source nodes.
+        let mut runs = runs.to_vec();
+        let mut children =
+            Self::build_paragraph_children_in(doc, old_children, &mut runs, drawings, &[]);
         // The generic writer prunes contentless runs. An empty text run in
-        // a styled note still carries the paragraph's inherited font metrics;
-        // retain it so saving/reopening agrees with the in-memory paragraph.
+        // a styled note still carries the paragraph's inherited font metrics.
         if runs.iter().all(|run| run.text.is_empty())
             && runs
                 .iter()
                 .any(|run| run.node_id.is_none() && run.field.is_none() && run.math.is_none())
         {
-            let (text, _) = Self::create_text_element(notes_doc, "", "w:t");
-            let run = notes_doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
-            new_children.push(XmlNode::Element(run));
+            let (text, _) = Self::create_text_element(doc, "", "w:t");
+            let run = doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
+            children.push(XmlNode::Element(run));
         }
-        if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
-            paragraph_element.children = new_children;
-        }
-        Ok(())
+        children
+    }
+
+    fn is_plain_note_run_element(node: &XmlNode) -> bool {
+        let XmlNode::Element(run) = node else {
+            return false;
+        };
+        run.name == "w:r"
+            && run.children.iter().all(|child| {
+                matches!(child, XmlNode::Element(element) if matches!(
+                    element.name.as_str(),
+                    "w:rPr" | "w:t" | "w:tab" | "w:br" | "w:cr" | "w:footnoteRef" | "w:endnoteRef"
+                ))
+            })
     }
 
     /// A story part other than the main document (a note or header/footer
