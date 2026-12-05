@@ -55,7 +55,13 @@ def small_picture_border_variants():
         yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
 
 
-def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2):
+def column_picture_border_variants(layout):
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), (147, 153, 163, 173, 190)):
+        yield f'{seed}-border-{mode}-{layout}-page-{height}', seed, mode, height
+
+
+def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None):
     if cases is None:
         cases = bordered_picture_variants()
     for name, seed, mode, height in cases:
@@ -80,6 +86,16 @@ def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2
             r'(<w:pgSz w:w="12240" w:h=")\d+(")', lambda m: m[1] + str(height * 20) + m[2], xml
         )
         assert count == 1, name
+        if column_layout is not None:
+            columns = '<w:cols w:space="720"/>'
+            assert xml.count(columns) == 1, name
+            xml = xml.replace(columns, '<w:cols w:space="720" w:num="2"/>')
+            if column_layout == 'wide-columns':
+                xml = xml.replace('<w:pgSz w:w="12240"', '<w:pgSz w:w="18400"', 1)
+            elif column_layout == 'split-columns':
+                picture_text = xml.index('Paint order sample line 2')
+                properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
+                xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name

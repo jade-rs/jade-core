@@ -2016,7 +2016,8 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
 
 def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
     from generate_windows_bordered_proportional_picture_cases import (
-        aligned_picture_border_variants, bordered_picture_variants, is_border_fit_regression,
+        aligned_picture_border_variants, bordered_picture_variants, column_picture_border_variants,
+        is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
         small_picture_border_variants,
     )
@@ -2032,6 +2033,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         ('proportional-picture-border-keep-lines', '43b67bca76448acbfd859d4950bd79c416e615f87bc61b4ccc13c70a93b6f12d', kept_picture_border_variants()),
         ('proportional-picture-border-keep-next', 'a052997cea345151bf1e7b998b8273400ee4d7e0cc6efeb713aff0837a975949', keep_next_picture_border_variants()),
         ('proportional-picture-border-small', 'db8bdb6f4f81dac18029785e0069ed06bb031125166ac6d2d492cddd6a65b27c', small_picture_border_variants()),
+        ('proportional-picture-border-wide-columns', 'a77284b3fc09f09b07bfece1b9e00d63e741cf8718892505a2a9b1daa6950559', column_picture_border_variants('wide-columns')),
+        ('proportional-picture-border-split-columns', 'bc274f56458b05b371d5e2f55004f53ddc94ec20ae56264797e28c6749dc64e3', column_picture_border_variants('split-columns')),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
