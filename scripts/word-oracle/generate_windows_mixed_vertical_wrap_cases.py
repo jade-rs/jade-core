@@ -52,6 +52,24 @@ def picture_first_square_controls(timing):
         yield name, companion, 'square', 'none', timing, rule, '11'
 
 
+def picture_first_square_overlap_variants():
+    for other, timing, rule, flags in product(
+        ('shape', 'picture'), ('same', 'split'), ('exact', 'auto'), ('00', '01', '10'),
+    ):
+        name = f'word-windows-edge-picture-first-square-none-{other}-{timing}-{rule}-flags{flags}'
+        yield name, other, 'square', 'none', timing, rule, flags
+
+
+def square_overlap_order_variants(first):
+    wrap_pairs = [('none', 'square'), ('square', 'square'), ('none', 'none')]
+    other = 'picture' if first == 'shape' else 'shape'
+    if first == 'shape':
+        wrap_pairs.append(('square', 'none'))
+    for (wrap, other_wrap), timing, flags in product(wrap_pairs, ('same', 'split'), ('00', '11')):
+        name = f'word-windows-edge-line-overlap-order-{first}-{wrap}-{other}-{other_wrap}-{timing}-{flags}'
+        yield name, other, wrap, other_wrap, timing, 'exact', flags
+
+
 def picture_first_square_offset_variants():
     for companion, timing, rule, offset in product(
         ('shape', 'picture'), ('same', 'split'), ('exact', 'auto'), (6, 12),

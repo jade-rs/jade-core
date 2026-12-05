@@ -366,7 +366,11 @@ where
         };
         if !eligible_next().any(|(_, allow)| !allow)
             && !eligible_current().any(|(_, allow)| !allow)
-            && !previous().any(|region| region.drawing_collision.is_some_and(|(allow, _)| !allow))
+            && !previous().any(|region| {
+                region
+                    .drawing_collision
+                    .is_some_and(|options| !options.allow_overlap)
+            })
         {
             return resolved;
         }
@@ -411,8 +415,7 @@ where
                 });
             frames.push(DrawingOverlapFrame::new(
                 transform,
-                allow,
-                effect_extent(drawing.layout()).unwrap_or_default(),
+                DrawingOverlapOptions::new(drawing.layout(), allow),
             ));
         }
         for (object, allow) in eligible_next() {
@@ -433,8 +436,7 @@ where
             );
             let mut frame = DrawingOverlapFrame::new(
                 transform,
-                allow,
-                effect_extent(&object.layout).unwrap_or_default(),
+                DrawingOverlapOptions::new(&object.layout, allow),
             );
             frame.place_after(&frames, self.page_width, !lookahead.modern);
             if frame.transform.x != transform.x || frame.transform.y != transform.y {
