@@ -1,0 +1,59 @@
+"""Generate Windows Word specimens for grouped line-relative drawings."""
+from itertools import product
+
+from generate_windows_line_shape_wrap_cases import drawings_in
+from generate_windows_local_picture_anchor_cases import FIXTURES, LABEL
+from generate_windows_manual_empty_band_cases import replace_second_paragraph
+from generate_windows_mixed_drawing_overlap_cases import mixed_drawing_document
+from generate_windows_picture_stack_cases import set_offset
+from generate_windows_script_cases import write
+
+WRAPS = {
+    'none': '<wp:wrapNone/>',
+    'square': '<wp:wrapSquare wrapText="bothSides"/>',
+    'vertical': '<wp:wrapTopAndBottom/>',
+}
+
+
+def mixed_vertical_wrap_variants():
+    companions = (
+        ('shape', 'none'), ('shape', 'vertical'),
+        ('picture', 'none'), ('picture', 'square'),
+    )
+    for (companion, other_wrap), timing, rule, flags in product(
+        companions, ('same', 'split'), ('exact', 'auto'), ('00', '11'),
+    ):
+        name = f'word-windows-edge-mixed-line-vertical-{companion}-{other_wrap}-{timing}-{rule}-flags{flags}'
+        yield name, companion, 'vertical', other_wrap, timing, rule, flags
+
+
+def mixed_vertical_wrap_control_variants():
+    for companion, timing, rule in product(('shape', 'picture'), ('same', 'split'), ('exact', 'auto')):
+        name = f'word-windows-edge-mixed-line-vertical-control-{companion}-{timing}-{rule}'
+        yield name, companion, 'square', 'none', timing, rule, '11'
+
+
+def generate_mixed_vertical_wrap_cases(output, variants, fixtures=FIXTURES):
+    for name, companion, first_wrap, other_wrap, timing, rule, flags in variants():
+        variant = (name, f'shape-{companion}', 'none', 'same', flags, (117, 72, 134, 85), 15, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+
+        def content(paragraph):
+            first, last = drawings_in(paragraph)
+            first_anchor = set_offset('V', 'line', 0, first[0]).replace(WRAPS['none'], WRAPS[first_wrap])
+            last_anchor = set_offset('V', 'line', 3, last[0]).replace(WRAPS['none'], WRAPS[other_wrap])
+            before = paragraph[:first.start()]
+            label = LABEL.format('Anchor on this line')
+            manual = '<w:r><w:br/></w:r>'
+            if timing == 'split':
+                before += first_anchor + manual + label + last_anchor
+            else:
+                before += manual + label + first_anchor + last_anchor
+            return before + paragraph[last.end():]
+
+        replace_second_paragraph(parts, content)
+        parts['word/document.xml'] = parts['word/document.xml'].replace(
+            b'w:lineRule="exact"', f'w:lineRule="{rule}"'.encode(),
+        )
+        write(output / f'{name}.docx', parts)
+        yield name
