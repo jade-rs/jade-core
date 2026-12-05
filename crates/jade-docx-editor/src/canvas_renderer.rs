@@ -33450,8 +33450,13 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             let bare_raster_column_break = raster_leading_column_break && column_break_marker;
-            let border_spans_empty_column = bare_raster_column_break
-                && (after_leading_picture_column_break || first_border_flow.is_some());
+            let empty_picture_column_break = authored_picture_column_break
+                && break_kind == LineBreakKind::Column
+                && prepared_segments.is_empty()
+                && !has_inline_object;
+            let border_spans_empty_column =
+                (bare_raster_column_break && after_leading_picture_column_break)
+                    || (empty_picture_column_break && first_border_flow.is_some());
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
                 !bare_raster_column_break
                     || border_spans_empty_column
