@@ -9,9 +9,7 @@ use crate::word_document::{
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-use super::paragraph_undo::{
-    commented_body_paragraph, has_ordered_run_controls, ParagraphRangeUndo,
-};
+use super::paragraph_undo::{commented_body_paragraph, needs_inline_xml_undo, ParagraphRangeUndo};
 use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
@@ -594,7 +592,10 @@ impl DeleteTextCommand {
         result?;
         self.single_paragraph_edit = self.previous_snapshot.is_none()
             && self.previous_paragraphs.is_none()
-            && self.in_place.is_none()
+            && self
+                .in_place
+                .as_ref()
+                .is_none_or(|undo| undo.restores_body_paragraph_in_place(ctx.document))
             && !self.raw_xml_undo.restores_xml();
         Ok(())
     }
@@ -857,7 +858,7 @@ impl DeleteTextCommand {
                     delete_end,
                 ))
                 || commented_body_paragraph(ctx, start.paragraph)
-                || has_ordered_run_controls(ctx, start.paragraph)
+                || needs_inline_xml_undo(ctx, start.paragraph)
                 || ctx
                     .document
                     .paragraph(start.paragraph)
@@ -1006,7 +1007,7 @@ impl DeleteTextCommand {
                 .document
                 .paragraph_mut(start.paragraph)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let previous_runs = paragraph.runs.clone();
+            let previous_runs = anchored.is_none().then(|| paragraph.runs.clone());
             apply_text_edit(
                 &mut paragraph.runs,
                 delete_start,
@@ -1019,7 +1020,7 @@ impl DeleteTextCommand {
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
 
             let new_focus = TextPosition::new(start.paragraph, caret_offset);
-            self.previous_runs = Some(previous_runs);
+            self.previous_runs = previous_runs;
             self.keep_anchored_undo(ctx, anchored.take());
             self.previous_selection = previous_selection;
             *ctx.selection = Some(SelectionRange::collapsed(

@@ -50932,8 +50932,7 @@ impl WordDocument {
             return Some(element.clone());
         }
         let mut found = false;
-        let mut kept = element.clone();
-        kept.children = element
+        let children = element
             .children
             .iter()
             .filter_map(|child| match child {
@@ -50946,7 +50945,12 @@ impl WordDocument {
                 other => Some(other.clone()),
             })
             .collect();
-        found.then_some(kept)
+        found.then(|| XmlElement {
+            id: element.id,
+            name: element.name.clone(),
+            attributes: element.attributes.clone(),
+            children,
+        })
     }
 
     fn is_zero_width_field_container(element: &XmlElement) -> bool {
