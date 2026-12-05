@@ -29,7 +29,10 @@ pub fn math_faces_for(faces: &[FontFace], configured_family: Option<&str>) -> Ve
         .filter(|family| !family.trim().is_empty())
         .unwrap_or(MATH_FAMILY);
     let mut selected = Vec::new();
-    for family in [configured, MATH_FAMILY] {
+    let fallback = (jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
+        .then_some(jade_docx_editor::canvas_renderer::WORD_MATH_FALLBACK_FAMILY);
+    for family in [configured, MATH_FAMILY].into_iter().chain(fallback) {
         if selected
             .iter()
             .any(|face: &FontFace| face.family.eq_ignore_ascii_case(family))

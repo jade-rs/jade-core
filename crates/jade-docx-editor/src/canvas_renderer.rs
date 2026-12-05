@@ -20985,6 +20985,10 @@ where
             options,
             #[cfg(feature = "opentype-math")]
             self.math_fonts.get(style.family).map(Rc::as_ref),
+            #[cfg(feature = "opentype-math")]
+            self.math_fonts
+                .get(WORD_MATH_FALLBACK_FAMILY)
+                .map(Rc::as_ref),
         )
     }
 
