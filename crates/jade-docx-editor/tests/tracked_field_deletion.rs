@@ -802,6 +802,21 @@ fn a_whole_field_i_inserted_goes_outright() {
     }
 }
 
+#[test]
+fn a_whole_field_inside_a_container_i_inserted_goes_outright() {
+    for wrap in [Wrap::Hyperlink, Wrap::Sdt] {
+        let inserted = ins(50, "Me", &wrapped(SIMPLE, wrap));
+        let after = delete_whole_field(&inserted);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        let parsed = parse(&saved);
+        assert!(
+            !parsed.descendants().any(|node| is_field_part(&node)),
+            "{wrap:?}: {saved}"
+        );
+        check_no_field_either_way(&after, "XY", "XabY", &inserted);
+    }
+}
+
 /// A whole field another author inserted stays that insertion, deleted:
 /// every part of it is saved in a deletion inside the insertion, and
 /// neither accepting nor rejecting every change leaves the field.
