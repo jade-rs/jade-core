@@ -3269,18 +3269,32 @@ const CP932_DOUBLE_BYTE_SYMBOLS: &[(u32, u32)] = &[
     (0x266A, 0x266A), (0x266D, 0x266D), (0x266F, 0x266F),
 ];
 
+const CP932_SYMBOL_FIRST: u32 = CP932_DOUBLE_BYTE_SYMBOLS[0].0;
+const CP932_SYMBOL_LAST: u32 = CP932_DOUBLE_BYTE_SYMBOLS[CP932_DOUBLE_BYTE_SYMBOLS.len() - 1].1;
+const CP932_SYMBOL_WORDS: usize = ((CP932_SYMBOL_LAST - CP932_SYMBOL_FIRST) / 64 + 1) as usize;
+
+// Build the lookup from the decoder-checked ranges so there is only one
+// source for the repertoire. A lookup touches at most one word of the bitmap.
+const CP932_SYMBOL_BITMAP: [u64; CP932_SYMBOL_WORDS] = {
+    let mut bitmap = [0; CP932_SYMBOL_WORDS];
+    let mut index = 0;
+    while index < CP932_DOUBLE_BYTE_SYMBOLS.len() {
+        let (start, end) = CP932_DOUBLE_BYTE_SYMBOLS[index];
+        let mut offset = start - CP932_SYMBOL_FIRST;
+        while offset <= end - CP932_SYMBOL_FIRST {
+            bitmap[(offset / 64) as usize] |= 1 << (offset % 64);
+            offset += 1;
+        }
+        index += 1;
+    }
+    bitmap
+};
+
 fn is_cp932_double_byte_symbol(scalar: u32) -> bool {
-    CP932_DOUBLE_BYTE_SYMBOLS
-        .binary_search_by(|&(start, end)| {
-            if end < scalar {
-                std::cmp::Ordering::Less
-            } else if start > scalar {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
+    let offset = scalar.wrapping_sub(CP932_SYMBOL_FIRST);
+    CP932_SYMBOL_BITMAP
+        .get((offset / 64) as usize)
+        .is_some_and(|word| word & (1 << (offset % 64)) != 0)
 }
 
 /// The cell a single-scalar grapheme occupies in a Word fixed-pitch face, in
