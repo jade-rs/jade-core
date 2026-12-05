@@ -26260,6 +26260,15 @@ where
                 )
             });
         let mut lookaheads = std::mem::take(&mut self.float_lookahead);
+        let mut destination_page_lookahead = lookaheads
+            .iter()
+            .position(float_lookahead::FloatLookahead::after_page_break)
+            .map(|index| lookaheads.remove(index))
+            .filter(|_| spacing_eligible)
+            .and_then(|lookahead| {
+                let offset = layout_text.rfind(PAGE_BREAK_CHAR)? + PAGE_BREAK_CHAR.len_utf8();
+                (!layout_text[offset..].trim().is_empty()).then_some((offset, lookahead))
+            });
         let float_word_compatibility = paragraph_style.east_asian_rules.compatibility_mode;
         if spacing_eligible
             && (!future_table_exclusions.is_empty()
@@ -26444,6 +26453,13 @@ where
                 );
             }
         }
+        let bottom_border = paragraph_box_borders.map_or(0.0, |borders| {
+            points_to_px(if border_box_continues {
+                word_paragraph_between_border_extent_pt(borders.between.as_ref())
+            } else {
+                word_paragraph_border_extent_pt(borders.bottom.as_ref())
+            })
+        });
         if spacing_eligible && (!lookaheads.is_empty() || table_space_after > 0.0) {
             let natural_lines = self.wrap_text_into_lines_cached(
                 &layout_text,
@@ -26468,13 +26484,6 @@ where
                 object_line_extra_px,
                 numbering_ascent,
             );
-            let bottom_border = paragraph_box_borders.map_or(0.0, |borders| {
-                points_to_px(if border_box_continues {
-                    word_paragraph_between_border_extent_pt(borders.between.as_ref())
-                } else {
-                    word_paragraph_border_extent_pt(borders.bottom.as_ref())
-                })
-            });
             let paragraph_bottom = self.current_y + natural_height + bottom_border;
             let table_spacing = (table_space_after > 0.0
                 && self.active_float_exclusions.iter().any(|entry| {
@@ -26655,6 +26664,7 @@ where
             .iter()
             .any(|bounds| bounds.fixed_wrap_span.is_some());
         let replan_fixed_breaks = owns_fixed_clearance
+            || destination_page_lookahead.is_some()
             || !before_break_exclusions.is_empty()
             || !fixed_column_lookahead.is_empty()
             || self.continuous_anchor_advance
@@ -26813,6 +26823,7 @@ where
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
+            let mut destination_page_exclusions = None;
             let lines_start = (self.current_page_number, self.current_y, self.column_index);
             let leading_break_bytes = if replan_fixed_breaks {
                 layout_text.len()
@@ -26912,6 +26923,11 @@ where
                     let style = adjusted_style.get_or_insert_with(|| paragraph_style.clone());
                     let nearby = if self.current_page_number == lines_start.0 {
                         fixed_column_lookahead.as_slice()
+                    } else if let Some((_, bounds)) = destination_page_exclusions
+                        .as_ref()
+                        .filter(|(page, _)| *page == self.current_page_number)
+                    {
+                        Vec::as_slice(bounds)
                     } else {
                         &[]
                     };
@@ -26926,6 +26942,107 @@ where
                         None,
                         float_line_bottom_leading,
                     );
+                }
+                // The next paragraph's fixed drawing can wrap the text after
+                // the last page break, once the destination page is open.
+                let destination_lookahead = destination_page_lookahead
+                    .take_if(|(offset, _)| {
+                        *offset == resume_from && self.current_page_number != lines_start.0
+                    })
+                    .and_then(|(_, mut lookahead)| {
+                        self.position_after_page_break_lookahead(&mut lookahead, text)
+                            .then_some(lookahead)
+                    });
+                if let Some(lookahead) = destination_lookahead {
+                    let style = adjusted_style.get_or_insert_with(|| paragraph_style.clone());
+                    let natural = self.wrap_text_into_lines_cached(
+                        text,
+                        &styles,
+                        wrap_x,
+                        style,
+                        resume_from,
+                        column_right,
+                    )?;
+                    let numbering_ascent = pending_numbering
+                        .as_ref()
+                        .filter(|_| {
+                            style.word_grid_line_sizing.is_some()
+                                || style.word_proportional_line_sizing.is_some()
+                        })
+                        .and_then(|numbering| self.numbering_first_line_ascent(numbering));
+                    let height_of = |lines: &[WrappedLine], style: &ParagraphStyle| {
+                        WrappedLine::physical_height_px(
+                            lines,
+                            style,
+                            line_height,
+                            paragraph_mark_font_box,
+                            object_line_extra_px,
+                            numbering_ascent,
+                        )
+                    };
+                    let transforms = self.windows_lookahead_collision_transforms(
+                        &lookahead,
+                        paragraph_index,
+                        &[],
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        FloatingImageAnchors {
+                            paragraph_top: self.current_y,
+                            line_height,
+                            column: Some((self.current_column_x(), self.current_column_width())),
+                            text: None,
+                            resolved: None,
+                        },
+                    );
+                    if let Some(bounds) = self.float_lookahead_exclusions(
+                        &lookahead,
+                        paragraph_index,
+                        &natural,
+                        wrap_x,
+                        column_right - style.right_indent,
+                        style,
+                        self.current_y,
+                        self.current_y,
+                        height_of(&natural, style),
+                        bottom_border,
+                        line_height,
+                        float_line_bottom_leading,
+                        &transforms,
+                    ) {
+                        let mut cleared = style.clone();
+                        cleared.float_line_segments = self.plan_paragraph_float_segments(
+                            self.current_y,
+                            line_height,
+                            wrap_x,
+                            column_right - style.right_indent,
+                            &bounds,
+                            contour_font_box,
+                            style.word_grid_line_sizing.is_none(),
+                            None,
+                            float_line_bottom_leading,
+                        );
+                        let lines = self.wrap_text_into_lines_cached(
+                            text,
+                            &styles,
+                            wrap_x,
+                            &cleared,
+                            resume_from,
+                            column_right,
+                        )?;
+                        if self.lookahead_anchor_stays_in_flow(
+                            &lookahead,
+                            height_of(&lines, &cleared),
+                            bottom_border,
+                            options,
+                            numbering_part,
+                            numbering_counter,
+                            deleted_numbering_offsets,
+                            section_index,
+                        )? {
+                            *style = cleared;
+                            destination_page_exclusions = Some((self.current_page_number, bounds));
+                        }
+                    }
                 }
                 let wrap_style = adjusted_style.as_ref().unwrap_or(&paragraph_style);
                 self.pending_change_marks = (paragraph_index, Vec::new());
