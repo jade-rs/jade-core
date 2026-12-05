@@ -42602,7 +42602,7 @@ impl WordDocument {
         restyled: &[XmlNodeId],
         selects_mark: bool,
         pending: &mut Option<NoteRunBatch>,
-        character_styles: Option<&[(usize, Option<Rc<str>>)]>,
+        mut character_styles: Option<&[CharacterStyleChange]>,
     ) {
         let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
             Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
@@ -42655,7 +42655,7 @@ impl WordDocument {
             }) {
                 // Style inheritance reads the original direct properties of
                 // this paragraph from the same tree that will be written.
-                if let Some(changes) = character_styles {
+                if let Some(changes) = character_styles.take() {
                     self.restyle_runs_character_style(index, changes, Some((&batch.raw, id)));
                 }
                 let mut runs = self.paragraph(index).unwrap().runs.clone();
@@ -43146,9 +43146,20 @@ impl WordDocument {
     ) -> Option<(NoteParagraphXml, Vec<Option<XmlNodeId>>)> {
         let source = self.note_paragraph_xml(index)?;
         let (_, raw, id) = &source;
-        let bound = formatting_revisions::bind_note_paragraph(paragraph, raw, *id);
-        let ids = bound.runs.iter().map(|run| run.node_id).collect();
+        let ids = Self::bind_note_run_xml_ids(paragraph, raw, *id);
         Some((source, ids))
+    }
+
+    fn bind_note_run_xml_ids(
+        paragraph: &Paragraph,
+        raw: &DocxXmlDocument,
+        id: XmlNodeId,
+    ) -> Vec<Option<XmlNodeId>> {
+        formatting_revisions::bind_note_paragraph(paragraph, raw, id)
+            .runs
+            .iter()
+            .map(|run| run.node_id)
+            .collect()
     }
 
     /// Gives the runs at `runs` of `paragraph_index`, which were styled by
@@ -43297,7 +43308,7 @@ impl WordDocument {
     fn restyle_runs_character_style(
         &mut self,
         paragraph_index: usize,
-        changes: &[(usize, Option<Rc<str>>)],
+        changes: &[CharacterStyleChange],
         note: Option<(&DocxXmlDocument, XmlNodeId)>,
     ) {
         if changes.is_empty() {
@@ -43313,8 +43324,7 @@ impl WordDocument {
             .properties
             .as_ref()
             .and_then(|props| props.style.as_deref());
-        let bound =
-            note.map(|(raw, id)| formatting_revisions::bind_note_paragraph(paragraph, raw, id));
+        let ids = note.map(|(raw, id)| Self::bind_note_run_xml_ids(paragraph, raw, id));
         let raw = note.map(|(raw, _)| raw).or(self.raw_document.as_ref());
         let resolve_inherited = |style| {
             let character = RunProperties {
@@ -43357,9 +43367,7 @@ impl WordDocument {
                 uncached = resolve_pair();
                 &uncached
             };
-            let id = bound
-                .as_ref()
-                .map_or(run.node_id, |source| source.runs[*index].node_id);
+            let id = ids.as_ref().map_or(run.node_id, |ids| ids[*index]);
             let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
             rebase_run_style_properties(&mut props, old, new, declared);
@@ -43382,7 +43390,7 @@ impl WordDocument {
     pub(crate) fn sync_character_style_runs(
         &mut self,
         paragraph_index: usize,
-        changes: &[(usize, Option<Rc<str>>)],
+        changes: &[CharacterStyleChange],
         restyled_runs: &[XmlNodeId],
         selects_mark: bool,
         pending: &mut Option<NoteRunBatch>,
@@ -53154,6 +53162,9 @@ pub(crate) struct NoteParts {
     footnotes: Option<Option<(String, DocxXmlDocument)>>,
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
 }
+
+/// Run index and its previous character style.
+pub(crate) type CharacterStyleChange = (usize, Option<Rc<str>>);
 
 /// A notes part with adjacent character-formatting writes pending.
 pub(crate) struct NoteRunBatch {
