@@ -2,7 +2,7 @@ use super::{Cow, InlineCluster, TextSegment};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
-pub(super) struct FlexibleRasterLine {
+pub(super) struct FlexibleWordLine {
     pub(super) anchor: f64,
     pub(super) height: f64,
     pub(super) leading: f64,

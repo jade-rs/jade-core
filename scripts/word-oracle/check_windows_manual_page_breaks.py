@@ -1953,6 +1953,19 @@ def check_word_content_compatibility(output_dir, native_executable, system_fonts
         )
 
 
+def check_proportional_line_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_proportional_line_alignment_cases import proportional_variants
+
+    for group, digest, pictures in (
+        ('proportional-pictures', '4deb049ff9ebb6b97596b8b0bd3ca20af8e31fffa863609623d8765f0f79ba08', True),
+        ('proportional-text', '9109cba1b4952848c1df288edbae39d7b3154ced69d3e2408c1f4c271bd83b62', False),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, proportional_variants(pictures), output_dir, native_executable,
+            system_fonts, total_pictures=2 if pictures else 0,
+        )
+
+
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_flexible_line_alignment_cases import (
         flexible_picture_font_variants, flexible_picture_variants, flexible_text_variants,
@@ -2538,6 +2551,7 @@ def check(output_dir, native_executable, system_fonts):
     check_inline_picture_pairs(output_dir, native_executable, system_fonts)
     check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
     check_word_content_compatibility(output_dir, native_executable, system_fonts)
+    check_proportional_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
