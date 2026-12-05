@@ -66010,6 +66010,18 @@
     {
       "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-plain-page-172",
       "docx_sha256": "a7d06b0ad0192d24dab5538b26c578717dc0bbba82d2de89f9c6d2b8ca210321"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-360-align-baseline-28-keep-lines-page-153",
+      "docx_sha256": "cc7627ce43544597ac0d019b814d1ee00379ed4380b193c7d06ec6e8d68ae2e3"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-360-align-baseline-28-keep-lines-page-172",
+      "docx_sha256": "a2f597d1b05c82de4b78d6680be5f26f6aea76a22703427a9089393559cc1cd3"
+    },
+    {
+      "fixture": "word-windows-inline-pair-auto-480-align-baseline-28-keep-lines-page-153",
+      "docx_sha256": "c52dfff84714a640fb3e2e55f1234bcd203bf7490c504209c3c276a1edc5a294"
     }
   ]
 }
