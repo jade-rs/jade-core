@@ -1,3 +1,5 @@
+use rustc_hash::FxHashMap;
+
 use crate::document::Run;
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 
@@ -70,18 +72,7 @@ pub(crate) fn restore_paragraph_runs(
         // Formatting edits keep run ids, so a restored run can land on an
         // element whose `w:rPr` the edit rewrote; rebuild those. Drawings are
         // not changed by these edits and keep their source XML.
-        let restyled: Vec<XmlNodeId> = backup
-            .runs
-            .iter()
-            .filter_map(|restored| {
-                let id = restored.node_id?;
-                let current = paragraph
-                    .runs
-                    .iter()
-                    .find(|current| current.node_id == Some(id))?;
-                (current.properties != restored.properties).then_some(id)
-            })
-            .collect();
+        let restyled = restyled_run_ids(&paragraph.runs, &backup.runs);
         paragraph.runs = backup.runs.clone();
         ctx.document
             .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
@@ -101,6 +92,33 @@ pub(crate) fn restore_paragraph_runs(
         }
     }
     Ok(())
+}
+
+fn restyled_run_ids(current: &[Run], restored: &[Run]) -> Vec<XmlNodeId> {
+    // Short paragraphs cost less to scan. In long ones, reuse the first
+    // binding for each id, just as the ordered search does after a run split.
+    let current_by_id = (current.len().min(restored.len()) > 48).then(|| {
+        let mut by_id = FxHashMap::with_capacity_and_hasher(current.len(), Default::default());
+        for run in current {
+            if let Some(id) = run.node_id {
+                by_id.entry(id).or_insert(run);
+            }
+        }
+        by_id
+    });
+    restored
+        .iter()
+        .filter_map(|run| {
+            let id = run.node_id?;
+            let current = match &current_by_id {
+                Some(by_id) => by_id.get(&id).copied(),
+                None => current
+                    .iter()
+                    .find(|candidate| candidate.node_id == Some(id)),
+            }?;
+            (current.properties != run.properties).then_some(id)
+        })
+        .collect()
 }
 
 fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXmlBackup)> {
@@ -137,5 +155,47 @@ fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: &[(XmlNodeId, RunXmlBac
             }
         }
         raw.rebuild_index_for_subtree(*id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::RunProperties;
+
+    #[test]
+    fn formatting_undo_matches_first_current_binding_and_keeps_restore_order() {
+        let run: Run = serde_json::from_str(r#"{"text":"abc"}"#).unwrap();
+        let with_id = |number| Run {
+            node_id: Some(XmlNodeId::new(number)),
+            ..run.clone()
+        };
+        let bold = |run| Run {
+            properties: Some(RunProperties {
+                bold: Some(true),
+                ..Default::default()
+            }),
+            ..run
+        };
+        let mut current = vec![
+            with_id(1),
+            bold(with_id(1)),
+            with_id(2),
+            with_id(3),
+            bold(run.clone()),
+        ];
+        let mut restored = vec![
+            bold(with_id(3)),
+            with_id(1),
+            bold(with_id(2)),
+            bold(with_id(9)),
+            bold(with_id(3)),
+            run.clone(),
+        ];
+        let expected = [XmlNodeId::new(3), XmlNodeId::new(2), XmlNodeId::new(3)];
+        assert_eq!(restyled_run_ids(&current, &restored), expected);
+        current.extend(std::iter::repeat_n(run.clone(), 64));
+        restored.extend(std::iter::repeat_n(run, 64));
+        assert_eq!(restyled_run_ids(&current, &restored), expected);
     }
 }
