@@ -88,7 +88,7 @@ fn structure_node(tag: &PdfTag) -> skia_safe::pdf::StructureElementNode {
 
 use skia_safe::{
     path::AddPathMode, surfaces, Canvas, Color, Color4f, Font, FontMgr, Matrix, Paint, Path,
-    Picture, PictureRecorder, Rect, Surface,
+    Picture, PictureRecorder, Point, Rect, Surface,
 };
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -1031,6 +1031,24 @@ impl SkiaPainter {
             color_glyph.map_or(0.0, |glyph| glyph.baseline_shift)
         };
         let y = baseline - baseline_shift;
+        let style = self.shared.style.borrow();
+        let decorative = recording_scale.is_some() && style.decorative_text;
+        let decorative_contours = vector_pdf && style.decorative_text_path;
+        let stroke_contours =
+            paint.style() == skia_safe::paint::Style::Stroke && style.stroke_text_paths;
+        drop(style);
+        // Single glyphs already have their origin. On a raster surface Skia
+        // can draw them directly without constructing a text blob for each.
+        if glyphs.len() == 1
+            && recording_scale.is_none()
+            && !stroke_contours
+            && !self.shared.preserve_clipped_pdf_text.get()
+        {
+            self.with_canvas(|canvas| {
+                canvas.draw_glyphs_at(glyphs, &[Point::new(0.0, 0.0)][..], (x, y), font, paint);
+            });
+            return;
+        }
         let mut builder = skia_safe::TextBlobBuilder::new();
         if recording_scale.is_none() {
             builder
@@ -1048,12 +1066,6 @@ impl SkiaPainter {
         let Some(blob) = builder.make() else {
             return;
         };
-        let style = self.shared.style.borrow();
-        let decorative = recording_scale.is_some() && style.decorative_text;
-        let decorative_contours = vector_pdf && style.decorative_text_path;
-        let stroke_contours =
-            paint.style() == skia_safe::paint::Style::Stroke && style.stroke_text_paths;
-        drop(style);
         let contour_path = if stroke_contours || decorative_contours {
             let mut widths = vec![0.0; glyphs.len()];
             font.get_widths(glyphs, &mut widths);
