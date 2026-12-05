@@ -1243,6 +1243,31 @@ def check_overlap_boundaries(output_dir, native_executable, system_fonts):
         )
 
 
+def check_fixed_top_bottom_lookahead(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_overlap_boundary_cases import (
+        fixed_top_bottom_pair_variants, fixed_top_bottom_single_variants, three_picture_fixed_top_bottom_variants,
+    )
+
+    pictures = partial(compare_facing_picture_bounds, raster_grid=True,
+                       allow_transparent_padding=True, grid_edge_tolerance=.06)
+    for group, digest, variants, geometry in (
+        ('fixed-top-bottom-lookahead-pairs', '6ca548a3f5692327cd1233f0301aeb6c10307300096ca5555d16e3bacf7e7e3d',
+         fixed_top_bottom_pair_variants(), compare_mixed_drawing_bounds),
+        ('fixed-top-bottom-lookahead-single', 'ad1644d9944de91829fa10eb84833d2447de9226a4adb0ebb5780c6a3cb84c26',
+         fixed_top_bottom_single_variants(), partial(pictures, pictures_per_page=1)),
+        ('three-picture-fixed-top-bottom', 'adf4b7a5ac63f54c33c63ad5edb4d9fe9bcab7b712225582c20275d599182954',
+         three_picture_fixed_top_bottom_variants(), partial(pictures, pictures_per_page=3)),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=geometry,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1748,6 +1773,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts)
     check_three_picture_overlaps(output_dir, native_executable, system_fonts)
     check_overlap_boundaries(output_dir, native_executable, system_fonts)
+    check_fixed_top_bottom_lookahead(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

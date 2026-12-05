@@ -86,3 +86,54 @@ def generate_three_picture_mixed_wrap_cases(output, fixtures=FIXTURES, *, varian
         parts['word/document.xml'] = re.sub(re.escape(WRAPS['none']), lambda _: WRAPS[next(settings)], text).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def fixed_top_bottom_pair_variants():
+    positions = ((914400, '72'), (1020445, '80p35'), (1021080, '80p4'), (1021715, '80p45'), (1066800, '84'))
+    for first, (offset, label), mode in product(('picture', 'shape'), positions, (14, 15)):
+        name = f'word-windows-edge-fixed-top-bottom-lookahead-{first}-y{label}-compat{mode}'
+        yield name, first, offset, mode
+
+
+def fixed_top_bottom_single_variants():
+    positions = ((939800, '74'), (962660, '75p8'), (963295, '75p85'), (965200, '76'), (1003300, '79'), (1041400, '82'))
+    for offset, label in positions:
+        name = f'word-windows-edge-fixed-top-bottom-lookahead-one-picture-auto-y{label}'
+        yield name, offset
+
+
+def fixed_top_bottom_document(fixtures, name, first, offset, mode, *, single=False):
+    variant = (name, f'{first}-picture', 'none', 'same', '11', (117, 72, 134, 89), mode, (42, 42))
+    parts = mixed_drawing_document(fixtures, variant)
+    text = parts['word/document.xml'].decode()
+    drawing = r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor></w:drawing></w:r>'
+    anchor, other = re.finditer(drawing, text)
+    modified = anchor[0].replace(WRAPS['none'], WRAPS['vertical'])
+    modified, count = re.subn(
+        r'(<wp:positionV relativeFrom="page"><wp:posOffset>)914400(</wp:posOffset>)',
+        rf'\g<1>{offset}\2', modified,
+    )
+    assert count == 1, name
+    if single:
+        text = text[:other.start()] + text[other.end():]
+    text = text[:anchor.start()] + modified + text[anchor.end():]
+    if single:
+        text = text.replace('w:lineRule="exact"', 'w:lineRule="auto"')
+    parts['word/document.xml'] = text.encode()
+    return parts
+
+
+def generate_fixed_top_bottom_pair_cases(output, fixtures=FIXTURES):
+    for name, first, offset, mode in fixed_top_bottom_pair_variants():
+        write(output / f'{name}.docx', fixed_top_bottom_document(fixtures, name, first, offset, mode))
+        yield name
+
+
+def generate_fixed_top_bottom_single_cases(output, fixtures=FIXTURES):
+    for name, offset in fixed_top_bottom_single_variants():
+        write(output / f'{name}.docx', fixed_top_bottom_document(fixtures, name, 'picture', offset, 15, single=True))
+        yield name
+
+
+def three_picture_fixed_top_bottom_variants():
+    yield from three_picture_mixed_wrap_variants((('vertical', 'none', 'square'),))

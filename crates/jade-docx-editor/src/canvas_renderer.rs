@@ -4105,10 +4105,10 @@ fn normalized_fill_color(color: &str) -> String {
 fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
     let drawing_wraps = |layout: &RunImageLayout| {
         layout.kind == RunImageKind::Floating
-            && matches!(
+            && (matches!(
                 layout.wrap,
                 WrapMode::Square | WrapMode::Tight | WrapMode::Through
-            )
+            ) || float_lookahead::page_top_bottom_drawing(layout))
     };
     paragraph.runs.iter().any(|run| {
         run.image.as_ref().is_some_and(|image| {
@@ -25933,29 +25933,33 @@ where
         // Modern Windows auto lines test the font box above a top-and-bottom
         // float, not the extra line leading below it. Resolve only faces that
         // actually occur in this paragraph, preserving the Mac and legacy paths.
-        let float_line_bottom_leading = if !mac
-            && paragraph_style
-                .east_asian_rules
-                .compatibility_mode
-                .unwrap_or(15)
-                >= 15
-            && paragraph_style.word_grid_line_sizing.is_none()
-            && spacing_ref
-                .and_then(|spacing| spacing.line_rule.as_deref())
-                .is_none_or(|rule| rule == "auto")
-            && (current_float_exclusions
-                .iter()
-                .any(|bounds| bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY)
-                || self.active_float_exclusions.iter().any(|entry| {
+        let float_line_bottom_leading =
+            if !mac
+                && paragraph_style
+                    .east_asian_rules
+                    .compatibility_mode
+                    .unwrap_or(15)
+                    >= 15
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && spacing_ref
+                    .and_then(|spacing| spacing.line_rule.as_deref())
+                    .is_none_or(|rule| rule == "auto")
+                && (current_float_exclusions.iter().any(|bounds| {
+                    bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY
+                }) || self.active_float_exclusions.iter().any(|entry| {
                     entry.page_number == self.current_page_number
                         && entry.bounds.bottom > self.current_y
                         && entry.bounds.left == f64::NEG_INFINITY
                         && entry.bounds.right == f64::INFINITY
-                })) {
-            self.windows_float_line_bottom_leading(paragraph, line_height)?
-        } else {
-            0.0
-        };
+                }) || self
+                    .float_lookahead
+                    .as_ref()
+                    .is_some_and(|lookahead| lookahead.has_page_top_bottom()))
+            {
+                self.windows_float_line_bottom_leading(paragraph, line_height)?
+            } else {
+                0.0
+            };
         let table_space_after =
             self.floating_table_space_after(paragraph, body_element_index, line_height_points);
         paragraph_style.float_line_segments = self.plan_paragraph_float_segments(
@@ -26393,6 +26397,7 @@ where
                         natural_height,
                         bottom_border,
                         line_height,
+                        float_line_bottom_leading,
                         &next_transforms,
                     )
                 };
