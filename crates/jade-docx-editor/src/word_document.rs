@@ -27,7 +27,7 @@ use crate::common::{OpenXmlPackage, Relationship, RelationshipTypes};
 use crate::document::{
     Body, BodyElement, Bookmark, BorderEdge, ChartKind, ChartSeries, Document, DocumentComment,
     FieldTextCase, FontHint, ImagePosition, Indent, MathElement, MathElementKind, MathParagraph,
-    MathRun, PageBorders, PageNumberType, PageSettings, Paragraph, ParagraphBorders,
+    MathRun, NoteNumbering, PageBorders, PageNumberType, PageSettings, Paragraph, ParagraphBorders,
     ParagraphProperties, PreservedRunProps, RevisionKind, RevisionMark, Run, RunChart, RunField,
     RunFieldKind, RunFitText, RunFonts, RunHyperlink, RunImage, RunImageKind, RunImageLayout,
     RunProperties, RunShapeGroup, RunTextBox, SectionColumns, SectionProperties, SectionRange,
@@ -946,6 +946,7 @@ mod table_wrappers;
 #[cfg(test)]
 thread_local! {
     pub(crate) static SURFACE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NOTE_REFERENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[path = "word_document/references.rs"]
@@ -1490,6 +1491,10 @@ pub struct WordDocument {
     /// so ordinary typing/counting does not scan the entire document.
     #[serde(skip)]
     body_surface_indices: Vec<usize>,
+    /// Numbered reference marks reused while an untracked table conversion
+    /// preserves the order and section of the notes. Keyed by kind and ID.
+    #[serde(skip)]
+    table_note_markers: HashMap<NoteKind, HashMap<String, String>>,
     /// Text counts shown in the status bar. Ordinary typing invalidates one
     /// body paragraph; structural edits rebuild the cache with the surfaces.
     #[serde(skip)]
@@ -2971,6 +2976,7 @@ impl WordDocument {
             raw_document: None,
             paragraph_surfaces: Vec::new(),
             body_surface_indices: Vec::new(),
+            table_note_markers: HashMap::new(),
             text_metrics_cache: RefCell::new(DocumentTextMetricsCache::default()),
             rendered_field_lengths: RenderedFieldLengths::default(),
             revision_session: None,
@@ -5942,6 +5948,7 @@ impl WordDocument {
             raw_document: None,
             paragraph_surfaces: Vec::new(),
             body_surface_indices: Vec::new(),
+            table_note_markers: HashMap::new(),
             text_metrics_cache: RefCell::new(DocumentTextMetricsCache::default()),
             rendered_field_lengths: RenderedFieldLengths::default(),
             revision_session: None,
@@ -16486,6 +16493,7 @@ impl WordDocument {
 
         let part_path = self.resolve_existing_notes_part_path(kind)?;
         self.delete_note_from_part(&part_path, note_id, kind)?;
+        self.table_note_markers.clear();
         if let Some(document) = self.document_mut() {
             match kind {
                 NoteKind::Footnote => document.footnotes.remove(note_id),
@@ -39230,7 +39238,51 @@ impl WordDocument {
     /// body paragraphs and table cells as they appear. Text-box stories retain
     /// their authored references but do not contribute visible markers.
     fn note_reference_marker(&self, kind: NoteKind, note_id: &str) -> Option<String> {
-        let document = self.document.as_ref()?;
+        if let Some(markers) = self.table_note_markers.get(&kind) {
+            return markers.get(note_id).cloned();
+        }
+        self.visit_note_references(kind, |id, numbering| {
+            if id == note_id {
+                ControlFlow::Break(Self::format_note_reference(kind, numbering))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .break_value()
+    }
+
+    fn note_reference_markers(&self, kind: NoteKind) -> HashMap<String, String> {
+        let mut markers = HashMap::new();
+        let _: ControlFlow<()> = self.visit_note_references(kind, |id, numbering| {
+            markers.insert(id.to_owned(), Self::format_note_reference(kind, numbering));
+            ControlFlow::Continue(())
+        });
+        markers
+    }
+
+    fn format_note_reference(kind: NoteKind, numbering: Option<(usize, &NoteNumbering)>) -> String {
+        numbering.map_or_else(String::new, |(ordinal, properties)| {
+            format_note_marker(
+                ordinal,
+                properties.number_format.as_deref(),
+                properties.number_start,
+                kind == NoteKind::Footnote,
+            )
+        })
+    }
+
+    /// Visits each distinct body reference in document order, with its
+    /// ordinal and numbering properties. Custom marks have no ordinal.
+    fn visit_note_references<T>(
+        &self,
+        kind: NoteKind,
+        mut visit: impl FnMut(&str, Option<(usize, &NoteNumbering)>) -> ControlFlow<T>,
+    ) -> ControlFlow<T> {
+        #[cfg(test)]
+        NOTE_REFERENCE_SCANS.with(|count| count.set(count.get() + 1));
+        let Some(document) = self.document.as_ref() else {
+            return ControlFlow::Continue(());
+        };
         let footnote = kind == NoteKind::Footnote;
         let custom_marks = if footnote {
             &document.custom_mark_footnotes
@@ -39258,9 +39310,7 @@ impl WordDocument {
                     }
                     // A custom mark takes no number from the sequence.
                     if custom_marks.contains(id) {
-                        if id == note_id {
-                            return Some(String::new());
-                        }
+                        visit(id, None)?;
                         continue;
                     }
 
@@ -39286,18 +39336,11 @@ impl WordDocument {
                     }
                     ordinal += 1;
                     previous_section = Some(*section_index);
-                    if id == note_id {
-                        return Some(format_note_marker(
-                            ordinal,
-                            properties.number_format.as_deref(),
-                            properties.number_start,
-                            footnote,
-                        ));
-                    }
+                    visit(id, Some((ordinal, properties)))?;
                 }
             }
         }
-        None
+        ControlFlow::Continue(())
     }
 
     pub fn first_text_box_paragraph_for_target(

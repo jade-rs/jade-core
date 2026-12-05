@@ -720,6 +720,9 @@ impl WordDocument {
         // The paragraphs each row gives, cell by cell.
         // Per row, per cell, the cell's paragraphs' XML ids.
         type RowParagraphs = Vec<Vec<Option<XmlNodeId>>>;
+        let mut footnote_refs = 0;
+        let mut endnote_refs = 0;
+        let mut section_break = false;
         let (table_id, rows): (Option<XmlNodeId>, Vec<RowParagraphs>) = {
             let table = self
                 .table_by_order(table_order_index)
@@ -731,7 +734,17 @@ impl WordDocument {
                     let mut paragraphs = Vec::new();
                     for block in &cell.blocks {
                         match block {
-                            BodyElement::Paragraph(paragraph) => paragraphs.push(paragraph.node_id),
+                            BodyElement::Paragraph(paragraph) => {
+                                paragraphs.push(paragraph.node_id);
+                                section_break |= paragraph
+                                    .properties
+                                    .as_ref()
+                                    .is_some_and(|properties| properties.section.is_some());
+                                for run in &paragraph.runs {
+                                    footnote_refs += run.footnote_reference_ids.len();
+                                    endnote_refs += run.endnote_reference_ids.len();
+                                }
+                            }
                             BodyElement::Table(_) => {
                                 return Err(
                                     "a cell holds a table; convert that table to text first"
@@ -832,6 +845,23 @@ impl WordDocument {
             .then(|| self.defer_table_join_removals(body_index, end))
             .flatten();
         let defer_by_row = deferred.is_none() && self.revision_session().is_none();
+        // Joining cells in order preserves the sequence of their note
+        // references, even if a reference moves onto the preceding paragraph.
+        // Section breaks and revisions can change numbering during the edit.
+        if !section_break
+            && self.revision_session().is_none()
+            && footnote_refs + endnote_refs > 1
+            && counts.iter().any(|row| row.len() > 1)
+        {
+            self.table_note_markers = [
+                (NoteKind::Footnote, footnote_refs),
+                (NoteKind::Endnote, endnote_refs),
+            ]
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(kind, _)| (kind, self.note_reference_markers(kind)))
+            .collect();
+        }
         let result = (|| {
             let mut row_start = end;
             for row in counts.iter().rev() {
@@ -871,6 +901,7 @@ impl WordDocument {
             }
             Ok(())
         })();
+        self.table_note_markers.clear();
         if let Some(deferred) = deferred {
             self.finish_deferred_body_paragraph_removals(deferred)?;
         }
@@ -3162,7 +3193,10 @@ mod tests {
             let mut batched = load(&source);
             let index_before = DocxXmlDocument::full_index_rebuilds();
             let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            let notes_before = crate::word_document::NOTE_REFERENCE_SCANS.with(|count| count.get());
             apply(&mut batched, convert_first_table_with_tabs());
+            let notes_after = crate::word_document::NOTE_REFERENCE_SCANS.with(|count| count.get());
+            assert_eq!(notes_after - notes_before, 1, "{rows} rows");
             let walks = (
                 DocxXmlDocument::full_index_rebuilds() - index_before,
                 crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
@@ -3186,6 +3220,62 @@ mod tests {
             walks
         };
         assert_eq!(qualify(12), qualify(36));
+    }
+
+    #[test]
+    fn conversion_reuses_numbering_for_notes_that_move_to_another_cell_paragraph() {
+        let table = table(&[&["a", "b", "c"], &["d", "e", "f"]]);
+        let body = format!(
+            r#"<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/></w:sectPr></w:pPr><w:r><w:t>Before</w:t></w:r></w:p>{table}<w:p><w:r><w:t>After</w:t></w:r></w:p>"#
+        );
+        let mut document = load(&package(&body, None));
+        let last = document.insert_footnote_at(6, 1, "Later footnote").unwrap();
+        let end = document.insert_endnote_at(5, 1, "Endnote").unwrap();
+        let first = document
+            .insert_footnote_at(3, 1, "First table footnote")
+            .unwrap();
+        let before = document
+            .insert_footnote_at(0, 1, "Earlier section")
+            .unwrap();
+        document
+            .set_note_numbering(true, "upperRoman", 8, "eachSect", Some(0))
+            .unwrap();
+        document
+            .set_note_numbering(true, "decimal", 11, "eachSect", Some(1))
+            .unwrap();
+        document
+            .set_note_numbering(false, "lowerLetter", 3, "continuous", Some(1))
+            .unwrap();
+        let source = document.export_docx().unwrap();
+
+        let mut sequential = load(&source);
+        sequential.convert_table_to_text(0, "paragraph").unwrap();
+        for boundary in [5, 4, 2, 1] {
+            sequential
+                .join_body_paragraphs_with(boundary, "\t", None)
+                .unwrap();
+        }
+
+        let mut batched = load(&source);
+        let markers = |document: &WordDocument| {
+            [
+                (NoteKind::Footnote, &before),
+                (NoteKind::Footnote, &first),
+                (NoteKind::Footnote, &last),
+                (NoteKind::Endnote, &end),
+            ]
+            .map(|(kind, id)| document.note_reference_marker(kind, id).unwrap())
+        };
+        let original = markers(&batched);
+        let scans = NOTE_REFERENCE_SCANS.with(|count| count.get());
+        apply(&mut batched, convert_first_table_with_tabs());
+        assert_eq!(NOTE_REFERENCE_SCANS.with(|count| count.get()) - scans, 2);
+        assert!(batched.export_docx().unwrap() == sequential.export_docx().unwrap());
+        assert_eq!(markers(&batched), original);
+        batched
+            .set_note_numbering(true, "lowerLetter", 3, "eachSect", Some(1))
+            .unwrap();
+        assert_ne!(markers(&batched)[1], original[1]);
     }
 
     // No timing thresholds in CI: run this ignored probe with an optimized
