@@ -62174,6 +62174,86 @@
     {
       "fixture": "word-windows-edge-picture-first-vertical-shape-square-split-exact-flags11",
       "docx_sha256": "372fd52b09765d43e75c39edf54fc87db493cd9abf4bdd838f238bc2389ec1c7"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-auto",
+      "docx_sha256": "4da1170c40fb878aa8a79b8936ec77cf543972b998c2932101eb3f7cdcdd2301"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-exact",
+      "docx_sha256": "ede8c71845bd425bad47c93d09484aba92923da6674fb5ff55a2aac3e058756a"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-auto",
+      "docx_sha256": "b2940f9125be6f367bdd2ebaaa21d8b4051d6a41fa36e7570c521e45bbb8ca72"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-exact",
+      "docx_sha256": "36931431c58cb3adc0898cc2f64bf2b3104b1ea489b53a7ae770d02f5f2de664"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-auto-offset12",
+      "docx_sha256": "83abfd4c11545ce53f6127ffcf2d63ab41c951bc0378bfa335dacdfd817d943f"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-auto-offset6",
+      "docx_sha256": "4e575c45f8f5393444e6dd93c6c17000e8bad9b6ea99b622d218f4a60eac5abd"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-exact-offset12",
+      "docx_sha256": "ba4852046d78f033aac16d1ef26d70a6c664d0a4361e0c18b5a009a75268a135"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-exact-offset6",
+      "docx_sha256": "9ac9e0d4da3c1cb94c5b78fa6b5781dd973e605627ebcb12fc36a2f5c81203d9"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-auto-offset12",
+      "docx_sha256": "0656e85df588157d92c256f14069bd6f2e2186899c4ff42ba520025274e235ac"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-auto-offset6",
+      "docx_sha256": "fa22a2abd6d853e264ecc21d2a6036e81660638ac29c3282a3b165b0e2bdb0ef"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-exact-offset12",
+      "docx_sha256": "b6865f14588f20b4a2c4c6f3b8a56d904cc7b411a8b0c41d48edf9786b0d3033"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-split-exact-offset6",
+      "docx_sha256": "9906cf9b2b6c11e6cb57d51dee40d9286e3f29afe1ab2b909d57063b0e43bef5"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-auto-offset12",
+      "docx_sha256": "0b0f4aec93478fa7c2df61d813c1e308f6837b467164fe7476bea877130b0cf1"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-auto-offset6",
+      "docx_sha256": "79466ded6935d935d80d649a15153ea6bb3fa427815fdf7fff8edc2ce497b067"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-exact-offset12",
+      "docx_sha256": "d17bd38d913398589b56181adaf7f9b486ab702cb6da8f2b23fdb2de302a641c"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-exact-offset6",
+      "docx_sha256": "f8464d4f5d5e137b75c2fc6274c604c5040cfb1eaa99b549a674dbd5f8d0a18f"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-auto-offset12",
+      "docx_sha256": "1d7ab9023537a95d9fcf364b467b131c122f583e1cc719cd9cbc7e5906cbe5cb"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-auto-offset6",
+      "docx_sha256": "0df3cd77dec86696c9c2a3b9a8e9fc2203a5d9c037d6f74b7e8d7f8782e8685e"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-exact-offset12",
+      "docx_sha256": "b3dc3c08f0320dcf4fa771cf734167d3853dc9d118911a1a919df6bb2723b235"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-split-exact-offset6",
+      "docx_sha256": "481c725ffa0c0ea09ad182990dd722f10487b39f0b99858e413c460fee640a90"
     }
   ]
 }

@@ -52,6 +52,26 @@ def picture_first_square_controls(timing):
         yield name, companion, 'square', 'none', timing, rule, '11'
 
 
+def picture_first_square_offset_variants():
+    for companion, timing, rule, offset in product(
+        ('shape', 'picture'), ('same', 'split'), ('exact', 'auto'), (6, 12),
+    ):
+        prefix = f'word-windows-edge-picture-first-vertical-control-{companion}-{timing}-{rule}'
+        yield f'{prefix}-offset{offset}', prefix, offset
+
+
+def generate_picture_first_square_offsets(output, fixtures=FIXTURES):
+    for name, seed, offset in picture_first_square_offset_variants():
+        parts = read_seed(fixtures, seed)
+        document = parts['word/document.xml'].decode()
+        first = re.search(r'<wp:anchor\b.*?</wp:anchor>', document)
+        assert first is not None
+        drawing = set_offset('V', 'line', offset, first[0])
+        parts['word/document.xml'] = (document[:first.start()] + drawing + document[first.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
 def generate_mixed_vertical_wrap_cases(output, variants, fixtures=FIXTURES, *, primary='shape'):
     for name, companion, first_wrap, other_wrap, timing, rule, flags in variants():
         variant = (name, f'{primary}-{companion}', 'none', 'same', flags, (117, 72, 134, 85), 15, (42, 42))

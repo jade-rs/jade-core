@@ -25648,6 +25648,23 @@ where
         let mut paragraph_float_exclusions = Vec::new();
         let mut text_anchored_picture_exclusions = HashMap::new();
         let mut early_picture_anchor = None;
+        let grouped_square_pictures = pin_line_anchors
+            && paragraph_style.east_asian_rules.compatibility_mode == Some(15)
+            && float_lookahead::has_line_wrap_companion(paragraph)
+            && floating_images.iter().any(|(run_index, image, _)| {
+                collision_transforms.contains_key(run_index)
+                    && float_lookahead::line_square_picture(image)
+            });
+        let grouped_square_leading = if grouped_square_pictures
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && spacing_ref
+                .and_then(|spacing| spacing.line_rule.as_deref())
+                .is_none_or(|rule| rule == "auto")
+        {
+            self.windows_float_line_bottom_leading(paragraph, line_height)?
+        } else {
+            0.0
+        };
         let unobstructed_picture_paragraph = floating_images.len() == 1
             && floating_text_boxes.is_empty()
             && self.active_float_exclusions.is_empty()
@@ -25741,7 +25758,14 @@ where
                 if uses_text_anchor && early_picture_anchor.is_none() {
                     text_anchored_picture_exclusions.insert(*run_index, bounds.clone());
                 }
-                paragraph_float_exclusions.push((bounds, anchored_to_line(&image.layout)));
+                let grouped_square = grouped_square_pictures
+                    && collision_transforms.contains_key(run_index)
+                    && float_lookahead::line_square_picture(image);
+                paragraph_float_exclusions.push((
+                    bounds,
+                    anchored_to_line(&image.layout),
+                    grouped_square,
+                ));
             }
         }
         for (run_index, text_box, _) in &floating_text_boxes {
@@ -25757,7 +25781,11 @@ where
                     transform,
                     float_anchor_column,
                 ) {
-                    paragraph_float_exclusions.push((bounds, anchored_to_line(&text_box.layout)));
+                    paragraph_float_exclusions.push((
+                        bounds,
+                        anchored_to_line(&text_box.layout),
+                        false,
+                    ));
                 }
                 continue;
             }
@@ -25782,7 +25810,11 @@ where
                 float_anchor_column,
                 None,
             ) {
-                paragraph_float_exclusions.push((bounds, anchored_to_line(&text_box.layout)));
+                paragraph_float_exclusions.push((
+                    bounds,
+                    anchored_to_line(&text_box.layout),
+                    false,
+                ));
             }
         }
         // An object placed from its anchor line does not move that line:
@@ -25792,7 +25824,16 @@ where
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let mut current_float_exclusions = paragraph_float_exclusions
             .iter()
-            .filter_map(|(bounds, line_anchored)| {
+            .filter_map(|(bounds, line_anchored, grouped_square)| {
+                if *grouped_square {
+                    return Some(FloatExclusion {
+                        top: float_lookahead::square_picture_wrap_top(
+                            bounds.top,
+                            grouped_square_leading,
+                        ),
+                        ..bounds.clone()
+                    });
+                }
                 if !(mac && *line_anchored) {
                     return Some(bounds.clone());
                 }
@@ -25825,7 +25866,7 @@ where
         current_float_exclusions.extend_from_slice(&future_table_exclusions);
         let paragraph_float_exclusions = paragraph_float_exclusions
             .into_iter()
-            .map(|(bounds, _)| bounds)
+            .map(|(bounds, _, _)| bounds)
             .collect::<Vec<_>>();
         // Only nongrid Mac contour paragraphs need another font-box lookup;
         // ordinary/grid paragraphs avoid scanning active float metadata here.

@@ -23,6 +23,7 @@ pub(super) struct LookaheadObject {
     height: Option<f64>,
     layout: RunImageLayout,
     allow_overlap: Option<bool>,
+    grouped_square_picture: bool,
 }
 
 /// The floating objects of the next body paragraph, offered to the paragraph
@@ -56,7 +57,8 @@ impl FloatLookahead {
                     && ((multiple && object.allow_overlap == Some(false))
                         || ((multiple
                             || object.kind == FloatingObjectKind::TextBox
-                            || object.layout.wrap == WrapMode::TopAndBottom)
+                            || object.layout.wrap == WrapMode::TopAndBottom
+                            || object.grouped_square_picture)
                             && line_positioned(&object.layout)))
             })
     }
@@ -129,6 +131,25 @@ pub(super) fn grouped_line_top_bottom_picture(image: &RunImage, paragraph: &Para
         && line_top_bottom_drawing(&image.layout)
         && visible_floating_layouts(paragraph).nth(1).is_some()
         && supports_grouped_line_wrap(paragraph)
+}
+
+pub(super) fn has_line_wrap_companion(paragraph: &Paragraph) -> bool {
+    visible_floating_layouts(paragraph)
+        .any(|layout| layout.wrap == WrapMode::None && line_positioned(layout))
+        && supports_grouped_line_wrap(paragraph)
+}
+
+pub(super) fn line_square_picture(image: &RunImage) -> bool {
+    image.data_uri.is_some()
+        && image.chart.is_none()
+        && lookahead_layout(&image.layout)
+        && !image.layout.hidden()
+        && line_positioned(&image.layout)
+}
+
+pub(super) fn square_picture_wrap_top(top: f64, automatic_leading: f64) -> f64 {
+    // The first line must reach the upper clearance edge with its font box.
+    top + automatic_leading + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -239,6 +260,7 @@ where
         {
             return None;
         }
+        let line_wrap_companion = windows_modern && has_line_wrap_companion(anchor);
         let objects = anchor
             .runs
             .iter()
@@ -253,6 +275,7 @@ where
                         height: text_box.height_px,
                         layout: text_box.layout.clone(),
                         allow_overlap: self.windows_shape_overlap_option(text_box),
+                        grouped_square_picture: false,
                     });
                 }
                 let image = run.image.as_ref()?;
@@ -263,6 +286,7 @@ where
                     height: image.height_px,
                     layout: image.layout.clone(),
                     allow_overlap: self.windows_picture_overlap_option(image),
+                    grouped_square_picture: line_wrap_companion && line_square_picture(image),
                 })
             })
             .collect::<Vec<_>>();
@@ -491,7 +515,7 @@ where
                         && region.kind == object.kind
                         && region.page == self.current_page_number
                 })?;
-                let bounds = self.floating_wrap_exclusion_for_transform(
+                let mut bounds = self.floating_wrap_exclusion_for_transform(
                     object.kind,
                     &object.layout,
                     FloatingObjectTransform {
@@ -503,6 +527,9 @@ where
                     },
                     column,
                 )?;
+                if object.grouped_square_picture {
+                    bounds.top = square_picture_wrap_top(bounds.top, trailing_auto_leading);
+                }
                 // Line-relative shapes wrap the preceding paragraph when they
                 // reach its line box, excluding extra automatic leading below it.
                 let wrap_end = if lookahead.modern
