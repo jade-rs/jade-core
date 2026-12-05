@@ -234,12 +234,44 @@ fn formatting_undo_opens_note_parts_only_for_bound_run_snapshots() {
         let before = parses();
         let mut ctx = CommandContext::new(&mut document, &mut selection);
         command.apply(&mut ctx).unwrap();
-        assert_eq!(parses() - before, usize::from(bound), "backup");
+        assert_eq!(parses() - before, 1 + usize::from(bound), "apply");
         assert!(exported_part_xml(ctx.document, "word/footnotes.xml").contains("<w:b/>"));
 
         let before = parses();
         command.undo(&mut ctx).unwrap();
-        assert_eq!(parses() - before, usize::from(bound), "undo");
+        assert_eq!(parses() - before, 1 + usize::from(bound), "undo");
         assert!(!exported_part_xml(ctx.document, "word/footnotes.xml").contains("<w:b/>"));
     }
+}
+
+#[test]
+fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
+    use crate::commands::set_character_style::SetCharacterStyleCommand;
+    use crate::commands::Command;
+
+    let mut document = executor::block_on(WordDocument::load(
+        &build_footnote_docx(),
+        &Options {
+            render_footnotes: true,
+            ..Options::default()
+        },
+    ))
+    .unwrap();
+    document.styles_part = Some(
+        StylesPart::from_xml(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="character" w:styleId="Accent"><w:rPr><w:b/></w:rPr></w:style></w:styles>"#,
+        )
+        .unwrap(),
+    );
+    let index = document.footnote_paragraph_index("2").unwrap();
+    let range = SelectionRange::new(TextPosition::new(index, 2), TextPosition::new(index, 6));
+    let mut command = SetCharacterStyleCommand::new(range, Some("Accent".to_string()));
+    let mut selection = Some(range);
+    let mut ctx = CommandContext::new(&mut document, &mut selection);
+
+    let before = NOTE_PART_PARSES.with(std::cell::Cell::get);
+    command.apply(&mut ctx).unwrap();
+    let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
+    assert!(exported_part_xml(ctx.document, "word/footnotes.xml").contains("w:val=\"Accent\""));
+    assert_eq!(parses, 1, "character style apply should parse the note once");
 }
