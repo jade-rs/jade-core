@@ -44332,9 +44332,8 @@ impl WordDocument {
         Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, runs, drawings)?;
         let mark_written =
             mark.is_some_and(|index| self.try_sync_note_mark_in(notes_doc, paragraph_id, index));
-        if !mark_written {
-            notes_doc.rebuild_index_for_subtree(paragraph_id);
-        }
+        // The caller discards this tree after serialization, which walks
+        // the nodes directly and needs no index for the new run bindings.
         let serialized = self.serialize_story_part(notes_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
         if mark_written {
@@ -44388,7 +44387,8 @@ impl WordDocument {
     ) -> Vec<XmlNode> {
         let properties_count = usize::from(matches!(
             old_children.first(),
-            Some(XmlNode::Element(element)) if element.name == "w:pPr"
+            Some(XmlNode::Element(element))
+                if element.name == "w:pPr" && !Self::element_contains_any_run(element)
         ));
         // Plain note runs have no local bindings to retain. With only direct
         // text runs in the source, the general writer emits these same runs

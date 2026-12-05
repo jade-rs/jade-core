@@ -587,14 +587,22 @@ fn plain_note_write_matches_the_general_writer() {
         .font_size = Some(14.0);
     assert!(runs.iter().all(WordDocument::can_defer_note_run_write));
 
-    for marker in ["", r#"<w:bookmarkStart w:id="8" w:name="Anchor"/>"#] {
+    let spacing = r#"<w:spacing w:after="40"/>"#;
+    for (properties, marker) in [
+        (spacing, ""),
+        (spacing, r#"<w:bookmarkStart w:id="8" w:name="Anchor"/>"#),
+        (
+            r#"<ext:opaque><w:r><w:t>Extension</w:t></w:r></ext:opaque>"#,
+            "",
+        ),
+    ] {
         let source = format!(
             concat!(
-                r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
-                r#"<w:pPr><w:spacing w:after="40"/></w:pPr><w:r><w:footnoteRef/></w:r>"#,
+                r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:ext="urn:test">"#,
+                "<w:pPr>{}</w:pPr><w:r><w:footnoteRef/></w:r>",
                 "{}<w:r><w:tab/><w:t>Original</w:t></w:r></w:p>"
             ),
-            marker
+            properties, marker
         );
         let mut expected = DocxXmlDocument::parse(&source).unwrap();
         let root = expected.root().id;
