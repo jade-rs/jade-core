@@ -38196,9 +38196,33 @@ impl WordDocument {
         &mut self,
         marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>)>,
     ) -> crate::commands::CommandResult<()> {
+        self.restore_mark_xml(
+            marks.into_iter().map(|(index, properties)| {
+                (index, properties, RestoredMarkXml::CharacterProperties)
+            }),
+        )
+    }
+
+    /// Restores the captured paragraph properties as well as their model values.
+    pub(crate) fn restore_paragraph_property_snapshots(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>, Option<XmlElement>)>,
+    ) -> crate::commands::CommandResult<()> {
+        self.restore_mark_xml(
+            marks.into_iter().map(|(index, properties, xml)| {
+                (index, properties, RestoredMarkXml::Snapshot(xml))
+            }),
+        )
+    }
+
+    fn restore_mark_xml(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>, RestoredMarkXml)>,
+    ) -> crate::commands::CommandResult<()> {
         use crate::commands::paragraph_property_sync::{
+            restore_note_paragraph_properties_in, restore_paragraph_properties_xml,
             sync_paragraph_mark_properties_in, sync_paragraph_mark_run_properties_xml,
-            try_sync_note_paragraph_mark,
+            try_restore_note_paragraph_properties_in, try_sync_note_paragraph_mark,
         };
         use crate::commands::CommandError;
 
@@ -38208,7 +38232,7 @@ impl WordDocument {
         };
         let mut marks = marks.into_iter().peekable();
         let mut pending: Option<(NoteKind, String, DocxXmlDocument)> = None;
-        while let Some((index, properties)) = marks.next() {
+        while let Some((index, properties, mark)) = marks.next() {
             let kind = note_kind(self, index);
             if pending
                 .as_ref()
@@ -38228,7 +38252,7 @@ impl WordDocument {
                 let kind = kind.filter(|&kind| {
                     marks
                         .peek()
-                        .is_some_and(|(next, _)| note_kind(self, *next) == Some(kind))
+                        .is_some_and(|(next, _, _)| note_kind(self, *next) == Some(kind))
                 })?;
                 let (part, raw) = self.parse_notes_part(kind)?;
                 Some((kind, part, raw))
@@ -38242,14 +38266,36 @@ impl WordDocument {
                     .and_then(|properties| properties.mark_run_properties.as_ref());
                 if id.is_some_and(|id| {
                     (continuing || raw.follows_schema_rules())
-                        && try_sync_note_paragraph_mark(&mut raw, id, properties)
+                        && match &mark {
+                            RestoredMarkXml::CharacterProperties => {
+                                try_sync_note_paragraph_mark(&mut raw, id, properties)
+                            }
+                            RestoredMarkXml::Snapshot(snapshot) => {
+                                try_restore_note_paragraph_properties_in(
+                                    &mut raw,
+                                    id,
+                                    snapshot.as_ref(),
+                                )
+                            }
+                        }
                 }) {
                     pending = Some((kind, part, raw));
                     continue;
                 }
                 if !continuing {
                     if let Some(id) = id {
-                        sync_paragraph_mark_properties_in(&mut raw, id, properties);
+                        match &mark {
+                            RestoredMarkXml::CharacterProperties => {
+                                sync_paragraph_mark_properties_in(&mut raw, id, properties);
+                            }
+                            RestoredMarkXml::Snapshot(snapshot) => {
+                                restore_note_paragraph_properties_in(
+                                    &mut raw,
+                                    id,
+                                    snapshot.as_ref(),
+                                );
+                            }
+                        }
                         self.save_restored_note_marks(Some((kind, part, raw)));
                     }
                     continue;
@@ -38258,7 +38304,14 @@ impl WordDocument {
                 // of the earlier marks, including any rebuilt paragraph XML.
                 self.save_restored_note_marks(Some((kind, part, raw)));
             }
-            sync_paragraph_mark_run_properties_xml(self, index);
+            match mark {
+                RestoredMarkXml::CharacterProperties => {
+                    sync_paragraph_mark_run_properties_xml(self, index);
+                }
+                RestoredMarkXml::Snapshot(snapshot) => {
+                    restore_paragraph_properties_xml(self, index, snapshot.as_ref());
+                }
+            }
         }
         self.save_restored_note_marks(pending);
         Ok(())
@@ -42579,7 +42632,11 @@ impl WordDocument {
         paragraph_index: usize,
         restyled_runs: &[XmlNodeId],
     ) {
-        self.sync_paragraph_run_properties_with_mark(paragraph_index, restyled_runs, false);
+        self.sync_paragraph_run_properties_in(
+            paragraph_index,
+            restyled_runs,
+            NoteParagraphSync::default(),
+        );
     }
 
     /// Keep one XML tree for adjacent note paragraphs whose formatting
@@ -42592,7 +42649,39 @@ impl WordDocument {
         selects_mark: bool,
         pending: &mut Option<NoteRunBatch>,
     ) {
-        self.sync_formatted_runs(index, next, restyled, selects_mark, pending, None);
+        self.sync_formatted_runs(
+            index,
+            next,
+            restyled,
+            selects_mark,
+            pending,
+            RunFormattingSource::None,
+        );
+    }
+
+    /// Updates the selected runs and captures the mark's source XML for Undo
+    /// while the original paragraph is still available in the same tree.
+    pub(crate) fn sync_font_family_runs(
+        &mut self,
+        index: usize,
+        restyled: &[XmlNodeId],
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) -> Option<XmlElement> {
+        let mut snapshot = None;
+        self.sync_formatted_runs(
+            index,
+            selects_mark.then(|| index + 1),
+            restyled,
+            selects_mark,
+            pending,
+            if selects_mark {
+                RunFormattingSource::CaptureMark(&mut snapshot)
+            } else {
+                RunFormattingSource::None
+            },
+        );
+        snapshot
     }
 
     fn sync_formatted_runs(
@@ -42602,7 +42691,7 @@ impl WordDocument {
         restyled: &[XmlNodeId],
         selects_mark: bool,
         pending: &mut Option<NoteRunBatch>,
-        mut character_styles: Option<&[CharacterStyleChange]>,
+        mut formatting_source: RunFormattingSource<'_>,
     ) {
         let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
             Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
@@ -42653,11 +42742,11 @@ impl WordDocument {
                         .element(id)
                         .is_some_and(|paragraph| !paragraph.contains_revision_elements())
             }) {
-                // Style inheritance reads the original direct properties of
-                // this paragraph from the same tree that will be written.
-                if let Some(changes) = character_styles.take() {
-                    self.restyle_runs_character_style(index, changes, Some((&batch.raw, id)));
-                }
+                self.read_run_formatting_source(
+                    index,
+                    Some((&batch.raw, id)),
+                    std::mem::replace(&mut formatting_source, RunFormattingSource::None),
+                );
                 let mut runs = self.paragraph(index).unwrap().runs.clone();
                 if Self::rebuild_note_paragraph_children(
                     &mut batch.raw,
@@ -42692,14 +42781,46 @@ impl WordDocument {
                 sync.source = Some((batch.part, batch.raw, id));
             }
         }
-        if let Some(changes) = character_styles {
-            if sync.source.is_none() && !changes.is_empty() && self.styles_part.is_some() {
-                sync.source = self.note_paragraph_xml(index);
+        let needs_note_source = match &formatting_source {
+            RunFormattingSource::None => false,
+            RunFormattingSource::CharacterStyles(changes) => {
+                !changes.is_empty() && self.styles_part.is_some()
             }
-            let source = sync.source.as_ref().map(|(_, raw, id)| (raw, *id));
-            self.restyle_runs_character_style(index, changes, source);
+            RunFormattingSource::CaptureMark(_) => true,
+        };
+        if sync.source.is_none() && needs_note_source {
+            sync.source = self.note_paragraph_xml(index);
         }
+        let source = sync.source.as_ref().map(|(_, raw, id)| (raw, *id));
+        self.read_run_formatting_source(index, source, formatting_source);
         self.sync_paragraph_run_properties_in(index, restyled, sync);
+    }
+
+    fn read_run_formatting_source(
+        &mut self,
+        index: usize,
+        note: Option<(&DocxXmlDocument, XmlNodeId)>,
+        formatting_source: RunFormattingSource<'_>,
+    ) {
+        use crate::commands::paragraph_property_sync::{
+            paragraph_properties_xml_in, snapshot_body_or_text_box_properties,
+        };
+
+        match formatting_source {
+            RunFormattingSource::None => {}
+            RunFormattingSource::CharacterStyles(changes) => {
+                self.restyle_runs_character_style(index, changes, note);
+            }
+            RunFormattingSource::CaptureMark(snapshot) => {
+                *snapshot = if let Some((raw, id)) = note {
+                    paragraph_properties_xml_in(raw, id).cloned()
+                } else if self.is_note_paragraph_surface(index) {
+                    None
+                } else {
+                    snapshot_body_or_text_box_properties(self, index)
+                };
+            }
+        }
     }
 
     fn can_defer_note_run_write(run: &Run) -> bool {
@@ -42749,19 +42870,6 @@ impl WordDocument {
                 self.upsert_xml_part_content(&batch.part, xml);
             }
         }
-    }
-
-    pub(crate) fn sync_paragraph_run_properties_with_mark(
-        &mut self,
-        paragraph_index: usize,
-        restyled_runs: &[XmlNodeId],
-        selects_mark: bool,
-    ) {
-        let sync = NoteParagraphSync {
-            source: None,
-            mark: selects_mark.then_some(paragraph_index),
-        };
-        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, sync);
     }
 
     fn sync_paragraph_run_properties_in(
@@ -43401,7 +43509,7 @@ impl WordDocument {
             restyled_runs,
             selects_mark,
             pending,
-            Some(changes),
+            RunFormattingSource::CharacterStyles(changes),
         );
     }
 
@@ -53165,6 +53273,19 @@ pub(crate) struct NoteParts {
 
 /// Run index and its previous character style.
 pub(crate) type CharacterStyleChange = (usize, Option<Rc<str>>);
+
+/// The XML to restore alongside a paragraph's model properties.
+enum RestoredMarkXml {
+    CharacterProperties,
+    Snapshot(Option<XmlElement>),
+}
+
+/// Additional source information read before replacing the runs.
+enum RunFormattingSource<'a> {
+    None,
+    CharacterStyles(&'a [CharacterStyleChange]),
+    CaptureMark(&'a mut Option<XmlElement>),
+}
 
 /// A notes part with adjacent character-formatting writes pending.
 pub(crate) struct NoteRunBatch {

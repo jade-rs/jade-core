@@ -530,26 +530,37 @@ pub(crate) fn snapshot_paragraph_properties_xml(
     word_doc: &WordDocument,
     paragraph_index: usize,
 ) -> Option<XmlElement> {
-    let properties = |raw: &DocxXmlDocument, paragraph_id: XmlNodeId| {
-        raw.element(paragraph_id)?
-            .children
-            .iter()
-            .find_map(|child| match child {
-                XmlNode::Element(element) if element.name == "w:pPr" => Some(element.clone()),
-                _ => None,
-            })
-    };
     if word_doc.is_note_paragraph_surface(paragraph_index) {
         let (_, raw, paragraph_id) = word_doc.note_paragraph_xml(paragraph_index)?;
-        return properties(&raw, paragraph_id);
+        return paragraph_properties_xml_in(&raw, paragraph_id).cloned();
     }
+    snapshot_body_or_text_box_properties(word_doc, paragraph_index)
+}
+
+pub(crate) fn paragraph_properties_xml_in(
+    raw: &DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+) -> Option<&XmlElement> {
+    raw.element(paragraph_id)?
+        .children
+        .iter()
+        .find_map(|child| match child {
+            XmlNode::Element(element) if element.name == "w:pPr" => Some(element),
+            _ => None,
+        })
+}
+
+pub(crate) fn snapshot_body_or_text_box_properties(
+    word_doc: &WordDocument,
+    paragraph_index: usize,
+) -> Option<XmlElement> {
     let paragraph_id = match word_doc.paragraph(paragraph_index)?.node_id {
         Some(paragraph_id) => paragraph_id,
         None => *word_doc
             .text_box_paragraph_element_ids(paragraph_index)
             .first()?,
     };
-    properties(word_doc.raw_document.as_ref()?, paragraph_id)
+    paragraph_properties_xml_in(word_doc.raw_document.as_ref()?, paragraph_id).cloned()
 }
 
 /// Restores a previously captured raw `<w:pPr>` subtree exactly, wherever
@@ -560,22 +571,10 @@ pub(crate) fn restore_paragraph_properties_xml(
     paragraph_index: usize,
     snapshot: Option<&XmlElement>,
 ) {
-    let restore = |raw: &mut DocxXmlDocument, paragraph_id: XmlNodeId| {
-        let Some(paragraph) = raw.element_mut(paragraph_id) else {
-            return;
-        };
-        paragraph
-            .children
-            .retain(|child| !matches!(child, XmlNode::Element(element) if element.name == "w:pPr"));
-        if let Some(properties) = snapshot {
-            paragraph
-                .children
-                .insert(0, XmlNode::Element(properties.clone()));
-        }
-        raw.rebuild_index_for_subtree(paragraph_id);
-    };
     if word_doc.is_note_paragraph_surface(paragraph_index) {
-        let _ = word_doc.update_note_paragraph_xml(paragraph_index, restore);
+        let _ = word_doc.update_note_paragraph_xml(paragraph_index, |raw, id| {
+            restore_note_paragraph_properties_in(raw, id, snapshot);
+        });
         return;
     }
     let Some(paragraph) = word_doc.paragraph(paragraph_index) else {
@@ -589,8 +588,72 @@ pub(crate) fn restore_paragraph_properties_xml(
         return;
     };
     for paragraph_id in targets {
-        restore(raw, paragraph_id);
+        replace_paragraph_properties_in(raw, paragraph_id, snapshot.cloned());
     }
+}
+
+pub(crate) fn restore_note_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    snapshot: Option<&XmlElement>,
+) {
+    // A note snapshot can come from a different parse of the part. Give its
+    // nodes new tree IDs so they cannot overlap an unrelated run or revision.
+    let replacement = snapshot.map(|properties| {
+        raw.create_element(
+            properties.name.clone(),
+            properties.attributes.clone(),
+            properties.children.clone(),
+        )
+    });
+    replace_paragraph_properties_in(raw, paragraph_id, replacement);
+}
+
+pub(crate) fn try_restore_note_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    snapshot: Option<&XmlElement>,
+) -> bool {
+    let Some(paragraph) = raw.element(paragraph_id) else {
+        return false;
+    };
+    if !raw
+        .root()
+        .attributes
+        .iter()
+        .any(|attr| attr.name == "xmlns:w")
+    {
+        return false;
+    }
+    let safe = |element: &XmlElement| {
+        !element.contains_revision_elements() && mark_has_only_word_properties(element)
+    };
+    if snapshot.is_some_and(|element| !safe(element))
+        || paragraph.children.iter().any(|child| {
+            matches!(child, XmlNode::Element(element) if element.name == "w:pPr" && !safe(element))
+        })
+    {
+        return false;
+    }
+    restore_note_paragraph_properties_in(raw, paragraph_id, snapshot);
+    true
+}
+
+fn replace_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    replacement: Option<XmlElement>,
+) {
+    let Some(paragraph) = raw.element_mut(paragraph_id) else {
+        return;
+    };
+    paragraph
+        .children
+        .retain(|child| !matches!(child, XmlNode::Element(element) if element.name == "w:pPr"));
+    if let Some(properties) = replacement {
+        paragraph.children.insert(0, XmlNode::Element(properties));
+    }
+    raw.rebuild_index_for_subtree(paragraph_id);
 }
 
 fn insert_paragraph_property_child(paragraph_properties: &mut XmlElement, child: XmlElement) {
