@@ -202,6 +202,18 @@ def consecutive_wide_picture_column_border_variants():
         yield (name, seed, mode, height), where, count
 
 
+def consecutive_equal_picture_column_border_variants(break_count):
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    modes, height, label = (
+        (('box', 'join-after'), 188, 'double') if break_count == 2 else (('box',), 205, 'triple')
+    )
+    for mode, where, (column_count, layout) in product(
+        modes, ('between', 'closing'), ((2, 'wide-columns'), (3, 'three-columns')),
+    ):
+        name = f'word-windows-picture-{mode}-equal-{column_count}-{where}-{label}'
+        yield (name, seed, mode, height), where, layout
+
+
 def insert_picture_column_break(xml, where, count=1):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')

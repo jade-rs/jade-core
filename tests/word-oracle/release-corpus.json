@@ -68294,6 +68294,54 @@
     {
       "fixture": "word-windows-picture-join-before-wide-closing-3-page-205",
       "docx_sha256": "7d678115a6a26de4de5050f669aa90833a0d5dd764cff735180dacc97fa60d61"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-2-between-double",
+      "docx_sha256": "9551df7a60e9ab961f18bee0aafdc0f739ae255752682c89d5c492a95fc35650"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-2-closing-double",
+      "docx_sha256": "d041bff15f1a8207cdea0b31e26ee8d7aa5a35a7d7f7a4fcdf823b3576af3a62"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-3-between-double",
+      "docx_sha256": "4824a42e3732f7baa09641ae43c1c09bdf5f7b7720a33f5738aed2c94ecbc67e"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-3-closing-double",
+      "docx_sha256": "83be6ec27a8bcd02a48658b152837c13b0affd0e276628058167507078cb26f4"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-equal-2-between-double",
+      "docx_sha256": "1790728e158b091dbba80de3f80190727dbf94bb71dc1a48b4e5fe3d81789523"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-equal-2-closing-double",
+      "docx_sha256": "d6bec714a3199ba7070404a3988700157aa42c84ad30b47de161cee454a434b8"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-equal-3-between-double",
+      "docx_sha256": "f8233db7dd39dd1cb4eea6adec0a2307e81b0b947fd673f1b422cc322bc3e785"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-equal-3-closing-double",
+      "docx_sha256": "c7e62990f5f4d7e7b27368f45e3364e4097660b88b9b934819e51cc2c135b6b2"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-2-between-triple",
+      "docx_sha256": "de7aef48d772947c6862dafd72d660782e208d16a66b2b432524aabcf1b5d333"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-2-closing-triple",
+      "docx_sha256": "4d8252ca0e3a45cfbe7d7a7f27851281e330720ab6257df1643638d9197e43ea"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-3-between-triple",
+      "docx_sha256": "331e4757962f7602988cfff56116677645517a41b4c5ca3cd5d2825a7162d511"
+    },
+    {
+      "fixture": "word-windows-picture-box-equal-3-closing-triple",
+      "docx_sha256": "1ed14b491995453524b37d3525b18329ccd904995e84894106b92443757737ee"
     }
   ]
 }
