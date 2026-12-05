@@ -3594,6 +3594,10 @@ impl ResolvedParagraphBorders {
             })
     }
 
+    fn closing_edge_extent(&self) -> Option<f64> {
+        self.bottom.as_ref().map(|edge| edge.space_px + edge.width_px)
+    }
+
     fn incoming_in_flow(
         &self,
         flow: (usize, usize),
@@ -6130,8 +6134,8 @@ where
     /// Memoizing it (like [`Self::measure_text_cached`]) collapses repeated
     /// graphemes to a single boundary crossing.
     trailing_overhang_cache: RefCell<FxHashMap<u64, f64>>,
-    /// Cache for full typographic line-box heights keyed by font descriptor.
-    font_line_box_height_cache: RefCell<FxHashMap<String, f64>>,
+    /// Shared host samples for ink metrics and typographic line-box heights.
+    vertical_font_sample_cache: RefCell<FxHashMap<String, VerticalFontSample>>,
     /// Cache for paragraph wrap results to avoid redundant measure_text calls.
     paragraph_wrap_cache: Rc<RefCell<ParagraphWrapCache>>,
     line_height_plan_cache: RefCell<line_height_cache::LineHeightPlanCache>,
@@ -6483,6 +6487,13 @@ pub struct WordOracleAdvanceInput {
 /// an ascender, a descender, and an East Asian glyph, so one measurement
 /// covers the extremes of a mixed line.
 const VERTICAL_METRICS_SAMPLE: &str = "Hgあ";
+
+#[derive(Clone, Copy)]
+struct VerticalFontSample {
+    ink_ascent: Option<f64>,
+    ink_descent: Option<f64>,
+    line_box_height: Option<f64>,
+}
 
 /// A cheap key for a box's answer to [`crate::text_box_fit::refits_to_text`] within one layout
 /// pass, beside its run's XML id: its baseline and a hash of its text.
@@ -12105,7 +12116,7 @@ where
             band_guard_control_marks: Cell::new(false),
             band_control_mark_escaped: Cell::new(false),
             trailing_overhang_cache: RefCell::new(FxHashMap::default()),
-            font_line_box_height_cache: RefCell::new(FxHashMap::default()),
+            vertical_font_sample_cache: RefCell::new(FxHashMap::default()),
             paragraph_wrap_cache: Rc::new(RefCell::new(ParagraphWrapCache::default())),
             line_height_plan_cache: RefCell::default(),
             table_autofit_cache: Rc::new(RefCell::new(table::TableAutofitCache::default())),
@@ -12937,7 +12948,7 @@ where
         self.text_measure_cache.borrow_mut().clear();
         self.font_vertical_metrics_cache.borrow_mut().clear();
         self.trailing_overhang_cache.borrow_mut().clear();
-        self.font_line_box_height_cache.borrow_mut().clear();
+        self.vertical_font_sample_cache.borrow_mut().clear();
         self.table_autofit_cache.borrow_mut().clear();
         self.table_text_measure_cache.borrow_mut().clear();
         self.table_trailing_overhang_cache.borrow_mut().clear();
@@ -12974,33 +12985,9 @@ where
             return Ok(metrics);
         }
 
-        self.set_host_font_if_changed(font_descriptor);
-        // Representative sample with ascender/descender and East Asian glyph.
-        let metrics = self.host.measure_text_metrics(VERTICAL_METRICS_SAMPLE)?;
-
-        let ascent = if metrics.actual_bounding_box_ascent.is_finite()
-            && metrics.actual_bounding_box_ascent > 0.0
-        {
-            metrics.actual_bounding_box_ascent
-        } else if metrics.font_bounding_box_ascent.is_finite()
-            && metrics.font_bounding_box_ascent > 0.0
-        {
-            metrics.font_bounding_box_ascent
-        } else {
-            fallback_ascent
-        };
-
-        let descent = if metrics.actual_bounding_box_descent.is_finite()
-            && metrics.actual_bounding_box_descent > 0.0
-        {
-            metrics.actual_bounding_box_descent
-        } else if metrics.font_bounding_box_descent.is_finite()
-            && metrics.font_bounding_box_descent > 0.0
-        {
-            metrics.font_bounding_box_descent
-        } else {
-            fallback_descent
-        };
+        let sample = self.vertical_font_sample(font_descriptor)?;
+        let ascent = sample.ink_ascent.unwrap_or(fallback_ascent);
+        let descent = sample.ink_descent.unwrap_or(fallback_descent);
 
         self.font_vertical_metrics_cache
             .borrow_mut()
@@ -13011,28 +12998,42 @@ where
 
     #[inline]
     fn font_line_box_height_cached(&self, font_descriptor: &str) -> Result<Option<f64>, JsValue> {
-        if let Some(height) = self
-            .font_line_box_height_cache
+        Ok(self.vertical_font_sample(font_descriptor)?.line_box_height)
+    }
+
+    fn vertical_font_sample(&self, font_descriptor: &str) -> Result<VerticalFontSample, JsValue> {
+        if let Some(sample) = self
+            .vertical_font_sample_cache
             .borrow()
             .get(font_descriptor)
             .copied()
         {
-            return Ok(Some(height));
+            return Ok(sample);
         }
 
         self.set_host_font_if_changed(font_descriptor);
         let metrics = self.host.measure_text_metrics(VERTICAL_METRICS_SAMPLE)?;
         let ascent = metrics.font_bounding_box_ascent;
         let descent = metrics.font_bounding_box_descent;
-        if ascent.is_finite() && ascent > 0.0 && descent.is_finite() && descent >= 0.0 {
-            let height = ascent + descent;
-            self.font_line_box_height_cache
+        let positive = |value: f64| (value.is_finite() && value > 0.0).then_some(value);
+        let sample = VerticalFontSample {
+            ink_ascent: positive(metrics.actual_bounding_box_ascent).or_else(|| positive(ascent)),
+            ink_descent: positive(metrics.actual_bounding_box_descent)
+                .or_else(|| positive(descent)),
+            line_box_height: (ascent.is_finite()
+                && ascent > 0.0
+                && descent.is_finite()
+                && descent >= 0.0)
+                .then_some(ascent + descent),
+        };
+        // An incomplete font box must still be retried on the next line-box
+        // request, even if an ink-metrics caller has used its own fallback.
+        if sample.line_box_height.is_some() {
+            self.vertical_font_sample_cache
                 .borrow_mut()
-                .insert(font_descriptor.to_string(), height);
-            return Ok(Some(height));
+                .insert(font_descriptor.to_string(), sample);
         }
-
-        Ok(None)
+        Ok(sample)
     }
 
     /// Sets the canvas font only if it differs from the currently tracked font.
@@ -26367,6 +26368,23 @@ where
         self.deferred_section_page_break |= section_consumes_final_break;
         let object_only =
             has_inline_objects && run_styles.iter().all(|style| style.inline_object.is_some());
+        let proportional_raster_mark_pitch = (has_inline_objects
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+                .is_some_and(|multiple| multiple > 0.0 && multiple != 1.0))
+        .then(|| {
+            let mark = paragraph
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.mark_run_properties.as_ref());
+            let effective = self.effective_run_properties(paragraph, mark);
+            let style = self.resolve_applied_run_style_cached(effective.as_ref());
+            word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                .map(points_to_px)
+        })
+        .flatten();
         let text_single_line_spacing = !has_inline_objects
             && !layout_text.is_empty()
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -27494,6 +27512,7 @@ where
                     wrap_style,
                     facing_indent.is_some(),
                     paragraph_mark_font_box,
+                    proportional_raster_mark_pitch,
                     object_line_extra_px,
                     minimum_picture_line,
                     &styles,
@@ -27803,8 +27822,8 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width =
-                    self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
+                let mark_width = self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
                         symbol: Rc::from(symbol),
@@ -30594,12 +30613,65 @@ where
         }
     }
 
+    /// Word offsets Latin text by its external leading when same-size
+    /// Latin and MS monospace East Asian text share an unsnapped line.
+    fn windows_mixed_monospace_leading(&self, line: &WrappedLine) -> Option<f64> {
+        let mut cursor = 0;
+        let mut font_size = None;
+        let mut latin_leading: Option<f64> = None;
+        let mut east_asian = false;
+        for segment in &line.segments {
+            let clusters = Self::line_clusters_for_segment(segment, &line.clusters, &mut cursor);
+            if segment_text_is_whitespace(&segment.text) {
+                continue;
+            }
+            let style = self.resolve_applied_run_style_cached_rc(segment.properties.as_ref());
+            if style.baseline_shift_px != 0.0
+                || font_size.is_some_and(|size| size != style.font_size_pt)
+            {
+                return None;
+            }
+            font_size = Some(style.font_size_pt);
+            let mut previous_slot = None;
+            for cluster in clusters {
+                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace) else {
+                    continue;
+                };
+                let slot = layout.font_slot;
+                if previous_slot == Some(slot) {
+                    continue;
+                }
+                previous_slot = Some(slot);
+                let descriptor = style.resolved.descriptor_for_slot(slot);
+                match slot {
+                    ResolvedFontSlot::EastAsia => {
+                        jade_docx_layout::line_metrics::word_monospace_em_px(descriptor)?;
+                        east_asian = true;
+                    }
+                    ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi => {
+                        let (_, _, leading) =
+                            jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
+                                descriptor,
+                            )?;
+                        if latin_leading.is_some_and(|existing| existing != leading) {
+                            return None;
+                        }
+                        latin_leading = Some(leading);
+                    }
+                    ResolvedFontSlot::Complex => return None,
+                }
+            }
+            previous_slot?;
+        }
+        east_asian.then_some(latin_leading).flatten()
+    }
+
     fn windows_flexible_line(
         &self,
         line: &WrappedLine,
         alignment: Option<f64>,
         inline_images: &HashMap<usize, (usize, &RunImage)>,
-        mark_line_height: f64,
+        mark_line_height: Option<f64>,
         minimum: Option<jade_docx_layout::line_metrics::WordProportionalLineSizing>,
         multiple: f64,
     ) -> Option<text_alignment::FlexibleWordLine> {
@@ -30613,7 +30685,7 @@ where
                 picture_height = picture_height.max(-top);
             }
         }
-        if picture_height <= 0.0 && multiple == 1.0 {
+        if picture_height <= 0.0 && multiple == 1.0 && alignment != Some(0.0) {
             return None;
         }
 
@@ -30652,13 +30724,14 @@ where
             previous_font_slot?;
         }
         let content_height = above + below;
-        if multiple != 1.0 && font_pitch == 0.0 {
-            return None;
-        }
         let leading = if font_pitch > 0.0 {
             minimum.map_or(0.0, |spacing| spacing.minimum_extra_above_px(content_height))
         } else {
-            (mark_line_height - content_height).max(0.0)
+            if picture_height <= 0.0 {
+                return None;
+            }
+            font_pitch = mark_line_height?;
+            (font_pitch - content_height).max(0.0)
         };
         // Word varies the text font pitch. The raster box keeps its height.
         // A compressed line also moves the reference relative to the ink
@@ -30669,6 +30742,7 @@ where
             anchor: leading + above + compression_shift,
             height: (leading + content_height + spacing).max(1.0),
             leading,
+            trailing_leading: spacing.max(0.0),
         })
     }
 
@@ -30683,6 +30757,7 @@ where
         paragraph_style: &ParagraphStyle,
         reapply_facing_indent: bool,
         paragraph_mark_font_box: Option<(f64, f64)>,
+        proportional_raster_mark_pitch: Option<f64>,
         object_line_extra_px: Option<f64>,
         minimum_picture_line: bool,
         run_styles: &[RunStyle],
@@ -31154,11 +31229,22 @@ where
             && ((proportional && (alignment_share.is_some() || !inline_images.is_empty()
                 || multiple.is_some_and(|value| value < 1.0)))
                 || (!inline_images.is_empty()
-                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))))
+                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
+                || (alignment_share == Some(0.0) && (single_spacing || minimum_spacing.is_some()))))
         .then(|| {
             lines
                 .iter()
                 .map(|line| {
+                    if !proportional
+                        && !line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                        && !line.segments.iter().any(|segment| {
+                            segment.properties.as_deref()
+                                .and_then(|props| props.text_position)
+                                .is_some_and(|position| position > 0.0)
+                        })
+                    {
+                        return None;
+                    }
                     let alignment = alignment_share.or_else(|| {
                         // A picture-only single line uses the bottom of the
                         // paragraph mark's line box as its default baseline.
@@ -31174,7 +31260,11 @@ where
                         line,
                         alignment,
                         inline_images,
-                        line_height,
+                        if proportional {
+                            proportional_raster_mark_pitch
+                        } else {
+                            Some(line_height)
+                        },
                         minimum_spacing,
                         multiple.unwrap_or(1.0),
                     )
@@ -31263,6 +31353,44 @@ where
             paragraph_height - last_height + last_fit + divider
         });
 
+        let kept_raster_height = flexible_word_lines
+            .as_ref()
+            .filter(|planned| {
+                keep_lines_enabled
+                    && band_count > 1
+                    && !self.rendering_header_footer_story
+                    && !self.rendering_note_story
+                    && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
+                    && lines.iter().zip(planned.iter()).any(|(line, bounds)| {
+                        bounds.is_some()
+                            && line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    })
+            })
+            .map(|planned| {
+                let last_band = band_count - 1;
+                let last_height = band_height(last_band);
+                let last_fit = planned[band_starts[last_band]..]
+                    .iter()
+                    .map(|bounds| {
+                        bounds.map_or(last_height, |bounds| {
+                            bounds.height - bounds.trailing_leading
+                        })
+                    })
+                    .fold(0.0, f64::max);
+                let edge_fit = lines
+                    .last()
+                    .filter(|line| matches!(line.break_kind, LineBreakKind::ParagraphEnd))
+                    .and(paragraph_borders.as_ref())
+                    .and_then(|borders| {
+                        borders
+                            .outgoing
+                            .and_then(ParagraphBorderAfter::divider_fit_extent)
+                            .or_else(|| borders.closing_edge_extent())
+                    })
+                    .unwrap_or(0.0);
+                paragraph_height - last_height + last_fit + edge_fit
+            });
+
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
         // on one page. This is stronger than widow/orphan control, so when it
         // forces a page advance we skip the widow split logic below.
@@ -31271,9 +31399,27 @@ where
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             let full_body_height = (bottom_limit - self.effective_body_top()).max(0.0);
-            let total_height = kept_auto_height.unwrap_or(paragraph_height);
+            // An oversized Word raster paragraph starts on a fresh page
+            // even when it will still need to split there.
+            let total_height = kept_raster_height
+                .map(|height| height.min(full_body_height))
+                .or(kept_auto_height)
+                .unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
+                let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
+                if kept_raster_height.is_some()
+                    && flow != (self.current_page_number, self.column_index)
+                {
+                    if let Some(borders) = paragraph_borders
+                        .as_ref()
+                        .filter(|borders| borders.incoming.is_none())
+                    {
+                        // The opening edge was reserved before the whole
+                        // paragraph moved to this page or column.
+                        self.current_y += borders.incoming_divider_extent();
+                    }
+                }
                 keep_lines_handled = true;
             }
         }
@@ -31350,13 +31496,69 @@ where
         } else {
             band_count
         };
-        if !keep_lines_handled
+        let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
             && widow_control_enabled
             && !self.pageless_mode
-            && widow_band_count > 1
-        {
+            && widow_band_count > 1;
+        let bordered_picture_pair_fit = flexible_word_lines
+            .as_ref()
+            .filter(|_| {
+                needs_widow_control
+                    && !self.measuring_keep_next
+                    && !self.rendering_note_story
+                    && self.column_layout.count() > 1
+                    && self
+                        .column_layout
+                        .widths
+                        .windows(2)
+                        .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS)
+                    && band_count == 2
+                    && lines.len() == 2
+                    && matches!(lines[0].break_kind, LineBreakKind::Soft)
+                    && matches!(lines[1].break_kind, LineBreakKind::ParagraphEnd)
+                    && lines.iter().all(|line| {
+                        line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    })
+            })
+            .and_then(|planned| {
+                let last = planned[1]?;
+                let borders = paragraph_borders.as_ref()?;
+                let edge = borders
+                    .outgoing
+                    .and_then(ParagraphBorderAfter::divider_fit_extent)
+                    .or_else(|| borders.closing_edge_extent())
+                    .unwrap_or(0.0);
+                Some((band_height(0) + band_height(1) - last.trailing_leading + edge, borders))
+            });
+        if let Some((fit, borders)) = bordered_picture_pair_fit {
+            let opening = borders.incoming_divider_extent();
+            let current_opening = if borders.incoming.is_none() { opening } else { 0.0 };
+            let flow = (self.current_page_number, self.column_index);
+            let at_top = self.current_y <= self.current_column_top() + current_opening
+                + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+            if !at_top
+                && self.current_y + fit
+                    > self.effective_body_bottom()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+            {
+                // Try the remaining columns for both lines. An oversized pair
+                // can split once it reaches the first column of a new page.
+                let mut required = fit;
+                for _ in flow.1..self.column_layout.count() {
+                    let column = self.column_index;
+                    self.ensure_space(required)?;
+                    if self.current_page_number != flow.0 || self.column_index == column {
+                        break;
+                    }
+                    required = fit + opening;
+                }
+                if borders.incoming.is_none() && flow != (self.current_page_number, self.column_index) {
+                    self.current_y += opening;
+                }
+            }
+        } else if needs_widow_control {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             // Count what the placement below keeps on this page: a line whose
@@ -32506,12 +32708,33 @@ where
                 && (has_inline_object || !prepared_segments.is_empty());
             let uses_word_alignment_anchor =
                 windows_exact_text_alignment || flexible_word_line.is_some();
+            let mixed_monospace_shift = alignment_share
+                .filter(|_| {
+                    !has_inline_object
+                        && !paragraph_style.exact_line_spacing
+                        && paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && paragraph_style.word_grid_line_sizing.is_none()
+                        && (single_spacing || minimum_spacing.is_some())
+                })
+                .and_then(|alignment| {
+                    let leading = self.windows_mixed_monospace_leading(wrapped_line)?;
+                    Some(if alignment == 0.0 {
+                        leading
+                    } else if alignment == 0.5 {
+                        -0.5 * leading
+                    } else {
+                        0.0
+                    })
+                });
             // Word aligns the selected box edge or center to the line anchor.
             let alignment_shift = |top: f64, bottom: f64| {
                 alignment_share
                     .filter(|_| top.is_finite() && bottom.is_finite())
                     .map_or(0.0, |share| {
-                        if uses_word_alignment_anchor {
+                        if mixed_monospace_shift.is_some() {
+                            0.0
+                        } else if uses_word_alignment_anchor {
                             -top * (1.0 - share) - bottom * share
                         } else {
                             (min_top_offset - top) * (1.0 - share)
@@ -32522,7 +32745,15 @@ where
             for prepared in &mut prepared_segments {
                 let top = prepared.top_offset - prepared.style.baseline_shift_px;
                 let bottom = prepared.bottom_offset - prepared.style.baseline_shift_px;
-                let shift = if let Some(share) = alignment_share.filter(|_| uses_word_alignment_anchor) {
+                let shift = if let Some(latin_shift) = mixed_monospace_shift {
+                    if prepared.glyph_steps.first().is_some_and(|glyph| {
+                        matches!(glyph.font_slot, ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi)
+                    }) {
+                        latin_shift
+                    } else {
+                        0.0
+                    }
+                } else if let Some(share) = alignment_share.filter(|_| uses_word_alignment_anchor) {
                     let descriptor = prepared.glyph_steps.first().map_or_else(
                         || prepared.style.descriptor_for(ScriptCategory::Latin),
                         |glyph| prepared.style.resolved.descriptor_for_slot(glyph.font_slot).as_ref(),
@@ -32747,8 +32978,19 @@ where
             } else {
                 0.0
             };
+            let flexible_raster_line = flexible_word_line.filter(|_| has_inline_object);
+            let kept_raster_final_line = flexible_word_line.filter(|_| {
+                kept_raster_height.is_some()
+                    && line_index + 1 == lines_len
+                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
+            });
+            let flexible_fit_line = flexible_raster_line.or(kept_raster_final_line);
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
+            } else if let Some(bounds) = flexible_fit_line {
+                // The raster and text must fit; trailing proportional leading
+                // can cross the page foot without moving the line.
+                line_box_height - bounds.trailing_leading
             } else if paragraph_style.word_grid_line_sizing.is_some()
                 || paragraph_style
                     .word_proportional_line_sizing
@@ -32767,6 +33009,7 @@ where
             let needs_vertical_space = !self.rendering_endnote_section_mark
                 && !column_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
+            let mut closing_fit_height = None;
             if !already_positioned && needs_vertical_space {
                 let single_spaced_fit = || {
                     auto_line_multiple
@@ -32815,16 +33058,28 @@ where
                             .outgoing
                             .and_then(ParagraphBorderAfter::divider_fit_extent)
                             .or_else(|| {
-                                borders.incoming.and(borders.bottom.as_ref()).map(|edge| {
-                                    // A closing border fits beside the single-spaced
-                                    // band. Added automatic leading can extend past
-                                    // the body limit once the line has been placed.
-                                    edge.space_px + edge.width_px + single_spaced_fit() - fit_height
-                                })
+                                borders
+                                    .closing_edge_extent()
+                                    .filter(|_| {
+                                        borders.incoming.is_some() || flexible_fit_line.is_some()
+                                    })
+                                    .map(|extent| {
+                                        // Reserve the closing edge with the fitting
+                                        // band. Paint it after the authored advance.
+                                        extent + single_spaced_fit() - fit_height
+                                    })
                             })
                     })
                     .unwrap_or(0.0);
                 let fit_height = fit_height + outgoing_extent;
+                if keep_next_tail_bands.is_some()
+                    && outgoing_extent > 0.0
+                    && paragraph_borders.as_ref().is_some_and(|borders| {
+                        borders.incoming.is_some() && borders.bottom.is_some()
+                    })
+                {
+                    closing_fit_height = Some(fit_height);
+                }
                 if !keeps_fixed_anchor_line {
                     self.ensure_space(fit_height)?;
                 }
@@ -32844,6 +33099,14 @@ where
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;
+                    } else if flexible_raster_line.is_some()
+                        && flow != (page_before_space, column_before_space)
+                    {
+                        // An automatic advance resets the line position. Restore
+                        // the opening edge already reserved in the old flow.
+                        if let Some(borders) = paragraph_borders.as_ref() {
+                            self.current_y += borders.incoming_divider_extent();
+                        }
                     }
                 }
             }
@@ -32916,7 +33179,12 @@ where
                 let band_end = band_starts.get(required).copied().unwrap_or(lines.len());
                 if line_index + 1 == band_end && self.keep_next_tail_pending.is_some() {
                     self.keep_next_tail_pending = None;
-                    self.keep_next_tail_bottom = Some(self.current_y);
+                    // Measure the closing edge that the placement pass needs
+                    // with this line before deciding if the group fits.
+                    self.keep_next_tail_bottom = Some(closing_fit_height.map_or(
+                        self.current_y,
+                        |height| self.current_y.max(top + height),
+                    ));
                 }
             }
             if self.rendering_page_footnotes {
@@ -33382,13 +33650,9 @@ where
                         let mark_properties = wrapped_line.break_properties.clone();
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();
-                        let mark_width = self.draw_control_mark(
-                            &context,
-                            symbol,
-                            line_start_x,
-                            baseline,
-                            &style,
-                        )?;
+                        let mark_width =
+                            self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                        self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                         if let Some(buf) = commands_out.as_deref_mut() {
                             buf.push(DrawCommand::ControlMark {
                                 symbol: Rc::from(symbol),
@@ -34733,8 +34997,7 @@ where
                     } else {
                         line_start_x
                     };
-                    let _mark_width =
-                        self.draw_control_mark(&context, symbol, mark_x, baseline, &style)?;
+                    self.draw_control_mark(&context, symbol, mark_x, baseline, &style)?;
                     if let Some(buf) = commands_out.as_deref_mut() {
                         buf.push(DrawCommand::ControlMark {
                             symbol: Rc::from(symbol),
@@ -44215,6 +44478,7 @@ where
 
     /// The width [`Self::draw_text_with_spacing`] returns for `text` with no
     /// neighbouring graphemes, without touching any painter.
+    #[cfg(test)]
     fn text_width_with_spacing(
         &self,
         text: &str,
@@ -45967,6 +46231,8 @@ where
         align_run_boxes: bool,
         mut commands_out: Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
+        use crate::draw_command::executor::{control_mark_descriptor, paint_measured_control_mark};
+
         // Each mark in the font of the run it marks, found through the
         // segment the glyph belongs to.
         type EmphasisMark = (&'static str, f64, f64, Option<Rc<RunProperties>>, f64);
@@ -46026,37 +46292,38 @@ where
             }
         }
         for (symbol, x, width, properties, fragment_shift) in marks {
-            let style = self.apply_run_style_rc(properties.as_ref())?;
-            let context = self.host.painter();
-            // Centred in what it marks: measured first, then drawn.
-            let mark_width = self.text_width_with_spacing(
-                symbol,
-                style.letter_spacing_px * CONTROL_MARK_FONT_SCALE,
-                &style,
-            )?;
+            let style = self.resolve_applied_run_style_cached_rc(properties.as_ref());
+            let command_style = self.cmd_control_mark_style(&style);
+            let font = control_mark_descriptor(&command_style, false);
+            let mark_width = self.measure_text_cached(symbol, &font)?;
             let mark_x = x + ((width - mark_width) / 2.0).max(0.0);
-            let command = DrawCommand::ControlMark {
-                symbol: Rc::from(symbol),
-                x: mark_x,
-                baseline: baseline
-                    + if align_run_boxes {
-                        fragment_shift - style.baseline_shift_px
-                    } else {
-                        0.0
-                    },
-                style: self.cmd_control_mark_style(&style),
-            };
-            // Drawn as its command replays, so a painted line and a cached
-            // one show the same mark.
+            let mark_baseline = baseline
+                + if align_run_boxes {
+                    fragment_shift - style.baseline_shift_px
+                } else {
+                    0.0
+                };
             if self.should_draw_current_page_for_render() {
+                let context = self.host.painter();
                 context.save();
-                crate::draw_command::executor::execute_command(&context, &command)
-                    .map_err(PainterError::into_js_value)?;
+                let result = paint_measured_control_mark(
+                    &context,
+                    symbol,
+                    mark_x,
+                    mark_baseline,
+                    &command_style,
+                    &font,
+                );
                 context.restore();
-                self.invalidate_context_state_tracking();
+                result.map_err(PainterError::into_js_value)?;
             }
             if let Some(buf) = commands_out.as_deref_mut() {
-                buf.push(command);
+                buf.push(DrawCommand::ControlMark {
+                    symbol: Rc::from(symbol),
+                    x: mark_x,
+                    baseline: mark_baseline,
+                    style: command_style,
+                });
             }
         }
         Ok(())
@@ -46108,25 +46375,17 @@ where
         x: f64,
         baseline_y: f64,
         style: &AppliedRunStyle,
-    ) -> Result<f64, JsValue>
+    ) -> Result<(), JsValue>
     where
         P: Painter,
         P::Error: PainterError,
     {
         if symbol.is_empty() {
-            return Ok(0.0);
+            return Ok(());
         }
         self.note_control_mark_font(style);
-        // An undrawn line still needs the mark's width for its line end. The
-        // width depends only on `style`, so skip the painter state the mark
-        // would borrow: the save, colour, font and restore, and the tracker
-        // invalidation they force on the next run.
         if !self.should_draw_current_page_for_render() {
-            return self.text_width_with_spacing(
-                symbol,
-                style.letter_spacing_px * CONTROL_MARK_FONT_SCALE,
-                style,
-            );
+            return Ok(());
         }
         // Only a noted mark can reach past its line's ink, which the band
         // covers.
@@ -46136,32 +46395,14 @@ where
 
         context.save();
         context.set_fill_style_str(CONTROL_MARK_COLOR);
-
-        let scaled_letter_spacing = style.letter_spacing_px * CONTROL_MARK_FONT_SCALE;
-        let scaled_baseline_shift = style.baseline_shift_px * CONTROL_MARK_FONT_SCALE;
+        context.set_text_baseline("alphabetic");
         context.set_font(style.control_mark_descriptor());
-
         let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
         let baseline_lift = points_to_px(reduction_points);
-        let text_y = baseline_y + scaled_baseline_shift - baseline_lift;
-        let (width, _) = self.draw_text_with_spacing(
-            context,
-            symbol,
-            x,
-            text_y,
-            scaled_letter_spacing,
-            style,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
+        let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
+        let result = context.fill_text(symbol, x, text_y);
         context.restore();
-        // Font fallback inside `draw_text_with_spacing` goes through the
-        // tracker, and the restore just undid it.
-        self.invalidate_context_state_tracking();
-        Ok(width)
+        result.map_err(PainterError::into_js_value)
     }
 
     fn advance_page_offset(&mut self, previous_page_height: f64) {
@@ -57484,6 +57725,7 @@ mod tests {
         /// hottest call in wrapping and the renderer is supposed to apply the
         /// font only on a real change; this makes that assertable.
         fonts_applied: Rc<RefCell<Vec<String>>>,
+        metric_measurements: Rc<Cell<usize>>,
     }
 
     impl TestRenderHost {
@@ -57498,6 +57740,7 @@ mod tests {
                     .map(|(text, advance)| ((*text).to_string(), *advance))
                     .collect(),
                 fonts_applied: Rc::new(RefCell::new(Vec::new())),
+                metric_measurements: Rc::default(),
             }
         }
 
@@ -57592,6 +57835,8 @@ mod tests {
         }
 
         fn measure_text_metrics(&self, text: &str) -> Result<jade_painter::TextMetrics, JsValue> {
+            self.metric_measurements
+                .set(self.metric_measurements.get() + 1);
             let width = self.advance_of(text);
             Ok(jade_painter::TextMetrics {
                 width,
@@ -57692,6 +57937,35 @@ mod tests {
 
         // The host reports an 8px ascent and a 2px descent.
         assert_eq!(height, Some(10.0));
+    }
+
+    #[test]
+    fn ink_and_line_box_share_one_measurement_per_font_until_cleared() {
+        let host = TestRenderHost::default();
+        let measurements = Rc::clone(&host.metric_measurements);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), true).unwrap();
+        let measure_ink = |font| {
+            renderer
+                .font_vertical_metrics_cached(font, 0.0, 0.0)
+                .unwrap()
+        };
+        let measure_box = |font| renderer.font_line_box_height_cached(font).unwrap();
+
+        assert_eq!(measure_ink("12pt serif"), (8.0, 2.0));
+        assert_eq!(measure_box("12pt serif"), Some(10.0));
+        assert_eq!(measurements.get(), 1);
+
+        assert_eq!(measure_box("14pt serif"), Some(10.0));
+        assert_eq!(measure_ink("14pt serif"), (8.0, 2.0));
+        assert_eq!(measure_ink("12pt serif"), (8.0, 2.0));
+        assert_eq!(measurements.get(), 2);
+
+        renderer.clear_text_measure_cache();
+        assert_eq!(
+            renderer.font_line_box_height_cached("12pt serif").unwrap(),
+            Some(10.0)
+        );
+        assert_eq!(measurements.get(), 3);
     }
 
     #[test]
@@ -62751,6 +63025,7 @@ mod tests {
                         .draw_whitespace_marks(&segments, &line, 34.0, false, Some(&mut commands))
                         .unwrap();
                     assert_eq!(commands, expected, "stage={stage}, mask={mask}");
+                    assert_eq!(painter.count(|op| matches!(op, Op::MeasureText(_))), 0);
                     let replay = RecordingPainter::with_width_per_char(6.0);
                     crate::draw_command::executor::execute_commands(&replay, &expected).unwrap();
                     let painted = |ops: Vec<Op>| {
@@ -62969,7 +63244,9 @@ mod tests {
 
     /// The font each `fill_text` actually drew with, replaying `save` /
     /// `restore` the way a canvas context does.
-    fn effective_fill_text_fonts(ops: &[jade_painter::recording::Op]) -> Vec<(String, String)> {
+    pub(super) fn effective_fill_text_fonts(
+        ops: &[jade_painter::recording::Op],
+    ) -> Vec<(String, String)> {
         use jade_painter::recording::Op;
         let mut font = String::new();
         let mut saved = Vec::new();
@@ -65894,7 +66171,7 @@ mod tests {
     }
 
     #[test]
-    fn control_mark_invalidates_known_and_unknown_painter_tracking() {
+    fn control_mark_preserves_known_and_unknown_painter_tracking() {
         use jade_painter::recording::Op;
         for known in [false, true] {
             let (renderer, painter) = recording_renderer();
@@ -65910,13 +66187,13 @@ mod tests {
             renderer
                 .draw_control_mark(&painter, "¶", 10.0, 100.0, &style)
                 .unwrap();
-            assert!(renderer.current_font.borrow().is_none());
-            assert!(renderer.current_fill_color.borrow().is_none());
+            assert_eq!(renderer.current_font.borrow().is_some(), known);
+            assert_eq!(renderer.current_fill_color.borrow().is_some(), known);
             let sets_before =
                 painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
             renderer.activate_applied_run_style(&style);
             let sets_after = painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
-            assert_eq!(sets_after - sets_before, 2);
+            assert_eq!(sets_after - sets_before, if known { 0 } else { 2 });
             painter.fill_text("next", 20.0, 100.0).unwrap();
             let drawn = effective_fill_text_fonts(&painter.ops());
             assert_eq!(
@@ -65963,15 +66240,13 @@ mod tests {
         assert!(renderer.edit_render_pending);
     }
 
-    /// A line the band cull (or an undrawn page) skips still needs its mark's
-    /// width for the line end, but none of the borrowed painter state.
     #[test]
-    fn an_undrawn_control_mark_reports_its_width_without_touching_the_painter() {
+    fn an_undrawn_control_mark_does_not_touch_its_painter() {
         use jade_painter::recording::RecordingPainter;
         let mut renderer = renderer_measuring(&[("\u{00b6}", 8.0)]);
         let style = test_applied_style(1.0);
         let drawn = RecordingPainter::new();
-        let drawn_width = renderer
+        renderer
             .draw_control_mark(&drawn, "\u{00b6}", 10.0, 100.0, &style)
             .expect("infallible");
         assert!(!drawn.ops().is_empty());
@@ -65980,10 +66255,9 @@ mod tests {
         renderer.pageless_mode = false;
         renderer.render_skip_draw = true;
         let skipped = RecordingPainter::new();
-        let skipped_width = renderer
+        renderer
             .draw_control_mark(&skipped, "\u{00b6}", 10.0, 100.0, &style)
             .expect("infallible");
-        assert_eq!(skipped_width, drawn_width);
         assert!(skipped.ops().is_empty(), "{:?}", skipped.ops());
     }
 
@@ -66060,12 +66334,11 @@ mod tests {
         let renderer = pageless_test_renderer();
         let painter = RecordingPainter::new();
 
-        let width = renderer
+        renderer
             .draw_control_mark(&painter, "", 10.0, 100.0, &test_applied_style(1.0))
             .expect("infallible");
 
         // Not even a save/restore pair: a run with no mark must cost nothing.
-        assert_eq!(width, 0.0);
         assert!(painter.ops().is_empty(), "{:?}", painter.ops());
     }
 
@@ -70298,16 +70571,25 @@ mod tests {
         assert!(run_properties_are_hidden(mixed.properties.as_ref()));
     }
 
-    /// `w:textAlignment` (§17.3.1.39) maps to the share of spare line-box
-    /// leading placed above the content: `top` pins to the top, `bottom` to the
-    /// bottom, `center` halfway, and everything else keeps the application
-    /// default so existing documents are unchanged.
+    /// Windows Word aligns the picture tops, centers or bottoms to a shared
+    /// reference on flexible lines. The text baseline is at that reference
+    /// plus the font's Windows alignment offset.
     #[test]
     fn mixed_height_body_objects_align_with_text_and_selection() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform,
+            word_windows_exact_alignment_font_box_px, WordLayoutPlatform,
+        };
         use jade_painter::recording::Op;
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
         let (ascent, descent) =
-            jade_docx_layout::line_metrics::word_font_vertical_metrics_px("18.00pt Arial").unwrap();
-        for (alignment, share) in [("top", 0.0), ("center", 0.5), ("bottom", 1.0)] {
+            word_windows_exact_alignment_font_box_px("18.00pt Arial").unwrap();
+        for (alignment, share, text_offset) in [
+            ("top", 0.0, ascent),
+            ("center", 0.5, (ascent - descent) / 2.0),
+            ("bottom", 1.0, -descent / 2.0),
+        ] {
             let mut text = note_test_run("A", None);
             text.properties = Some(RunProperties {
                 font_family: Some("Arial".into()),
@@ -70326,6 +70608,11 @@ mod tests {
             };
             let mut paragraph = band_test_paragraph(vec![text, image(32.0), image(8.0)]);
             paragraph.properties = Some(ParagraphProperties {
+                spacing: Some(Spacing {
+                    line: Some(1.0),
+                    line_rule: Some("auto".into()),
+                    ..Default::default()
+                }),
                 text_alignment: Some(alignment.into()),
                 ..Default::default()
             });
@@ -70347,14 +70634,13 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            let anchor = text_baseline - ascent * (1.0 - share) + descent * share;
+            let anchor = text_baseline - text_offset;
             let objects = renderer.object_debug_regions.borrow();
             assert_eq!(objects.len(), 2);
             let line = &renderer.selection.paragraphs()[0].lines[0];
-            for (object, fragment) in objects
-                .iter()
-                .zip(line.fragments.iter().filter(|f| f.start > 0))
-            {
+            let picture_fragments: Vec<_> = line.fragments.iter().filter(|f| f.start > 0).collect();
+            assert_eq!(picture_fragments.len(), 2);
+            for (object, fragment) in objects.iter().zip(picture_fragments) {
                 assert!(
                     (object.y + object.height * share - anchor).abs() < 1e-6,
                     "{alignment}: {object:?}"
@@ -70701,11 +70987,30 @@ mod tests {
                 let latin_y = y_for("A");
                 let japanese_y = y_for("日");
                 if let Some(share) = share {
-                    let anchor = |y: f64, (a, d): (f64, f64)| y - a * (1.0 - share) + d * share;
-                    assert!(
-                        (anchor(latin_y, latin) - anchor(japanese_y, japanese)).abs() < 1e-6,
-                        "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
-                    );
+                    if jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    {
+                        let (_, _, leading) =
+                            jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
+                                "18.00pt Arial",
+                            )
+                            .unwrap();
+                        let expected = match alignment {
+                            "top" => leading,
+                            "center" => -leading * 0.5,
+                            _ => 0.0,
+                        };
+                        assert!(
+                            (latin_y - japanese_y - expected).abs() < 1e-6,
+                            "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
+                        );
+                    } else {
+                        let anchor = |y: f64, (a, d): (f64, f64)| y - a * (1.0 - share) + d * share;
+                        assert!(
+                            (anchor(latin_y, latin) - anchor(japanese_y, japanese)).abs() < 1e-6,
+                            "{alignment} pass {pass}: Latin {latin_y}, Japanese {japanese_y}"
+                        );
+                    }
                     let line = &renderer.selection.paragraphs()[0].lines[0];
                     assert_eq!(line.fragments.len(), 3, "same-box bb must remain together");
                     for (offset, y) in [(0, latin_y), (1, japanese_y), (4, latin_y)] {
@@ -70737,6 +71042,8 @@ mod tests {
         };
         let (large_a, large_d) = metrics(18);
         let (small_a, small_d) = metrics(9);
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         for (alignment, share) in [
             ("top", Some(0.0)),
             ("center", Some(0.5)),
@@ -70789,11 +71096,23 @@ mod tests {
                 let large_y = y_for("A");
                 let small_y = y_for("b");
                 if let Some(share) = share {
-                    let anchor = |baseline: f64, ascent: f64, descent: f64| {
-                        baseline - ascent * (1.0 - share) + descent * share
+                    let anchor = |baseline: f64, ascent: f64, descent: f64, size| {
+                        if windows && alignment == "top" {
+                            let descriptor = format!("{size}.00pt Arial");
+                            let (ink_ascent, _) =
+                                jade_docx_layout::line_metrics::word_windows_exact_alignment_font_box_px(
+                                    &descriptor,
+                                )
+                                .unwrap();
+                            baseline - ink_ascent
+                        } else if windows && alignment == "bottom" {
+                            baseline + descent * 0.5
+                        } else {
+                            baseline - ascent * (1.0 - share) + descent * share
+                        }
                     };
                     assert!(
-                        (anchor(large_y, large_a, large_d) - anchor(small_y, small_a, small_d))
+                        (anchor(large_y, large_a, large_d, 18) - anchor(small_y, small_a, small_d, 9))
                             .abs()
                             < 1e-6,
                         "{alignment}, pass {pass}: {large_y}, {small_y}"
@@ -92388,7 +92707,7 @@ mod tests {
                     > 0
             );
             assert!(
-                renderer.font_line_box_height_cache.borrow().is_empty(),
+                renderer.vertical_font_sample_cache.borrow().is_empty(),
                 "{face}: the shared auto line overrides the substitute box"
             );
 
@@ -92399,7 +92718,7 @@ mod tests {
                 .unwrap();
             assert!(unknown_height.is_finite() && unknown_height > 0.0);
             assert!(sizing.is_none());
-            assert!(!renderer.font_line_box_height_cache.borrow().is_empty());
+            assert!(!renderer.vertical_font_sample_cache.borrow().is_empty());
 
             // Minimum spacing uses the same known Word box as auto spacing,
             // floored by the authored minimum instead of a line multiplier.
@@ -92413,13 +92732,13 @@ mod tests {
                 .unwrap();
             spacing.line_rule = Some("atLeast".into());
             spacing.line = Some(12.0);
-            renderer.font_line_box_height_cache.borrow_mut().clear();
+            renderer.vertical_font_sample_cache.borrow_mut().clear();
             let (minimum_height, sizing) = renderer
                 .resolve_paragraph_line_height_plan(&paragraph)
                 .unwrap();
             assert!((minimum_height - (size * single_units / units_per_em).max(12.0)).abs() < 1e-4);
             assert!(sizing.is_some());
-            assert!(renderer.font_line_box_height_cache.borrow().is_empty());
+            assert!(renderer.vertical_font_sample_cache.borrow().is_empty());
 
             paragraph
                 .properties
@@ -92434,7 +92753,7 @@ mod tests {
                 .unwrap();
             assert!((minimum_height - (size * single_units / units_per_em).max(25.0)).abs() < 1e-4);
             assert!(sizing.is_some());
-            assert!(renderer.font_line_box_height_cache.borrow().is_empty());
+            assert!(renderer.vertical_font_sample_cache.borrow().is_empty());
 
             // Unknown faces still measure the host line box for minimum spacing.
             paragraph.runs[0].properties.as_mut().unwrap().font_family =
@@ -92444,7 +92763,7 @@ mod tests {
                 .unwrap();
             assert!(minimum_height >= 25.0);
             assert!(sizing.is_none());
-            assert!(!renderer.font_line_box_height_cache.borrow().is_empty());
+            assert!(!renderer.vertical_font_sample_cache.borrow().is_empty());
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
@@ -92489,7 +92808,7 @@ mod tests {
         );
         // Entries are inserted only after a host font-box measurement. Known
         // Word metrics must not make those unused substitute measurements.
-        assert!(renderer.font_line_box_height_cache.borrow().is_empty());
+        assert!(renderer.vertical_font_sample_cache.borrow().is_empty());
         paragraph.runs[0].properties.as_mut().unwrap().font_family =
             Some("Unknown Layout Face".into());
         assert_eq!(
@@ -92498,7 +92817,7 @@ mod tests {
                 .unwrap(),
             18.0
         );
-        assert!(!renderer.font_line_box_height_cache.borrow().is_empty());
+        assert!(!renderer.vertical_font_sample_cache.borrow().is_empty());
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 

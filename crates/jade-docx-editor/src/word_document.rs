@@ -48273,10 +48273,16 @@ impl WordDocument {
                         }
                         XmlNode::Element(element)
                             if Self::element_contains_any_run(element)
-                                && !Self::is_zero_width_field_container(element)
+                                && !Self::holds_only_zero_width_fields(element)
                                 && !Self::element_contains_any_remaining_run(
                                     element, runs, run_index,
-                                ) => {}
+                                ) =>
+                        {
+                            // Its runs are gone; a TC entry in it stays.
+                            if let Some(left) = Self::zero_width_fields_left(element) {
+                                new_children.push(XmlNode::Element(left));
+                            }
+                        }
                         _ => new_children.push(node),
                     }
                 }
@@ -48428,7 +48434,17 @@ impl WordDocument {
                                         runs[run_index].node_id = None;
                                         continue;
                                     }
-                                    let Some((updated_container, updated_run_id, text_id)) =
+                                    // An empty run written as no more than
+                                    // `<w:r><w:t/></w:r>` (a TC entry's
+                                    // result, or a run beside it in a link).
+                                    // Rebuilt, it lost its `w:t`; with no
+                                    // formatting to write it is not rebuilt
+                                    // at all, and ending the walk there
+                                    // dropped the container with every run
+                                    // and field after it.
+                                    let empty_result =
+                                        Self::contentless_run(&container, &runs[run_index]);
+                                    let Some((mut updated_container, updated_run_id, text_id)) =
                                         Self::update_run_in_container(
                                             doc,
                                             container.clone(),
@@ -48438,13 +48454,48 @@ impl WordDocument {
                                             in_field_instruction(&runs[run_index]),
                                         )
                                     else {
+                                        // Nothing to write: it stays as
+                                        // written, out of any revision
+                                        // decided since.
+                                        if empty_result.is_some() {
+                                            Self::keep_contentless_run(
+                                                doc,
+                                                &mut container,
+                                                &runs[run_index],
+                                                runs,
+                                            );
+                                            previous_run_id = Some(
+                                                Self::zero_width_field_around(&container, run_id)
+                                                    .unwrap_or(run_id),
+                                            );
+                                            updated += 1;
+                                            run_index += 1;
+                                            continue;
+                                        }
                                         break;
                                     };
+                                    if empty_result == Some(true) {
+                                        Self::restore_empty_text(
+                                            doc,
+                                            &mut updated_container,
+                                            updated_run_id,
+                                            &runs[run_index],
+                                        );
+                                    }
                                     container = updated_container;
                                     runs[run_index].node_id = Some(updated_run_id);
                                     runs[run_index].text_node_id = text_id;
                                     runs[run_index].revision_node_id = insertion;
-                                    previous_run_id = Some(updated_run_id);
+                                    // What comes next goes after a result-less
+                                    // field the run is in, not into its result.
+                                    previous_run_id = Some(match empty_result {
+                                        Some(_) => Self::zero_width_field_around(
+                                            &container,
+                                            updated_run_id,
+                                        )
+                                        .unwrap_or(updated_run_id),
+                                        None => updated_run_id,
+                                    });
                                     updated += 1;
                                     run_index += 1;
                                     continue;
@@ -49011,7 +49062,13 @@ impl WordDocument {
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
-                            && !Self::is_zero_width_field_container(element) => {}
+                            && !Self::holds_only_zero_width_fields(element) =>
+                    {
+                        // Its runs are gone; a TC entry in it stays.
+                        if let Some(left) = Self::zero_width_fields_left(element) {
+                            new_children.push(XmlNode::Element(left));
+                        }
+                    }
                     XmlNode::Element(element) if Self::is_modeled_equation(doc, element) => {}
                     _ => new_children.push(node),
                 }
@@ -50054,6 +50111,147 @@ impl WordDocument {
         None
     }
 
+    /// Whether `run` is an empty run (no text, picture or text box) in
+    /// `container` whose element holds nothing but its properties and an
+    /// empty `w:t`; if so, whether it holds that `w:t`.
+    fn contentless_run(container: &XmlElement, run: &Run) -> Option<bool> {
+        let run_id = run.node_id?;
+        if !run.text.is_empty()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+        {
+            return None;
+        }
+        let element = Self::find_run_element(container, run_id)?;
+        Self::is_contentless_run_element(element).then(|| {
+            element.children.iter().any(|child| {
+                matches!(child, XmlNode::Element(part) if matches!(part.name.as_str(), "w:t" | "w:delText"))
+            })
+        })
+    }
+
+    /// Whether the `w:r` `element` holds only its properties and empty
+    /// text: no break, tab, picture or other content.
+    fn is_contentless_run_element(element: &XmlElement) -> bool {
+        element.name == "w:r"
+            && element.children.iter().all(|part| match part {
+                XmlNode::Element(part) => match part.name.as_str() {
+                    "w:rPr" => true,
+                    "w:t" | "w:delText" => Self::xml_text_len(part) == 0,
+                    _ => false,
+                },
+                _ => true,
+            })
+    }
+
+    /// The id of the result-less `w:fldSimple` inside `container` (not
+    /// `container` itself) that holds the run `run_id`.
+    fn zero_width_field_around(container: &XmlElement, run_id: XmlNodeId) -> Option<XmlNodeId> {
+        container.children.iter().find_map(|child| match child {
+            XmlNode::Element(child)
+                if child.name != "w:r" && Self::element_contains_run_id(child, run_id) =>
+            {
+                if Self::is_zero_width_field_container(child) {
+                    Some(child.id)
+                } else {
+                    Self::zero_width_field_around(child, run_id)
+                }
+            }
+            _ => None,
+        })
+    }
+
+    fn find_run_element(element: &XmlElement, run_id: XmlNodeId) -> Option<&XmlElement> {
+        element.children.iter().find_map(|child| match child {
+            XmlNode::Element(child) if child.id == run_id => Some(child),
+            XmlNode::Element(child) => Self::find_run_element(child, run_id),
+            _ => None,
+        })
+    }
+
+    fn find_run_element_mut(
+        element: &mut XmlElement,
+        run_id: XmlNodeId,
+    ) -> Option<&mut XmlElement> {
+        element.children.iter_mut().find_map(|child| match child {
+            XmlNode::Element(child) if child.id == run_id || child.name != "w:r" => {
+                if child.id == run_id {
+                    Some(child)
+                } else {
+                    Self::find_run_element_mut(child, run_id)
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Gives the rebuilt empty result run `run_id` back the empty `w:t` (or
+    /// `w:delText`, deleted) its source had: rebuilt from the model, an
+    /// empty run has none.
+    fn restore_empty_text(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run_id: XmlNodeId,
+        run: &Run,
+    ) {
+        let Some(element) = Self::find_run_element_mut(container, run_id) else {
+            return;
+        };
+        let has_text = element.children.iter().any(|child| {
+            matches!(child, XmlNode::Element(part) if matches!(part.name.as_str(), "w:t" | "w:delText"))
+        });
+        if !has_text {
+            let name = if run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                "w:delText"
+            } else {
+                "w:t"
+            };
+            element.children.push(XmlNode::Element(doc.create_element(
+                name,
+                Vec::new(),
+                Vec::new(),
+            )));
+        }
+    }
+
+    /// Keeps the contentless run `run` in `container` as written
+    /// ([`Self::contentless_run`]), out of any revision wrapper on its way
+    /// that its mark no longer calls for. Out of a rejected deletion, its
+    /// empty `w:delText` is live text.
+    fn keep_contentless_run(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run: &Run,
+        runs: &[Run],
+    ) {
+        let Some(run_id) = run.node_id else {
+            return;
+        };
+        Self::lift_run_out_of_decided_revision(doc, container, run, runs);
+        for child in &mut container.children {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            if child.id == run_id {
+                if !run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                    for part in &mut child.children {
+                        if let XmlNode::Element(part) = part {
+                            if part.name == "w:delText" {
+                                part.name = "w:t".to_string();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if Self::element_contains_run_id(child, run_id) {
+                Self::keep_contentless_run(doc, child, run, runs);
+                return;
+            }
+        }
+    }
+
     /// Takes `run` out of a revision wrapper among `container`'s children
     /// that its mark no longer calls for, as a rejected deletion or an
     /// accepted insertion leaves it (a run a wrapper holds alone too). A
@@ -50714,6 +50912,61 @@ impl WordDocument {
             XmlNode::Element(child_element) => Self::element_contains_any_run(child_element),
             _ => false,
         })
+    }
+
+    /// Whether `element` is a result-less `w:fldSimple`, or a container
+    /// that holds one and no run with content (a link or content control
+    /// around a TC entry). The runs in it may have no model run, but it is
+    /// kept: it holds a field instruction and nothing to duplicate.
+    fn holds_only_zero_width_fields(element: &XmlElement) -> bool {
+        /// Whether every run in `element` is empty or in a result-less
+        /// field, and one such field is there.
+        fn only_fields(element: &XmlElement, found: &mut bool) -> bool {
+            element.children.iter().all(|child| match child {
+                XmlNode::Element(child) if WordDocument::is_zero_width_field_container(child) => {
+                    *found = true;
+                    true
+                }
+                XmlNode::Element(run) if run.name == "w:r" => {
+                    WordDocument::is_contentless_run_element(run)
+                }
+                XmlNode::Element(child) if WordDocument::element_contains_any_run(child) => {
+                    only_fields(child, found)
+                }
+                _ => true,
+            })
+        }
+        if Self::is_zero_width_field_container(element) {
+            return true;
+        }
+        let mut found = false;
+        element.name != "w:r" && only_fields(element, &mut found) && found
+    }
+
+    /// A copy of `element` with only its result-less simple fields (and
+    /// markers) left: the runs around them, and containers left with none,
+    /// go. `None` when it holds no such field. A link or content control
+    /// whose text is gone keeps a TC entry in it this way.
+    fn zero_width_fields_left(element: &XmlElement) -> Option<XmlElement> {
+        if Self::is_zero_width_field_container(element) {
+            return Some(element.clone());
+        }
+        let mut found = false;
+        let mut kept = element.clone();
+        kept.children = element
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(child) if child.name == "w:r" => None,
+                XmlNode::Element(child) if Self::element_contains_any_run(child) => {
+                    let left = Self::zero_width_fields_left(child)?;
+                    found = true;
+                    Some(XmlNode::Element(left))
+                }
+                other => Some(other.clone()),
+            })
+            .collect();
+        found.then_some(kept)
     }
 
     fn is_zero_width_field_container(element: &XmlElement) -> bool {

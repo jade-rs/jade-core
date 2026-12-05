@@ -1939,11 +1939,15 @@ def check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
 
 
 def check_word_content_compatibility(output_dir, native_executable, system_fonts):
-    from generate_windows_word_content_compatibility_cases import alternate_variants, monospace_variants
+    from generate_windows_word_content_compatibility_cases import (
+        alternate_variants, monospace_variants, run_alternate_variants,
+    )
 
     for group, digest, cases in (
         ('paragraph-alternates', 'cddaebb702003961a4260c088a5fa0e19c13b64bd61dc41e221474352801fedd',
          alternate_variants()),
+        ('run-alternates', '0b3ed758f539f33274547466ba8de1565715314a8796d841be77eae411b26467',
+         run_alternate_variants()),
         ('ms-fullwidth-symbols', 'af7e26837e4a1a079b7948c64093ab58f8839d3701dd38770c4130c1cb7cf34f',
          monospace_variants()),
     ):
@@ -1964,6 +1968,112 @@ def check_proportional_line_alignment(output_dir, native_executable, system_font
             group, digest, proportional_variants(pictures), output_dir, native_executable,
             system_fonts, total_pictures=2 if pictures else 0,
         )
+
+
+def check_proportional_picture_only(output_dir, native_executable, system_fonts):
+    from generate_windows_proportional_line_alignment_cases import (
+        proportional_picture_mark_variants, proportional_picture_only_variants,
+    )
+
+    for group, digest, cases in (
+        ('proportional-picture-only', '66c25c70b2c32121258838ea0e8f95de34501e639f7583690a25bfa8bebcee09',
+         proportional_picture_only_variants()),
+        ('proportional-picture-marks', 'e01470282807ce88a2534c55ec0f0ca6ec3c4f32d97b6192b8f9f4bc00797551',
+         proportional_picture_mark_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts, total_pictures=2,
+        )
+
+
+
+def check_proportional_page_fit(output_dir, native_executable, system_fonts):
+    from generate_windows_proportional_line_alignment_cases import proportional_page_fit_variants
+
+    check_continuous_text_break_capture(
+        'proportional-page-fit', '1ed7a046eafe4368ca9284cae9b4efbecef62a896e7ba565936964fd394077af',
+        proportional_page_fit_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
+
+
+def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_kept_proportional_picture_cases import (
+        is_keep_lines_regression, kept_picture_line_variants,
+    )
+
+    check_continuous_text_break_capture(
+        'proportional-picture-keep-controls', 'a7aba80535b63ed17373ec86b8b83b2a33a32040f7233969886d25a913fd0419',
+        (case for case in kept_picture_line_variants() if not is_keep_lines_regression(case)),
+        output_dir, native_executable, system_fonts, total_pictures=2,
+    )
+    check_continuous_text_break_capture(
+        'proportional-picture-keep-lines', '15a3b029a5576828f343289487a82640b9977ed0f87635430fa4322aecc7b3fa',
+        (case for case in kept_picture_line_variants() if is_keep_lines_regression(case)),
+        output_dir, native_executable, system_fonts, total_pictures=2,
+    )
+
+
+def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
+    from generate_windows_bordered_proportional_picture_cases import (
+        aligned_picture_border_variants, bordered_picture_variants, column_picture_border_variants,
+        is_border_fit_regression,
+        keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
+        small_picture_border_variants,
+    )
+
+    for group, digest, cases in (
+        ('proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
+         (case for case in bordered_picture_variants() if not is_border_fit_regression(case))),
+        ('proportional-picture-border-fit', '83b6df0780dd87e7879add13743293714d553fa5b16077f5c5ad5ac382149a70',
+         (case for case in bordered_picture_variants() if is_border_fit_regression(case))),
+        ('proportional-picture-border-aligned', 'eb55cbcd357ac4bc486b4ae7b7b3e19282a90377ec7f0b27e2f4ead974c41e1e', aligned_picture_border_variants()),
+        ('proportional-picture-border-padding', 'fd517f8f5470f956340fcc33f67e9df05b142c8d9fb77b4c5408f9ebe2b12763',
+         (case for space in (0, 4) for case in picture_border_padding_variants(space))),
+        ('proportional-picture-border-keep-lines', '43b67bca76448acbfd859d4950bd79c416e615f87bc61b4ccc13c70a93b6f12d', kept_picture_border_variants()),
+        ('proportional-picture-border-keep-next', 'a052997cea345151bf1e7b998b8273400ee4d7e0cc6efeb713aff0837a975949', keep_next_picture_border_variants()),
+        ('proportional-picture-border-small', 'db8bdb6f4f81dac18029785e0069ed06bb031125166ac6d2d492cddd6a65b27c', small_picture_border_variants()),
+        ('proportional-picture-border-wide-columns', 'a77284b3fc09f09b07bfece1b9e00d63e741cf8718892505a2a9b1daa6950559', column_picture_border_variants('wide-columns')),
+        ('proportional-picture-border-split-columns', 'bc274f56458b05b371d5e2f55004f53ddc94ec20ae56264797e28c6749dc64e3', column_picture_border_variants('split-columns')),
+        ('proportional-picture-border-columns', '4155e04223db70223b29aefb19df93000fc78f2af4be09c700c1964e5bb371d3', column_picture_border_variants('two-columns')),
+        ('proportional-picture-border-column-boundaries', '0210473e7590e0a71b1eedc2cb8cd9f747eabff418d7005644befc1fb1ee3450',
+         column_picture_border_variants('two-columns', (162, 166, 170, 176, 182, 188))),
+        ('proportional-picture-border-three-columns', 'edfc30d929b2eac5611f5e9df85d2867cfc239112d1e239fe2f8652cdb09930b',
+         column_picture_border_variants('three-columns', (163, 173, 190))),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
+        )
+
+
+def compare_bordered_picture_bounds(word_pdf, native_pdf, fixture):
+    from compare_windows_borders import compare as compare_border_geometry
+    from generate_windows_bordered_proportional_picture_cases import BORDER_INK
+
+    compare_facing_picture_bounds(
+        word_pdf, native_pdf, fixture, raster_grid=True, pictures_per_page=None,
+        total_pictures=2, allow_transparent_padding=True, grid_edge_tolerance=.06,
+    )
+    pages = compare_border_geometry(
+        word_pdf, native_pdf, ink=tuple(channel / 255 for channel in bytes.fromhex(BORDER_INK)),
+        allow_raster=True,
+    )
+    require(any(page['word_rectangles'] for page in pages), f'{fixture}: Word PDF has no border ink')
+    unmatched = [page for page in pages if page['word_uncovered_count'] or page['native_uncovered_count']]
+    require(not unmatched, f'{fixture}: unmatched paragraph rules: {unmatched}')
+
+
+def check_mixed_line_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_line_alignment_cases import mixed_line_alignment_variants
+
+    check_continuous_text_break_capture(
+        'mixed-line-alignment', 'ff2d0f1a25b51d66e1f01de5ea532fa0a11b3a95cfd21a4ae922dcc128cb5036',
+        mixed_line_alignment_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=0,
+    )
 
 
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
@@ -2552,6 +2662,11 @@ def check(output_dir, native_executable, system_fonts):
     check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
     check_word_content_compatibility(output_dir, native_executable, system_fonts)
     check_proportional_line_alignment(output_dir, native_executable, system_fonts)
+    check_proportional_picture_only(output_dir, native_executable, system_fonts)
+    check_proportional_page_fit(output_dir, native_executable, system_fonts)
+    check_kept_proportional_lines(output_dir, native_executable, system_fonts)
+    check_bordered_proportional_pictures(output_dir, native_executable, system_fonts)
+    check_mixed_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)

@@ -6,6 +6,7 @@ pub(super) struct FlexibleWordLine {
     pub(super) anchor: f64,
     pub(super) height: f64,
     pub(super) leading: f64,
+    pub(super) trailing_leading: f64,
 }
 
 pub(super) fn windows_baseline_offset(alignment: f64, ascent: f64, descent: f64) -> f64 {

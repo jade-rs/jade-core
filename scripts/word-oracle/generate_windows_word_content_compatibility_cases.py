@@ -71,3 +71,24 @@ def make_monospace(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (xml[:start] + paragraph + xml[end:]).encode()
         write(output / (name + '.docx'), parts)
         yield name
+
+
+def run_alternate_variants():
+    for choice in CHOICES:
+        yield f'word-windows-run-alternate-{choice}', choice
+
+
+def generate_run_alternates(output, fixtures=FIXTURES):
+    seed='word-windows-text-single-align-baseline'
+    for name, choice in run_alternate_variants():
+        parts=read_seed(fixtures,seed)
+        xml=parts['word/document.xml'].decode()
+        start=xml.rindex('<w:p>',0,xml.index('Small letters'))
+        end=xml.index('</w:p>',start)
+        characters=alternate(choice).replace('<w:r><w:t>','<w:t>').replace('</w:t></w:r>','</w:t>')
+        paragraph=('<w:p><w:pPr><w:spacing w:after="0" w:line="360" w:lineRule="exact"/></w:pPr>'
+                   '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">Before </w:t>'
+                   +characters+'<w:t xml:space="preserve"> After</w:t></w:r>')
+        parts['word/document.xml']=(xml[:start]+paragraph+xml[end:]).encode()
+        write(output/(name+'.docx'),parts)
+        yield name

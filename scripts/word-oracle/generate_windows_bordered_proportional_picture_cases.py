@@ -1,0 +1,117 @@
+from itertools import product
+import re
+
+from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_script_cases import write
+
+BORDER_INK = '174D81'
+BORDER = '<w:{0} w:val="single" w:sz="8" w:space="{1}" w:color="{2}"/>'
+
+
+def bordered_picture_variants():
+    for mode, pitch, height in product(
+        ('bottom', 'box', 'join-before', 'join-after'), (360, 480), (147, 153, 163, 173)
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-baseline-28'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
+def aligned_picture_border_variants():
+    for (pitch, alignment), mode, height in product(
+        ((180, 'bottom'), (276, 'baseline'), (360, 'center'), (480, 'top')),
+        ('bottom', 'box', 'join-after'), (147, 161, 178),
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{alignment}-28'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
+def picture_border_padding_variants(space):
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), (151, 156, 172)):
+        yield f'{seed}-border-{mode}-space-{space}-page-{height}', seed, mode, height
+
+
+def kept_picture_border_variants():
+    for mode, pitch, height in product(
+        ('bottom', 'box', 'join-before', 'join-after'), (360, 480), (153, 172, 190),
+    ):
+        base = f'word-windows-inline-pair-auto-{pitch}-align-baseline-28'
+        yield f'{base}-keep-lines-border-{mode}-page-{height}', f'{base}-keep-lines-page-153', mode, height
+
+
+def keep_next_picture_border_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for position, height in product(('before', 'after'), (153, 163, 173, 190)):
+        mode = f'join-{position}'
+        seed = f'{base}-keep-next-{position}-page-153'
+        yield f'{base}-keep-next-border-{mode}-page-{height}', seed, mode, height
+
+
+def small_picture_border_variants():
+    for (pitch, align), mode, height in product(
+        ((360, 'center'), (480, 'baseline')), ('bottom', 'box', 'join-before', 'join-after'), (146, 157, 172),
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{align}-8'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
+def column_picture_border_variants(layout, heights=(147, 153, 163, 173, 190)):
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, height in product(('bottom', 'box', 'join-before', 'join-after'), heights):
+        yield f'{seed}-border-{mode}-{layout}-page-{height}', seed, mode, height
+
+
+def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None):
+    if cases is None:
+        cases = bordered_picture_variants()
+    for name, seed, mode, height in cases:
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        paragraphs = tuple(re.finditer(r'<w:p>.*?</w:p>', xml, re.S))
+        assert len(paragraphs) == 4, name
+        assert all(f'Paint order sample line {i}' in p[0] for i, p in enumerate(paragraphs, 1))
+        targets = {'bottom': (1,), 'box': (1,), 'join-before': (0, 1), 'join-after': (1, 2)}
+        edges = ('bottom',) if mode == 'bottom' else ('top', 'left', 'bottom', 'right', 'between')
+        borders = '<w:pBdr>' + ''.join(BORDER.format(edge, space, BORDER_INK) for edge in edges) + '</w:pBdr>'
+        for index in reversed(targets[mode]):
+            paragraph = paragraphs[index]
+            anchor = next(
+                (tag for tag in ('<w:widowControl w:val="0"/>', '<w:keepNext/>') if tag in paragraph[0]),
+                '<w:pPr>',
+            )
+            changed = paragraph[0].replace(anchor, anchor + borders, 1)
+            assert changed != paragraph[0], name
+            xml = xml[:paragraph.start()] + changed + xml[paragraph.end():]
+        xml, count = re.subn(
+            r'(<w:pgSz w:w="12240" w:h=")\d+(")', lambda m: m[1] + str(height * 20) + m[2], xml
+        )
+        assert count == 1, name
+        if column_layout is not None:
+            columns = '<w:cols w:space="720"/>'
+            assert xml.count(columns) == 1, name
+            count = 3 if column_layout == 'three-columns' else 2
+            xml = xml.replace(columns, f'<w:cols w:space="720" w:num="{count}"/>')
+            page_width = {'wide-columns': 18400, 'three-columns': 17400}.get(column_layout)
+            if page_width is not None:
+                xml = xml.replace('<w:pgSz w:w="12240"', f'<w:pgSz w:w="{page_width}"', 1)
+            if column_layout == 'split-columns':
+                picture_text = xml.index('Paint order sample line 2')
+                properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
+                xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
+        parts['word/document.xml'] = xml.encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+
+
+def is_border_fit_regression(case):
+    _, seed, mode, height = case
+    return (
+        height == 153 and mode == 'bottom'
+        or height in (147, 153) and mode in ('box', 'join-after')
+        or height == 163 and mode == 'join-before'
+        or '-auto-480-' in seed and (
+            height == 163 and mode in ('bottom', 'box', 'join-after')
+            or height == 173 and mode == 'join-before'
+        )
+    )
