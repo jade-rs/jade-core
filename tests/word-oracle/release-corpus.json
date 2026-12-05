@@ -63386,6 +63386,54 @@
     {
       "fixture": "word-windows-edge-fixed-top-bottom-flow-page-leading-compat15",
       "docx_sha256": "e62b99458a6b6f068203db618672f04fdf1f939c92a15735bcd5de2eb73755f6"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h160-first",
+      "docx_sha256": "65b6fcdb8ffe99deb8bc5115eb10aaa3a50af884ff01eec120ce6c10e2e1cc64"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h160-previous",
+      "docx_sha256": "33bc78edf02343078a46d3aef1d0c8956535447827131c7423c96184a775e5f5"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h168-first",
+      "docx_sha256": "07f8eae7f47eee6897814ab690bbe89a03c4e10918a37bbc07000e2e869c31d6"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h168-previous",
+      "docx_sha256": "0d352aa96620655d675ac92b4f4817a1a4cd4100bcda55a3b192168c0833317e"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h184-first",
+      "docx_sha256": "115a360cd5b31f6825f6a5d4bd379093fa4431a6ed820c048a4f418b88d5ef6d"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h184-previous",
+      "docx_sha256": "551a69e16481b8bfff0a2df8a0ad0e5b753713496e32052a7b3a1d43f25c2dc7"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h210-first",
+      "docx_sha256": "55789a0834111b1654c4020960168df67d3079e1b766578d10ea61fb6ef89631"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-h210-previous",
+      "docx_sha256": "26103c685aa812fdec898f6112856fb75388553e6fc8d09cda08731fe021be94"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-advance-compat14",
+      "docx_sha256": "d1eccaed9b1a923509fed22b548c81cb7cc545a8acec63b817a567a5125c4b9c"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-advance-compat15",
+      "docx_sha256": "122563777a3cacb575f86e5d97c00d4da9e8b0defa0ee013272db78bdcdd4aee"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-fit-compat14",
+      "docx_sha256": "9162fe12665dd8d34d3fad71c131d98ee6e5b5d65030cd30a6b38119d5a0b756"
+    },
+    {
+      "fixture": "word-windows-edge-fixed-top-bottom-flow-page-fit-compat15",
+      "docx_sha256": "8934599ee75cb4e576923e893f7c2846023caf7ec37817ec970dd80039129dd7"
     }
   ]
 }

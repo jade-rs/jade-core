@@ -91,3 +91,22 @@ def generate_fixed_picture_explicit_flow_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (text[:anchor.start()] + changed + text[anchor.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def fixed_picture_page_height_variants():
+    for height, preceding in product((160, 168, 184, 210), ('previous', 'first')):
+        yield f'word-windows-edge-fixed-top-bottom-flow-h{height}-{preceding}', height, preceding
+
+
+def generate_fixed_picture_automatic_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_flow_cases(output, fixed_picture_page_fit_variants, fixtures)
+    for name, height, preceding in fixed_picture_page_height_variants():
+        parts = read_seed(fixtures, 'word-windows-edge-fixed-top-bottom-flow-page-fit-compat15')
+        text = parts['word/document.xml'].decode().replace('w:h="3348"', f'w:h="{height * 20}"', 1)
+        if preceding == 'first':
+            first = re.search(PARAGRAPH, text)
+            assert first is not None, name
+            text = text[:first.start()] + text[first.end():]
+        parts['word/document.xml'] = text.encode()
+        write(output / f'{name}.docx', parts)
+        yield name

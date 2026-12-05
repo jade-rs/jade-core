@@ -635,7 +635,9 @@ where
         deleted: &HashMap<String, Vec<u32>>,
         section: usize,
     ) -> Result<bool, JsValue> {
-        if !lookahead.modern {
+        if !(lookahead.modern
+            || (self.column_layout.count() == 1 && lookahead.has_page_top_bottom()))
+        {
             return Ok(true);
         }
         let natural_end = self.current_y + natural_height + bottom_border;
