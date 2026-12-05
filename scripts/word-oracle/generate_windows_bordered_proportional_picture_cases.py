@@ -91,6 +91,22 @@ def three_unequal_picture_column_variants(*, controls):
                 yield case, widths
 
 
+LAST_WIDE_PICTURE_COLUMN_WIDTHS = (4440, 4560, 7440)
+
+
+def last_wide_picture_column_variants():
+    for case in column_picture_border_variants('three-last-wide', (147, 163, 173, 190)):
+        yield case, LAST_WIDE_PICTURE_COLUMN_WIDTHS
+
+
+def three_unequal_picture_column_boundary_variants():
+    layouts = (*THREE_UNEQUAL_PICTURE_COLUMN_WIDTHS.items(), ('three-last-wide', LAST_WIDE_PICTURE_COLUMN_WIDTHS))
+    for layout, widths in layouts:
+        for case in column_picture_border_variants(layout, (166, 182)):
+            if case[2] in ('box', 'join-after'):
+                yield case, widths
+
+
 def unequal_picture_column_variants(*, controls):
     for layout, widths in UNEQUAL_PICTURE_COLUMN_WIDTHS.items():
         for case in column_picture_border_variants(layout, (147, 153, 173, 190)):
