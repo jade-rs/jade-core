@@ -1624,6 +1624,39 @@ def check_continuous_text_page_controls(output_dir, native_executable, system_fo
     )
 
 
+def check_continuous_text_column_breaks(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_column_variants, variants
+
+    for group, digest, cases in (
+        ('continuous-text-column-breaks', '7a10ca6db37110116cf79d1c113ae066404a46df712ed396d14d362b7de528d2', variants('column')),
+        ('continuous-text-column-short', '7e1212a15cd156d96cc5c3a295d952cc0c8384c3b78fff4dfc30a88f594e446a', short_text_column_variants()),
+    ):
+        check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts)
+
+
+def check_continuous_text_page_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import (
+        page_then_column_variants, page_variant_cases, page_wrap_variants,
+    )
+
+    for group, digest, cases in (
+        ('continuous-text-page-wrap', '9984e08bb9f52b99ff9a9bf9a1843ac7cf6a9b24d4699e16cadd746c1d5a4313', page_wrap_variants()),
+        ('continuous-text-page-consecutive', '88a890e8e8c24440ca079dd9034b38ec0d7f7aa01127017b0afe870746ff891d', page_variant_cases('consecutive')),
+        ('continuous-text-page-legacy', '0712182861f08830dfe55b47720815f28e28d721b7ecd67d1b104dddf85471bc', page_variant_cases('legacy')),
+        ('continuous-text-page-then-column', '1b51b744ef0f991d100ec43aa9e8d30ff36c72221960dfb17074d31982bfc460', page_then_column_variants()),
+    ):
+        check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts)
+
+
+def check_continuous_short_page_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-short-controls', 'ea96e2e3db772f0d4a091fa12b5e8bae09291a0b01b125f36534c095113aa936',
+        short_text_page_variants((216, 238)), output_dir, native_executable, system_fonts,
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2148,6 +2181,9 @@ def check(output_dir, native_executable, system_fonts):
     check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
     check_continuous_picture_bridges(output_dir, native_executable, system_fonts)
     check_continuous_text_page_controls(output_dir, native_executable, system_fonts)
+    check_continuous_text_column_breaks(output_dir, native_executable, system_fonts)
+    check_continuous_text_page_wrap(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

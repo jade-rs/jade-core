@@ -355,6 +355,74 @@ fn a_whole_field_with_proofing_marks_and_bookmarks_is_deleted_with_its_code() {
 #[test]
 fn a_whole_simple_field_with_a_linked_result_is_deleted_with_its_code() {
     check_whole_field(SIMPLE_LINK, Wrap::None, " REF Target ", "0123");
+
+    let after = delete_whole_field(SIMPLE_LINK);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    let rejected = first_paragraph(&decided(&after, false, None));
+    for (xml, tag) in [(&saved, "delText"), (&rejected, "t")] {
+        let parsed = parse(xml);
+        let result = parsed
+            .descendants()
+            .find(|node| node.has_tag_name(tag) && node.text() == Some("0123"))
+            .expect("field result");
+        assert!(
+            result.ancestors().any(|node| {
+                node.has_tag_name("hyperlink") && node.attribute((W, "anchor")) == Some("Target")
+            }),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn tracked_deletion_keeps_an_interior_bookmark_boundary() {
+    let start = r#"<w:bookmarkStart w:id="5" w:name="Span"/>"#;
+    let end = r#"<w:bookmarkEnd w:id="5"/>"#;
+    for (before, inside, after, marker, field) in [
+        ("", start, end, "bookmarkStart", false),
+        (start, end, "", "bookmarkEnd", false),
+        ("", start, end, "bookmarkStart", true),
+    ] {
+        let result = format!("<w:r><w:t>01</w:t></w:r>{inside}<w:r><w:t>23</w:t></w:r>");
+        let result = if field {
+            format!(r#"<w:fldSimple w:instr=" REF Target ">{result}</w:fldSimple>"#)
+        } else {
+            result
+        };
+        let body = format!(
+            r#"<w:p>{before}<w:r><w:t>Xa</w:t></w:r>{result}<w:r><w:t>bY</w:t></w:r>{after}</w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+        );
+        let mut session = common::Session::new(tracking(&common::package(&body, &[])));
+        let original = export(&session.document);
+        let range = SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 7));
+        session.run(Box::new(DeleteTextCommand::new(
+            range,
+            DeleteDirection::Backward,
+        )));
+        let deleted = export(&session.document);
+        let saved = common::part(&deleted, "word/document.xml");
+        let rejected = decided(&deleted, false, None);
+        for (xml, text_tag) in [(&saved, "delText"), (&rejected, "t")] {
+            let first = xml
+                .find(&format!("<w:{text_tag}>01</w:{text_tag}>"))
+                .expect(xml);
+            let boundary = xml.find(&format!("<w:{marker} ")).expect(xml);
+            let following = xml
+                .find(&format!("<w:{text_tag}>23</w:{text_tag}>"))
+                .expect(xml);
+            assert!(first < boundary && boundary < following, "{xml}");
+        }
+        session.undo();
+        assert!(
+            export(&session.document) == original,
+            "{marker} field={field}: undo"
+        );
+        session.redo();
+        assert!(
+            export(&session.document) == deleted,
+            "{marker} field={field}: redo"
+        );
+    }
 }
 
 /// Deleting inside the result leaves the field's code alone.
@@ -412,6 +480,10 @@ fn a_whole_field_whose_result_is_another_authors_insertion() {
 
 /// A package whose footnote 1 is "Xa", `field`, "bY".
 fn footnote_package(field: &str) -> Vec<u8> {
+    note_package("footnote", field)
+}
+
+fn note_package(kind: &str, field: &str) -> Vec<u8> {
     let w = format!(r#"xmlns:w="{W}""#);
     let document = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body><w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:sectPr/></w:body></w:document>"#
@@ -424,8 +496,12 @@ fn footnote_package(field: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default();
         let mut file = |name: &str, bytes: &[u8]| {
-            zip.start_file(name, options).unwrap();
-            zip.write_all(bytes).unwrap();
+            zip.start_file(name.replace("footnote", kind), options)
+                .unwrap();
+            let xml = std::str::from_utf8(bytes)
+                .unwrap()
+                .replace("footnote", kind);
+            zip.write_all(xml.as_bytes()).unwrap();
         };
         file(
             "[Content_Types].xml",
@@ -449,9 +525,202 @@ fn footnote_package(field: &str) -> Vec<u8> {
 /// The footnote's paragraph, from the saved package. An edit of a field's
 /// result marks the field to update (`w:dirty`), which undo leaves.
 fn footnote_paragraph(bytes: &[u8]) -> String {
-    let xml = common::part(bytes, "word/footnotes.xml");
-    let start = xml.find(r#"<w:footnote w:id="1">"#).unwrap();
+    note_paragraph(bytes, "footnote")
+}
+
+fn note_paragraph(bytes: &[u8], kind: &str) -> String {
+    let xml = common::part(bytes, &format!("word/{kind}s.xml"));
+    let start = xml.find(&format!(r#"<w:{kind} w:id="1">"#)).unwrap();
     first_paragraph(&xml[start..]).replace(r#" w:dirty="true""#, "")
+}
+
+#[test]
+fn tracked_deletion_inside_a_note_field_can_be_reviewed() {
+    for kind in ["footnote", "endnote"] {
+        check_note_field_deletion(kind, SIMPLE, "", 1);
+    }
+    // A neighboring field with identical code is still a separate field.
+    let neighbor = SIMPLE.replace("0123", "4567");
+    check_note_field_deletion("footnote", &format!("{SIMPLE}{neighbor}"), "4567", 2);
+    // Splitting the simple field's text must not discard the empty runs
+    // holding the code of a neighboring complex field.
+    let complex = COMPLEX.replace("0123", "7890");
+    check_note_field_deletion("footnote", &format!("{SIMPLE}{complex}"), "7890", 2);
+}
+
+fn check_note_field_deletion(kind: &str, fields: &str, following: &str, field_count: usize) {
+    let mut document = tracking(&note_package(kind, fields));
+    let index = (0..document.paragraph_count())
+        .find(|&index| document.is_note_paragraph_surface(index))
+        .unwrap();
+    let text: String = document
+        .paragraph(index)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let start = text.find("0123").unwrap() + 1;
+    let position =
+        |offset| document.model_to_rendered_text_position(TextPosition::new(index, offset));
+    let range = SelectionRange::new(position(start), position(start + 2));
+    let before = export(&document);
+    let mut session = common::Session::new(document);
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let tracked = export(&session.document);
+    let saved = note_paragraph(&tracked, kind);
+    let xml = parse(&saved);
+    let deleted: Vec<_> = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("delText"))
+        .collect();
+    assert_eq!(deleted.len(), 1, "{saved}");
+    assert_eq!(deleted[0].text(), Some("12"), "{saved}");
+    let id = deletion_id(deleted[0]).unwrap_or_else(|| panic!("untracked deleted text: {saved}"));
+    assert_eq!(shown_text(&xml), format!("Xa03{following}bY"), "{saved}");
+
+    for (accept, result) in [(true, "03"), (false, "0123")] {
+        document = common::load(&tracked);
+        let count = if accept {
+            document
+                .accept_revisions(None, None, None, Some(&id))
+                .unwrap()
+        } else {
+            document
+                .reject_revisions(None, None, None, Some(&id))
+                .unwrap()
+        };
+        assert!(count > 0);
+        let decided = note_paragraph(&export(&document), kind);
+        let xml = parse(&decided);
+        assert_eq!(
+            shown_text(&xml),
+            format!("Xa{result}{following}bY"),
+            "{decided}"
+        );
+        assert!(
+            !xml.descendants()
+                .any(|node| node.has_tag_name("del") || node.has_tag_name("delText")),
+            "{decided}"
+        );
+        let instructions: Vec<_> = xml
+            .descendants()
+            .filter_map(|node| {
+                if node.has_tag_name("fldSimple") {
+                    node.attribute((W, "instr"))
+                } else if node.has_tag_name("instrText") {
+                    node.text()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(instructions, vec![" REF Target "; field_count], "{decided}");
+    }
+
+    session.undo();
+    assert_eq!(
+        note_paragraph(&export(&session.document), kind),
+        note_paragraph(&before, kind)
+    );
+    session.redo();
+    assert_eq!(note_paragraph(&export(&session.document), kind), saved);
+}
+
+#[test]
+fn a_whole_note_field_is_deleted_with_its_code() {
+    let mut failures = Vec::new();
+    for kind in ["footnote", "endnote"] {
+        for field in [SIMPLE, COMPLEX, SIMPLE_BOOKMARK, COMPLEX_MARKS] {
+            let document = tracking(&note_package(kind, field));
+            let index = (0..document.paragraph_count())
+                .find(|&index| document.is_note_paragraph_surface(index))
+                .unwrap();
+            let range = whole_field_range(&document, index);
+            let mut session = common::Session::new(document);
+            let before = export(&session.document);
+            session.run(Box::new(DeleteTextCommand::new(
+                range,
+                DeleteDirection::Backward,
+            )));
+            let tracked = export(&session.document);
+            let saved = note_paragraph(&tracked, kind);
+            let xml = parse(&saved);
+            let field_parts: Vec<_> = xml.descendants().filter(is_field_part).collect();
+            if field_parts.len() != 4
+                || field_parts.iter().any(|&node| deletion_id(node).is_none())
+                || !saved.contains("<w:delInstrText")
+            {
+                failures.push(format!("{kind} {field}: {saved}"));
+                continue;
+            }
+            let mut accepted = common::load(&tracked);
+            accepted.accept_revisions(None, None, None, None).unwrap();
+            check_accepted(&note_paragraph(&export(&accepted), kind), kind);
+            let mut rejected = common::load(&tracked);
+            rejected.reject_revisions(None, None, None, None).unwrap();
+            check_restored(
+                &note_paragraph(&export(&rejected), kind),
+                " REF Target ",
+                "0123",
+                Wrap::None,
+                kind,
+            );
+            let ids: std::collections::BTreeSet<_> =
+                field_parts.into_iter().filter_map(deletion_id).collect();
+            for id in ids {
+                let mut accepted = common::load(&tracked);
+                assert!(
+                    accepted
+                        .accept_revisions(None, None, None, Some(&id))
+                        .unwrap()
+                        > 0
+                );
+                let accepted = note_paragraph(&export(&accepted), kind);
+                let xml = parse(&accepted);
+                assert!(
+                    !xml.descendants().any(|node| is_field_part(&node)),
+                    "{accepted}"
+                );
+                assert!(!shown_text(&xml).contains("0123"), "{accepted}");
+
+                let mut rejected = common::load(&tracked);
+                assert!(
+                    rejected
+                        .reject_revisions(None, None, None, Some(&id))
+                        .unwrap()
+                        > 0
+                );
+                let rejected = note_paragraph(&export(&rejected), kind);
+                let xml = parse(&rejected);
+                assert_eq!(
+                    xml.descendants()
+                        .filter(|node| node.has_tag_name("instrText"))
+                        .count(),
+                    1,
+                    "{rejected}"
+                );
+                assert!(
+                    xml.descendants()
+                        .filter(is_field_part)
+                        .all(|node| deletion_id(node).is_none()),
+                    "{rejected}"
+                );
+                assert!(shown_text(&xml).contains("0123"), "{rejected}");
+            }
+            session.undo();
+            assert_eq!(
+                note_paragraph(&export(&session.document), kind),
+                note_paragraph(&before, kind)
+            );
+            session.redo();
+            assert_eq!(note_paragraph(&export(&session.document), kind), saved);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Undo of an edit in a footnote's field gives the footnote back byte for
@@ -820,6 +1089,21 @@ fn a_whole_field_i_inserted_goes_outright() {
             "{field}: {saved}"
         );
         check_no_field_either_way(&after, "XY", "XabY", field);
+    }
+}
+
+#[test]
+fn a_whole_field_inside_a_container_i_inserted_goes_outright() {
+    for wrap in [Wrap::Hyperlink, Wrap::Sdt] {
+        let inserted = ins(50, "Me", &wrapped(SIMPLE, wrap));
+        let after = delete_whole_field(&inserted);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        let parsed = parse(&saved);
+        assert!(
+            !parsed.descendants().any(|node| is_field_part(&node)),
+            "{wrap:?}: {saved}"
+        );
+        check_no_field_either_way(&after, "XY", "XabY", &inserted);
     }
 }
 
