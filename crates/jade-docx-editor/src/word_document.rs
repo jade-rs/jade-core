@@ -40152,29 +40152,48 @@ impl WordDocument {
     /// a field deleted whole that the named deletions are part of and that
     /// is the same change: by the same author at the same time. Deciding one
     /// of its parts alone would leave half a field; another author's
-    /// deletion inside the field stays theirs to decide. `None` when no
-    /// field widens the filter.
+    /// deletion inside the field stays theirs to decide. The same holds for
+    /// the insertion a deleted field is still part of, which saving gives
+    /// one ID per run. `None` when no field widens the filter.
     fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
+        // Each part's deletion, and the insertion it sits in.
+        fn layers(mark: &RevisionMark) -> impl Iterator<Item = &RevisionMark> {
+            std::iter::once(mark).chain(mark.insertion.as_deref())
+        }
+        // The same change: of the same kind, by the same author at the same
+        // time.
+        fn change(mark: &RevisionMark) -> (bool, AuthorAndTime<'_>) {
+            (
+                mark.kind == RevisionKind::Inserted,
+                change_author_and_time(mark),
+            )
+        }
         let mut widened = HashSet::new();
         let mut widen = |field: &[DeletedFieldRun<'_>]| {
             let named: HashSet<_> = field
                 .iter()
-                .filter(|(_, _, _, mark)| filter.matches(mark.id.as_deref()))
-                .map(|(_, _, _, mark)| change_author_and_time(mark))
+                .flat_map(|(_, _, _, mark)| layers(mark))
+                .filter(|mark| filter.matches(mark.id.as_deref()))
+                .map(change)
                 .collect();
-            widened.extend(field.iter().filter_map(|(_, _, _, mark)| {
-                let id = mark.id.as_deref()?;
-                (!filter.matches(Some(id)) && named.contains(&change_author_and_time(mark)))
-                    .then(|| id.to_owned())
-            }));
+            widened.extend(
+                field
+                    .iter()
+                    .flat_map(|(_, _, _, mark)| layers(mark))
+                    .filter_map(|mark| {
+                        let id = mark.id.as_deref()?;
+                        (!filter.matches(Some(id)) && named.contains(&change(mark)))
+                            .then(|| id.to_owned())
+                    }),
+            );
         };
         let mut note_parts = NoteParts::default();
         for index in 0..self.paragraph_count() {
             let names_a_revision = self.paragraph(index).is_some_and(|paragraph| {
                 paragraph.runs.iter().any(|run| {
-                    run.revision
-                        .as_ref()
-                        .is_some_and(|mark| filter.matches(mark.id.as_deref()))
+                    run.revision.as_ref().is_some_and(|mark| {
+                        layers(mark).any(|mark| filter.matches(mark.id.as_deref()))
+                    })
                 })
             });
             if !names_a_revision {
@@ -48013,18 +48032,33 @@ impl WordDocument {
                 if let Some(ChildToken::NonRun(XmlNode::Element(mut container))) =
                     tokens.pop_front()
                 {
-                    container.children.retain(|child| match child {
-                        XmlNode::Element(element) => {
-                            element.name != "w:r" && !Self::element_contains_any_run(element)
+                    // Each marker of the result (a bookmark, a proofing
+                    // mark) goes back before the run it came before.
+                    let mut markers: HashMap<XmlNodeId, Vec<XmlNode>> = HashMap::new();
+                    let mut pending = Vec::new();
+                    let mut kept = Vec::new();
+                    for child in std::mem::take(&mut container.children) {
+                        match child {
+                            XmlNode::Element(run) if run.name == "w:r" => {
+                                markers.entry(run.id).or_default().append(&mut pending);
+                            }
+                            XmlNode::Element(element)
+                                if Self::element_contains_any_run(&element) => {}
+                            XmlNode::Element(data) if data.name == "w:fldData" => {
+                                kept.push(XmlNode::Element(data))
+                            }
+                            other => pending.push(other),
                         }
-                        _ => true,
-                    });
+                    }
+                    container.children = kept;
                     run_index = Self::write_split_field_fragments(
                         doc,
                         container,
                         runs,
                         run_index..run_index + fragments,
                         preserve_empty_text,
+                        markers,
+                        pending,
                         &mut new_children,
                     );
                     continue;
@@ -48371,6 +48405,8 @@ impl WordDocument {
                             runs,
                             run_index..run_index + fragments,
                             preserve_empty_text,
+                            HashMap::new(),
+                            Vec::new(),
                             &mut new_children,
                         );
                         continue;
@@ -48435,7 +48471,18 @@ impl WordDocument {
             // someone's inserted field) is written as a deleted run, inside
             // the insertion it belongs to: a `w:fldSimple` cannot go in a
             // `w:del`, and one outside it showed the deleted text again
-            // after a reload.
+            // after a reload. It is no longer part of the field, as
+            // reopening the file reads it (see `leave_field`).
+            if runs[run_index].node_id.is_none()
+                && runs[run_index].field.is_some()
+                && !continues_open_field
+                && runs[run_index]
+                    .revision
+                    .as_ref()
+                    .is_some_and(RevisionMark::is_deletion)
+            {
+                leave_field(&mut runs[run_index]);
+            }
             if runs[run_index].node_id.is_none()
                 && runs[run_index].field.is_some()
                 && !continues_open_field
@@ -50025,12 +50072,20 @@ impl WordDocument {
     /// own, inside that insertion. A `w:fldSimple` cannot go in a `w:del`,
     /// and an insertion wrapped inside the field nested the next piece's
     /// insertion in it. Returns the index after the last piece.
+    ///
+    /// `markers` holds the bookmarks and other markers of the field's
+    /// result by the source run they came before, and `trailing` those after
+    /// its last run: each goes back before that run, outside its piece when
+    /// it starts one, and the trailing ones after the last piece.
+    #[allow(clippy::too_many_arguments)]
     fn write_split_field_fragments(
         doc: &mut DocxXmlDocument,
         container: XmlElement,
         runs: &mut [Run],
         fragments: std::ops::Range<usize>,
         preserve_empty_text: bool,
+        mut markers: HashMap<XmlNodeId, Vec<XmlNode>>,
+        trailing: Vec<XmlNode>,
         new_children: &mut Vec<XmlNode>,
     ) -> usize {
         type Piece = (XmlElement, Option<RevisionMark>, Vec<usize>);
@@ -50063,11 +50118,19 @@ impl WordDocument {
         let mut piece: Option<Piece> = None;
         let end = fragments.end;
         for index in fragments {
+            let before = runs[index]
+                .node_id
+                .and_then(|id| markers.remove(&id))
+                .unwrap_or_default();
             let Some((run_element, text_id)) =
                 Self::create_paragraph_run_element(doc, &runs[index], preserve_empty_text)
             else {
                 runs[index].text_node_id = None;
                 runs[index].revision_node_id = None;
+                match piece.as_mut() {
+                    Some((element, ..)) => element.children.extend(before),
+                    None => new_children.extend(before),
+                }
                 continue;
             };
             runs[index].node_id = Some(run_element.id);
@@ -50078,6 +50141,8 @@ impl WordDocument {
                 .is_some_and(RevisionMark::is_deletion)
             {
                 flush(doc, piece.take(), runs, new_children);
+                leave_field(&mut runs[index]);
+                new_children.extend(before);
                 let wrapper = Self::wrap_run_element(doc, &runs[index], run_element);
                 runs[index].revision_node_id = Some(wrapper.id);
                 new_children.push(XmlNode::Element(wrapper));
@@ -50088,18 +50153,23 @@ impl WordDocument {
             if let Some((element, _, members)) =
                 piece.as_mut().filter(|(_, current, _)| *current == mark)
             {
-                Self::insert_after_last_run_in_container(element, XmlNode::Element(run_element));
+                element.children.extend(before);
+                element.children.push(XmlNode::Element(run_element));
                 members.push(index);
                 continue;
             }
             flush(doc, piece.take(), runs, new_children);
+            // Outside the piece, a marker stays when its insertion is
+            // rejected.
+            new_children.extend(before);
             let mut element = template.take().unwrap_or_else(|| {
                 doc.create_element("w:fldSimple", attributes.clone(), Vec::new())
             });
-            Self::insert_after_last_run_in_container(&mut element, XmlNode::Element(run_element));
+            element.children.push(XmlNode::Element(run_element));
             piece = Some((element, mark, vec![index]));
         }
         flush(doc, piece, runs, new_children);
+        new_children.extend(trailing);
         end
     }
 
@@ -50615,6 +50685,14 @@ fn goes_with_field_deletion(node: &XmlNode) -> bool {
     }
 }
 
+/// Takes a deleted piece of a simple field's result, written outside the
+/// field, out of it in the model too. Still linked to the field, a later
+/// deletion of the rest of the field expanded it from that piece, ahead of
+/// the field's element, and lost the field's code.
+fn leave_field(run: &mut Run) {
+    run.field = None;
+}
+
 /// Whether `run` is deleted text that is still a tracked insertion. A
 /// simple field holding such a piece is written in pieces (see
 /// `write_split_field_fragments`); a deletion of plain result text stays
@@ -50627,7 +50705,9 @@ fn deletes_inserted_text(run: &Run) -> bool {
 
 /// Saving can give parts of the same change separate IDs. Match those
 /// parts by the recorded author and timestamps.
-fn change_author_and_time(mark: &RevisionMark) -> (Option<&str>, Option<&str>, Option<&str>) {
+type AuthorAndTime<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+fn change_author_and_time(mark: &RevisionMark) -> AuthorAndTime<'_> {
     (
         mark.author.as_deref(),
         mark.date.as_deref(),

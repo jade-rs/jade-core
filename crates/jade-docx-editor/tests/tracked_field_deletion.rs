@@ -2113,3 +2113,194 @@ fn a_second_partial_deletion_inside_another_authors_inserted_simple_field() {
     session.redo();
     assert!(export(&session.document) == after, "redo");
 }
+
+/// The kinds of the field characters of `paragraph`, in order.
+fn field_char_kinds(paragraph: &str) -> Vec<String> {
+    parse(paragraph)
+        .descendants()
+        .filter(|node| node.has_tag_name("fldChar"))
+        .map(|node| node.attribute((W, "fldCharType")).unwrap().to_owned())
+        .collect()
+}
+
+/// Checks that `paragraph` holds no field, or one whole complex field.
+fn check_balanced_field(paragraph: &str, context: &str) {
+    let kinds = field_char_kinds(paragraph);
+    assert!(
+        kinds.is_empty() || kinds == ["begin", "separate", "end"],
+        "{context}: field characters {kinds:?}: {paragraph}"
+    );
+    let parsed = parse(paragraph);
+    let codes = parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("instrText") || node.has_tag_name("delInstrText"))
+        .count();
+    assert_eq!(
+        codes,
+        usize::from(!kinds.is_empty()),
+        "{context}: field code: {paragraph}"
+    );
+}
+
+/// #1525 review: after deleting the first characters of the result of a
+/// simple field another author inserted, deleting the rest of the field,
+/// exactly or with the text around it, takes its whole code too: no field
+/// character or code is lost or left alone, whichever change is decided.
+#[test]
+fn deleting_the_rest_of_a_split_inserted_simple_field_keeps_its_code() {
+    for (first, second, shown) in [
+        ((2, 3), (2, 6), "XabY"),
+        ((2, 3), (1, 7), "XY"),
+        ((2, 4), (2, 6), "XabY"),
+        ((2, 4), (1, 7), "XY"),
+    ] {
+        let context = format!("delete {first:?} then {second:?}");
+        let source = common::package(&body(&ins(50, "Other", SIMPLE), Wrap::None), &[]);
+        let mut session = common::Session::new(tracking(&source));
+        let before = export(&session.document);
+        delete_range(&mut session, first.0, first.1);
+        let middle = export(&session.document);
+        delete_range(&mut session, second.0, second.1);
+        let after = export(&session.document);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        assert_eq!(
+            field_char_kinds(&saved),
+            ["begin", "separate", "end"],
+            "{context}: {saved}"
+        );
+        check_balanced_field(&saved, &context);
+        assert!(!saved.contains("<w:instrText"), "{context}: {saved}");
+        let parsed = parse(&saved);
+        for node in parsed.descendants().filter(|node| {
+            node.has_tag_name("fldChar")
+                || node.has_tag_name("delInstrText")
+                || node.has_tag_name("delText")
+        }) {
+            assert!(
+                deletion_id(node).is_some(),
+                "{context}: {:?} live: {saved}",
+                node.tag_name().name()
+            );
+        }
+
+        for (label, bytes) in [
+            ("saved", after.clone()),
+            ("reopened", export(&common::load(&after))),
+        ] {
+            let context = format!("{context} {label}");
+            for (accept, text) in [(true, shown), (false, "XabY")] {
+                let decided = first_paragraph(&decided(&bytes, accept, None));
+                let parsed = parse(&decided);
+                assert!(
+                    !parsed.descendants().any(|node| is_field_part(&node)),
+                    "{context}: {accept} leaves a field: {decided}"
+                );
+                assert_eq!(shown_text(&parsed), text, "{context}: {decided}");
+            }
+            let saved = first_paragraph(&common::part(&bytes, "word/document.xml"));
+            let parsed = parse(&saved);
+            let mut ids: Vec<String> = parsed
+                .descendants()
+                .filter(|node| node.has_tag_name("ins") || node.has_tag_name("del"))
+                .filter_map(|node| node.attribute((W, "id")).map(str::to_owned))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            for id in ids {
+                for accept in [true, false] {
+                    let decided = first_paragraph(&decided(&bytes, accept, Some(&id)));
+                    check_balanced_field(&decided, &format!("{context}: {accept} {id}"));
+                }
+            }
+        }
+
+        session.undo();
+        assert!(export(&session.document) == middle, "{context}: undo");
+        session.undo();
+        assert!(export(&session.document) == before, "{context}: undo");
+        session.redo();
+        session.redo();
+        assert!(export(&session.document) == after, "{context}: redo");
+    }
+}
+
+/// The text inside bookmark "BM" of `paragraph`, deleted or not.
+fn bookmarked_text(paragraph: &str) -> String {
+    let parsed = parse(paragraph);
+    let mut inside = false;
+    let mut text = String::new();
+    for node in parsed.descendants() {
+        if node.has_tag_name("bookmarkStart") && node.attribute((W, "name")) == Some("BM") {
+            inside = true;
+        } else if node.has_tag_name("bookmarkEnd") && node.attribute((W, "id")) == Some("9") {
+            inside = false;
+        } else if inside && (node.has_tag_name("t") || node.has_tag_name("delText")) {
+            text.push_str(node.text().unwrap_or_default());
+        }
+    }
+    text
+}
+
+/// #1525 review: a bookmark inside the result of a simple field another
+/// author inserted stays around its text when part of the result is
+/// deleted, and after each change is decided.
+#[test]
+fn a_split_inserted_simple_field_keeps_a_bookmark_in_place() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" REF Target "><w:r><w:rPr><w:b/></w:rPr><w:t>01</w:t></w:r>"#,
+        r#"<w:bookmarkStart w:id="9" w:name="BM"/><w:r><w:t>23</w:t></w:r><w:bookmarkEnd w:id="9"/></w:fldSimple>"#,
+    );
+    let source = common::package(&body(&ins(50, "Other", field), Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let before = export(&session.document);
+    // "Xa0123bY": delete "1", then "2".
+    delete_range(&mut session, 3, 4);
+    let middle = export(&session.document);
+    let saved = first_paragraph(&common::part(&middle, "word/document.xml"));
+    assert_eq!(bookmarked_text(&saved), "23", "{saved}");
+    delete_range(&mut session, 4, 5);
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    assert_eq!(bookmarked_text(&saved), "23", "{saved}");
+
+    for bytes in [&middle, &after] {
+        for (label, bytes) in [
+            ("saved", bytes.clone()),
+            ("reopened", export(&common::load(bytes))),
+        ] {
+            let saved = first_paragraph(&common::part(&bytes, "word/document.xml"));
+            let parsed = parse(&saved);
+            let mut ids: Vec<String> = parsed
+                .descendants()
+                .filter(|node| node.has_tag_name("ins") || node.has_tag_name("del"))
+                .filter_map(|node| node.attribute((W, "id")).map(str::to_owned))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            for id in ids {
+                for accept in [true, false] {
+                    let decided = first_paragraph(&decided(&bytes, accept, Some(&id)));
+                    let shown = shown_text(&parse(&decided));
+                    // The bookmark holds what is left of "23".
+                    let expected: String = bookmarked_text(&saved)
+                        .chars()
+                        .filter(|c| decided.contains(&format!(">{c}<")) || shown.contains(*c))
+                        .collect();
+                    assert_eq!(
+                        bookmarked_text(&decided),
+                        expected,
+                        "{label}: {accept} {id}: {decided}"
+                    );
+                }
+            }
+        }
+    }
+
+    session.undo();
+    assert!(export(&session.document) == middle, "undo");
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+}
