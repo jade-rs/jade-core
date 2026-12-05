@@ -44174,7 +44174,10 @@ impl WordDocument {
             .as_ref()
             .filter(|_| !preserved_text_box_drawing)
         {
-            let original = existing_text_box_drawing.clone();
+            let original = text_box_alternate_content
+                .as_ref()
+                .and(existing_text_box_drawing.as_ref())
+                .cloned();
             let drawing = Self::create_text_box_drawing_element(
                 doc,
                 text_box,
@@ -44220,7 +44223,10 @@ impl WordDocument {
             }
             run_element.children.extend(reference_nodes);
             if let Some(image) = run.image.as_ref().filter(|_| !preserved_image_drawing) {
-                let original = existing_image_drawing.clone();
+                let original = image_alternate_content
+                    .as_ref()
+                    .and(existing_image_drawing.as_ref())
+                    .cloned();
                 let drawing =
                     Self::create_image_drawing_element(doc, image, existing_image_drawing.take());
                 run_element.children.push(Self::wrap_rebuilt_drawing(
