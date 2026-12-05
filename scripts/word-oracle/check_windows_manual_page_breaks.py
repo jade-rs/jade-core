@@ -1725,6 +1725,18 @@ def check_three_column_text_page_final_column(output_dir, native_executable, sys
     )
 
 
+def check_page_break_drawing_pair_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_page_break_drawing_pairs import anchor_control_variants, pair_variants
+
+    for group, digest, cases in (
+        ('page-break-drawing-pairs', '934e64a9f24ea034b5f31872af34237828aa6286f6a25a9fad9a519b13fb8b58', pair_variants()),
+        ('page-break-drawing-anchor-controls', '1a883f5fe4c724e4cf57a0bdcc2acaa148bad59d5add04e6b05bb6d93f93a45b', anchor_control_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts, total_pictures=3,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2258,6 +2270,7 @@ def check(output_dir, native_executable, system_fonts):
     check_three_column_text_page_controls(output_dir, native_executable, system_fonts)
     check_three_column_text_page_fit(output_dir, native_executable, system_fonts)
     check_three_column_text_page_final_column(output_dir, native_executable, system_fonts)
+    check_page_break_drawing_pair_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
