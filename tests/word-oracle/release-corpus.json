@@ -65506,6 +65506,54 @@
     {
       "fixture": "word-windows-inline-pair-single-align-calibri-tall-top-page-fit",
       "docx_sha256": "781087a9bdeb98dd3801851508e38e4e296e6d84c903cecebe306479c09872d6"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-empty",
+      "docx_sha256": "7a1e97022fb12640aebecd66c8765b9efb6e13e882b022d8d53bdb596b95ae42"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-fallback",
+      "docx_sha256": "bb1b37c2bc8c1d2626dde90a88d7d69b487374ec4aa675a15c2c861d9fa946f0"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-namespace",
+      "docx_sha256": "9a219009f99e9735daac5e9f0d5d01ae5a53dd7102450c19174a132b92a1dda8"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-nested",
+      "docx_sha256": "206037d023ac8966022cb7f79d9434bcdeb8eb1bc2a00bf800398361be744d83"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-ordered",
+      "docx_sha256": "f7ef3c1ad70bc27bedd1608acf7fb9f4ff9b06866a8bbcb1216cefe15b575ab0"
+    },
+    {
+      "fixture": "word-windows-paragraph-alternate-supported",
+      "docx_sha256": "de3f2ddcbed9bb8caa57b21656ea358cadcf68ab5da1e2c3609bc061591abee4"
+    },
+    {
+      "fixture": "word-windows-ms-gothic-fullwidth-math",
+      "docx_sha256": "b07e142f64ec070e2b0f5d34a42bd8d896f47be73b514fc95814a16261f26f1f"
+    },
+    {
+      "fixture": "word-windows-ms-gothic-fullwidth-punctuation",
+      "docx_sha256": "75e4d71b13bd473d20c0ad3cf9a548ee444853a6e182cf5cecd628aa7c27de15"
+    },
+    {
+      "fixture": "word-windows-ms-gothic-fullwidth-symbols",
+      "docx_sha256": "2de1e467a82f8a9f6d65e3552356236faaa5fe74f661a26440ecf659b88f291e"
+    },
+    {
+      "fixture": "word-windows-ms-mincho-fullwidth-math",
+      "docx_sha256": "fcfb1b82382545aef12d15924c16a292c3c14ece349594a40f9e4b7fa1e1de0d"
+    },
+    {
+      "fixture": "word-windows-ms-mincho-fullwidth-punctuation",
+      "docx_sha256": "25c2fad64498b48cc1496f7a01afb2d040c352d1e619d605fd6b3460e63d0ed5"
+    },
+    {
+      "fixture": "word-windows-ms-mincho-fullwidth-symbols",
+      "docx_sha256": "1a297592dd1fa54289ee9265d6fc2fd230e9fb175032fe688ac829381fc059c3"
     }
   ]
 }
