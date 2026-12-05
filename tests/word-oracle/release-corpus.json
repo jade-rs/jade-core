@@ -64974,6 +64974,18 @@
     {
       "fixture": "word-windows-mixed-picture-run-vml-vml-separate",
       "docx_sha256": "b13e096ba81bed01ee9d82c2594c545b15acf6c09e65464d837d186d60778d42"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-modern-vml-shared",
+      "docx_sha256": "09b7ae5aaf03ddcba62e0afd1f8de0ff2999323e557b8d1a4d8a2047ba215018"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-vml-modern-shared",
+      "docx_sha256": "3ea3028e9bd34045706b2618d7e707a69f308ab24a514002e43287994db04fc4"
+    },
+    {
+      "fixture": "word-windows-mixed-picture-run-vml-vml-shared",
+      "docx_sha256": "8aa29b4e8e65f78989a40fcd757dd51781bba527697a977e50ca987c16f97c8b"
     }
   ]
 }
