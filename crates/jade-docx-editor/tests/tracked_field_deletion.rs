@@ -519,3 +519,380 @@ fn undo_restores_a_footnotes_field() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+fn del(id: u32, author: &str, inner: &str) -> String {
+    format!(
+        r#"<w:del w:id="{id}" w:author="{author}" w:date="2026-01-01T00:00:00Z">{inner}</w:del>"#
+    )
+}
+
+fn ins(id: u32, author: &str, inner: &str) -> String {
+    format!(
+        r#"<w:ins w:id="{id}" w:author="{author}" w:date="2026-01-01T00:00:00Z">{inner}</w:ins>"#
+    )
+}
+
+/// A complex field's `begin`, deleted instruction and `separate`.
+const DELETED_CODE: &str = concat!(
+    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+    r#"<w:r><w:delInstrText xml:space="preserve"> REF Target </w:delInstrText></w:r>"#,
+    r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+);
+
+const FIELD_END: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+
+fn deleted_text(text: &str) -> String {
+    format!(r#"<w:r><w:delText>{text}</w:delText></w:r>"#)
+}
+
+/// The authors of the deletions around each node `tag` of `paragraph`.
+fn deleting_authors(paragraph: &str, tag: &str) -> Vec<Option<String>> {
+    let parsed = parse(paragraph);
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name(tag))
+        .map(|node| {
+            node.ancestors()
+                .find(|parent| parent.has_tag_name("del"))
+                .and_then(|parent| parent.attribute((W, "author")))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// #1432 review: a field whose code Me deleted and whose result Other
+/// deleted is two changes. Deciding one author's deletion by its ID leaves
+/// the other author's alone, whichever of Me's IDs is named.
+#[test]
+fn a_field_deleted_by_two_authors_is_decided_per_author() {
+    let paragraph = format!(
+        "<w:r><w:t>Xa</w:t></w:r>{}{}{}<w:r><w:t>bY</w:t></w:r>",
+        del(60, "Me", DELETED_CODE),
+        del(50, "Other", &deleted_text("0123")),
+        del(60, "Me", FIELD_END),
+    );
+    let body = format!(
+        r#"<w:p>{paragraph}</w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+    );
+    // Saved, Me's second deletion takes its own ID.
+    let bytes = export(&common::load(&common::package(&body, &[])));
+    let saved = first_paragraph(&common::part(&bytes, "word/document.xml"));
+    assert!(saved.contains(r#"w:id="61""#), "{saved}");
+
+    for me in ["60", "61"] {
+        let rejected = first_paragraph(&decided(&bytes, false, Some(me)));
+        assert_eq!(
+            deleting_authors(&rejected, "delText"),
+            [Some("Other".to_string())],
+            "rejecting {me} rejects Other's deletion: {rejected}"
+        );
+        assert_eq!(
+            deleting_authors(&rejected, "instrText"),
+            [None],
+            "{rejected}"
+        );
+
+        let accepted = first_paragraph(&decided(&bytes, true, Some(me)));
+        assert_eq!(
+            deleting_authors(&accepted, "delText"),
+            [Some("Other".to_string())],
+            "accepting {me} accepts Other's deletion: {accepted}"
+        );
+        assert!(!accepted.contains("delInstrText"), "{accepted}");
+    }
+
+    let accepted = first_paragraph(&decided(&bytes, true, Some("50")));
+    assert!(!accepted.contains("0123"), "{accepted}");
+    assert_eq!(
+        deleting_authors(&accepted, "delInstrText"),
+        [Some("Me".to_string())],
+        "accepting 50 accepts Me's deletion: {accepted}"
+    );
+    assert_eq!(
+        deleting_authors(&accepted, "fldChar").len(),
+        3,
+        "{accepted}"
+    );
+    assert!(
+        deleting_authors(&accepted, "fldChar")
+            .iter()
+            .all(|author| author.as_deref() == Some("Me")),
+        "{accepted}"
+    );
+    let rejected = first_paragraph(&decided(&bytes, false, Some("50")));
+    assert_eq!(
+        deleting_authors(&rejected, "delInstrText"),
+        [Some("Me".to_string())],
+        "rejecting 50 rejects Me's deletion: {rejected}"
+    );
+    assert_eq!(deleting_authors(&rejected, "t").len(), 3, "{rejected}");
+}
+
+/// An inner field Other deleted whole, in the result of an outer field Me
+/// deleted whole: each author's deletion is decided alone.
+#[test]
+fn a_nested_field_deleted_by_another_author_is_decided_alone() {
+    let inner = format!("{DELETED_CODE}{}{FIELD_END}", deleted_text("in"));
+    let paragraph = format!(
+        "<w:r><w:t>Xa</w:t></w:r>{}{}{}<w:r><w:t>bY</w:t></w:r>",
+        del(60, "Me", &format!("{DELETED_CODE}{}", deleted_text("01"))),
+        del(50, "Other", &inner),
+        del(60, "Me", &format!("{}{FIELD_END}", deleted_text("23"))),
+    );
+    let body = format!(
+        r#"<w:p>{paragraph}</w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+    );
+    let bytes = export(&common::load(&common::package(&body, &[])));
+
+    let rejected = first_paragraph(&decided(&bytes, false, Some("50")));
+    assert_eq!(
+        deleting_authors(&rejected, "delInstrText"),
+        [Some("Me".to_string())],
+        "rejecting 50 rejects the outer field's deletion: {rejected}"
+    );
+    assert_eq!(
+        deleting_authors(&rejected, "instrText"),
+        [None],
+        "{rejected}"
+    );
+
+    let accepted = first_paragraph(&decided(&bytes, true, Some("60")));
+    assert_eq!(
+        deleting_authors(&accepted, "delInstrText"),
+        [Some("Other".to_string())],
+        "accepting 60 accepts the inner field's deletion: {accepted}"
+    );
+    assert_eq!(
+        deleting_authors(&accepted, "delText"),
+        [Some("Other".to_string())]
+    );
+}
+
+/// A field whose result holds a bookmark is saved in two deletions, around
+/// it. Deciding by target (the review pane) the deletion of its text alone
+/// decides all of the field, not half of it.
+#[test]
+fn a_target_decision_takes_a_whole_field_in_several_deletions() {
+    use jade_docx_editor::commands::CommandExecutor;
+    use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
+    use jade_docx_headless_api::HeadlessEditRequest;
+
+    let source = common::package(&body(COMPLEX_MARKS, Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let range = whole_field_range(&session.document, 0);
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    let parsed = parse(&saved);
+    let mut ids: Vec<String> = parsed
+        .descendants()
+        .filter(|node| is_field_part(node) || node.has_tag_name("delText"))
+        .filter_map(deletion_id)
+        .collect();
+    ids.dedup();
+    assert!(ids.len() > 1, "one deletion: {saved}");
+    let text_id = parsed
+        .descendants()
+        .find(|node| node.has_tag_name("delText") && node.text() == Some("0123"))
+        .and_then(deletion_id)
+        .unwrap();
+    for (decision, accept) in [("accept_revisions", true), ("reject_revisions", false)] {
+        let mut document = common::load(&after);
+        let mut executor = CommandExecutor::new();
+        let request: HeadlessEditRequest = serde_json::from_value(serde_json::json!({
+            "commands": [{
+                "type": decision,
+                "revision_targets": [
+                    { "paragraph": 0, "start_offset": 2, "end_offset": 6, "id": text_id }
+                ]
+            }]
+        }))
+        .unwrap();
+        apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            None,
+            &request,
+        )
+        .unwrap();
+        let decided = first_paragraph(&common::document_xml(&document));
+        let parsed = parse(&decided);
+        if accept {
+            assert!(
+                !parsed.descendants().any(|node| is_field_part(&node)),
+                "accepting the text's deletion leaves field parts: {decided}"
+            );
+        } else {
+            assert!(
+                !decided.contains("delInstrText")
+                    && parsed
+                        .descendants()
+                        .filter(|node| is_field_part(node))
+                        .all(|node| deletion_id(node).is_none()),
+                "rejecting the text's deletion leaves field parts deleted: {decided}"
+            );
+        }
+    }
+}
+
+/// Deletes "a" + the field + "b" with changes tracked as Me and returns
+/// the saved package.
+fn delete_whole_field(field: &str) -> Vec<u8> {
+    let source = common::package(&body(field, Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let before = export(&session.document);
+    let range = whole_field_range(&session.document, 0);
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    session.undo();
+    assert!(export(&session.document) == before, "{field}: undo");
+    session.redo();
+    assert!(export(&session.document) == after, "{field}: redo");
+    after
+}
+
+/// Accepting or rejecting every change in `bytes`, saved and reopened,
+/// leaves no field and the text `accepted` or `rejected`.
+fn check_no_field_either_way(bytes: &[u8], accepted: &str, rejected: &str, context: &str) {
+    for (label, bytes) in [
+        ("saved", bytes.to_vec()),
+        ("reopened", export(&common::load(bytes))),
+    ] {
+        for (accept, shown) in [(true, accepted), (false, rejected)] {
+            let decided = first_paragraph(&decided(&bytes, accept, None));
+            let parsed = parse(&decided);
+            assert!(
+                !parsed.descendants().any(|node| is_field_part(&node)),
+                "{context} {label}: {} leaves a field: {decided}",
+                if accept { "accept" } else { "reject" }
+            );
+            assert_eq!(shown_text(&parsed), shown, "{context} {label}: {decided}");
+        }
+    }
+}
+
+const COMPUTED_COMPLEX: &str = concat!(
+    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+    r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+    r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+    r#"<w:r><w:t>7</w:t></w:r>"#,
+    r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+);
+
+/// A whole field that is still my own tracked insertion goes outright, as
+/// my own inserted text does: nothing of it is left to review.
+#[test]
+fn a_whole_field_i_inserted_goes_outright() {
+    for field in [SIMPLE, PAGE, COMPLEX, COMPUTED_COMPLEX] {
+        let after = delete_whole_field(&ins(50, "Me", field));
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        let parsed = parse(&saved);
+        assert!(
+            !parsed.descendants().any(|node| is_field_part(&node))
+                && !parsed.descendants().any(|node| node.has_tag_name("ins")),
+            "{field}: {saved}"
+        );
+        check_no_field_either_way(&after, "XY", "XabY", field);
+    }
+}
+
+/// A whole field another author inserted stays that insertion, deleted:
+/// every part of it is saved in a deletion inside the insertion, and
+/// neither accepting nor rejecting every change leaves the field.
+#[test]
+fn a_whole_field_another_author_inserted_is_deleted_inside_the_insertion() {
+    for field in [SIMPLE, PAGE, COMPLEX, COMPUTED_COMPLEX] {
+        let after = delete_whole_field(&ins(50, "Other", field));
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        assert!(!saved.contains("<w:instrText"), "{field}: {saved}");
+        let parsed = parse(&saved);
+        let parts: Vec<_> = parsed
+            .descendants()
+            .filter(|node| {
+                node.has_tag_name("fldChar")
+                    || node.has_tag_name("delInstrText")
+                    || (node.has_tag_name("delText") && !matches!(node.text(), Some("a" | "b")))
+            })
+            .collect();
+        assert_eq!(parts.len(), 5, "{field}: {saved}");
+        for node in parts {
+            let deletion = node.ancestors().find(|parent| parent.has_tag_name("del"));
+            let insertion = deletion.and_then(|deletion| {
+                deletion
+                    .ancestors()
+                    .find(|parent| parent.has_tag_name("ins"))
+            });
+            assert!(
+                insertion.and_then(|ins| ins.attribute((W, "author"))) == Some("Other"),
+                "{field}: {:?} not in a deletion inside Other's insertion: {saved}",
+                node.tag_name().name()
+            );
+        }
+        check_no_field_either_way(&after, "XY", "XabY", field);
+    }
+}
+
+/// A tracked deletion from inside one paragraph into the next takes a
+/// field Word computes (PAGE) whole, as it takes one with text.
+#[test]
+fn a_deletion_across_paragraphs_takes_a_computed_field() {
+    let body = format!(
+        r#"<w:p><w:r><w:t>Xa</w:t></w:r>{PAGE}<w:r><w:t>bY</w:t></w:r></w:p><w:p><w:r><w:t>Pq</w:t></w:r>{PAGE}<w:r><w:t>rS</w:t></w:r></w:p>"#
+    );
+    let mut session = common::Session::new(tracking(&common::package(&body, &[])));
+    let before = export(&session.document);
+    let range = SelectionRange::new(
+        session
+            .document
+            .model_to_rendered_text_position(TextPosition::new(0, 1)),
+        session
+            .document
+            .model_to_rendered_text_position(TextPosition::new(1, 1)),
+    );
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    assert!(!saved.contains("<w:fldSimple"), "{saved}");
+    assert!(!saved.contains("<w:instrText"), "{saved}");
+    let parsed = parse(&saved);
+    for node in parsed.descendants().filter(|node| {
+        node.has_tag_name("fldChar")
+            || node.has_tag_name("delInstrText")
+            || node.has_tag_name("delText")
+    }) {
+        assert!(deletion_id(node).is_some(), "{saved}");
+    }
+    let mut ids: Vec<_> = parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("delText") || node.has_tag_name("fldChar"))
+        .filter_map(deletion_id)
+        .collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "one deletion: {saved}");
+
+    let accepted = common::document_xml(&{
+        let mut document = common::load(&after);
+        document.accept_revisions(None, None, None, None).unwrap();
+        document
+    });
+    assert_eq!(accepted.matches(" PAGE ").count(), 1, "{accepted}");
+    let rejected = common::document_xml(&{
+        let mut document = common::load(&after);
+        document.reject_revisions(None, None, None, None).unwrap();
+        document
+    });
+    assert_eq!(rejected.matches(" PAGE ").count(), 2, "{rejected}");
+    assert!(!rejected.contains("delInstrText"), "{rejected}");
+
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+}

@@ -31,19 +31,29 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
     false
 }
 
+/// The stretches of `start..end` outside text already deleted, each as
+/// long as it runs: runs next to each other with nothing deleted between
+/// them are one stretch. Deleted one run at a time, a field with no text
+/// between two runs (PAGE) sat at the edge of each piece and stayed out.
 pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
     let mut position = 0;
-    let mut spans = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut joins = false;
     for run in runs {
         let run_end = position + run.text.len();
         let from = start.max(position);
         let to = end.min(run_end);
-        if from < to
-            && !run.revision.as_ref().is_some_and(|mark| {
-                matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-            })
-        {
-            spans.push((from, to));
+        let deleted = run.revision.as_ref().is_some_and(|mark| {
+            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+        });
+        if deleted {
+            joins = false;
+        } else if from < to {
+            match spans.last_mut() {
+                Some(span) if joins && span.1 == from => span.1 = to,
+                _ => spans.push((from, to)),
+            }
+            joins = true;
         }
         position = run_end;
     }

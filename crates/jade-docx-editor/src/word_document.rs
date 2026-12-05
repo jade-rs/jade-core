@@ -14870,13 +14870,14 @@ impl WordDocument {
     ) -> Result<usize, String> {
         // A field deleted whole is one change, whichever of its deletions
         // a review ID names: saved, its parts can be in separate wrappers.
-        let whole_fields = id_filter
-            .filter(|_| targets.is_none())
-            .and_then(|filter| self.whole_field_deletion_ids(filter));
+        let whole_fields = id_filter.and_then(|filter| self.whole_field_deletion_ids(filter));
         let id_filter = match &whole_fields {
             Some(ids) => Some(RevisionIdFilter::Set(ids)),
             None => id_filter,
         };
+        let whole_field_targets =
+            targets.and_then(|targets| self.whole_field_deletion_targets(targets));
+        let targets = whole_field_targets.as_ref().or(targets);
         let paragraph_count = self.paragraph_count();
         let Some((start_paragraph, end_paragraph)) =
             self.revision_decision_bounds(start_paragraph, end_paragraph, targets)?
@@ -36917,13 +36918,9 @@ impl WordDocument {
                 event_counts.get(&first) == Some(&1)
                     && event_counts.get(&last) == Some(&1)
                     && container.id == last_container.id
-                    && paragraph.runs[span.clone()].iter().all(|run| {
-                        if zero_width.protects_field_code(run) {
-                            run.revision.is_none()
-                        } else {
-                            field_result_run_is_deletable(run)
-                        }
-                    })
+                    && paragraph.runs[span.clone()]
+                        .iter()
+                        .all(field_result_run_is_deletable)
                     && container
                         .children
                         .get(xml_first..=xml_last)
@@ -39469,59 +39466,90 @@ impl WordDocument {
         self.expand_simple_field(index, source, first, last);
     }
 
-    /// The review IDs `filter` names, with those of every other deletion of
-    /// a complex field the named deletions are part of, when all of that
-    /// field (its code and result) is deleted. A field's parts in separate
-    /// wrappers (around a bookmark, or across a hyperlink's edge) each have
-    /// their own ID; deciding one alone would leave half a field. `None`
-    /// when no field widens the filter.
-    fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
-        let deletion_id = |run: &Run| {
+    /// The complex fields of the paragraph at surface `index` that are
+    /// deleted whole (their code and result), outermost only, each as the
+    /// offsets and deletion of every run from its `begin` to its `end`.
+    /// Saved, a field's parts in separate wrappers (around a bookmark, or
+    /// across a hyperlink's edge) each have their own ID, and other authors'
+    /// deletions can sit inside it.
+    fn wholly_deleted_fields(&self, index: usize) -> Vec<Vec<(usize, usize, &RevisionMark)>> {
+        let mut fields = Vec::new();
+        if !self.rewrites_simple_fields(index) {
+            return fields;
+        }
+        let Some(paragraph) = self.paragraph(index) else {
+            return fields;
+        };
+        fn deletion(run: &Run) -> Option<&RevisionMark> {
             run.revision
                 .as_ref()
-                .filter(|mark| mark.kind == RevisionKind::Deleted)
-                .and_then(|mark| mark.id.clone())
-        };
-        let mut widened = HashSet::new();
-        for index in 0..self.paragraph_count() {
-            if !self.rewrites_simple_fields(index) {
-                continue;
-            }
-            let Some(paragraph) = self.paragraph(index) else {
+                .filter(|mark| mark.kind == RevisionKind::Deleted && mark.id.is_some())
+        }
+        let zero_width = self.zero_width_runs(index);
+        let mut offsets = Vec::with_capacity(paragraph.runs.len());
+        let mut offset = 0usize;
+        for run in &paragraph.runs {
+            offsets.push((offset, offset + run.text.len()));
+            offset += run.text.len();
+        }
+        let mut depth = 0usize;
+        let mut first = 0usize;
+        for (at, run) in paragraph.runs.iter().enumerate() {
+            let Some(chars) = zero_width.field_chars(run) else {
                 continue;
             };
-            if !paragraph.runs.iter().any(|run| {
-                run.revision
-                    .as_ref()
-                    .is_some_and(|mark| filter.matches(mark.id.as_deref()))
-            }) {
+            if depth > 0 && chars.closes >= depth {
+                let field: Option<Vec<_>> = (first..=at)
+                    .map(|run| {
+                        let (start, end) = offsets[run];
+                        deletion(&paragraph.runs[run]).map(|mark| (start, end, mark))
+                    })
+                    .collect();
+                fields.extend(field);
+            }
+            depth = depth.saturating_sub(chars.closes);
+            if depth == 0 && chars.opens > 0 {
+                first = at;
+            }
+            depth += chars.opens;
+        }
+        fields
+    }
+
+    /// The review IDs `filter` names, with those of every other deletion of
+    /// a field deleted whole that the named deletions are part of and that
+    /// is the same change: by the same author at the same time. Deciding one
+    /// of its parts alone would leave half a field; another author's
+    /// deletion inside the field stays theirs to decide. `None` when no
+    /// field widens the filter.
+    fn whole_field_deletion_ids(&self, filter: RevisionIdFilter<'_>) -> Option<HashSet<String>> {
+        let mut widened = HashSet::new();
+        for index in 0..self.paragraph_count() {
+            let names_a_revision = self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    run.revision
+                        .as_ref()
+                        .is_some_and(|mark| filter.matches(mark.id.as_deref()))
+                })
+            });
+            if !names_a_revision {
                 continue;
             }
-            let zero_width = self.zero_width_runs(index);
-            let mut depth = 0usize;
-            let mut first = 0usize;
-            for (at, run) in paragraph.runs.iter().enumerate() {
-                let Some(chars) = zero_width.field_chars(run) else {
-                    continue;
-                };
-                if depth > 0 && chars.closes >= depth {
-                    let ids: Option<Vec<String>> =
-                        paragraph.runs[first..=at].iter().map(deletion_id).collect();
-                    if let Some(ids) = ids.filter(|ids| {
-                        ids.iter().any(|id| filter.matches(Some(id)))
-                            && ids.iter().any(|id| !filter.matches(Some(id)))
-                    }) {
-                        widened.extend(ids);
-                    }
-                }
-                depth = depth.saturating_sub(chars.closes);
-                if depth == 0 && chars.opens > 0 {
-                    first = at;
-                }
-                depth += chars.opens;
+            for field in self.wholly_deleted_fields(index) {
+                let named: Vec<_> = field
+                    .iter()
+                    .filter(|(_, _, mark)| filter.matches(mark.id.as_deref()))
+                    .map(|(_, _, mark)| *mark)
+                    .collect();
+                widened.extend(
+                    field
+                        .iter()
+                        .filter(|(_, _, mark)| named.iter().any(|named| same_change(named, mark)))
+                        .filter_map(|(_, _, mark)| mark.id.clone()),
+                );
             }
         }
-        if widened.is_empty() {
+        if widened.iter().all(|id| filter.matches(Some(id))) {
             return None;
         }
         // The IDs the filter names elsewhere stay named.
@@ -39532,6 +39560,35 @@ impl WordDocument {
             RevisionIdFilter::Set(ids) => widened.extend(ids.iter().cloned()),
         }
         Some(widened)
+    }
+
+    /// `targets` with, for each run target that names part of a field
+    /// deleted whole, every other part of that field the same change
+    /// deleted, as [`Self::whole_field_deletion_ids`] widens an ID filter.
+    /// `None` when no field widens them.
+    fn whole_field_deletion_targets(&self, targets: &RevisionTargets) -> Option<RevisionTargets> {
+        let mut widened = targets.clone();
+        let mut changed = false;
+        for &index in targets.runs.keys() {
+            for field in self.wholly_deleted_fields(index) {
+                let named: Vec<_> = field
+                    .iter()
+                    .filter(|(start, end, mark)| {
+                        targets.contains_run(index, *start, *end, mark.id.as_deref())
+                    })
+                    .map(|(_, _, mark)| *mark)
+                    .collect();
+                for (start, end, mark) in &field {
+                    if named.iter().any(|named| same_change(named, mark))
+                        && !widened.contains_run(index, *start, *end, mark.id.as_deref())
+                    {
+                        widened.add_run(index, *start, *end, mark.id.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed.then_some(widened)
     }
 
     /// Whether a tracked deletion in the paragraph at surface `index` can
@@ -39638,6 +39695,28 @@ impl WordDocument {
         let Some(&at) = path.as_slice().last() else {
             return false;
         };
+        // A field inside a tracked insertion was inserted whole: its code
+        // is part of that insertion too, as Word saves it.
+        let insertion = raw
+            .element(parent_id)
+            .filter(|parent| parent.name == "w:ins")
+            .map(|parent| {
+                let attribute = |name: &str| {
+                    parent
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.name == name)
+                        .map(|attribute| attribute.value.clone())
+                };
+                RevisionMark {
+                    kind: RevisionKind::Inserted,
+                    id: attribute("w:id"),
+                    author: attribute("w:author"),
+                    date: attribute("w:date"),
+                    date_utc: attribute("w16du:dateUtc"),
+                    insertion: None,
+                }
+            });
         let attribute = |name: &str| {
             simple
                 .attributes
@@ -39764,7 +39843,8 @@ impl WordDocument {
         // formatting change. The code is not part of a revision of the
         // result either: written in the result's tracked insertion,
         // rejecting it removed the field characters, and in a tracked
-        // deletion, accepting it did.
+        // deletion, accepting it did. Only an insertion around the whole
+        // field holds its code.
         let properties = paragraph.runs[first]
             .properties
             .clone()
@@ -39773,7 +39853,7 @@ impl WordDocument {
                 properties
             });
         let code_model_run = |id: XmlNodeId| Run {
-            revision: None,
+            revision: insertion.clone(),
             text: String::new(),
             text_controls: None,
             image: None,
@@ -49520,8 +49600,17 @@ fn goes_with_field_deletion(node: &XmlNode) -> bool {
     }
 }
 
-/// Whether a run of a field's result can go into a deletion of the whole
-/// field: one not yet deleted. A tracked insertion stays one around it.
+/// Whether two deletions are one change: by the same author at the same
+/// time. Saving splits one change into several IDs where its wrappers are
+/// apart.
+fn same_change(a: &RevisionMark, b: &RevisionMark) -> bool {
+    a.author == b.author && a.date == b.date && a.date_utc == b.date_utc
+}
+
+/// Whether a run of a field, of its code or its result, can go into a
+/// deletion of the whole field: one not yet deleted. A tracked insertion
+/// stays one around it, or goes with the run when it is the deleting
+/// author's own.
 fn field_result_run_is_deletable(run: &Run) -> bool {
     run.revision
         .as_ref()
