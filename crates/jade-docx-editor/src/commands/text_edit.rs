@@ -1228,6 +1228,14 @@ impl ZeroWidthRuns {
                     || run.field.is_some()
                     || self.keeps(run)))
     }
+
+    fn follows_text_before_split(&self, run: &Run) -> bool {
+        self.closes_field(run) || self.stays_before_split(run)
+    }
+
+    fn keeps_after_source_split(&self, run: &Run) -> bool {
+        run_carries_content(run) || self.keeps(run) || run.keeps_trailing_floating_drawing()
+    }
 }
 
 /// The inline objects a paragraph split keeps before it: the caret Word
@@ -1363,9 +1371,10 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
             // field's begin does, except the end of a field whose result ends
             // here: it stays with that result, so that a range ending here (a
             // comment, a link) holds the whole field or none of it.
-            while runs.get(index).is_some_and(|run| {
-                zero_width.closes_field(run) || zero_width.stays_before_split(run)
-            }) {
+            while runs
+                .get(index)
+                .is_some_and(|run| zero_width.follows_text_before_split(run))
+            {
                 index += 1;
             }
             break;
@@ -1398,9 +1407,7 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
     }
 
     let mut right = runs.split_off(index);
-    let keep = |run: &Run| {
-        run_carries_content(run) || zero_width.keeps(run) || run.keeps_trailing_floating_drawing()
-    };
+    let keep = |run: &Run| zero_width.keeps_after_source_split(run);
     runs.retain(keep);
     right.retain(keep);
     right
@@ -1477,45 +1484,120 @@ pub fn mutate_run_properties(
     }
 
     let mut restyled = Vec::new();
-    let mut selected_bytes = 0usize;
+    let mut selected_bytes = 0;
     for run in &mut middle {
-        // Rendered selections after a note marker collapse onto the following
-        // text's model offset. Leading references belong before that text.
-        if selected_bytes == 0
-            && run.text.is_empty()
-            && (!run.footnote_reference_ids.is_empty() || !run.endnote_reference_ids.is_empty())
-        {
-            continue;
-        }
-        // An inline equation keeps the formatting its OMML gives it: the
-        // equation is saved as that OMML, so formatting set on its run here
-        // showed until the document was saved and was gone once reopened.
-        if run.math.is_some() {
-            continue;
-        }
-        selected_bytes += run.text.len();
-        let before = run.properties.clone().unwrap_or_default();
-        let mut props = before.clone();
-        mutate(&mut props);
-        if props != before {
-            // Text still a tracked insertion is new as it stands: Word
-            // records no formatting change on it.
-            let inserted = run
-                .revision
-                .as_ref()
-                .is_some_and(|mark| !mark.is_deletion());
-            if !inserted {
-                record_format_change(&before, &mut props);
-            }
-            restyled.extend(run.node_id);
-        }
-        run.properties = Some(props);
+        restyled.extend(mutate_selected_run(run, &mut selected_bytes, &mutate));
     }
 
     left.extend(middle);
     left.extend(right);
     *runs = left;
     normalize_break_runs(runs);
+    restyled
+}
+
+/// Mutates the consecutive text spans collected from the original runs. Only
+/// the selection endpoints can split a text run. Internal boundaries still
+/// keep field ends and trailing drawings with the preceding text.
+pub(super) fn mutate_run_property_segments<T: Copy>(
+    runs: &mut Vec<Run>,
+    segments: &[(usize, usize, T)],
+    zero_width: &ZeroWidthRuns,
+    mutate: impl Fn(&mut RunProperties, T),
+) -> Vec<XmlNodeId> {
+    let mut restyled = Vec::new();
+    if segments.len() < 2
+        || !can_mutate_segments(
+            runs,
+            segments[0].0,
+            segments[segments.len() - 1].1,
+            zero_width,
+        )
+    {
+        for &(start, end, value) in segments {
+            restyled.extend(mutate_run_properties(
+                runs,
+                start,
+                end,
+                zero_width,
+                |props| mutate(props, value),
+            ));
+        }
+        return restyled;
+    }
+
+    let right = split_runs_at_preserving_source(runs, segments[segments.len() - 1].1, zero_width);
+    let mut middle = split_runs_at_preserving_source(runs, segments[0].0, zero_width);
+    let mut selected = middle.iter_mut().peekable();
+    for &(_, _, value) in segments {
+        let mut selected_bytes = 0;
+        let apply = |props: &mut RunProperties| mutate(props, value);
+        for run in selected.by_ref() {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
+            if !run.text.is_empty() {
+                break;
+            }
+        }
+        while let Some(run) = selected.next_if(|run| zero_width.follows_text_before_split(run)) {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
+        }
+    }
+    debug_assert!(selected.next().is_none());
+    runs.extend(middle);
+    runs.extend(right);
+    restyled
+}
+
+fn can_mutate_segments(runs: &[Run], start: usize, end: usize, zero_width: &ZeroWidthRuns) -> bool {
+    let mut position = 0;
+    runs.iter().all(|run| {
+        let run_start = position;
+        position += run.text.len();
+        // The individual edits can normalize breaks or remove empty runs,
+        // changing what a later segment sees at the same offset.
+        zero_width.keeps_after_source_split(run)
+            && !needs_break_split(run)
+            && [start, end].into_iter().all(|offset| {
+                offset <= run_start
+                    || offset >= position
+                    || (run.text.is_char_boundary(offset - run_start) && !has_break_text(run))
+            })
+    })
+}
+
+fn mutate_selected_run(
+    run: &mut Run,
+    selected_bytes: &mut usize,
+    mutate: impl FnOnce(&mut RunProperties),
+) -> Option<XmlNodeId> {
+    // Leading note references belong before the selected text.
+    if *selected_bytes == 0
+        && run.text.is_empty()
+        && (!run.footnote_reference_ids.is_empty() || !run.endnote_reference_ids.is_empty())
+    {
+        return None;
+    }
+    // Inline equations retain their saved OMML formatting.
+    if run.math.is_some() {
+        return None;
+    }
+    *selected_bytes += run.text.len();
+    let before = run.properties.clone().unwrap_or_default();
+    let mut props = before.clone();
+    mutate(&mut props);
+    let mut restyled = None;
+    if props != before {
+        // Word records no formatting change on text in a tracked insertion.
+        let inserted = run
+            .revision
+            .as_ref()
+            .is_some_and(|mark| !mark.is_deletion());
+        if !inserted {
+            record_format_change(&before, &mut props);
+        }
+        restyled = run.node_id;
+    }
+    run.properties = Some(props);
     restyled
 }
 
@@ -1645,9 +1727,13 @@ fn needs_break_split(run: &Run) -> bool {
         && run.text_box.is_none()
         && run.math.is_none()
         && run.field.is_none()
-        && (run.text.contains('\n')
-            || run.text.contains(PAGE_BREAK_STR)
-            || run.text.contains(crate::document::COLUMN_BREAK_CHAR))
+        && has_break_text(run)
+}
+
+fn has_break_text(run: &Run) -> bool {
+    run.text.contains('\n')
+        || run.text.contains(PAGE_BREAK_STR)
+        || run.text.contains(crate::document::COLUMN_BREAK_CHAR)
 }
 
 fn append_break_segments(mut run: Run, segments: &mut Vec<Run>) {
@@ -1713,6 +1799,84 @@ mod tests {
             has_footnote_ref: false,
             has_endnote_ref: false,
             revision: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn run_property_segments_match_individual_edits(
+            kinds in proptest::collection::vec(0u8..11, 2..14),
+            offsets in (0usize..36, 0usize..36),
+        ) {
+            let mut zero_width = ZeroWidthRuns::default();
+            let mut runs = vec![text_run("前語")];
+            for (index, kind) in kinds.into_iter().enumerate() {
+                let id = XmlNodeId::new(index as u32 + 1);
+                let mut run = text_run(match kind {
+                    0 | 6..=9 => "",
+                    1 => "字a",
+                    2 | 3 => "x\nz",
+                    4 => "🦀",
+                    _ => "ab",
+                });
+                run.node_id = (kind != 3).then_some(id);
+                run.text_node_id = run.node_id.map(|id| XmlNodeId::new(id.raw() + 32));
+                match kind {
+                    5 => {
+                        run.revision = Some(crate::document::RevisionMark {
+                            kind: RevisionKind::Inserted,
+                            id: Some("42".into()),
+                            author: None,
+                            date: None,
+                            date_utc: None,
+                            insertion: None,
+                        });
+                        run.revision_node_id = Some(XmlNodeId::new(id.raw() + 64));
+                    }
+                    6 => run.footnote_reference_ids.push(1),
+                    7 => zero_width.insert(id, FieldChars { closes: 1, opens: 0 }),
+                    8 => zero_width.insert(id, FieldChars { closes: 0, opens: 1 }),
+                    9 => {
+                        run.text_controls.get_or_insert_with(Default::default)
+                            .trailing_floating_drawing = true;
+                    }
+                    _ => {}
+                }
+                runs.push(run);
+            }
+            runs.push(ruby_run("終点", false));
+            let paragraph_len = runs.iter().map(|run| run.text.len()).sum::<usize>();
+            let start = offsets.0.min(offsets.1).min(paragraph_len);
+            let end = offsets.0.max(offsets.1).min(paragraph_len);
+            let mut position = 0;
+            let mut segments = Vec::new();
+            for run in &runs {
+                let from = position.max(start);
+                position += run.text.len();
+                if from < position.min(end) {
+                    segments.push((from, position.min(end), 12.0 + segments.len() as f32));
+                }
+            }
+            let mut expected = runs.clone();
+            let stamp = FormatRevisionStamp { author: None, date: None, next_id: 100 };
+            let (expected_ids, expected_next) = with_format_revision(Some(stamp.clone()), || {
+                segments.iter().flat_map(|&(start, end, size)| {
+                    mutate_run_properties(&mut expected, start, end, &zero_width, |props| {
+                        props.font_size = Some(size);
+                    })
+                }).collect::<Vec<_>>()
+            });
+            let (actual_ids, actual_next) = with_format_revision(Some(stamp), || {
+                mutate_run_property_segments(&mut runs, &segments, &zero_width, |props, size| {
+                    props.font_size = Some(size);
+                })
+            });
+            prop_assert_eq!(actual_ids, expected_ids);
+            prop_assert_eq!(actual_next, expected_next);
+            // Debug includes the run and revision XML bindings omitted by Serde.
+            prop_assert_eq!(format!("{runs:?}"), format!("{expected:?}"));
         }
     }
 
