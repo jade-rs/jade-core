@@ -15,6 +15,8 @@
 
 use super::*;
 
+// Page-fixed wrap edges can pick up fractional-pixel rounding.
+const PAGE_FLOAT_TOUCH_EPSILON_PX: f64 = 0.01;
 /// A floating object of the paragraph after the one being laid out.
 pub(super) struct LookaheadObject {
     run_index: usize,
@@ -46,6 +48,12 @@ pub(super) struct FloatLookahead {
 impl FloatLookahead {
     pub(super) fn anchor_element(&self) -> usize {
         self.anchor_element
+    }
+
+    pub(super) fn has_page_top_bottom(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|object| page_top_bottom_drawing(&object.layout))
     }
 
     pub(super) fn needs_windows_drawing_measurement(&self) -> bool {
@@ -81,6 +89,27 @@ pub(super) struct FloatLookaheadApplied {
     pub(super) natural_height: f64,
 }
 
+struct LookaheadExclusion {
+    bounds: FloatExclusion,
+    overlaps: bool,
+    page_top_bottom: bool,
+}
+
+fn select_lookahead_exclusions(candidates: Vec<LookaheadExclusion>) -> Option<Vec<FloatExclusion>> {
+    // Clearing a fixed full-width drawing can move this paragraph into the
+    // wrap bands of the other drawings anchored in the next paragraph.
+    let clears_page_drawing = candidates
+        .iter()
+        .any(|candidate| candidate.page_top_bottom && candidate.overlaps);
+    let exclusions = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            (clears_page_drawing || candidate.overlaps).then_some(candidate.bounds)
+        })
+        .collect::<Vec<_>>();
+    (!exclusions.is_empty()).then_some(exclusions)
+}
+
 /// Square-wrapped floating objects.
 fn lookahead_layout(layout: &RunImageLayout) -> bool {
     matches!(layout.kind, RunImageKind::Floating)
@@ -96,12 +125,19 @@ fn line_positioned(layout: &RunImageLayout) -> bool {
             .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
 }
 
-pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+fn top_bottom_drawing(layout: &RunImageLayout) -> bool {
     layout.kind == RunImageKind::Floating
         && layout.wrap == WrapMode::TopAndBottom
         && !layout.behind_doc
         && !layout.hidden()
-        && line_positioned(layout)
+}
+
+pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+    top_bottom_drawing(layout) && line_positioned(layout)
+}
+
+pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+    top_bottom_drawing(layout) && page_positioned(layout)
 }
 
 pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
@@ -219,17 +255,23 @@ where
             return None;
         }
         let anchor = elements.get(anchor_element)?.as_paragraph()?;
-        let windows_modern = jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self.document_east_asian_rules.compatibility_mode == Some(15);
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows_modern =
+            windows && self.document_east_asian_rules.compatibility_mode == Some(15);
         let shape_wraps = |layout: &RunImageLayout| {
             lookahead_layout(layout)
+                || (windows && page_top_bottom_drawing(layout))
                 || (windows_modern
                     && line_top_bottom_drawing(layout)
                     && supports_grouped_line_wrap(anchor))
         };
         let picture_wraps = |image: &RunImage| {
             lookahead_layout(&image.layout)
+                || (windows
+                    && image.data_uri.is_some()
+                    && image.chart.is_none()
+                    && page_top_bottom_drawing(&image.layout))
                 || (windows_modern && grouped_line_top_bottom_picture(image, anchor))
         };
         if !anchor.runs.iter().any(|run| {
@@ -535,25 +577,31 @@ where
                 // Line-relative shapes wrap the preceding paragraph when they
                 // reach its line box, excluding extra automatic leading below it.
                 let wrap_end = if lookahead.modern
-                    && (object.kind == FloatingObjectKind::TextBox
-                        || object.layout.wrap == WrapMode::TopAndBottom)
-                    && line_positioned(&object.layout)
+                    && (page_top_bottom_drawing(&object.layout)
+                        || ((object.kind == FloatingObjectKind::TextBox
+                            || object.layout.wrap == WrapMode::TopAndBottom)
+                            && line_positioned(&object.layout)))
                 {
                     natural_end - trailing_auto_leading
                 } else {
                     natural_end
                 };
                 // Touching the preceding band does not require moving it.
-                let edge_tolerance = if object.layout.wrap == WrapMode::TopAndBottom {
+                let edge_tolerance = if page_top_bottom_drawing(&object.layout) {
+                    PAGE_FLOAT_TOUCH_EPSILON_PX
+                } else if object.layout.wrap == WrapMode::TopAndBottom {
                     jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
                 } else {
                     0.0
                 };
-                (bounds.top + edge_tolerance < wrap_end && bounds.bottom > saved_y)
-                    .then_some(bounds)
+                Some(LookaheadExclusion {
+                    overlaps: bounds.top + edge_tolerance < wrap_end && bounds.bottom > saved_y,
+                    page_top_bottom: page_top_bottom_drawing(&object.layout),
+                    bounds,
+                })
             })
             .collect::<Vec<_>>();
-        Ok((!exclusions.is_empty()).then_some(exclusions))
+        Ok(select_lookahead_exclusions(exclusions))
     }
 
     /// Reserve the same indivisible leading bands (and keepNext group) as
@@ -674,6 +722,7 @@ where
         natural_height: f64,
         bottom_border: f64,
         line_height: f64,
+        vertical_wrap_leading: f64,
         collision_transforms: &HashMap<usize, FloatingObjectTransform>,
     ) -> Option<Vec<FloatExclusion>> {
         let last = natural_lines.last()?;
@@ -720,6 +769,7 @@ where
                         .is_some_and(|offset| offset + lookahead.anchor_gap <= TOUCH_EPSILON_PX)
             })
             .filter_map(|object| {
+                let page_vertical = page_top_bottom_drawing(&object.layout);
                 if let Some(&transform) = collision_transforms.get(&object.run_index) {
                     return self
                         .floating_wrap_exclusion_for_transform(
@@ -728,7 +778,7 @@ where
                             transform,
                             Some((self.current_column_x(), self.current_column_width())),
                         )
-                        .map(|bounds| (bounds, true));
+                        .map(|bounds| (bounds, true, page_vertical));
                 }
                 // Modern Word uses the anchor's first-pass position; legacy
                 // Word lays it out as if this earlier paragraph anchored it.
@@ -754,13 +804,17 @@ where
                     anchor_top,
                     object_line_height,
                 )
-                .map(|bounds| (bounds, false))
+                .map(|bounds| (bounds, false, page_vertical))
             })
-            .filter_map(|(bounds, collision_adjusted)| {
+            .map(|(bounds, collision_adjusted, page_vertical)| {
                 // A moved page drawing can overlap a fragment already routed
                 // around a closer drawing. In that case the final line's
                 // unwrapped text width does not describe its occupied lanes.
-                let overlaps = if lookahead.modern || collision_adjusted {
+                let overlaps = if page_vertical {
+                    bounds.top + PAGE_FLOAT_TOUCH_EPSILON_PX
+                        < text_top_y + natural_height - vertical_wrap_leading
+                        && bounds.bottom > text_top_y
+                } else if lookahead.modern || collision_adjusted {
                     bounds.top < text_top_y + natural_height - TOUCH_EPSILON_PX
                         && bounds.bottom > text_top_y + TOUCH_EPSILON_PX
                         && line_right > bounds.left
@@ -768,10 +822,14 @@ where
                 } else {
                     text_right > bounds.left && text_left < bounds.right
                 };
-                overlaps.then_some(bounds)
+                LookaheadExclusion {
+                    bounds,
+                    overlaps,
+                    page_top_bottom: page_vertical,
+                }
             })
             .collect::<Vec<_>>();
-        (!exclusions.is_empty()).then_some(exclusions)
+        select_lookahead_exclusions(exclusions)
     }
 
     /// Where the anchor paragraph at `body_element_index` places its floating
