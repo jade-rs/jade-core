@@ -32787,11 +32787,10 @@ where
             } else {
                 0.0
             };
+            let flexible_raster_line = flexible_word_line.filter(|_| has_inline_object);
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
-            } else if let Some(bounds) = flexible_word_line
-                .filter(|_| has_inline_object && paragraph_borders.is_none())
-            {
+            } else if let Some(bounds) = flexible_raster_line {
                 // The raster and text must fit; trailing proportional leading
                 // can cross the page foot without moving the line.
                 line_box_height - bounds.trailing_leading
@@ -32890,6 +32889,14 @@ where
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;
+                    } else if flexible_raster_line.is_some()
+                        && flow != (page_before_space, column_before_space)
+                    {
+                        // An automatic advance resets the line position. Restore
+                        // the opening edge already reserved in the old flow.
+                        if let Some(borders) = paragraph_borders.as_ref() {
+                            self.current_y += borders.incoming_divider_extent();
+                        }
                     }
                 }
             }
