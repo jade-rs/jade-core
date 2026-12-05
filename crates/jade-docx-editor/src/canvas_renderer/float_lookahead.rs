@@ -146,11 +146,12 @@ impl FloatLookahead {
         self.keep_anchor_leading_columns
     }
 
-    pub(super) fn anchor_drawings_follow_leading_columns(&self) -> bool {
+    pub(super) fn anchor_drawings_follow_leading_columns(&self, current: (f64, f64)) -> bool {
         self.keep_anchor_leading_columns
             && self.objects.iter().all(|object| {
                 column_relative_page_top_bottom_drawing(&object.layout)
-                    && object.allow_overlap != Some(false)
+                    && (object.allow_overlap != Some(false)
+                        || object.anchor_column.is_some_and(|column| column != current))
             })
     }
 
