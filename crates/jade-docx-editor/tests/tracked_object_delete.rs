@@ -1567,6 +1567,40 @@ fn deciding_a_container_revision_leaves_one_piece_per_run_of_runs() {
     assert!(!xml.contains("<w:ins "), "{xml}");
 }
 
+#[test]
+fn a_partly_decided_control_keeps_the_bookmark_around_its_text() {
+    let body = concat!(
+        r#"<w:p><w:hyperlink w:anchor="kept"><w:ins w:id="1" w:author="O">"#,
+        r#"<w:sdt><w:sdtPr><w:alias w:val="tag"/><w:id w:val="77"/></w:sdtPr><w:sdtContent>"#,
+        r#"<w:bookmarkStart w:id="42" w:name="kept"/><w:r><w:t>a</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:b/></w:rPr><w:t>b</w:t></w:r><w:bookmarkEnd w:id="42"/>"#,
+        r#"</w:sdtContent></w:sdt></w:ins></w:hyperlink></w:p>"#,
+    );
+    let bytes = common::package(body, &[]);
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&bytes);
+        decide_span(
+            &mut document,
+            true,
+            RevisionKind::Inserted,
+            "1",
+            (start, end),
+        );
+        let saved = export(&document);
+        let xml = document_xml(&saved);
+        let opening = xml
+            .find(r#"<w:bookmarkStart w:id="42""#)
+            .unwrap_or_else(|| panic!("{xml}"));
+        let closing = xml
+            .find(r#"<w:bookmarkEnd w:id="42""#)
+            .unwrap_or_else(|| panic!("{xml}"));
+        assert!(xml[opening..closing].contains("<w:t>a</w:t>"), "{xml}");
+        assert!(xml[opening..closing].contains("<w:t>b</w:t>"), "{xml}");
+        let reopened = common::load(&saved);
+        assert_eq!(document_xml(&export(&reopened)), xml);
+    }
+}
+
 /// Untracked, the canvas takes the same picture the headless path does:
 /// none for Delete in front of a space before one, or for Backspace before
 /// one, which is after the caret.
