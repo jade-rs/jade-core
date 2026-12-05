@@ -30,25 +30,31 @@ pub fn inline_object_beside_caret(
         DeleteDirection::Forward
     };
     let mut at = caret;
+    let mut objects = document.inline_object_rendered_starts(at.paragraph);
     loop {
         // The object whose character is the next one that way.
-        let beside = document
-            .inline_object_rendered_starts(at.paragraph)
-            .into_iter()
-            .find(|(_, _, start)| {
-                if backwards {
-                    start + OBJECT_CHAR_LEN == at.offset
-                } else {
-                    *start == at.offset
-                }
-            });
-        if let Some((object, _, start)) = beside {
+        let start = if backwards {
+            at.offset.checked_sub(OBJECT_CHAR_LEN)
+        } else {
+            Some(at.offset)
+        };
+        let beside = start.and_then(|start| {
+            let index = objects.partition_point(|&(_, _, offset)| offset < start);
+            objects
+                .get(index)
+                .filter(|&&(_, _, offset)| offset == start)
+        });
+        if let Some(&(object, _, start)) = beside {
             if !(tracked && is_marked_deleted(document, object)) {
-                let caret = match caret_after_marking(document, object) {
-                    Some(after) if !backwards => after,
-                    _ => TextPosition::new(at.paragraph, start),
+                let after = !backwards
+                    && document.tracked_object_deletion(object)
+                        == Ok(Some(TrackedObjectDeletion::Mark));
+                let offset = if after {
+                    start + OBJECT_CHAR_LEN
+                } else {
+                    start
                 };
-                return Some((object, caret));
+                return Some((object, TextPosition::new(at.paragraph, offset)));
             }
             at.offset = if backwards {
                 start
@@ -67,16 +73,17 @@ pub fn inline_object_beside_caret(
         }
         // A model offset renders before the objects there; stepping back,
         // they come before the struck text stepped over.
+        if past.paragraph != at.paragraph {
+            objects = document.inline_object_rendered_starts(past.paragraph);
+        }
         at = document.model_to_rendered_text_position(past);
         if backwards {
-            if let Some(end) = document
-                .inline_object_rendered_starts(past.paragraph)
-                .into_iter()
-                .filter(|(_, model_offset, _)| *model_offset == past.offset)
-                .map(|(_, _, start)| start + OBJECT_CHAR_LEN)
-                .max()
-            {
-                at.offset = end;
+            let after =
+                objects.partition_point(|&(_, model_offset, _)| model_offset <= past.offset);
+            if let Some(&(_, model_offset, start)) = objects[..after].last() {
+                if model_offset == past.offset {
+                    at.offset = start + OBJECT_CHAR_LEN;
+                }
             }
         }
     }

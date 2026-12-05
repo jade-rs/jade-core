@@ -38234,6 +38234,7 @@ impl WordDocument {
         let (math_objects, _) = self.equations_are_objects(index);
         let mut starts = Vec::new();
         let mut model_offset = 0usize;
+        let mut rendered_anchor = None;
         // What renders at `model_offset` ahead of the next object: marks
         // and objects whose runs come first.
         let mut ahead = 0usize;
@@ -38241,6 +38242,7 @@ impl WordDocument {
             if !run.text.is_empty() {
                 model_offset += run.text.len();
                 ahead = 0;
+                rendered_anchor = None;
                 continue;
             }
             if body {
@@ -38256,9 +38258,12 @@ impl WordDocument {
                 }
             }
             if Self::is_inline_object_run(run) || (math_objects && Self::is_inline_math_run(run)) {
-                let base = self
-                    .model_to_rendered_text_position(TextPosition::new(index, model_offset))
-                    .offset;
+                // Consecutive objects share one model offset. Translate it
+                // once, then use each object's separate rendered advance.
+                let base = *rendered_anchor.get_or_insert_with(|| {
+                    self.model_to_rendered_text_position(TextPosition::new(index, model_offset))
+                        .offset
+                });
                 starts.push((run_index, model_offset, base + ahead));
                 ahead += OBJECT_CHAR_LEN;
             }
