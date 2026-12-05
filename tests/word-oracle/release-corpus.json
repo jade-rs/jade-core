@@ -64214,6 +64214,22 @@
     {
       "fixture": "word-windows-continuous-text-page-then-column-leading-unequal",
       "docx_sha256": "116c5743e3b1cd48476335932ca705f9b5373dcaf7575037213a6e5dd2d6111b"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-embedded-216",
+      "docx_sha256": "4b39ce101919efe4360f1dd770d6b3a0bfbe0be604f686b0b59d832b9fe12034"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-embedded-238",
+      "docx_sha256": "ec29a782be124b77ff91ee9eb277f925edb86761f47867c2f7383f61580f2999"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-leading-216",
+      "docx_sha256": "51ba7fc933c246568104e5cb339711d44df21133ad662b2284bdf297976444a9"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-leading-238",
+      "docx_sha256": "2604357bcbf8221457f0758f9d20a24530eae1aa547e20107370af154fa544cd"
     }
   ]
 }

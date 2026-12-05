@@ -121,3 +121,23 @@ def generate_text_page_then_column_cases(output, fixtures=FIXTURES):
         parts[key] = parts[key].replace(marker, marker + text + b'<w:br w:type="column"/>')
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def short_text_page_variants(heights):
+    for location, height in product(('leading', 'embedded'), heights):
+        source = f'word-windows-continuous-text-page-{location}-low-first-equal'
+        yield f'word-windows-continuous-text-page-short-{location}-{height}', source, height
+
+
+def generate_short_text_page(output, heights, fixtures):
+    for name, source, height in short_text_page_variants(heights):
+        parts = read_seed(fixtures, source)
+        xml = parts['word/document.xml']
+        assert xml.count(b'w:h="15840"') == 2, name
+        parts['word/document.xml'] = xml.replace(b'w:h="15840"', f'w:h="{height * 20}"'.encode())
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_short_text_page_controls(output, fixtures=FIXTURES):
+    yield from generate_short_text_page(output, (216, 238), fixtures)
