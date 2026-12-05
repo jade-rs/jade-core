@@ -2,7 +2,7 @@ use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
     AnchorWrapDistances, ImageCrop, ImagePosition, Run, RunImageKind, WrapMode, WrapPolygon,
 };
-use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
+use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +109,7 @@ pub struct FormatImageCommand {
     target: FloatingObjectTarget,
     spec: ImageFormatSpec,
     previous_runs: Option<Vec<Run>>,
+    stack_undo: Option<WordDocumentSnapshot>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -118,6 +119,7 @@ impl FormatImageCommand {
             target,
             spec,
             previous_runs: None,
+            stack_undo: None,
             previous_selection: None,
         }
     }
@@ -149,10 +151,13 @@ impl Command for FormatImageCommand {
             || self.spec.horizontal_align.is_some()
             || self.spec.vertical_align.is_some();
         let front = if makes_floating {
-            ctx.document.front_relative_height_if_inline(
-                self.target,
-                self.spec.layout == Some(ImageLayoutPreset::BehindText),
-            )
+            ctx.document
+                .reserve_floating_height_if_inline(
+                    self.target,
+                    self.spec.layout == Some(ImageLayoutPreset::BehindText),
+                    &mut self.stack_undo,
+                )
+                .map_err(CommandError::Custom)?
         } else {
             None
         };
@@ -314,6 +319,11 @@ impl Command for FormatImageCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        if let Some(snapshot) = self.stack_undo.take() {
+            ctx.document.restore_snapshot(snapshot);
+            *ctx.selection = self.previous_selection;
+            return Ok(());
+        }
         let paragraph = ctx
             .document
             .paragraph_mut(self.target.paragraph_index)

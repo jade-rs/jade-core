@@ -159,23 +159,21 @@ impl Command for DeleteTableCommand {
             .ok_or(CommandError::DocumentUnavailable)?;
         let previous_selection = *ctx.selection;
         let result = (|| {
-            for row in (0..row_count).rev() {
+            let cancelled = ctx
+                .document
+                .track_table_rows_deletion(self.table_order_index, (0..row_count).rev())
+                .map_err(CommandError::Custom)?;
+            for row in cancelled {
                 if ctx
                     .document
-                    .track_table_row_deletion(self.table_order_index, row)
-                    .map_err(CommandError::Custom)?
+                    .table_by_order(self.table_order_index)
+                    .is_some_and(|table| table.rows.len() == 1)
                 {
-                    if ctx
-                        .document
-                        .table_by_order(self.table_order_index)
-                        .is_some_and(|table| table.rows.len() == 1)
-                    {
-                        self.apply_untracked(ctx)?;
-                    } else {
-                        ctx.document
-                            .delete_table_row(self.table_order_index, row)
-                            .map_err(CommandError::Custom)?;
-                    }
+                    self.apply_untracked(ctx)?;
+                } else {
+                    ctx.document
+                        .delete_table_row(self.table_order_index, row)
+                        .map_err(CommandError::Custom)?;
                 }
             }
             Ok(())

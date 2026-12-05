@@ -11,7 +11,9 @@ use crate::document::TextBoxShape;
 use crate::docx_xml::{XmlElement, XmlNode};
 use crate::drawing_xml::{self, child, child_mut, descendant, elements, get_attr, set_attr};
 use crate::word_document::objects::{element_xml, parse_element};
-use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, ShapeInsertSpec};
+use crate::word_document::{
+    FloatingObjectKind, FloatingObjectTarget, ShapeInsertSpec, WordDocument,
+};
 
 use super::objects::{fragment, Sequence, WordObjects};
 use super::picture::{PlacedObject, Wrap};
@@ -86,6 +88,15 @@ fn as_member(
     Ok(member)
 }
 
+/// Whether `target`'s run is a tracked insertion or deletion. Grouping and
+/// ungrouping remove the objects outright, which would drop it unrecorded.
+fn carries_revision(document: &WordDocument, target: FloatingObjectTarget) -> bool {
+    document
+        .paragraph(target.paragraph_index)
+        .and_then(|paragraph| paragraph.runs.get(target.run_index))
+        .is_some_and(|run| run.revision.is_some())
+}
+
 /// The groups' tools, for every session.
 pub trait WordGroups: WordSession + WordObjects {
     /// グループ化: `objects` (two or more floating ones, with their boxes on
@@ -104,6 +115,12 @@ pub trait WordGroups: WordSession + WordObjects {
         }
         if members.iter().any(|object| object.page != members[0].page) {
             return Err("objects on different pages cannot be grouped".into());
+        }
+        if members
+            .iter()
+            .any(|object| carries_revision(self.word_document(), object.target))
+        {
+            return Err("an object with a tracked change cannot be grouped".into());
         }
         members.sort_by_key(|object| (object.target.paragraph_index, object.target.run_index));
         let left = members.iter().map(|o| o.x).fold(f64::INFINITY, f64::min);
@@ -197,7 +214,7 @@ pub trait WordGroups: WordSession + WordObjects {
         let mut removals: Vec<_> = others.iter().map(|object| object.target).collect();
         removals.sort_by_key(|target| (target.paragraph_index, target.run_index));
         for target in removals.into_iter().rev() {
-            sequence.push(Box::new(DeleteObjectCommand::new(target)));
+            sequence.push(Box::new(DeleteObjectCommand::untracked(target)));
         }
         sequence.push(Box::new(group));
         self.execute_command(Box::new(Sequence::new("group_objects", sequence)), true)
@@ -208,6 +225,9 @@ pub trait WordGroups: WordSession + WordObjects {
     fn ungroup_object(&mut self, group: PlacedObject) -> Result<(), String> {
         if group.target.kind != FloatingObjectKind::Image {
             return Err("the object is not a group".into());
+        }
+        if carries_revision(self.word_document(), group.target) {
+            return Err("a group with a tracked change cannot be ungrouped".into());
         }
         let drawing = package_drawing(self.word_document(), group.target)
             .ok_or("the group's drawing is not available")?;
@@ -385,7 +405,7 @@ pub trait WordGroups: WordSession + WordObjects {
             run_index: anchor.run_index + commands.len(),
             ..anchor
         };
-        commands.push(Box::new(DeleteObjectCommand::new(shifted)));
+        commands.push(Box::new(DeleteObjectCommand::untracked(shifted)));
         self.execute_command(Box::new(Sequence::new("ungroup_object", commands)), false)
     }
 }

@@ -1,5 +1,5 @@
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
-use jade_docx_editor::word_document::RevisionSession;
+use jade_docx_editor::word_document::{RevisionSession, WordDocument};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 
 mod common;
@@ -104,5 +104,86 @@ fn removing_a_table_reference_removes_its_cross_boundary_comment() {
         );
         session.redo();
         assert_eq!(session.document.export_docx().unwrap(), after);
+    }
+}
+
+#[test]
+fn removing_a_row_with_the_comment_start_moves_it_to_surviving_content() {
+    for (row, expected_first_text) in [(0, "second"), (1, "aft")] {
+        for tracked in [false, true] {
+            let mut session = common::Session::open(BODY, &[]);
+            apply(&mut session, comment(row + 1, 3, "keep the comment"));
+            let id = session.document.comments.keys().next().unwrap().clone();
+            let start = format!(r#"<w:commentRangeStart w:id="{id}""#);
+            let end = format!(r#"<w:commentRangeEnd w:id="{id}""#);
+            let reference = format!(r#"<w:commentReference w:id="{id}""#);
+            let initial = session.document.export_docx().unwrap();
+            if tracked {
+                session.document.set_revision_session(Some(RevisionSession {
+                    author: Some("Reviewer".into()),
+                    date: Some("2026-12-05T00:00:00Z".into()),
+                    ..Default::default()
+                }));
+            }
+            apply(
+                &mut session,
+                HeadlessCommand::DeleteTableRow {
+                    table_order_index: 0,
+                    row_index: row,
+                },
+            );
+            let before_review = session.document.export_docx().unwrap();
+            if tracked {
+                assert!(common::document_xml(&session.document).contains(&start));
+                apply(
+                    &mut session,
+                    serde_json::from_str(r#"{"type":"accept_revisions"}"#).unwrap(),
+                );
+            }
+            let after = session.document.export_docx().unwrap();
+            let reopened = common::load(&after);
+            assert!(reopened.comments.contains_key(&id));
+            let anchors = |document: &WordDocument| {
+                (0..document.paragraph_count())
+                    .filter_map(|index| {
+                        let range = document
+                            .paragraph(index)?
+                            .comment_ranges
+                            .iter()
+                            .find(|range| range.id == id)?;
+                        Some((index, range.start, range.end))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let live = anchors(&session.document);
+            assert_eq!(
+                live.first().map(|&(index, start, _)| (index, start)),
+                Some((row + 1, 0))
+            );
+            assert_eq!(anchors(&reopened), live);
+            let xml = common::document_xml(&reopened);
+            assert_eq!(
+                xml.matches(&start).count(),
+                1,
+                "row={row} tracked={tracked}: {xml}"
+            );
+            let (before_start, after_start) = xml.split_once(&start).unwrap();
+            let (_, before_start_in_paragraph) = before_start.rsplit_once("<w:p").unwrap();
+            assert!(!before_start_in_paragraph.contains("<w:t>"), "{xml}");
+            let (rest_of_paragraph, _) = after_start.split_once("</w:p>").unwrap();
+            assert!(
+                rest_of_paragraph.contains(&format!("<w:t>{expected_first_text}</w:t>")),
+                "{xml}"
+            );
+            assert!(after_start.contains(&end), "{xml}");
+            assert!(after_start.contains(&reference), "{xml}");
+            session.undo();
+            assert_eq!(
+                session.document.export_docx().unwrap(),
+                if tracked { before_review } else { initial }
+            );
+            session.redo();
+            assert_eq!(session.document.export_docx().unwrap(), after);
+        }
     }
 }

@@ -3,33 +3,122 @@
 //! deleting a range removes those inside it with the text.
 
 use super::delete_object::DeleteObjectCommand;
+use super::delete_text::{past_struck_content, DeleteDirection};
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::word_document::objects::TrackedObjectDeletion;
 use crate::word_document::{FloatingObjectTarget, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-/// The inline object a collapsed caret deletes: the one just before it for
-/// Backspace, just after it for Delete. `None` when the next character that
-/// way is not one. With changes tracked, deleting it marks it deleted
-/// ([`DeleteObjectCommand`]), as Word records it.
+/// The inline object a collapsed caret deletes, and where the caret goes:
+/// the one just before it for Backspace, just after it for Delete. `None`
+/// when the next character that way is not one. With changes tracked, the
+/// caret first steps over what is already deleted, struck text and pictures
+/// marked deleted alike, and takes the next object still there, as Word
+/// does; deleting it marks it deleted ([`DeleteObjectCommand`]), and Delete
+/// leaves the caret after it. Untracked, a picture marked deleted is deleted
+/// as any other, as struck text is.
 pub fn inline_object_beside_caret(
     document: &WordDocument,
     caret: TextPosition,
     backwards: bool,
 ) -> Option<(FloatingObjectTarget, TextPosition)> {
-    const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
-    // The object whose character is the next one that way.
-    document
-        .inline_object_rendered_starts(caret.paragraph)
-        .into_iter()
-        .find(|(_, _, start)| {
-            if backwards {
-                start + OBJECT_CHAR_LEN == caret.offset
-            } else {
-                *start == caret.offset
+    let tracked = document.revision_session().is_some();
+    let direction = if backwards {
+        DeleteDirection::Backward
+    } else {
+        DeleteDirection::Forward
+    };
+    let mut at = caret;
+    let mut objects = document.inline_object_rendered_starts(at.paragraph);
+    loop {
+        // The object whose character is the next one that way.
+        let start = if backwards {
+            at.offset.checked_sub(OBJECT_CHAR_LEN)
+        } else {
+            Some(at.offset)
+        };
+        let beside = start.and_then(|start| {
+            let index = objects.partition_point(|&(_, _, offset)| offset < start);
+            objects
+                .get(index)
+                .filter(|&&(_, _, offset)| offset == start)
+        });
+        if let Some(&(object, _, start)) = beside {
+            if !(tracked && is_marked_deleted(document, object)) {
+                let after = !backwards
+                    && document.tracked_object_deletion(object)
+                        == Ok(Some(TrackedObjectDeletion::Mark));
+                let offset = if after {
+                    start + OBJECT_CHAR_LEN
+                } else {
+                    start
+                };
+                return Some((object, TextPosition::new(at.paragraph, offset)));
             }
-        })
-        .map(|(object, _, start)| (object, TextPosition::new(caret.paragraph, start)))
+            at.offset = if backwards {
+                start
+            } else {
+                start + OBJECT_CHAR_LEN
+            };
+            continue;
+        }
+        if !tracked {
+            return None;
+        }
+        let model = document.rendered_to_model_text_position(at);
+        let past = past_struck_content(document, model, direction);
+        if past == model {
+            return None;
+        }
+        // A model offset renders before the objects there; stepping back,
+        // they come before the struck text stepped over.
+        if past.paragraph != at.paragraph {
+            objects = document.inline_object_rendered_starts(past.paragraph);
+        }
+        at = document.model_to_rendered_text_position(past);
+        if backwards {
+            let after =
+                objects.partition_point(|&(_, model_offset, _)| model_offset <= past.offset);
+            if let Some(&(_, model_offset, start)) = objects[..after].last() {
+                if model_offset == past.offset {
+                    at.offset = start + OBJECT_CHAR_LEN;
+                }
+            }
+        }
+    }
+}
+
+const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
+
+/// Whether `object`'s run is already marked deleted.
+fn is_marked_deleted(document: &WordDocument, object: FloatingObjectTarget) -> bool {
+    document
+        .paragraph(object.paragraph_index)
+        .and_then(|paragraph| paragraph.runs.get(object.run_index))
+        .and_then(|run| run.revision.as_ref())
+        .is_some_and(|mark| mark.is_deletion())
+}
+
+/// Right after the inline `object`'s character, when deleting it marks it
+/// deleted rather than removing it: where a tracked Delete leaves the caret,
+/// as Word steps over what it marks.
+#[allow(
+    dead_code,
+    reason = "The canvas uses this; the renderer-free crate shares this module"
+)]
+pub(crate) fn caret_after_marking(
+    document: &WordDocument,
+    object: FloatingObjectTarget,
+) -> Option<TextPosition> {
+    if document.tracked_object_deletion(object) != Ok(Some(TrackedObjectDeletion::Mark)) {
+        return None;
+    }
+    document
+        .inline_object_rendered_starts(object.paragraph_index)
+        .into_iter()
+        .find(|(inline, _, _)| *inline == object)
+        .map(|(_, _, start)| TextPosition::new(object.paragraph_index, start + OBJECT_CHAR_LEN))
 }
 
 /// The inline equation a collapsed caret deletes, as (run index, the

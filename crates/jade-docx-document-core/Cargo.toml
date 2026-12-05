@@ -51,3 +51,4 @@ serde_json = "1.0"
 jade-docx-layout-engine = { package = "jade-docx-layout", path = "../jade-docx-layout" }
 futures = "0.3"
 proptest = "1.6"
+roxmltree = "0.20"

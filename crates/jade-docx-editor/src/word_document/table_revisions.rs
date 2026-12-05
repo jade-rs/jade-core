@@ -7,6 +7,113 @@
 use super::review_tools::{child, local};
 use super::*;
 
+const ROW_CHANGE_NAMESPACE: &str = "urn:jade:row-change:v1";
+const MC_NAMESPACE: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+fn xml_attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
+    element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == name)
+        .map(|attribute| attribute.value.as_str())
+}
+
+fn namespace_prefix<'a>(root: &'a XmlElement, namespace: &str) -> Option<&'a str> {
+    root.attributes.iter().find_map(|attribute| {
+        attribute
+            .name
+            .strip_prefix("xmlns:")
+            .filter(|_| attribute.value == namespace)
+    })
+}
+
+fn declare_namespace(root: &mut XmlElement, preferred_prefix: &str, namespace: &str) -> String {
+    if let Some(prefix) = namespace_prefix(root, namespace) {
+        return prefix.to_owned();
+    }
+    let prefix = std::iter::once(preferred_prefix.to_owned())
+        .chain((1..).map(|index| format!("{preferred_prefix}{index}")))
+        .find(|prefix| xml_attribute(root, &format!("xmlns:{prefix}")).is_none())
+        .expect("an unused namespace prefix exists");
+    root.attributes.push(XmlAttribute {
+        name: format!("xmlns:{prefix}"),
+        value: namespace.into(),
+    });
+    prefix
+}
+
+/// Row, paragraph mark and content deletions each have their own Word IDs.
+/// This ignorable attribute links the changes Jade creates as one row edit.
+fn row_change_attribute(raw: &mut DocxXmlDocument) -> String {
+    let root_id = raw.root().id;
+    let root = raw.element_mut(root_id).expect("document root exists");
+    let prefix = declare_namespace(root, "jrow", ROW_CHANGE_NAMESPACE);
+    let mc = declare_namespace(root, "mc", MC_NAMESPACE);
+    let ignorable_name = format!("{mc}:Ignorable");
+    if let Some(ignorable) = root
+        .attributes
+        .iter_mut()
+        .find(|attribute| attribute.name == ignorable_name)
+    {
+        if !ignorable
+            .value
+            .split_whitespace()
+            .any(|part| part == prefix)
+        {
+            ignorable.value.push(' ');
+            ignorable.value.push_str(&prefix);
+        }
+    } else {
+        root.attributes.push(XmlAttribute {
+            name: ignorable_name,
+            value: prefix.clone(),
+        });
+    }
+    format!("{prefix}:row")
+}
+
+fn link_content_deletions(
+    element: &mut XmlElement,
+    attribute: &str,
+    row: &str,
+    run_mark: Option<&str>,
+    paragraph_mark: Option<&str>,
+) {
+    if element.name == "w:del" {
+        if let Some(id) = xml_attribute(element, "w:id") {
+            if Some(id) == run_mark || Some(id) == paragraph_mark {
+                element.attributes.push(XmlAttribute {
+                    name: attribute.into(),
+                    value: row.into(),
+                });
+            }
+        }
+    }
+    for child in &mut element.children {
+        if let XmlNode::Element(child) = child {
+            link_content_deletions(child, attribute, row, run_mark, paragraph_mark);
+        }
+    }
+}
+
+fn collect_linked_content_deletions(
+    element: &XmlElement,
+    attribute: &str,
+    row: &str,
+    ids: &mut HashSet<String>,
+) {
+    if element.name == "w:del" && xml_attribute(element, attribute) == Some(row) {
+        if let Some(id) = xml_attribute(element, "w:id") {
+            ids.insert(id.into());
+        }
+    }
+    for child in &element.children {
+        if let XmlNode::Element(child) = child {
+            collect_linked_content_deletions(child, attribute, row, ids);
+        }
+    }
+}
+
 /// A table row inserted or deleted with changes tracked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowRevision {
@@ -34,6 +141,7 @@ pub(super) fn collect_row_paragraphs(
     elements: &[BodyElement],
     index_of: &HashMap<XmlNodeId, usize>,
     paragraphs: &mut Vec<usize>,
+    include_boxed_stories: bool,
 ) {
     for element in elements {
         match element {
@@ -41,16 +149,23 @@ pub(super) fn collect_row_paragraphs(
                 if let Some(index) = paragraph.node_id.and_then(|id| index_of.get(&id)) {
                     paragraphs.push(*index);
                 }
-                for run in &paragraph.runs {
-                    if let Some(text_box) = &run.text_box {
-                        collect_row_paragraphs(&text_box.blocks, index_of, paragraphs);
+                if include_boxed_stories {
+                    for run in &paragraph.runs {
+                        if let Some(text_box) = &run.text_box {
+                            collect_row_paragraphs(&text_box.blocks, index_of, paragraphs, true);
+                        }
                     }
                 }
             }
             BodyElement::Table(table) => {
                 for row in &table.rows {
                     for cell in &row.cells {
-                        collect_row_paragraphs(&cell.blocks, index_of, paragraphs);
+                        collect_row_paragraphs(
+                            &cell.blocks,
+                            index_of,
+                            paragraphs,
+                            include_boxed_stories,
+                        );
                     }
                 }
             }
@@ -144,7 +259,7 @@ impl WordDocument {
             paragraphs.clear();
             for row in &table.rows {
                 for cell in &row.cells {
-                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs);
+                    collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, true);
                 }
             }
             paragraphs.sort_unstable();
@@ -258,7 +373,7 @@ impl WordDocument {
                 });
                 let mut paragraphs = Vec::new();
                 for cell in &row.cells {
-                    collect_row_paragraphs(&cell.blocks, index_of, &mut paragraphs);
+                    collect_row_paragraphs(&cell.blocks, index_of, &mut paragraphs, true);
                 }
                 for layer in mark
                     .insertion
@@ -280,6 +395,54 @@ impl WordDocument {
             ControlFlow::Continue(())
         });
         out
+    }
+
+    /// Separate OOXML change IDs written for the contents of deleted rows.
+    /// Older revisions in those rows are independent of the row deletion.
+    pub(crate) fn row_content_deletion_ids(
+        &self,
+        rows: impl IntoIterator<Item = (usize, usize)>,
+    ) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        let Some(raw) = &self.raw_document else {
+            return ids;
+        };
+        let Some(prefix) = namespace_prefix(raw.root(), ROW_CHANGE_NAMESPACE) else {
+            return ids;
+        };
+        let attribute = format!("{prefix}:row");
+        let mut pending = HashMap::<usize, Vec<usize>>::new();
+        for (table, row) in rows {
+            pending.entry(table).or_default().push(row);
+        }
+        if pending.is_empty() {
+            return ids;
+        }
+        let mut order = 0;
+        let _: ControlFlow<()> = self.visit_body_tables(|table| {
+            if let Some(rows) = pending.remove(&order) {
+                for row in rows.into_iter().filter_map(|index| table.rows.get(index)) {
+                    let Some(id) = row
+                        .revision
+                        .as_deref()
+                        .filter(|mark| mark.is_deletion())
+                        .and_then(|mark| mark.id.as_deref())
+                    else {
+                        continue;
+                    };
+                    if let Some(element) = row.node_id.and_then(|node_id| raw.element(node_id)) {
+                        collect_linked_content_deletions(element, &attribute, id, &mut ids);
+                    }
+                }
+            }
+            order += 1;
+            if pending.is_empty() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        ids
     }
 
     /// Marks row `row` of table `table` inserted or deleted (`Some`), or
@@ -419,6 +582,42 @@ impl WordDocument {
         table: usize,
         row: usize,
     ) -> Result<bool, String> {
+        Ok(!self
+            .track_table_rows_deletion(table, std::iter::once(row))?
+            .is_empty())
+    }
+
+    /// Records the rows of one selection against one surface index. The
+    /// caller removes returned rows after recording the whole selection.
+    pub(crate) fn track_table_rows_deletion(
+        &mut self,
+        table: usize,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> Result<Vec<usize>, String> {
+        let indices = (0..self.paragraph_count())
+            .filter(|&index| !self.is_note_paragraph_surface(index))
+            .filter_map(|index| Some((self.paragraph(index)?.node_id?, index)))
+            .collect();
+        let mut cancelled = Vec::new();
+        let mut removed_box = false;
+        for row in rows {
+            if self.track_table_row_deletion_with_indices(table, row, &indices, &mut removed_box)? {
+                cancelled.push(row);
+            }
+        }
+        if removed_box {
+            self.rebuild_paragraph_surfaces();
+        }
+        Ok(cancelled)
+    }
+
+    fn track_table_row_deletion_with_indices(
+        &mut self,
+        table: usize,
+        row: usize,
+        indices: &HashMap<XmlNodeId, usize>,
+        removed_box: &mut bool,
+    ) -> Result<bool, String> {
         let existing = self
             .table_by_order(table)
             .and_then(|table| table.rows.get(row))
@@ -441,8 +640,86 @@ impl WordDocument {
             .new_row_revision(RevisionKind::Deleted)
             .ok_or("change tracking is not active")?;
         deletion.insertion = existing.map(Box::new);
-        self.set_table_row_revision(table, row, Some(deletion))?;
+        self.set_table_row_revision(table, row, Some(deletion.clone()))?;
+        *removed_box |= self.track_deleted_row_contents(table, row, &deletion, indices)?;
         Ok(false)
+    }
+
+    fn track_deleted_row_contents(
+        &mut self,
+        table: usize,
+        row: usize,
+        row_mark: &RevisionMark,
+        indices: &HashMap<XmlNodeId, usize>,
+    ) -> Result<bool, String> {
+        let row_id = row_mark.id.as_deref().ok_or("row deletion has no ID")?;
+        let mut paragraphs = Vec::new();
+        if let Some(row) = self
+            .table_by_order(table)
+            .and_then(|table| table.rows.get(row))
+        {
+            for cell in &row.cells {
+                collect_row_paragraphs(&cell.blocks, indices, &mut paragraphs, false);
+            }
+        }
+
+        let count_boxes = |paragraph: &Paragraph| {
+            paragraph
+                .runs
+                .iter()
+                .filter(|run| run.text_box.is_some())
+                .count()
+        };
+        let mut removed_box = false;
+        for index in paragraphs {
+            let Some(paragraph) = self.paragraph(index) else {
+                continue;
+            };
+            let boxes = count_boxes(paragraph);
+            let length = paragraph.runs.iter().map(|run| run.text.len()).sum();
+            let had_deleted_mark = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.mark_revision.as_deref())
+                .is_some_and(RevisionMark::is_deletion);
+            let mut run_mark = row_mark.clone();
+            run_mark.id = Some(self.allocate_revision_id().to_string());
+            run_mark.insertion = None;
+            let text = self.apply_text_deletion_revision(index, 0, length, None, Some(&run_mark));
+            let objects = self.mark_objects_deleted(index, None, Some(&run_mark));
+            if text || objects {
+                self.sync_paragraph_text_preserving_drawings(index);
+            }
+            let paragraph_mark = if had_deleted_mark {
+                None
+            } else {
+                self.mark_deleted_paragraph_break_raw(index)?;
+                self.paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|props| props.mark_revision.as_deref())
+                    .and_then(|mark| mark.id.clone())
+            };
+            removed_box |= self
+                .paragraph(index)
+                .is_some_and(|p| count_boxes(p) < boxes);
+            if self.raw_document.is_some() {
+                self.edit_paragraph_xml(index, |raw, id| {
+                    let attribute = row_change_attribute(raw);
+                    let element = raw
+                        .element_mut(id)
+                        .ok_or("row content paragraph was lost")?;
+                    link_content_deletions(
+                        element,
+                        &attribute,
+                        row_id,
+                        run_mark.id.as_deref(),
+                        paragraph_mark.as_deref(),
+                    );
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(removed_box)
     }
 
     /// The row revisions a decision with these filters reaches: the row's
@@ -498,6 +775,25 @@ impl WordDocument {
                 .entry((table, row))
                 .or_default()
                 .push((removes, deletion));
+        }
+        // A row-only rejection must also reject the cell changes recorded
+        // with it. Earlier edits, even by the same author in the same
+        // session, carry their own IDs and have no link to this row change.
+        let restored_rows = grouped.iter().filter_map(|(&row, decisions)| {
+            (!decisions.iter().any(|&(removes, _)| removes)
+                && decisions.iter().any(|&(_, deletion)| deletion))
+            .then_some(row)
+        });
+        let ids = self.row_content_deletion_ids(restored_rows);
+        if !ids.is_empty() {
+            self.decide_revisions_unguarded(
+                false,
+                Some(RevisionKind::Deleted),
+                None,
+                None,
+                Some(RevisionIdFilter::Set(&ids)),
+                None,
+            )?;
         }
         for ((table, row), decisions) in grouped.into_iter().rev() {
             if decisions.iter().any(|(removes, _)| *removes) {

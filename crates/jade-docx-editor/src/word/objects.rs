@@ -18,7 +18,7 @@ use crate::commands::Command;
 use crate::document::{ImagePosition, Run, RunImageKind, RunImageLayout, TextBoxShape, WrapMode};
 use crate::docx_xml::XmlElement;
 use crate::drawing_xml::{self, child, child_mut, container_mut, get_attr, set_attr};
-use crate::word_document::objects::{parse_element, BASE_RELATIVE_HEIGHT, RELATIVE_HEIGHT_STEP};
+use crate::word_document::objects::{floating_stack_step, parse_element, BASE_RELATIVE_HEIGHT};
 use crate::word_document::{
     FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform, WordDocument,
 };
@@ -762,13 +762,15 @@ pub trait WordObjects: WordSession + WordPage {
             return Ok(());
         }
         stack.insert(at, own);
+        let last = u32::try_from(stack.len() - 1).map_err(|_| "too many floating objects")?;
+        let step = floating_stack_step(last)?;
         // Every object gets a height in the new order, spaced as Word
         // spaces them, where it does not have one in order already.
         let commands: Vec<Box<dyn Command>> = stack
             .iter()
             .enumerate()
             .filter_map(|(index, (target, height))| {
-                let wanted = BASE_RELATIVE_HEIGHT + RELATIVE_HEIGHT_STEP * index as u32;
+                let wanted = BASE_RELATIVE_HEIGHT + step * index as u32;
                 let target = *target;
                 (*height != wanted).then(|| {
                     Box::new(SnapshotEditCommand::with_scope(

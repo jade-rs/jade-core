@@ -29,6 +29,7 @@ native-shaping = []
 opentype-math = ["dep:ttf-parser"]
 
 [dev-dependencies]
+encoding_rs = "0.8"
 fontdb = "0.23"
 futures = "0.3"
 proptest = "1.6"

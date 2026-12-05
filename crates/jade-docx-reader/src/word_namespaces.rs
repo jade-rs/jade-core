@@ -12,8 +12,11 @@ use quick_xml::{
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
+const MARKUP_COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
 const CANONICAL_NAMESPACES: &[(&str, &str)] = &[
     ("w", WORD),
+    ("mc", MARKUP_COMPATIBILITY),
     (
         "wp",
         "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
@@ -33,10 +36,13 @@ fn canonical_prefix(uri: &str, include_drawings: bool) -> Option<&'static str> {
     if uri == WORD {
         return Some("w");
     }
+    if uri == MARKUP_COMPATIBILITY {
+        return Some("mc");
+    }
     if !include_drawings {
         return None;
     }
-    CANONICAL_NAMESPACES[1..]
+    CANONICAL_NAMESPACES[2..]
         .iter()
         .find_map(|&(prefix, known_uri)| (uri == known_uri).then_some(prefix))
 }

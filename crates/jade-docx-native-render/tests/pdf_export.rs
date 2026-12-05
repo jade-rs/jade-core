@@ -1294,8 +1294,8 @@ fn mac_joined_emoji_paints_in_its_reserved_text_cell() {
         if rendering == PdfRenderingMode::Vector {
             assert_eq!(
                 pdf.get_page_images(page).unwrap().len(),
-                1,
-                "one painted colour glyph"
+                2,
+                "the family and angel each have a colour image"
             );
         }
     }

@@ -77,6 +77,15 @@ pub trait StyledMathMeasure {
     fn font_parameters(&self, _style: MathTextStyle<'_>) -> Option<font::MathFontParameters> {
         None
     }
+    /// A prepared display integral when the authored math face is unavailable.
+    #[cfg(feature = "opentype-math")]
+    fn fallback_display_integral(
+        &self,
+        _text: &str,
+        _style: MathTextStyle<'_>,
+    ) -> Option<font::PreparedMathGlyph> {
+        None
+    }
     /// A version of `text` at least `target_px` long along `axis`: a larger
     /// variant from the face, or an assembly of its parts. `None` when the
     /// face has no construction for it (the layout then draws a path).
@@ -964,6 +973,37 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
 
     /// Lays out `text` grapheme by grapheme, spacing each by its class.
     pub(crate) fn text(&mut self, text: &str) -> Result<MathMetrics, C::Error> {
+        self.text_with_measure(text, Self::measure)
+    }
+
+    #[cfg(feature = "opentype-math")]
+    pub(crate) fn text_with_prepared_glyph(
+        &mut self,
+        text: &str,
+        glyph: font::PreparedMathGlyph,
+    ) -> Result<MathMetrics, C::Error> {
+        let mut prepared = Some(glyph);
+        self.text_with_measure(text, |builder, range, style| {
+            if let Some(glyph) = prepared.take() {
+                let info = GlyphInfo {
+                    italic: glyph.italic_correction_px,
+                };
+                Ok((glyph.metrics(), info, Some(glyph)))
+            } else {
+                builder.measure(range, style)
+            }
+        })
+    }
+
+    fn text_with_measure(
+        &mut self,
+        text: &str,
+        mut measure: impl FnMut(
+            &mut Self,
+            &Range<usize>,
+            MathTextStyle<'a>,
+        ) -> Result<(MathMetrics, GlyphInfo, GlyphHandle), C::Error>,
+    ) -> Result<MathMetrics, C::Error> {
         let mut total = MathMetrics::default();
         let style = self.sized_style();
         let uniform = self.options.uniform;
@@ -1041,7 +1081,7 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
                     self.first = Some(AtomClass::Ord);
                 }
             }
-            let (metrics, info, font_glyph) = self.measure(&range, style)?;
+            let (metrics, info, font_glyph) = measure(self, &range, style)?;
             #[cfg(not(feature = "opentype-math"))]
             let _ = &font_glyph;
             let italic_letter = !plain

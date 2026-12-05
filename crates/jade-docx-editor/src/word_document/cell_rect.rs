@@ -95,6 +95,7 @@ impl WordDocument {
                         &cell.blocks,
                         &index_of,
                         &mut paragraphs,
+                        true,
                     );
                 }
                 paragraphs

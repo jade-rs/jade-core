@@ -1,3 +1,4 @@
+use crate::commands::paragraph_undo::ParagraphRangeUndo;
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{ImagePosition, Run, RunImageLayout};
 use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform};
@@ -39,6 +40,11 @@ pub struct TransformObjectCommand {
     source_body_index: Option<usize>,
     destination_body_index: Option<usize>,
     previous_selection: Option<SelectionRange>,
+    /// The paragraph and its XML as they were, for a move that keeps the
+    /// anchor paragraph: writing the old frame back from the model would
+    /// not give the authored drawing back (a VML fallback, attributes
+    /// written differently).
+    in_place: Option<ParagraphRangeUndo>,
 }
 
 impl TransformObjectCommand {
@@ -54,6 +60,7 @@ impl TransformObjectCommand {
             source_body_index: None,
             destination_body_index: None,
             previous_selection: None,
+            in_place: None,
         }
     }
 
@@ -233,22 +240,45 @@ impl Command for TransformObjectCommand {
             self.previous_destination_runs = None;
             self.source_body_index = None;
             self.destination_body_index = None;
-            let run = paragraph
+            let paragraph_index = self.target.paragraph_index;
+            // A note's paragraphs keep their XML in their own part, which
+            // the journal does not cover.
+            let mut in_place = if ctx.document.is_note_paragraph_surface(paragraph_index) {
+                None
+            } else {
+                Some(ParagraphRangeUndo::begin(
+                    ctx,
+                    Some((paragraph_index, paragraph_index)),
+                )?)
+            };
+            let run = ctx
+                .document
+                .paragraph_mut(paragraph_index)
+                .ok_or(CommandError::ParagraphUnavailable)?
                 .runs
                 .get_mut(self.target.run_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            Self::apply_run_transform(
+            if let Err(error) = Self::apply_run_transform(
                 run,
                 self.target.kind,
                 self.transform,
                 self.anchor_paragraph_top_px,
                 margins,
                 self.frame_origin,
-            )?;
+            ) {
+                if let Some(undo) = in_place.take() {
+                    undo.abort(ctx);
+                }
+                return Err(error);
+            }
             ctx.document
-                .sync_paragraph_text(self.target.paragraph_index);
+                .sync_object_run(paragraph_index, self.target.run_index);
             ctx.document.rebuild_paragraph_surfaces();
-            *ctx.selection = Some(Self::collapse_selection(self.target.paragraph_index));
+            if let Some(undo) = in_place.as_mut() {
+                undo.finish(ctx);
+            }
+            self.in_place = in_place;
+            *ctx.selection = Some(Self::collapse_selection(paragraph_index));
             return Ok(());
         }
 
@@ -306,8 +336,9 @@ impl Command for TransformObjectCommand {
         };
 
         ctx.document
-            .sync_paragraph_text(self.target.paragraph_index);
-        ctx.document.sync_paragraph_text(destination);
+            .sync_paragraph_text_preserving_drawings(self.target.paragraph_index);
+        ctx.document
+            .sync_object_run(destination, destination_run_index);
         ctx.document.rebuild_paragraph_surfaces();
         let destination_surface = ctx
             .document
@@ -327,6 +358,11 @@ impl Command for TransformObjectCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        if let Some(in_place) = self.in_place.take() {
+            in_place.undo(ctx)?;
+            *ctx.selection = self.previous_selection;
+            return Ok(());
+        }
         let source_backup = self
             .previous_source_runs
             .as_ref()
@@ -361,9 +397,11 @@ impl Command for TransformObjectCommand {
                 .runs = destination_backup.clone();
         }
 
-        ctx.document.sync_paragraph_text(source_surface);
+        ctx.document
+            .sync_object_run(source_surface, self.target.run_index);
         if let Some(destination_surface) = destination_surface {
-            ctx.document.sync_paragraph_text(destination_surface);
+            ctx.document
+                .sync_paragraph_text_preserving_drawings(destination_surface);
         }
         ctx.document.rebuild_paragraph_surfaces();
         *ctx.selection = self.previous_selection;

@@ -74,6 +74,8 @@ fn cells(xml: &str) -> Vec<Vec<String>> {
         let row = &piece[start..];
         let mut cells = Vec::new();
         for cell in row.split("<w:tc>").skip(1) {
+            // Keep a paragraph's properties with it.
+            let cell = cell.replace("<w:pPr", "<w:PPr");
             let paragraphs: Vec<String> = cell
                 .split("<w:p")
                 .skip(1)
@@ -456,8 +458,8 @@ fn tracked_deletion_from_body_text_into_a_table_marks_the_rows_deleted() {
     assert_eq!(
         cells(&after),
         grid(&[
-            &["a1", "b1", "c1"],
-            &["a2", "b2", "c2"],
+            &["[a1]", "[b1]", "[c1]"],
+            &["[a2]", "[b2]", "[c2]"],
             &["a3", "b3", "c3"]
         ])
     );
@@ -524,7 +526,14 @@ fn a_range_ending_at_the_start_of_a_row_stops_at_the_row_before() {
 
     let after = edit_xml(&body(), true, replace((0, 2), (4, 0), ""));
     assert_eq!(deleted_rows(&after), 1, "{after}");
-    assert_eq!(cells(&after), untouched());
+    assert_eq!(
+        cells(&after),
+        grid(&[
+            &["[a1]", "[b1]", "[c1]"],
+            &["a2", "b2", "c2"],
+            &["a3", "b3", "c3"]
+        ])
+    );
 
     // be|fore to |a1 reaches no row at all.
     let after = edit_xml(&body(), false, replace((0, 2), (1, 0), ""));

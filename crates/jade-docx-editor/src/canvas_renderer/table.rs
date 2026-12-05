@@ -1474,6 +1474,10 @@ impl TableMathContext {
                 &options,
                 #[cfg(feature = "opentype-math")]
                 self.fonts.get(style.family).map(Rc::as_ref),
+                #[cfg(feature = "opentype-math")]
+                self.fonts
+                    .get(super::math::WORD_MATH_FALLBACK_FAMILY)
+                    .map(Rc::as_ref),
             )?;
             math.plan = Some(Rc::new(super::math::OwnedMathPlan::from_plan(&plan)));
         }
@@ -1541,6 +1545,10 @@ impl TableMathContext {
             },
             #[cfg(feature = "opentype-math")]
             self.fonts.get(style.family).map(Rc::as_ref),
+            #[cfg(feature = "opentype-math")]
+            self.fonts
+                .get(super::math::WORD_MATH_FALLBACK_FAMILY)
+                .map(Rc::as_ref),
         )?;
         Ok(use_plan(plan, style))
     }
@@ -12299,6 +12307,7 @@ fn floating_table_text_exclusion(table: &Table, frame: FloatingTableFrame) -> Fl
         left: frame.left - distance("table-distance-left"),
         right: frame.right + distance("table-distance-right"),
         wrap_text: WrapTextSide::BothSides,
+        fixed_wrap_span: None,
         square_drawing: false,
         polygon: None,
     }

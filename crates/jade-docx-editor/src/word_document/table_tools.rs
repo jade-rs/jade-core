@@ -720,6 +720,9 @@ impl WordDocument {
         // The paragraphs each row gives, cell by cell.
         // Per row, per cell, the cell's paragraphs' XML ids.
         type RowParagraphs = Vec<Vec<Option<XmlNodeId>>>;
+        let mut footnote_refs = 0;
+        let mut endnote_refs = 0;
+        let mut section_break = false;
         let (table_id, rows): (Option<XmlNodeId>, Vec<RowParagraphs>) = {
             let table = self
                 .table_by_order(table_order_index)
@@ -731,7 +734,17 @@ impl WordDocument {
                     let mut paragraphs = Vec::new();
                     for block in &cell.blocks {
                         match block {
-                            BodyElement::Paragraph(paragraph) => paragraphs.push(paragraph.node_id),
+                            BodyElement::Paragraph(paragraph) => {
+                                paragraphs.push(paragraph.node_id);
+                                section_break |= paragraph
+                                    .properties
+                                    .as_ref()
+                                    .is_some_and(|properties| properties.section.is_some());
+                                for run in &paragraph.runs {
+                                    footnote_refs += run.footnote_reference_ids.len();
+                                    endnote_refs += run.endnote_reference_ids.len();
+                                }
+                            }
                             BodyElement::Table(_) => {
                                 return Err(
                                     "a cell holds a table; convert that table to text first"
@@ -831,13 +844,52 @@ impl WordDocument {
             .all(|&count| count > 0)
             .then(|| self.defer_table_join_removals(body_index, end))
             .flatten();
+        let defer_by_row = deferred.is_none() && self.revision_session().is_none();
+        // Joining cells in order preserves the sequence of their note
+        // references, even if a reference moves onto the preceding paragraph.
+        // Section breaks and revisions can change numbering during the edit.
+        if !section_break
+            && self.revision_session().is_none()
+            && footnote_refs + endnote_refs > 1
+            && counts.iter().any(|row| row.len() > 1)
+        {
+            self.table_note_markers = [
+                (NoteKind::Footnote, footnote_refs),
+                (NoteKind::Endnote, endnote_refs),
+            ]
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(kind, _)| (kind, self.note_reference_markers(kind)))
+            .collect();
+        }
         let result = (|| {
             let mut row_start = end;
             for row in counts.iter().rev() {
+                let row_end = row_start;
                 row_start -= row.iter().sum::<usize>();
+                if row.len() < 2 {
+                    continue;
+                }
+                if defer_by_row {
+                    // Rows with section breaks may need their own surface
+                    // rebuilds. Keep batching the other rows.
+                    let row_batch = row
+                        .iter()
+                        .all(|&count| count > 0)
+                        .then(|| self.defer_table_join_removals(row_start, row_end))
+                        .flatten();
+                    if deferred.as_ref().map(|batch| batch.raw_parent)
+                        != row_batch.as_ref().map(|batch| batch.raw_parent)
+                    {
+                        if let Some(previous) = deferred.take() {
+                            self.finish_deferred_body_paragraph_removals(previous)?;
+                        }
+                        deferred = row_batch;
+                    }
+                }
                 let mut boundary = row_start;
                 let mut boundaries = Vec::new();
-                for count in &row[..row.len().saturating_sub(1)] {
+                for count in &row[..row.len() - 1] {
                     boundary += count;
                     // The last paragraph of this cell, joined to the next one's
                     // first. An empty cell has one empty paragraph.
@@ -849,6 +901,7 @@ impl WordDocument {
             }
             Ok(())
         })();
+        self.table_note_markers.clear();
         if let Some(deferred) = deferred {
             self.finish_deferred_body_paragraph_removals(deferred)?;
         }
@@ -856,35 +909,32 @@ impl WordDocument {
     }
 
     /// These joins touch only adjacent body paragraphs under one XML parent.
-    /// Sections, nested surfaces and note references can change other surfaces
-    /// during a join, so materialize their removals immediately.
+    /// Sections require immediate removals. Hosted stories can follow their
+    /// new paragraph without renumbering the other body surfaces.
     fn defer_table_join_removals(
         &self,
         start: usize,
         end: usize,
     ) -> Option<DeferredBodyParagraphRemovals> {
-        if start >= end || self.revision_session().is_some() {
+        if end.saturating_sub(start) < 2 || self.revision_session().is_some() {
             return None;
         }
         let first = self.surface_of_top_level_element(start)?;
         let last = self.surface_of_top_level_element(end - 1)?;
-        if last - first != end - start - 1 {
+        let first_body = self.body_surface_indices.binary_search(&first).ok()?;
+        let last_body = self.body_surface_indices.binary_search(&last).ok()?;
+        if last_body.checked_sub(first_body)? != end - start - 1 {
             return None;
         }
         let raw = self.raw_document.as_ref()?;
         let raw_parent = raw.parent_id(self.paragraph(first)?.node_id?)?;
-        for index in first..=last {
+        for &index in &self.body_surface_indices[first_body..=last_body] {
             let paragraph = self.paragraph(index)?;
             if raw.parent_id(paragraph.node_id?) != Some(raw_parent)
                 || paragraph
                     .properties
                     .as_ref()
                     .is_some_and(|props| props.section.is_some())
-                || paragraph.runs.iter().any(|run| {
-                    run.text_box.is_some()
-                        || !run.footnote_reference_ids.is_empty()
-                        || !run.endnote_reference_ids.is_empty()
-                })
             {
                 return None;
             }
@@ -893,6 +943,77 @@ impl WordDocument {
             raw_parent,
             entries: Vec::new(),
         })
+    }
+
+    /// Move the joined paragraph's stories ahead of its empty body slot.
+    /// Text boxes come before either paragraph's notes, and their run
+    /// indices must point at the merged runs.
+    fn move_joined_table_stories(&mut self, host: usize, source: usize, notes: &HashSet<String>) {
+        let ParagraphSurface::Body { path: source_path } = &self.paragraph_surfaces[source] else {
+            return;
+        };
+        let source_boxes = self.paragraph_surfaces[source + 1..]
+            .iter()
+            .take_while(|surface| Self::surface_text_box_host(surface) == Some(source_path))
+            .count();
+        // Unreferenced notes can also follow the last paragraph. Move only
+        // the notes that the source paragraph referenced.
+        let source_notes = self.paragraph_surfaces[source + 1 + source_boxes..]
+            .iter()
+            .take_while(|surface| match surface {
+                ParagraphSurface::Note {
+                    kind: NoteKind::Footnote,
+                    note_id,
+                    ..
+                }
+                | ParagraphSurface::Math {
+                    note:
+                        Some(NoteMathLocation {
+                            kind: NoteKind::Footnote,
+                            note_id,
+                            ..
+                        }),
+                    ..
+                } => notes.contains(note_id),
+                _ => false,
+            })
+            .count();
+        let hosted = source_boxes + source_notes;
+        if hosted == 0 {
+            return;
+        }
+        let boxes = if source_boxes > 0 {
+            let ParagraphSurface::Body { path: host_path } = &self.paragraph_surfaces[host] else {
+                return;
+            };
+            let first_box = host + 1;
+            let host_boxes = self.paragraph_surfaces[first_box..source]
+                .iter()
+                .take_while(|surface| Self::surface_text_box_host(surface) == Some(host_path))
+                .count();
+            let mut boxes = Vec::with_capacity(host_boxes + source_boxes);
+            if let Some(paragraph) = self.paragraph(host) {
+                Self::enumerate_paragraph_text_boxes(paragraph, host_path, &mut boxes);
+            }
+            if boxes.len() != host_boxes + source_boxes {
+                self.rebuild_paragraph_surfaces();
+                return;
+            }
+            Some((first_box, host_boxes, boxes))
+        } else {
+            None
+        };
+        self.paragraph_surfaces[source..=source + hosted].rotate_left(1);
+        if let Some((first_box, host_boxes, boxes)) = boxes {
+            let first_note = first_box + host_boxes;
+            self.paragraph_surfaces[first_note..source + source_boxes].rotate_right(source_boxes);
+            self.paragraph_surfaces[first_box..first_box + boxes.len()].clone_from_slice(&boxes);
+        }
+        let body = self
+            .body_surface_indices
+            .binary_search(&source)
+            .expect("the joined paragraph has a body surface until its removal");
+        self.body_surface_indices[body] = source + hosted;
     }
 
     /// The index in the body's elements of the top-level body paragraph at
@@ -1010,11 +1131,31 @@ impl WordDocument {
         let next = self
             .surface_of_top_level_element(body_index + 1)
             .ok_or("the paragraph after it has no surface")?;
+        let batch = deferred.is_some();
+        let moved_footnotes = if batch {
+            self.paragraph(next)
+                .map(|paragraph| {
+                    Self::paragraph_footnote_reference_ids(paragraph)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let length = self
             .paragraph(surface)
             .map(paragraph_plain_text)
             .map_or(0, |text| text.len());
-        let end = self.model_to_rendered_text_position(TextPosition::new(surface, length));
+        // A hosted story, such as a footnote, can sit between the two
+        // surface indices. A selection spanning those indices would edit
+        // that story too. Join from the next paragraph's start instead.
+        let across_hosted_story = next != surface + 1;
+        let end = if across_hosted_story {
+            TextPosition::new(surface, self.rendered_paragraph_len(surface))
+        } else {
+            self.model_to_rendered_text_position(TextPosition::new(surface, length))
+        };
         let mut selection = Some(SelectionRange::collapsed(end));
         {
             let mut ctx = CommandContext::new(self, &mut selection);
@@ -1022,13 +1163,28 @@ impl WordDocument {
                 .apply(&mut ctx)
                 .map_err(|error| format!("{error:?}"))?;
         }
-        let joined_end = TextPosition::new(end.paragraph, end.offset + text.len());
-        let range = SelectionRange::new(joined_end, TextPosition::new(next, 0));
+        let next_start = TextPosition::new(next, 0);
+        let (range, direction) = if across_hosted_story {
+            (
+                SelectionRange::collapsed(next_start),
+                DeleteDirection::Backward,
+            )
+        } else {
+            let joined_end = TextPosition::new(end.paragraph, end.offset + text.len());
+            (
+                SelectionRange::new(joined_end, next_start),
+                DeleteDirection::Forward,
+            )
+        };
         let mut selection = Some(range);
         let mut ctx = CommandContext::new(self, &mut selection);
-        DeleteTextCommand::new(range, DeleteDirection::Forward)
+        DeleteTextCommand::new(range, direction)
             .apply_with_body_removals(&mut ctx, deferred)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| format!("{error:?}"))?;
+        if batch {
+            self.move_joined_table_stories(surface, next, &moved_footnotes);
+        }
+        Ok(())
     }
 
     /// Deletes model text in one paragraph, through the editor's own delete.
@@ -2841,6 +2997,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn converting_a_table_to_text_keeps_the_note_and_joins_its_row() {
+        let cells = long_table_cells(3);
+        let source = long_table_package(&cells, &["tail".to_string()]);
+        for column in [0, 1] {
+            let mut document = load(&source);
+            let paragraph = 1 + 3 + column;
+            let offset = cells[1][column].len();
+            let id = document
+                .insert_footnote_at(paragraph, offset, "Keep this note")
+                .unwrap();
+            let before = document.export_docx().unwrap();
+            let mut executor = CommandExecutor::new();
+            apply_headless_commands_with_executor_to_document(
+                &mut document,
+                &mut executor,
+                None,
+                &HeadlessEditRequest {
+                    commands: vec![convert_first_table_with_tabs()],
+                },
+            )
+            .unwrap();
+            let saved = document.export_docx().unwrap();
+            let reopened = load(&saved);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(note.contains("Keep this note"), "column {column}: {note}");
+            let row = reopened
+                .surface_of_top_level_element(2)
+                .and_then(|surface| reopened.paragraph(surface))
+                .unwrap();
+            assert_eq!(paragraph_plain_text(row), cells[1].join("\t"));
+            let xml = part(&saved, "word/document.xml");
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let reference = parsed
+                .descendants()
+                .find(|node| node.has_tag_name((W, "footnoteReference")))
+                .unwrap();
+            let following = reference
+                .ancestors()
+                .find(|node| node.has_tag_name((W, "p")))
+                .unwrap()
+                .descendants()
+                .find(|node| {
+                    node.range().start > reference.range().end && node.has_tag_name((W, "tab"))
+                });
+            assert!(following.is_some(), "column {column}: {xml}");
+            let mut selection = None;
+            let mut context = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut context).unwrap());
+            assert!(context.document.export_docx().unwrap() == before);
+            assert!(executor.redo(&mut context).unwrap());
+            assert!(context.document.export_docx().unwrap() == saved);
+
+            let mut tracked = load(&before);
+            track_changes(&mut tracked);
+            apply(&mut tracked, convert_first_table_with_tabs());
+            let mut reopened = load(&tracked.export_docx().unwrap());
+            assert!(reopened.accept_revisions(None, None, None, None).unwrap() > 0);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(
+                note.contains("Keep this note"),
+                "tracked column {column}: {note}"
+            );
+        }
+    }
+
     fn track_changes(document: &mut WordDocument) {
         document.set_revision_session(Some(RevisionSession {
             author: Some("Reviewer".to_string()),
@@ -2976,6 +3206,223 @@ mod tests {
         for tracked in [false, true] {
             assert_eq!(walks(50, tracked), walks(200, tracked));
         }
+    }
+
+    #[test]
+    fn a_note_row_does_not_stop_batching_the_surrounding_table_rows() {
+        let qualify = |rows| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            let id = document
+                .insert_footnote_at(2 + 3 * (rows / 2), 1, "Middle note")
+                .unwrap();
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                let first = 1 + 3 * row;
+                sequential
+                    .join_body_paragraphs_with(first + 1, "\t", None)
+                    .unwrap();
+                sequential
+                    .join_body_paragraphs_with(first, "\t", None)
+                    .unwrap();
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            apply(&mut batched, convert_first_table_with_tabs());
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            let saved = batched.export_docx().unwrap();
+            assert!(
+                saved == expected,
+                "sequential conversion differs for {rows} rows"
+            );
+            let reopened = load(&saved);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(note.contains("Middle note"));
+            walks
+        };
+        assert_eq!(qualify(24), qualify(72));
+    }
+
+    #[test]
+    fn table_rows_with_notes_batch_without_rebuilding_each_row() {
+        let qualify = |rows, note_column| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            let notes: Vec<_> = (0..rows)
+                .rev()
+                .map(|row| {
+                    let text = format!("Note for row {row}");
+                    let surface = 1 + 3 * row + note_column;
+                    let offset = document.paragraph_text_len_at(surface).unwrap().min(1);
+                    let id = document.insert_footnote_at(surface, offset, &text).unwrap();
+                    (id, text)
+                })
+                .collect();
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                for boundary in [2 + 3 * row, 1 + 3 * row] {
+                    sequential
+                        .join_body_paragraphs_with(boundary, "\t", None)
+                        .unwrap();
+                }
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            let notes_before = crate::word_document::NOTE_REFERENCE_SCANS.with(|count| count.get());
+            apply(&mut batched, convert_first_table_with_tabs());
+            let notes_after = crate::word_document::NOTE_REFERENCE_SCANS.with(|count| count.get());
+            assert_eq!(notes_after - notes_before, 1, "{rows} rows");
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            let saved = batched.export_docx().unwrap();
+            assert!(
+                saved == expected,
+                "sequential conversion differs for {rows} rows"
+            );
+            for (row, (id, expected)) in notes.iter().rev().enumerate() {
+                let surface = batched.footnote_paragraph_index(id).unwrap();
+                assert_eq!(
+                    surface,
+                    batched.surface_of_top_level_element(1 + row).unwrap() + 1
+                );
+                assert_eq!(
+                    paragraph_plain_text(batched.paragraph(surface).unwrap()),
+                    format!(" {expected}")
+                );
+            }
+            walks
+        };
+        for note_column in [0, 1, 2] {
+            assert_eq!(qualify(12, note_column), qualify(36, note_column));
+        }
+    }
+
+    #[test]
+    fn table_rows_with_text_boxes_batch_without_rebuilding_each_row() {
+        let qualify = |rows, columns: &[usize]| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            for row in (0..rows).rev() {
+                let first = 1 + 3 * row;
+                for &column in columns.iter().rev() {
+                    let host = first + column;
+                    document.insert_text_box_at(host, 0).unwrap();
+                    document.paragraph_mut(host + 1).unwrap().runs[0].text =
+                        format!("Box in row {row}, column {column}");
+                    document.sync_paragraph_text(host + 1);
+                }
+                document.insert_footnote_at(first, 0, "Row note").unwrap();
+            }
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                for boundary in [2 + 3 * row, 1 + 3 * row] {
+                    sequential
+                        .join_body_paragraphs_with(boundary, "\t", None)
+                        .unwrap();
+                }
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            apply(&mut batched, convert_first_table_with_tabs());
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            assert!(batched.export_docx().unwrap() == expected, "{rows} rows");
+            for row in 0..rows {
+                let host = batched.surface_of_top_level_element(1 + row).unwrap();
+                for (offset, column) in columns.iter().enumerate() {
+                    let surface = host + 1 + offset;
+                    assert!(batched.is_text_box_paragraph_surface(surface));
+                    assert_eq!(
+                        paragraph_plain_text(batched.paragraph(surface).unwrap()),
+                        format!("Box in row {row}, column {column}")
+                    );
+                }
+                assert!(batched.is_note_paragraph_surface(host + 1 + columns.len()));
+            }
+            walks
+        };
+        for columns in [&[0][..], &[1], &[2], &[0, 1, 2]] {
+            assert_eq!(qualify(12, columns), qualify(36, columns));
+        }
+    }
+
+    #[test]
+    fn conversion_reuses_numbering_for_notes_that_move_to_another_cell_paragraph() {
+        let table = table(&[&["a", "b", "c"], &["d", "e", "f"]]);
+        let body = format!(
+            r#"<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/></w:sectPr></w:pPr><w:r><w:t>Before</w:t></w:r></w:p>{table}<w:p><w:r><w:t>After</w:t></w:r></w:p>"#
+        );
+        let mut document = load(&package(&body, None));
+        let last = document.insert_footnote_at(6, 1, "Later footnote").unwrap();
+        let end = document.insert_endnote_at(5, 1, "Endnote").unwrap();
+        let first = document
+            .insert_footnote_at(3, 1, "First table footnote")
+            .unwrap();
+        let before = document
+            .insert_footnote_at(0, 1, "Earlier section")
+            .unwrap();
+        document
+            .set_note_numbering(true, "upperRoman", 8, "eachSect", Some(0))
+            .unwrap();
+        document
+            .set_note_numbering(true, "decimal", 11, "eachSect", Some(1))
+            .unwrap();
+        document
+            .set_note_numbering(false, "lowerLetter", 3, "continuous", Some(1))
+            .unwrap();
+        let source = document.export_docx().unwrap();
+
+        let mut sequential = load(&source);
+        sequential.convert_table_to_text(0, "paragraph").unwrap();
+        for boundary in [5, 4, 2, 1] {
+            sequential
+                .join_body_paragraphs_with(boundary, "\t", None)
+                .unwrap();
+        }
+
+        let mut batched = load(&source);
+        let markers = |document: &WordDocument| {
+            [
+                (NoteKind::Footnote, &before),
+                (NoteKind::Footnote, &first),
+                (NoteKind::Footnote, &last),
+                (NoteKind::Endnote, &end),
+            ]
+            .map(|(kind, id)| document.note_reference_marker(kind, id).unwrap())
+        };
+        let original = markers(&batched);
+        let scans = NOTE_REFERENCE_SCANS.with(|count| count.get());
+        apply(&mut batched, convert_first_table_with_tabs());
+        assert_eq!(NOTE_REFERENCE_SCANS.with(|count| count.get()) - scans, 2);
+        assert!(batched.export_docx().unwrap() == sequential.export_docx().unwrap());
+        assert_eq!(markers(&batched), original);
+        batched
+            .set_note_numbering(true, "lowerLetter", 3, "eachSect", Some(1))
+            .unwrap();
+        assert_ne!(markers(&batched)[1], original[1]);
     }
 
     // No timing thresholds in CI: run this ignored probe with an optimized

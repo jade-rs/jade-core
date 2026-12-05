@@ -9,13 +9,18 @@ use jade_painter::Painter;
 #[cfg(feature = "opentype-math")]
 use std::rc::Rc;
 
+#[cfg(feature = "opentype-math")]
+use jade_docx_layout::math_layout::styled::font::{MathFontData, PreparedMathGlyph};
 use jade_docx_layout::math_layout::styled::{MathTextStyle, StyledMathLayout, StyledMathMeasure};
 use std::cell::RefCell;
 
 struct StyledPainterMeasure<'a, P> {
     painter: &'a P,
     font: RefCell<Option<(String, f64)>>,
+    #[cfg(feature = "opentype-math")]
+    integral_fallback: Option<&'a MathFontData>,
 }
+
 fn cambria_math_metrics(text: &str, style: MathTextStyle<'_>) -> Option<(f64, f64)> {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
     if !style.family.eq_ignore_ascii_case("Cambria Math")
@@ -135,6 +140,26 @@ impl<P: Painter> StyledMathMeasure for StyledPainterMeasure<'_, P> {
     }
     fn fallback_italic_correction(&self, text: &str, style: MathTextStyle<'_>) -> f64 {
         cambria_math_metrics(text, style).map_or(0.0, |(_, italic)| italic)
+    }
+
+    #[cfg(feature = "opentype-math")]
+    fn fallback_display_integral(
+        &self,
+        text: &str,
+        style: MathTextStyle<'_>,
+    ) -> Option<PreparedMathGlyph> {
+        if !style.family.eq_ignore_ascii_case("Cambria Math") {
+            return None;
+        }
+        self.integral_fallback?.prepare_display_glyph(
+            Self {
+                painter: self.painter,
+                font: RefCell::new(None),
+                integral_fallback: None,
+            },
+            text,
+            style,
+        )
     }
 
     fn script_scale(&self, style: MathTextStyle<'_>, level: u32) -> f64 {
@@ -301,9 +326,8 @@ pub(super) fn layout_math_elements<'a, P: Painter>(
     elements: &'a [jade_docx_reader::document::MathElement],
     style: MathTextStyle<'a>,
     options: &jade_docx_layout::math_layout::styled::MathLayoutOptions<'a>,
-    #[cfg(feature = "opentype-math")] font: Option<
-        &jade_docx_layout::math_layout::styled::font::MathFontData,
-    >,
+    #[cfg(feature = "opentype-math")] font: Option<&MathFontData>,
+    #[cfg(feature = "opentype-math")] integral_fallback: Option<&MathFontData>,
 ) -> Result<StyledMathLayout<'a>, wasm_bindgen::JsValue>
 where
     P::Error: jade_canvas_painter::PainterError,
@@ -314,6 +338,14 @@ where
     let measure = StyledPainterMeasure {
         painter,
         font: RefCell::new(None),
+        #[cfg(feature = "opentype-math")]
+        integral_fallback: if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            integral_fallback
+        } else {
+            None
+        },
     };
     #[cfg(feature = "opentype-math")]
     let result = match font {
@@ -498,10 +530,7 @@ impl OwnedMathPlan {
                         .rendered_text
                         .unwrap_or_else(|| &self.text[glyph.text_range.clone()]);
                     let origin = (x + glyph.x, baseline + glyph.baseline);
-                    if let Some(program) = prepared
-                        .font_program
-                        .as_ref()
-                        .filter(|_| vector_glyphs)
+                    if let Some(program) = prepared.font_program.as_ref().filter(|_| vector_glyphs)
                     {
                         let font = (glyph.family.as_str(), glyph.size_px);
                         if last_font != Some(font) {
@@ -668,11 +697,7 @@ pub fn paint_boxed_math<P: Painter>(
                 }
                 let text = glyph.display_text(&plan.text);
                 let origin = (x + glyph.x, baseline + glyph.baseline);
-                if let Some(program) = prepared
-                    .font_program
-                    .as_ref()
-                    .filter(|_| vector_glyphs)
-                {
+                if let Some(program) = prepared.font_program.as_ref().filter(|_| vector_glyphs) {
                     let font = (glyph.style.family, glyph.style.size_px);
                     if last_font != Some(font) {
                         painter.set_font(&styled_font(glyph.style));
@@ -1046,6 +1071,8 @@ mod tests {
                 },
                 #[cfg(feature = "opentype-math")]
                 None,
+                #[cfg(feature = "opentype-math")]
+                None,
             )
             .unwrap();
             assert!(plan.lines.len() > 1);
@@ -1194,6 +1221,8 @@ mod tests {
                         display: true,
                         ..MathLayoutOptions::default()
                     },
+                    #[cfg(feature = "opentype-math")]
+                    None,
                     #[cfg(feature = "opentype-math")]
                     None,
                 )
