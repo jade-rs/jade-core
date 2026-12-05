@@ -1534,6 +1534,22 @@ def check_fixed_picture_terminal_overflow(output_dir, native_executable, system_
     )
 
 
+def check_continuous_picture_pairs(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import same_anchor_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'continuous-picture-pair-same-anchor' / f'word-{WORD_VERSION}.zip',
+        'e1814f24e4edfcdeb17340ead84a3f30b067b525656ffdfb82e5f83f282e7aa2',
+        {name for name, *_ in same_anchor_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      pictures_per_page=2, allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2054,6 +2070,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_continuous_sections(output_dir, native_executable, system_fonts)
     check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts)
     check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts)
+    check_continuous_picture_pairs(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
