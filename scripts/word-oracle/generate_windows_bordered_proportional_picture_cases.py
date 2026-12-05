@@ -68,6 +68,29 @@ UNEQUAL_PICTURE_COLUMN_WIDTHS = {
 }
 
 
+THREE_UNEQUAL_PICTURE_COLUMN_WIDTHS = {
+    'three-narrow-medium': (4440, 4560, 4620),
+    'three-narrow-wide': (4440, 7440, 4560),
+    'three-wide-narrow': (7440, 4440, 4560),
+}
+
+
+def three_unequal_picture_column_variants(*, controls):
+    for layout, widths in THREE_UNEQUAL_PICTURE_COLUMN_WIDTHS.items():
+        for case in column_picture_border_variants(layout, (147, 163, 173, 190)):
+            _, _, mode, height = case
+            if layout == 'three-wide-narrow':
+                matches = height >= 163
+            elif layout == 'three-narrow-wide':
+                matches = (mode == 'bottom' and height in (163, 173)
+                           or mode == 'join-before' and height >= 163)
+            else:
+                matches = (mode == 'bottom' and height == 173
+                           or mode == 'join-before' and height >= 173)
+            if matches == controls:
+                yield case, widths
+
+
 def unequal_picture_column_variants(*, controls):
     for layout, widths in UNEQUAL_PICTURE_COLUMN_WIDTHS.items():
         for case in column_picture_border_variants(layout, (147, 153, 173, 190)):
