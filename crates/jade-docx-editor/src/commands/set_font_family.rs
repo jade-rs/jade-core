@@ -4,10 +4,10 @@
 //! latin/east-asia/complex slots so that the renderer can resolve per-script
 //! fonts while keeping the DOCX export in sync.
 
-use super::paragraph_property_sync::{
-    restore_paragraph_properties_xml, snapshot_paragraph_properties_xml,
+use super::paragraph_property_sync::snapshot_paragraph_properties_xml;
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
 };
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
 use super::text_edit::{apply_run_properties, mutate_run_properties};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{ParagraphProperties, RunFonts, RunProperties};
@@ -151,77 +151,77 @@ impl Command for SetFontFamilyCommand {
             ..Default::default()
         };
 
-        for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let selects_mark = paragraph_index < end.paragraph;
-            let mark_xml = if selects_mark {
-                snapshot_paragraph_properties_xml(ctx.document, paragraph_index)
-            } else {
-                None
-            };
-            let paragraph = ctx
-                .document
-                .paragraph_mut(paragraph_index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            let paragraph_len = paragraph_len(paragraph);
+        format_paragraph_runs(
+            ctx.document,
+            start.paragraph..=end.paragraph,
+            |document, paragraph_index, notes| {
+                let zero_width = document.zero_width_runs(paragraph_index);
+                let selects_mark = paragraph_index < end.paragraph;
+                let paragraph = document
+                    .paragraph_mut(paragraph_index)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                let paragraph_len = paragraph_len(paragraph);
 
-            let range_start = if paragraph_index == start.paragraph {
-                start.offset.min(paragraph_len)
-            } else {
-                0
-            };
-            let range_end = if paragraph_index == end.paragraph {
-                end.offset.min(paragraph_len)
-            } else {
-                paragraph_len
-            };
+                let range_start = if paragraph_index == start.paragraph {
+                    start.offset.min(paragraph_len)
+                } else {
+                    0
+                };
+                let range_end = if paragraph_index == end.paragraph {
+                    end.offset.min(paragraph_len)
+                } else {
+                    paragraph_len
+                };
 
-            if selects_mark {
-                self.previous_mark_properties.push((
-                    paragraph_index,
-                    paragraph.properties.clone(),
-                    mark_xml,
-                ));
-                let properties = paragraph
-                    .properties
-                    .get_or_insert_with(Default::default)
-                    .mark_run_properties
-                    .get_or_insert_with(Default::default);
-                super::text_edit::merge_run_properties(properties, &font_props);
-                clear_font_themes(properties, targets_east_asia);
-            }
-            if range_start >= range_end {
+                let previous = selects_mark.then(|| paragraph.properties.clone());
                 if selects_mark {
-                    super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
-                        paragraph_index,
-                    );
-                }
-                continue;
-            }
-
-            let mut restyled = apply_run_properties(
-                &mut paragraph.runs,
-                range_start,
-                range_end,
-                &font_props,
-                &zero_width,
-            );
-            restyled.extend(mutate_run_properties(
-                &mut paragraph.runs,
-                range_start,
-                range_end,
-                &zero_width,
-                |properties| {
+                    let properties = paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .mark_run_properties
+                        .get_or_insert_with(Default::default);
+                    super::text_edit::merge_run_properties(properties, &font_props);
                     clear_font_themes(properties, targets_east_asia);
-                },
-            ));
-            ctx.document.sync_paragraph_run_properties_with_mark(
-                paragraph_index,
-                &restyled,
-                selects_mark,
-            );
-        }
+                }
+                if range_start >= range_end {
+                    document.flush_note_run_batch(notes.take());
+                    if let Some(properties) = previous {
+                        let xml = snapshot_paragraph_properties_xml(document, paragraph_index);
+                        self.previous_mark_properties
+                            .push((paragraph_index, properties, xml));
+                        super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            document,
+                            paragraph_index,
+                        );
+                    }
+                    return Ok(());
+                }
+
+                let mut restyled = apply_run_properties(
+                    &mut paragraph.runs,
+                    range_start,
+                    range_end,
+                    &font_props,
+                    &zero_width,
+                );
+                restyled.extend(mutate_run_properties(
+                    &mut paragraph.runs,
+                    range_start,
+                    range_end,
+                    &zero_width,
+                    |properties| {
+                        clear_font_themes(properties, targets_east_asia);
+                    },
+                ));
+                let xml =
+                    document.sync_font_family_runs(paragraph_index, &restyled, selects_mark, notes);
+                if let Some(properties) = previous {
+                    self.previous_mark_properties
+                        .push((paragraph_index, properties, xml));
+                }
+                Ok(())
+            },
+        )?;
 
         *ctx.selection = Some(self.range);
         Ok(())
@@ -233,13 +233,8 @@ impl Command for SetFontFamilyCommand {
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
         restore_paragraph_runs(ctx, backups)?;
-        for (index, properties, xml) in self.previous_mark_properties.drain(..) {
-            ctx.document
-                .paragraph_mut(index)
-                .ok_or(CommandError::ParagraphUnavailable)?
-                .properties = properties;
-            restore_paragraph_properties_xml(ctx.document, index, xml.as_ref());
-        }
+        ctx.document
+            .restore_paragraph_property_snapshots(self.previous_mark_properties.drain(..))?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

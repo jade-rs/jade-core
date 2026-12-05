@@ -431,3 +431,106 @@ fn undo_batches_note_paragraphs_around_a_revised_mark() {
         assert_eq!(exported_part_xml(ctx.document, part), applied);
     }
 }
+
+#[test]
+fn font_family_batches_note_runs_and_restores_authored_mark_xml() {
+    use crate::commands::set_font_family::SetFontFamilyCommand;
+    use crate::commands::Command;
+
+    let marks = |xml: &str| {
+        DocxXmlDocument::parse(xml)
+            .unwrap()
+            .to_string()
+            .unwrap()
+            .split("<w:pPr>")
+            .skip(1)
+            .map(|tail| tail.split_once("</w:pPr>").unwrap().0.to_string())
+            .collect::<Vec<_>>()
+    };
+    for revised in [false, true] {
+        let options = Options {
+            render_footnotes: true,
+            ..Options::default()
+        };
+        let mut document =
+            executor::block_on(WordDocument::load(&build_footnote_docx(), &options)).unwrap();
+        let part = "word/footnotes.xml";
+        let ordinary_mark = r#"<w:pPr><w:spacing w:after="40"/><w:rPr><w:rFonts w:ascii="Original" w:asciiTheme="minorHAnsi"/><w:lang w:val="fr-FR"/></w:rPr></w:pPr>"#;
+        let revised_mark = r#"<w:pPr><w:spacing w:after="40"/><w:rPr><w:rFonts w:ascii="Original" w:asciiTheme="minorHAnsi"/><w:lang w:val="fr-FR"/><w:ins w:id="19" w:author="Previous author"/></w:rPr></w:pPr>"#;
+        let mut xml = exported_part_xml(&document, part);
+        let extra = (1..4)
+            .map(|index| {
+                let mark = if revised && index == 2 {
+                    revised_mark
+                } else {
+                    ordinary_mark
+                };
+                format!("<w:p>{mark}<w:r><w:t>Another paragraph</w:t></w:r></w:p>")
+            })
+            .collect::<String>();
+        xml.insert_str(xml.rfind("</w:footnote>").unwrap(), &extra);
+        let expected_marks = marks(&xml);
+        document.upsert_xml_part_content(part, xml);
+        let mut document = executor::block_on(WordDocument::load(
+            &document.export_docx().unwrap(),
+            &options,
+        ))
+        .unwrap();
+        let first = document.footnote_paragraph_index("2").unwrap();
+        let range =
+            SelectionRange::new(TextPosition::new(first, 2), TextPosition::new(first + 3, 3));
+        let mut command = SetFontFamilyCommand::new(range, "Arial");
+        let mut selection = Some(range);
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        let parses = || NOTE_PART_PARSES.with(std::cell::Cell::get);
+
+        let before_apply = parses();
+        command.apply(&mut ctx).unwrap();
+        let apply_parses = parses() - before_apply;
+        let applied = exported_part_xml(ctx.document, part);
+        assert!(applied.contains(r#"w:ascii="Arial""#));
+
+        let before_undo = parses();
+        command.undo(&mut ctx).unwrap();
+        let undo_parses = parses() - before_undo;
+        let undone = exported_part_xml(ctx.document, part);
+        assert!(!undone.contains(r#"w:ascii="Arial""#));
+        assert_eq!(marks(&undone), expected_marks);
+        command.apply(&mut ctx).unwrap();
+        assert_eq!(exported_part_xml(ctx.document, part), applied);
+        if !revised {
+            assert_eq!((apply_parses, undo_parses), (1, 2));
+        }
+    }
+}
+
+#[test]
+fn note_property_snapshot_gets_fresh_tree_ids() {
+    use crate::commands::paragraph_property_sync::{
+        paragraph_properties_xml_in, restore_note_paragraph_properties_in,
+    };
+
+    let mut raw = DocxXmlDocument::parse(concat!(
+        r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:footnote w:id="2"><w:p><w:pPr><w:rPr><w:ins w:id="19" w:author="Original"/>"#,
+        r#"</w:rPr></w:pPr></w:p><w:p/></w:footnote></w:footnotes>"#,
+    ))
+    .unwrap();
+    let XmlNode::Element(note) = &raw.root().children[0] else {
+        panic!("expected the footnote");
+    };
+    let [XmlNode::Element(first), XmlNode::Element(second)] = note.children.as_slice() else {
+        panic!("expected two paragraphs");
+    };
+    let (first, second) = (first.id, second.id);
+    let snapshot = paragraph_properties_xml_in(&raw, first).unwrap().clone();
+
+    // Restoring the snapshot in a different paragraph must preserve the
+    // first mark's identity, even though the recorded revision IDs overlap.
+    restore_note_paragraph_properties_in(&mut raw, second, Some(&snapshot));
+    let restored = paragraph_properties_xml_in(&raw, second).unwrap();
+    assert_ne!(snapshot.id, restored.id);
+    let xml = raw.to_string().unwrap();
+    assert_eq!(xml.matches(r#"w:id="19" w:author="Original""#).count(), 1);
+    assert_eq!(xml.matches(r#"w:author="Original""#).count(), 2);
+}
