@@ -27024,9 +27024,20 @@ where
                     painted_leading_break_offset = resume_from;
                 }
                 let resuming = resume_from > paragraph_offset;
-                let after_leading_breaks = (facing_indent.is_some() || replan_fixed_breaks)
-                    && resuming
-                    && resume_from == leading_break_bytes;
+                let after_leading_picture_column_break = resuming
+                    && first_border_flow.is_none()
+                    && paragraph_box_borders.is_some()
+                    && !inline_images.is_empty()
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self.column_layout.count() > 1
+                    && layout_text[..resume_from]
+                        .chars()
+                        .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR);
+                let after_leading_breaks = after_leading_picture_column_break
+                    || (facing_indent.is_some() || replan_fixed_breaks)
+                        && resuming
+                        && resume_from == leading_break_bytes;
                 if resuming {
                     paragraph_style.leading_page_breaks = 0;
                 }
@@ -27438,6 +27449,7 @@ where
                     section_consumes_final_break,
                     replan_fixed_breaks,
                     split_widow_at_authored_breaks,
+                    after_leading_picture_column_break,
                     keep_fixed_leading_columns && resume_from < leading_break_bytes,
                     promoted_fixed_columns,
                     pinned_clearance_page == Some(self.current_page_number),
@@ -27464,13 +27476,7 @@ where
                                 border_box_continues_from_previous,
                                 border_box_continues,
                                 windows_grouped_border,
-                                incoming_border.filter(|_| {
-                                    !resuming
-                                        || first_border_flow.is_none()
-                                            && windows_grouped_border
-                                            && !inline_images.is_empty()
-                                            && layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
-                                }),
+                                incoming_border.filter(|_| !resuming || after_leading_picture_column_break),
                                 outgoing_border,
                             )
                         })
@@ -30685,6 +30691,7 @@ where
         section_consumes_final_break: bool,
         replan_fixed_breaks: bool,
         split_widow_at_authored_breaks: bool,
+        after_leading_picture_column_break: bool,
         keep_fixed_leading_columns: bool,
         promoted_fixed_columns: usize,
         keeps_pinned_page_clearance: bool,
@@ -31481,7 +31488,11 @@ where
             let current_opening = if borders.incoming.is_none() { opening } else { 0.0 };
             let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
             let at_top = self.current_y <= self.current_column_top() + current_opening + epsilon;
-            let will_move = !at_top && self.current_y + fit > self.effective_body_bottom() + epsilon;
+            // A leading break can leave the first visible band at the top of
+            // a later column. Try its successors before allowing an orphan.
+            let can_split_here =
+                at_top && !(after_leading_picture_column_break && self.column_index > 0);
+            let will_move = !can_split_here && self.current_y + fit > self.effective_body_bottom() + epsilon;
             let measure_destinations = || -> Result<Option<Vec<f64>>, JsValue> {
                 let mut fits = Vec::new();
                 if will_move && can_probe_unequal_columns {
@@ -33438,10 +33449,13 @@ where
             // existing DrawCommand cache. Verticals (left/right) are drawn on
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
-            if let Some(borders) = paragraph_borders
-                .as_deref()
-                .filter(|_| !(raster_leading_column_break && column_break_marker))
-            {
+            let bare_raster_column_break = raster_leading_column_break && column_break_marker;
+            if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
+                !bare_raster_column_break
+                    || borders.top.is_some() && borders.incoming.is_some_and(|join| {
+                        join.flow == (self.current_page_number, self.column_index)
+                    })
+            }) {
                 let horizontal_only = borders.left.is_none() && borders.right.is_none();
                 let windows_box_edge = |edge: &ResolvedBorderEdge| {
                     matches!(edge.kind, BorderKind::Single | BorderKind::Double)
@@ -33487,7 +33501,7 @@ where
                 // Rewrapping a suffix in another column resets its line index.
                 // The opening edge belongs to the paragraph's first painted band.
                 let first_border_band = line_index == 0 && (!windows_box || first_border_flow.is_none());
-                if windows_box {
+                if windows_box && !bare_raster_column_break {
                     first_border_flow.get_or_insert(flow);
                 }
                 let incoming = if !first_border_band {
@@ -33505,13 +33519,22 @@ where
                     } else {
                         0.0
                     };
+                let (border_top, border_height) = if bare_raster_column_break {
+                    // End the old column at its between rule. The visible
+                    // paragraph band and its opening rule go in the next one.
+                    (incoming.zip(borders.top.as_ref()).map_or(top, |(join, edge)| {
+                        join.separator_text_top - edge.space_px
+                    }), 0.0)
+                } else {
+                    (top + border_top_inset, line_box_height - border_top_inset)
+                };
                 self.paint_paragraph_border_band(
                     paragraph_index,
                     borders,
                     border_left,
                     border_right,
-                    top + border_top_inset,
-                    line_box_height - border_top_inset,
+                    border_top,
+                    border_height,
                     first_border_band && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
                     windows_box,
@@ -33691,6 +33714,21 @@ where
                 // otherwise consecutive manual breaks collapse into one.
                 if !defer_page_advance {
                     self.advance_after_empty_prepared_line(break_kind)?;
+                }
+                if bare_raster_column_break {
+                    // The break has a caret in the old column. Reserve the
+                    // opening border before wrapping text in the new column.
+                    if let Some(borders) = paragraph_borders
+                        .as_ref()
+                        .filter(|borders| borders.incoming.is_none())
+                    {
+                        self.current_y += borders.incoming_divider_extent();
+                    }
+                    self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                    return Ok(Some(ColumnWrapRestart {
+                        offset: base_offset + jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8(),
+                        first_line_positioned: false,
+                    }));
                 }
                 continue;
             }
@@ -35031,18 +35069,6 @@ where
 
             if !defer_page_advance {
                 self.advance_after_break(break_kind)?;
-            }
-            if raster_leading_column_break && column_break_marker {
-                // The break has a caret position in the old column. The box
-                // begins with the first visible band in the destination.
-                if let Some(borders) = paragraph_borders.as_ref().filter(|borders| borders.incoming.is_none()) {
-                    self.current_y += borders.incoming_divider_extent();
-                }
-                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
-                return Ok(Some(ColumnWrapRestart {
-                    offset: base_offset + jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8(),
-                    first_line_positioned: false,
-                }));
             }
         }
 
