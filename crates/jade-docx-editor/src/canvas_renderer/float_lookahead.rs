@@ -189,6 +189,7 @@ pub(super) struct FloatLookaheadPin {
     pub(super) page_number: usize,
     pub(super) column_index: usize,
     pub(super) shift: f64,
+    pub(super) fixed_drawing_column: Option<usize>,
 }
 
 /// What the earlier paragraph needs to pin its successor's objects once its
@@ -1197,7 +1198,7 @@ where
     /// ordinary body pagination. A float whose anchor advances must not wrap
     /// the preceding page's text, even if its paragraph offset is negative.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lookahead_anchor_stays_in_flow(
+    pub(super) fn lookahead_anchor_flow_column(
         &mut self,
         lookahead: &FloatLookahead,
         natural_height: f64,
@@ -1207,21 +1208,21 @@ where
         counter: &NumberingCounter,
         deleted: &HashMap<String, Vec<u32>>,
         section: usize,
-    ) -> Result<bool, JsValue> {
+    ) -> Result<Option<usize>, JsValue> {
         if !(lookahead.modern
             || (self.column_layout.count() == 1 && lookahead.has_page_top_bottom()))
         {
-            return Ok(true);
+            return Ok(Some(self.column_index));
         }
         let natural_end = self.current_y + natural_height + bottom_border;
         let bottom = self.effective_body_bottom();
         if natural_end > bottom + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX {
             // The earlier paragraph itself continues onto a different flow
             // surface; these exclusions describe only its current surface.
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(continuous) = lookahead.continuous_section.as_ref() {
-            return self.continuous_float_stays_on_page(
+            let stays_on_page = self.continuous_float_stays_on_page(
                 lookahead,
                 continuous,
                 natural_end,
@@ -1231,21 +1232,22 @@ where
                 counter,
                 deleted,
                 section,
-            );
+            )?;
+            return Ok(stays_on_page.then_some(self.column_index));
         }
         if lookahead.anchor_starts_with_page_break {
             // The anchor's text starts on the next page; only the preceding
             // paragraph and the fixed wrap band have to fit on this one.
-            return Ok(true);
+            return Ok(Some(self.column_index));
         }
         // The body loop sets last_document before constructing lookahead.
         // Borrow its existing elements only after geometry overlaps, avoiding
         // a deep paragraph/image clone for every next-paragraph float.
         let Some(document) = self.last_document.clone() else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(body) = document.body.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let last = keep_next::group_end(
             &body.elements,
@@ -1254,7 +1256,7 @@ where
         )
         .unwrap_or(lookahead.anchor_element);
         let Some(group) = body.elements.get(lookahead.anchor_element..=last) else {
-            return Ok(false);
+            return Ok(None);
         };
         let saved_y = self.current_y;
         let saved_spacing = self.trailing_spacing_after;
@@ -1278,7 +1280,15 @@ where
         self.current_y = saved_y;
         self.trailing_spacing_after = saved_spacing;
         let required = measured?;
-        Ok(required <= available + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
+        let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+        if required <= available + epsilon {
+            return Ok(Some(self.column_index));
+        }
+        let next_column = self.column_index + 1;
+        let fits_next_column = lookahead.after_page_break
+            && next_column < self.column_layout.count()
+            && required <= bottom - self.current_column_top() + epsilon;
+        Ok(fits_next_column.then_some(next_column))
     }
 
     #[allow(clippy::too_many_arguments)]
