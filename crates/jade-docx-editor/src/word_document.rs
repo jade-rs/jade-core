@@ -39986,9 +39986,7 @@ impl WordDocument {
         ) else {
             return None;
         };
-        let Some(&at) = path.as_slice().last() else {
-            return None;
-        };
+        let &at = path.as_slice().last()?;
         // An insertion around the whole field also owns the code when
         // there is a hyperlink or content control between it and the field.
         let insertion = std::iter::successors(Some(parent_id), |id| raw.parent_id(*id))
