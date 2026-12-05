@@ -518,7 +518,7 @@ fn rebase_run_style_properties(
             )*
         };
     }
-    let direct = run.direct_font_properties.clone();
+    let direct = &run.direct_font_properties;
     let font_direct = |provenance: bool, tag: &str| {
         if direct.known {
             provenance
@@ -566,7 +566,10 @@ fn rebase_run_style_properties(
         fonts => font_direct(direct.fonts.is_some(), "w:rFonts"),
     );
     // Underline's kind and color travel with the `w:u` that set it.
-    if !declared("w:u")
+    if (run.underline.is_some()
+        || run.underline_kind.is_some()
+        || run.underline_color.is_some()
+        || run.underline_theme_color.is_some())
         && (
             &run.underline,
             &run.underline_kind,
@@ -578,6 +581,7 @@ fn rebase_run_style_properties(
             &old.underline_color,
             &old.underline_theme_color,
         )
+        && !declared("w:u")
     {
         run.underline = None;
         run.underline_kind = None;
@@ -594,7 +598,7 @@ fn rebase_run_style_properties(
 /// fonts on screen only. Runs whose direct fonts are not known keep the
 /// comparison.
 fn release_inherited_fonts(run: &mut RunProperties, declared: impl Fn(&str) -> bool) {
-    let direct = run.direct_font_properties.clone();
+    let direct = &run.direct_font_properties;
     if !direct.known {
         return;
     }
@@ -653,7 +657,7 @@ fn release_inherited_fonts(run: &mut RunProperties, declared: impl Fn(&str) -> b
     if direct.text_scale.is_none() {
         run.text_scale = None;
     }
-    if !declared("w:lang") {
+    if (run.language.is_some() || run.east_asia_language.is_some()) && !declared("w:lang") {
         run.language = None;
         run.east_asia_language = None;
     }
