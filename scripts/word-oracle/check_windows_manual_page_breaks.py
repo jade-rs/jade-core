@@ -1456,6 +1456,26 @@ def check_fixed_picture_legacy_column_positions(output_dir, native_executable, s
     )
 
 
+def check_fixed_picture_column_section_controls(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import mirrored_variants, unequal_variants
+
+    groups = (
+        ('fixed-column-unequal-sections', '01bfb3857aa9b0b36026445f7d053f2a8c0238e880d267af5a6204f557a58133', unequal_variants()),
+        ('fixed-column-mirrored-sections', '29e3faa28c45168330e86acfddb60a092d73be218fd6305339c638c1d7ee77eb', mirrored_variants()),
+    )
+    for group, digest, cases in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {seed + '-' + kind for kind, _, seed in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1972,6 +1992,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_column_page_flow(output_dir, native_executable, system_fonts)
     check_fixed_picture_leading_column_positions(output_dir, native_executable, system_fonts)
     check_fixed_picture_legacy_column_positions(output_dir, native_executable, system_fonts)
+    check_fixed_picture_column_section_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
