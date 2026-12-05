@@ -1,0 +1,64 @@
+from itertools import product
+import re
+
+from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_script_cases import write
+
+DRAWING_RUN=r'<w:r><w:drawing><wp:anchor\b.*?</wp:anchor></w:drawing></w:r>'
+PARAGRAPH=r'<w:p\b[^>]*>.*?</w:p>'
+
+
+def fixed_picture_hard_page_variants():
+    for boundary, mode in product(('page-before','page-leading','page-trailing'),(14,15)):
+        yield f'word-windows-edge-fixed-top-bottom-flow-{boundary}-compat{mode}',boundary,mode
+
+
+def fixed_picture_column_variants():
+    for boundary, mode in product(('column-same','column-leading','column-trailing'),(14,15)):
+        yield f'word-windows-edge-fixed-top-bottom-flow-{boundary}-compat{mode}',boundary,mode
+
+
+def fixed_picture_page_fit_variants():
+    for boundary, mode in product(('page-fit','page-advance'),(14,15)):
+        yield f'word-windows-edge-fixed-top-bottom-flow-{boundary}-compat{mode}',boundary,mode
+
+
+def generate_fixed_picture_flow_cases(output, variants, fixtures=FIXTURES):
+    for name,boundary,mode in variants():
+        seed=f'word-windows-edge-fixed-top-bottom-lookahead-picture-y72-compat{mode}'
+        parts=read_seed(fixtures,seed)
+        text=parts['word/document.xml'].decode()
+        first,second=re.finditer(DRAWING_RUN,text)
+        text=text[:second.start()]+text[second.end():]
+        if boundary in ('page-fit','page-advance'):
+            height=3348 if boundary=='page-fit' else 3148
+            text=text.replace('w:h="15840"',f'w:h="{height}"',1)
+            shortened=first[0].replace('cy="533400"','cy="152400"')
+            assert shortened!=first[0],name
+            text=text[:first.start()]+shortened+text[first.end():]
+        if boundary.startswith('column-'):
+            text=text.replace('<w:cols w:space="720"/>','<w:cols w:num="2" w:space="720"/>',1)
+        if boundary=='page-before':
+            _,paragraph,*_=re.finditer(PARAGRAPH,text)
+            changed=paragraph[0].replace('<w:spacing','<w:pageBreakBefore/><w:spacing',1)
+            assert changed!=paragraph[0],name
+            text=text[:paragraph.start()]+changed+text[paragraph.end():]
+        elif boundary.endswith(('-leading','-trailing')):
+            kind,where=boundary.split('-')
+            paragraphs=list(re.finditer(PARAGRAPH,text))
+            paragraph=paragraphs[1 if where=='leading' else 0]
+            at=(text.index('</w:pPr>',paragraph.start())+len('</w:pPr>') if where=='leading'
+                else paragraph.end()-len('</w:p>'))
+            text=text[:at]+f'<w:r><w:br w:type="{kind}"/></w:r>'+text[at:]
+        parts['word/document.xml']=text.encode()
+        write(output/f'{name}.docx',parts)
+        yield name
+
+
+def fixed_picture_flow_control_variants():
+    for case in fixed_picture_hard_page_variants():
+        if case[1] != 'page-leading':
+            yield case
+    for case in fixed_picture_column_variants():
+        if case[1] == 'column-same':
+            yield case
