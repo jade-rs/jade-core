@@ -180,7 +180,7 @@ def fixed_picture_page_then_column_variants():
         yield f'{seed}-page-column-anchor{position}', seed, ('page', 'column'), position
 
 
-def generate_fixed_picture_leading_flow_cases(output, variants, fixtures):
+def generate_fixed_picture_leading_flow_cases(output, variants, fixtures, *, start_in_last_column=False):
     for name, seed, sequence, position in variants():
         parts = read_seed(fixtures, seed)
         text = parts['word/document.xml'].decode()
@@ -189,12 +189,37 @@ def generate_fixed_picture_leading_flow_cases(output, variants, fixtures):
         assert hard_break is not None and drawing is not None and hard_break.end() < drawing.start(), name
         runs = [f'<w:r><w:br w:type="{kind}"/></w:r>' for kind in sequence]
         runs.insert(position, drawing[0])
-        parts['word/document.xml'] = (
-            text[:hard_break.start()] + ''.join(runs) + text[hard_break.end():drawing.start()] + text[drawing.end():]
-        ).encode()
+        text = text[:hard_break.start()] + ''.join(runs) + text[hard_break.end():drawing.start()] + text[drawing.end():]
+        if start_in_last_column:
+            first = re.search(PARAGRAPH, text)
+            assert first is not None, name
+            at = text.index('</w:pPr>', first.start()) + len('</w:pPr>')
+            text = text[:at] + '<w:r><w:br w:type="column"/></w:r>' + text[at:]
+        parts['word/document.xml'] = text.encode()
         write(output / f'{name}.docx', parts)
         yield name
 
 
 def generate_fixed_picture_page_then_column_cases(output, fixtures=FIXTURES):
     yield from generate_fixed_picture_leading_flow_cases(output, fixed_picture_page_then_column_variants, fixtures)
+
+
+def fixed_picture_column_page_flow_variants():
+    for sequence, position, mode in product(
+        (('column', 'page'), ('column', 'column')), range(3), (14, 15),
+    ):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-column-leading-compat{mode}'
+        yield f'{seed}-{sequence[0]}-{sequence[1]}-anchor{position}', seed, sequence, position
+
+
+def fixed_picture_last_column_break_variants():
+    for position, mode in product(range(2), (14, 15)):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-column-leading-compat{mode}'
+        yield f'{seed}-last-column-anchor{position}', seed, ('column',), position
+
+
+def generate_fixed_picture_column_page_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(output, fixed_picture_column_page_flow_variants, fixtures)
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_last_column_break_variants, fixtures, start_in_last_column=True,
+    )
