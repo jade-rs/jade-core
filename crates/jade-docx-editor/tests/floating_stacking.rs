@@ -776,3 +776,156 @@ fn pasting_a_floating_box_sets_the_vml_z_index_when_it_was_missing() {
     let pasted = &saved[1].1;
     assert_eq!(pasted.z_index, pasted.height.map(i64::from));
 }
+
+#[test]
+fn pasted_floating_boxes_have_a_distinct_front_when_the_old_height_is_saturated() {
+    let low = alternate_box("Low", 1, FRONT, false);
+    let high = alternate_box("High", 2, u32::MAX, false);
+    let behind = alternate_box("Behind", 3, BEHIND_FRONT, true);
+    let body = format!(
+        "<w:p>{low}</w:p><w:p>{high}</w:p><w:p>{behind}</w:p>{}",
+        "<w:p/>".repeat(5)
+    );
+    let source = common::package(&body, &[]);
+    let mut session = Session::new(common::load(&source));
+    edit(&mut session, |session| paste(session, 1));
+    let objects = stacked(&export(&session.document));
+    assert_eq!(objects.len(), 4, "{objects:?}");
+    let heights = [0, 1, 3].map(|index| objects[index].1.height.unwrap());
+    assert!(
+        heights.windows(2).all(|pair| pair[0] < pair[1]),
+        "{objects:?}"
+    );
+    assert_eq!(objects[2], stacked(&source)[2]);
+    let added = edit(&mut session, |session| paste(session, 1));
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].1.height.unwrap() > heights[2], "{added:?}");
+}
+
+#[test]
+fn paste_compacts_the_behind_text_layer_with_negative_vml_z_indexes() {
+    let front = alternate_box("Front", 1, FRONT, false);
+    let low = vml_shape("VmlBehind", Some(-3072));
+    let high = alternate_box("Behind", 2, BEHIND as u32 - 1, true);
+    let body = format!(
+        "<w:p>{front}</w:p><w:p>{low}</w:p><w:p>{high}</w:p>{}",
+        "<w:p/>".repeat(5)
+    );
+    let source = common::package(&body, &[]);
+    let mut session = Session::new(common::load(&source));
+    edit(&mut session, |session| paste(session, 2));
+    let objects = stacked(&export(&session.document));
+    assert_eq!(objects[0], stacked(&source)[0]);
+    let z_indexes = [1, 2, 3].map(|index| objects[index].1.z_index.unwrap());
+    assert!(z_indexes[0] < z_indexes[1] && z_indexes[1] < z_indexes[2]);
+    assert!(z_indexes[2] < 0, "{objects:?}");
+    assert_eq!(
+        relative_height(&session.document, 1),
+        Some((z_indexes[0] + BEHIND) as u32)
+    );
+}
+
+#[test]
+fn ink_batches_reserve_room_for_all_drawings_before_allocating_the_first() {
+    let high = alternate_box("High", 1, BEHIND as u32 - 2 * STEP, false);
+    let body = format!("<w:p>{high}</w:p>{}", "<w:p/>".repeat(7));
+    let mut session = Session::new(common::load(&common::package(&body, &[])));
+    edit(&mut session, |session| {
+        let paragraph_index = surface(&session.document, 7);
+        session.run(Box::new(SetInkDrawingsCommand::new(vec![
+            InkDrawingSpec::New {
+                paragraph_index,
+                traces: vec![stroke(&[(100.0, 120.0), (160.0, 150.0)])],
+            },
+            InkDrawingSpec::New {
+                paragraph_index,
+                traces: vec![stroke(&[(300.0, 220.0), (360.0, 250.0)])],
+            },
+        ])));
+    });
+    let objects = stacked(&export(&session.document));
+    assert_eq!(objects.len(), 3, "{objects:?}");
+    let heights = [0, 1, 2].map(|index| objects[index].1.height.unwrap());
+    assert!(
+        heights[0] < heights[1] && heights[1] < heights[2] && heights[2] < BEHIND as u32,
+        "{objects:?}"
+    );
+}
+
+#[test]
+fn format_to_floating_can_compact_and_undo_the_stack() {
+    let high = alternate_box("High", 1, u32::MAX, false);
+    let inline = inline_box("Inline", 2);
+    let body = format!("<w:p>{high}</w:p><w:p>{inline}</w:p>");
+    let mut session = Session::new(common::load(&common::package(&body, &[])));
+    edit(&mut session, |session| {
+        session.run(Box::new(FormatTextBoxCommand::new(
+            target(&session.document, 1),
+            TextBoxFormatSpec {
+                layout: Some(ImageLayoutPreset::Square),
+                ..Default::default()
+            },
+        )));
+    });
+    let high = relative_height(&session.document, 0).unwrap();
+    let formatted = relative_height(&session.document, 1).unwrap();
+    assert!(high < formatted && formatted < BEHIND as u32);
+}
+
+#[test]
+fn compaction_updates_a_note_anchor_in_its_own_part() {
+    let low = alternate_box("Body", 1, FRONT, false);
+    let body = format!("<w:p>{low}</w:p>{}", "<w:p/>".repeat(7));
+    let mut document = common::load(&common::package(&body, &[]));
+    document.insert_footnote_at(0, 0, "Note").unwrap();
+    let original = export(&document);
+    let part = "word/footnotes.xml";
+    let xml = common::part(&original, part);
+    let note_box = alternate_box("NoteBox", 2, u32::MAX, false).replacen(
+        "<w:r>",
+        &format!("<w:r {}>", common::NAMESPACES),
+        1,
+    );
+    let edited = xml.replacen(
+        "Note</w:t></w:r>",
+        &format!("Note</w:t></w:r>{note_box}"),
+        1,
+    );
+    assert_ne!(edited, xml);
+    let mut source = jade_opc::OpcPackage::open(&original).unwrap();
+    source.replace(part, edited.into_bytes());
+    let mut session = Session::new(common::load(&source.write().unwrap()));
+    edit(&mut session, |session| paste(session, 0));
+    let saved = export(&session.document);
+    let xml = common::part(&saved, part);
+    let notes = roxmltree::Document::parse(&xml).unwrap();
+    let height: u32 = notes
+        .descendants()
+        .find(|node| node.has_tag_name((WP, "anchor")))
+        .and_then(|node| node.attribute("relativeHeight"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_stack = stacked(&saved);
+    assert!(
+        body_stack[0].1.height.unwrap() < height && height < body_stack[1].1.height.unwrap(),
+        "{xml}"
+    );
+    let shape = notes
+        .descendants()
+        .find(|node| is_vml_shape(*node))
+        .unwrap();
+    assert_eq!(
+        shape.attribute("style").and_then(z_index),
+        Some(i64::from(height))
+    );
+}
+
+#[test]
+fn a_pasted_vml_only_box_gains_its_own_z_index() {
+    let mut session = Session::new(common::load(&seed()));
+    let added = edit(&mut session, |session| paste(session, 0));
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].1.height, None);
+    assert_eq!(added[0].1.z_index, Some(i64::from(FRONT + STEP)));
+}
