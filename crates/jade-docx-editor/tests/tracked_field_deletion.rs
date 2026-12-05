@@ -2304,3 +2304,75 @@ fn a_split_inserted_simple_field_keeps_a_bookmark_in_place() {
     session.redo();
     assert!(export(&session.document) == after, "redo");
 }
+
+#[test]
+fn rejecting_a_split_inserted_field_does_not_leave_half_a_bookmark() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" REF Target "><w:bookmarkStart w:id="8" w:name="Outer"/>"#,
+        r#"<w:r><w:t>0</w:t></w:r><w:bookmarkStart w:id="9" w:name="BM"/><w:r><w:t>12</w:t></w:r>"#,
+        r#"<w:bookmarkEnd w:id="9"/><w:r><w:t>3</w:t></w:r><w:bookmarkEnd w:id="8"/></w:fldSimple>"#,
+    );
+    let source = common::package(&body(&ins(50, "Other", field), Wrap::None), &[]);
+    for (from, to) in [(3, 4), (5, 6)] {
+        let mut session = common::Session::new(tracking(&source));
+        delete_range(&mut session, from, to);
+        let saved = export(&session.document);
+        let saved_paragraph = first_paragraph(&common::part(&saved, "word/document.xml"));
+        assert_eq!(bookmarked_text(&saved_paragraph), "12", "{saved_paragraph}");
+        let parsed = parse(&saved_paragraph);
+        for node in parsed.descendants().filter(|node| {
+            (node.has_tag_name("bookmarkStart") || node.has_tag_name("bookmarkEnd"))
+                && matches!(node.attribute((W, "id")), Some("8" | "9"))
+        }) {
+            assert!(
+                !node.ancestors().any(|parent| parent.has_tag_name("ins")),
+                "{saved_paragraph}"
+            );
+        }
+        let rejected = first_paragraph(&decided(&saved, false, None));
+        let parsed = parse(&rejected);
+        assert_eq!(shown_text(&parsed), "XabY", "{rejected}");
+        for id in ["8", "9"] {
+            let markers = |name| {
+                parsed
+                    .descendants()
+                    .filter(|node| node.has_tag_name(name) && node.attribute((W, "id")) == Some(id))
+                    .count()
+            };
+            assert_eq!(
+                markers("bookmarkStart"),
+                markers("bookmarkEnd"),
+                "{rejected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn splitting_the_fields_only_result_run_keeps_the_full_bookmark_range() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" REF Target "><w:bookmarkStart w:id="9" w:name="BM"/>"#,
+        r#"<w:r><w:t>0123</w:t></w:r><w:bookmarkEnd w:id="9"/></w:fldSimple>"#,
+    );
+    let source = common::package(&body(&ins(50, "Other", field), Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    delete_range(&mut session, 3, 5);
+    let saved = export(&session.document);
+    let paragraph = first_paragraph(&common::part(&saved, "word/document.xml"));
+    assert_eq!(bookmarked_text(&paragraph), "0123", "{paragraph}");
+}
+
+#[test]
+fn splitting_an_inserted_field_keeps_a_marker_before_a_skipped_empty_run() {
+    let field = concat!(
+        r#"<w:fldSimple w:instr=" REF Target "><w:r><w:t>01</w:t></w:r>"#,
+        r#"<w:bookmarkStart w:id="9" w:name="BM"/><w:r><w:t/></w:r><w:r><w:t>23</w:t></w:r>"#,
+        r#"<w:bookmarkEnd w:id="9"/></w:fldSimple>"#,
+    );
+    let source = common::package(&body(&ins(50, "Other", field), Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    delete_range(&mut session, 3, 4);
+    let saved = export(&session.document);
+    let paragraph = first_paragraph(&common::part(&saved, "word/document.xml"));
+    assert_eq!(bookmarked_text(&paragraph), "23", "{paragraph}");
+}

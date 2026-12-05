@@ -47657,13 +47657,25 @@ impl WordDocument {
             RunElement(XmlElement),
         }
 
-        fn retains_nested_insertion(container: &XmlElement, runs: &[Run]) -> bool {
+        fn retains_nested_insertion(
+            container: &XmlElement,
+            runs: &[Run],
+            split_fields: &HashSet<XmlNodeId>,
+        ) -> bool {
             if container.name != "w:ins"
                 || !container.children.iter().any(|child| {
                     matches!(child, XmlNode::Element(element)
                         if is_transparent_run_container(&element.name))
                 })
             {
+                return false;
+            }
+            // A deleted fragment may have no run binding yet. Expose its
+            // source field to the split writer even when every bound run
+            // still belongs to the unchanged insertion.
+            if container.children.iter().any(|child| {
+                matches!(child, XmlNode::Element(element) if split_fields.contains(&element.id))
+            }) {
                 return false;
             }
             let mut members = runs.iter().enumerate().filter(|(_, run)| {
@@ -47688,14 +47700,21 @@ impl WordDocument {
                 })
         }
 
-        fn flatten_node(node: XmlNode, runs: &[Run], out: &mut VecDeque<ChildToken>) {
+        fn flatten_node(
+            node: XmlNode,
+            runs: &[Run],
+            split_fields: &HashSet<XmlNodeId>,
+            out: &mut VecDeque<ChildToken>,
+        ) {
             match node {
                 // A run holding a `w:ruby` is not a model run: it contains the
                 // base runs the model edits (see `rebuild_ruby_run`).
                 XmlNode::Element(element) if element.name == "w:r" && !is_ruby_run(&element) => {
                     out.push_back(ChildToken::RunElement(element));
                 }
-                XmlNode::Element(element) if retains_nested_insertion(&element, runs) => {
+                XmlNode::Element(element)
+                    if retains_nested_insertion(&element, runs, split_fields) =>
+                {
                     out.push_back(ChildToken::NonRun(XmlNode::Element(element)));
                 }
                 // Revision wrappers come back from each run's own mark
@@ -47708,7 +47727,7 @@ impl WordDocument {
                     ) =>
                 {
                     for child in element.children {
-                        flatten_node(child, runs, out);
+                        flatten_node(child, runs, split_fields, out);
                     }
                 }
                 // Preservation bridge only: non-revision run containers stay
@@ -47763,9 +47782,14 @@ impl WordDocument {
         // The field each run is in the result of, the fields an earlier
         // paragraph left open included.
         let result_codes = Self::result_field_codes(&old_children, runs, open_at_start);
+        let split_fields = runs
+            .iter()
+            .filter(|run| deletes_inserted_text(run))
+            .filter_map(|run| run.field.as_ref()?.source_field_id)
+            .collect();
         let mut tokens = VecDeque::new();
         for node in old_children {
-            flatten_node(node, runs, &mut tokens);
+            flatten_node(node, runs, &split_fields, &mut tokens);
         }
 
         let mut new_children = Vec::new();
@@ -47784,23 +47808,6 @@ impl WordDocument {
             run.field.as_ref().is_some_and(|field| {
                 matches!(field.kind.base_kind(), RunFieldKind::Hyperlink { .. })
             })
-        }
-
-        fn source_run_piece_len(element: &XmlElement) -> usize {
-            element
-                .children
-                .iter()
-                .filter_map(|node| match node {
-                    XmlNode::Element(child) => Some(child),
-                    _ => None,
-                })
-                .map(|child| match child.name.as_str() {
-                    // The parser represents each break as a character in the
-                    // run pieces, even though it has no text child in OOXML.
-                    "w:br" | "w:cr" => 1,
-                    _ => WordDocument::display_len_for_element(child),
-                })
-                .sum()
         }
 
         // What is left of the text of the last run written to its own `w:r`,
@@ -48053,38 +48060,16 @@ impl WordDocument {
                 _ => None,
             };
             if let Some(fragments) = split_field {
-                if let Some(ChildToken::NonRun(XmlNode::Element(mut container))) =
-                    tokens.pop_front()
-                {
-                    // Each marker of the result (a bookmark, a proofing
-                    // mark) goes back before the run it came before.
-                    let mut markers: HashMap<XmlNodeId, Vec<XmlNode>> = HashMap::new();
-                    let mut pending = Vec::new();
-                    let mut kept = Vec::new();
-                    for child in std::mem::take(&mut container.children) {
-                        match child {
-                            XmlNode::Element(run) if run.name == "w:r" => {
-                                markers.entry(run.id).or_default().append(&mut pending);
-                            }
-                            XmlNode::Element(element)
-                                if Self::element_contains_any_run(&element) => {}
-                            XmlNode::Element(data) if data.name == "w:fldData" => {
-                                kept.push(XmlNode::Element(data))
-                            }
-                            other => pending.push(other),
-                        }
-                    }
-                    container.children = kept;
-                    run_index = Self::write_split_field_fragments(
+                if let Some(ChildToken::NonRun(XmlNode::Element(container))) = tokens.pop_front() {
+                    let end = run_index + fragments;
+                    Self::write_split_field_fragments(
                         doc,
                         container,
-                        runs,
-                        run_index..run_index + fragments,
+                        &mut runs[run_index..end],
                         preserve_empty_text,
-                        markers,
-                        pending,
                         &mut new_children,
                     );
+                    run_index = end;
                     continue;
                 }
             }
@@ -48405,40 +48390,32 @@ impl WordDocument {
                     } else {
                         runs.len()
                     };
-                    // Every run inside is stale (no remaining model run points
-                    // at it — checked by the reclaim predicate); drop them so
-                    // the rebuilt fragments do not duplicate the old result.
+                    let field = runs[run_index].field.clone();
+                    let end = run_index
+                        + runs[run_index..fragment_end]
+                            .iter()
+                            .take_while(|run| run.node_id.is_none() && run.field == field)
+                            .count();
+                    if runs[run_index..end].iter().any(deletes_inserted_text) {
+                        Self::write_split_field_fragments(
+                            doc,
+                            container,
+                            &mut runs[run_index..end],
+                            preserve_empty_text,
+                            &mut new_children,
+                        );
+                        run_index = end;
+                        continue;
+                    }
+                    // The reclaim predicate verified these children have no
+                    // remaining model bindings. Replace them with fresh runs.
                     container.children.retain(|child| match child {
                         XmlNode::Element(element) => {
                             element.name != "w:r" && !Self::element_contains_any_run(element)
                         }
                         _ => true,
                     });
-                    let field = runs[run_index].field.clone();
-                    let fragments = runs[run_index..fragment_end]
-                        .iter()
-                        .take_while(|run| run.node_id.is_none() && run.field == field)
-                        .count();
-                    if runs[run_index..run_index + fragments]
-                        .iter()
-                        .any(deletes_inserted_text)
-                    {
-                        run_index = Self::write_split_field_fragments(
-                            doc,
-                            container,
-                            runs,
-                            run_index..run_index + fragments,
-                            preserve_empty_text,
-                            HashMap::new(),
-                            Vec::new(),
-                            &mut new_children,
-                        );
-                        continue;
-                    }
-                    while run_index < fragment_end
-                        && runs[run_index].node_id.is_none()
-                        && runs[run_index].field == field
-                    {
+                    while run_index < end {
                         let Some((run_element, text_id)) = Self::create_paragraph_run_element(
                             doc,
                             &runs[run_index],
@@ -48646,7 +48623,7 @@ impl WordDocument {
             let in_instruction = in_field_instruction(run);
             piece_budget = match existing_run_element.as_ref() {
                 Some(element) if following_piece => {
-                    source_run_piece_len(element).saturating_sub(run.text.chars().count())
+                    Self::source_run_piece_len(element).saturating_sub(run.text.chars().count())
                 }
                 None if is_piece => piece_budget - run.text.chars().count(),
                 _ => 0,
@@ -50088,6 +50065,120 @@ impl WordDocument {
         }
     }
 
+    fn source_run_piece_len(element: &XmlElement) -> usize {
+        element
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(child) => Some(child),
+                _ => None,
+            })
+            .map(|child| match child.name.as_str() {
+                // The parser represents each break as a character in the
+                // run pieces, even though it has no text child in OOXML.
+                "w:br" | "w:cr" => 1,
+                _ => Self::display_len_for_element(child),
+            })
+            .sum()
+    }
+
+    fn take_split_field_markers(container: &mut XmlElement, runs: &[Run]) -> Vec<Vec<XmlNode>> {
+        let mut markers = vec![Vec::new(); runs.len() + 1];
+        let mut pending = Vec::new();
+        let mut source_offset = 0;
+        let mut boundary = 0;
+        let mut run_offset = 0;
+        let mut kept = Vec::new();
+        let by_id: HashMap<_, _> = runs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, run)| run.node_id.map(|id| (id, index)))
+            .collect();
+        for child in std::mem::take(&mut container.children) {
+            match &child {
+                XmlNode::Element(data) if data.name == "w:fldData" => kept.push(child),
+                XmlNode::Element(element)
+                    if element.name == "w:r" || Self::element_contains_any_run(element) =>
+                {
+                    // A split can drop the source binding. In that case,
+                    // place its markers at the same result-text boundary.
+                    let bound_run = by_id.get(&element.id).copied();
+                    while boundary < runs.len()
+                        && match bound_run {
+                            Some(index) => boundary < index,
+                            None => run_offset < source_offset,
+                        }
+                    {
+                        run_offset += runs[boundary].text.chars().count();
+                        boundary += 1;
+                    }
+                    markers[boundary].append(&mut pending);
+                    source_offset += Self::source_run_piece_len(element);
+                }
+                _ => pending.push(child),
+            }
+        }
+        markers[runs.len()].append(&mut pending);
+        container.children = kept;
+        markers
+    }
+
+    /// A bookmark can stay inside a revision only if both endpoints are in
+    /// the same piece. When a piece must be split to expose an endpoint,
+    /// expose its other bookmark boundaries too so that the new pieces
+    /// cannot separate another pair.
+    fn split_field_exterior_markers(
+        runs: &[Run],
+        markers: &[Vec<XmlNode>],
+        emitted: impl Iterator<Item = bool>,
+    ) -> Vec<bool> {
+        let mut endpoints: HashMap<&str, Vec<Option<usize>>> = HashMap::new();
+        let mut pieces = Vec::with_capacity(markers.len());
+        let mut active: Option<(usize, &Option<RevisionMark>)> = None;
+        for (index, (nodes, output)) in markers.iter().zip(emitted.chain([false])).enumerate() {
+            let in_piece = if output {
+                let revision = &runs[index].revision;
+                if revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                    active = None;
+                    None
+                } else if active.is_some_and(|(_, mark)| mark == revision) {
+                    active
+                } else {
+                    active = Some((index, revision));
+                    None
+                }
+            } else if index == runs.len() {
+                None
+            } else {
+                active
+            };
+            let removable = in_piece.and_then(|(piece, mark)| mark.as_ref().map(|_| piece));
+            pieces.push(removable);
+            for node in nodes {
+                let XmlNode::Element(element) = node else {
+                    continue;
+                };
+                if matches!(element.name.as_str(), "w:bookmarkStart" | "w:bookmarkEnd") {
+                    if let Some(id) = crate::drawing_xml::get_attr(element, "w:id") {
+                        endpoints.entry(id).or_default().push(removable);
+                    }
+                }
+            }
+        }
+        let split: HashSet<_> = endpoints
+            .values()
+            .filter(|pair| !matches!(pair.as_slice(), [start, end] if start == end))
+            .flatten()
+            .flatten()
+            .copied()
+            .collect();
+        pieces
+            .into_iter()
+            .zip(markers)
+            .map(|(piece, nodes)| !nodes.is_empty() && piece.is_some_and(|id| split.contains(&id)))
+            .collect()
+    }
+
     /// Writes the pieces of a `w:fldSimple`'s result when some of them are
     /// deleted text of an insertion, as a single deletion inside the field
     /// saves them:
@@ -50095,23 +50186,14 @@ impl WordDocument {
     /// to), and each stretch of live pieces with one revision a field of its
     /// own, inside that insertion. A `w:fldSimple` cannot go in a `w:del`,
     /// and an insertion wrapped inside the field nested the next piece's
-    /// insertion in it. Returns the index after the last piece.
-    ///
-    /// `markers` holds the bookmarks and other markers of the field's
-    /// result by the source run they came before, and `trailing` those after
-    /// its last run: each goes back before that run, outside its piece when
-    /// it starts one, and the trailing ones after the last piece.
-    #[allow(clippy::too_many_arguments)]
+    /// insertion in it.
     fn write_split_field_fragments(
         doc: &mut DocxXmlDocument,
-        container: XmlElement,
+        mut container: XmlElement,
         runs: &mut [Run],
-        fragments: std::ops::Range<usize>,
         preserve_empty_text: bool,
-        mut markers: HashMap<XmlNodeId, Vec<XmlNode>>,
-        trailing: Vec<XmlNode>,
         new_children: &mut Vec<XmlNode>,
-    ) -> usize {
+    ) {
         type Piece = (XmlElement, Option<RevisionMark>, Vec<usize>);
         fn flush(
             doc: &mut DocxXmlDocument,
@@ -50122,6 +50204,11 @@ impl WordDocument {
             let Some((element, mark, members)) = piece else {
                 return;
             };
+            for &index in &members {
+                if let Some(field) = runs[index].field.as_mut() {
+                    field.source_field_id = Some(element.id);
+                }
+            }
             let node = match mark {
                 Some(mark) => {
                     let wrapper =
@@ -50135,20 +50222,27 @@ impl WordDocument {
             };
             new_children.push(XmlNode::Element(node));
         }
+        let mut markers = Self::take_split_field_markers(&mut container, runs);
+        let elements: Vec<_> = runs
+            .iter()
+            .map(|run| Self::create_paragraph_run_element(doc, run, preserve_empty_text))
+            .collect();
+        let exterior = Self::split_field_exterior_markers(
+            runs,
+            &markers,
+            elements.iter().map(Option::is_some),
+        );
+        let trailing = markers.pop().unwrap_or_default();
         // A later live stretch is a field of its own, with the same
         // instruction.
         let attributes = container.attributes.clone();
         let mut template = Some(container);
         let mut piece: Option<Piece> = None;
-        let end = fragments.end;
-        for index in fragments {
-            let before = runs[index]
-                .node_id
-                .and_then(|id| markers.remove(&id))
-                .unwrap_or_default();
-            let Some((run_element, text_id)) =
-                Self::create_paragraph_run_element(doc, &runs[index], preserve_empty_text)
-            else {
+        for (index, (before, output)) in markers.into_iter().zip(elements).enumerate() {
+            if exterior[index] {
+                flush(doc, piece.take(), runs, new_children);
+            }
+            let Some((run_element, text_id)) = output else {
                 runs[index].text_node_id = None;
                 runs[index].revision_node_id = None;
                 match piece.as_mut() {
@@ -50194,7 +50288,6 @@ impl WordDocument {
         }
         flush(doc, piece, runs, new_children);
         new_children.extend(trailing);
-        end
     }
 
     fn insert_after_last_run_in_container(container: &mut XmlElement, node: XmlNode) {
