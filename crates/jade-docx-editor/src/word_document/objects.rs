@@ -181,6 +181,7 @@ fn set_floating_height(
     Ok(())
 }
 
+#[allow(dead_code, reason = "Only used by the canvas Arrange command")]
 fn set_run_floating_height(
     raw: &mut DocxXmlDocument,
     run_id: XmlNodeId,
@@ -645,6 +646,7 @@ impl WordDocument {
     /// shape that only VML describes, its `z-index` (less 503316480 for one
     /// behind the text, as Word writes it). Arrange restacks every floating
     /// object, an older document's VML-only shapes too.
+    #[allow(dead_code, reason = "Only used by the canvas Arrange command")]
     pub(crate) fn restack_object(
         &mut self,
         target: FloatingObjectTarget,
