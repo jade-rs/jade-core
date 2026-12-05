@@ -177,6 +177,13 @@ def picture_column_break_across_page_variants():
         yield (name, seed, mode, 188), AUTHORED_PICTURE_COLUMN_WIDTHS['stepped'], count
 
 
+def consecutive_leading_picture_column_border_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, count in product(('bottom', 'join-after'), (2, 3, 4)):
+        name = f'word-windows-picture-{mode}-leading-{count}-columns-page-188'
+        yield (name, seed, mode, 188), 'leading', count
+
+
 def insert_picture_column_break(xml, where, count=1):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
