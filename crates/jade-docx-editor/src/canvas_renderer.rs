@@ -45976,6 +45976,8 @@ where
         align_run_boxes: bool,
         mut commands_out: Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
+        use crate::draw_command::executor::{control_mark_descriptor, paint_measured_control_mark};
+
         // Each mark in the font of the run it marks, found through the
         // segment the glyph belongs to.
         type EmphasisMark = (&'static str, f64, f64, Option<Rc<RunProperties>>, f64);
@@ -46035,37 +46037,38 @@ where
             }
         }
         for (symbol, x, width, properties, fragment_shift) in marks {
-            let style = self.apply_run_style_rc(properties.as_ref())?;
-            let context = self.host.painter();
-            // Centred in what it marks: measured first, then drawn.
-            let mark_width = self.text_width_with_spacing(
-                symbol,
-                style.letter_spacing_px * CONTROL_MARK_FONT_SCALE,
-                &style,
-            )?;
+            let style = self.resolve_applied_run_style_cached_rc(properties.as_ref());
+            let command_style = self.cmd_control_mark_style(&style);
+            let font = control_mark_descriptor(&command_style);
+            let mark_width = self.measure_text_cached(symbol, &font)?;
             let mark_x = x + ((width - mark_width) / 2.0).max(0.0);
-            let command = DrawCommand::ControlMark {
-                symbol: Rc::from(symbol),
-                x: mark_x,
-                baseline: baseline
-                    + if align_run_boxes {
-                        fragment_shift - style.baseline_shift_px
-                    } else {
-                        0.0
-                    },
-                style: self.cmd_control_mark_style(&style),
-            };
-            // Drawn as its command replays, so a painted line and a cached
-            // one show the same mark.
+            let mark_baseline = baseline
+                + if align_run_boxes {
+                    fragment_shift - style.baseline_shift_px
+                } else {
+                    0.0
+                };
             if self.should_draw_current_page_for_render() {
+                let context = self.host.painter();
                 context.save();
-                crate::draw_command::executor::execute_command(&context, &command)
-                    .map_err(PainterError::into_js_value)?;
+                let result = paint_measured_control_mark(
+                    &context,
+                    symbol,
+                    mark_x,
+                    mark_baseline,
+                    &command_style,
+                    &font,
+                );
                 context.restore();
-                self.invalidate_context_state_tracking();
+                result.map_err(PainterError::into_js_value)?;
             }
             if let Some(buf) = commands_out.as_deref_mut() {
-                buf.push(command);
+                buf.push(DrawCommand::ControlMark {
+                    symbol: Rc::from(symbol),
+                    x: mark_x,
+                    baseline: mark_baseline,
+                    style: command_style,
+                });
             }
         }
         Ok(())
@@ -62776,6 +62779,7 @@ mod tests {
                         .draw_whitespace_marks(&segments, &line, 34.0, false, Some(&mut commands))
                         .unwrap();
                     assert_eq!(commands, expected, "stage={stage}, mask={mask}");
+                    assert_eq!(painter.count(|op| matches!(op, Op::MeasureText(_))), 0);
                     let replay = RecordingPainter::with_width_per_char(6.0);
                     crate::draw_command::executor::execute_commands(&replay, &expected).unwrap();
                     let painted = |ops: Vec<Op>| {
@@ -70323,16 +70327,25 @@ mod tests {
         assert!(run_properties_are_hidden(mixed.properties.as_ref()));
     }
 
-    /// `w:textAlignment` (§17.3.1.39) maps to the share of spare line-box
-    /// leading placed above the content: `top` pins to the top, `bottom` to the
-    /// bottom, `center` halfway, and everything else keeps the application
-    /// default so existing documents are unchanged.
+    /// Windows Word aligns the picture tops, centers or bottoms to a shared
+    /// reference on flexible lines. The text baseline is at that reference
+    /// plus the font's Windows alignment offset.
     #[test]
     fn mixed_height_body_objects_align_with_text_and_selection() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform,
+            word_windows_exact_alignment_font_box_px, WordLayoutPlatform,
+        };
         use jade_painter::recording::Op;
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
         let (ascent, descent) =
-            jade_docx_layout::line_metrics::word_font_vertical_metrics_px("18.00pt Arial").unwrap();
-        for (alignment, share) in [("top", 0.0), ("center", 0.5), ("bottom", 1.0)] {
+            word_windows_exact_alignment_font_box_px("18.00pt Arial").unwrap();
+        for (alignment, share, text_offset) in [
+            ("top", 0.0, ascent),
+            ("center", 0.5, (ascent - descent) / 2.0),
+            ("bottom", 1.0, -descent / 2.0),
+        ] {
             let mut text = note_test_run("A", None);
             text.properties = Some(RunProperties {
                 font_family: Some("Arial".into()),
@@ -70351,6 +70364,11 @@ mod tests {
             };
             let mut paragraph = band_test_paragraph(vec![text, image(32.0), image(8.0)]);
             paragraph.properties = Some(ParagraphProperties {
+                spacing: Some(Spacing {
+                    line: Some(1.0),
+                    line_rule: Some("auto".into()),
+                    ..Default::default()
+                }),
                 text_alignment: Some(alignment.into()),
                 ..Default::default()
             });
@@ -70372,14 +70390,13 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            let anchor = text_baseline - ascent * (1.0 - share) + descent * share;
+            let anchor = text_baseline - text_offset;
             let objects = renderer.object_debug_regions.borrow();
             assert_eq!(objects.len(), 2);
             let line = &renderer.selection.paragraphs()[0].lines[0];
-            for (object, fragment) in objects
-                .iter()
-                .zip(line.fragments.iter().filter(|f| f.start > 0))
-            {
+            let picture_fragments: Vec<_> = line.fragments.iter().filter(|f| f.start > 0).collect();
+            assert_eq!(picture_fragments.len(), 2);
+            for (object, fragment) in objects.iter().zip(picture_fragments) {
                 assert!(
                     (object.y + object.height * share - anchor).abs() < 1e-6,
                     "{alignment}: {object:?}"
