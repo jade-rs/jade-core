@@ -1624,14 +1624,62 @@ pub fn word_monospace_em_px(font_descriptor: &str) -> Option<f64> {
     })
 }
 
+/// The double-byte (full-width) characters of code page 932 that lie outside
+/// the CJK blocks [`word_monospace_cell_em`] matches by range: the symbols,
+/// Greek, Cyrillic, box drawing and NEC special characters of JIS X 0208 and
+/// its Windows extensions. Taken from the decode direction of CP932 (every
+/// double-byte sequence and the scalar it maps to, user-defined area
+/// excluded), so encode-only best fits such as `¢` and `−` are not in it.
+/// Sorted and non-overlapping, for a binary search.
+///
+/// ＭＳ 明朝 and ＭＳ ゴシック draw all of these on a full cell. A host that
+/// substitutes a proportional face measures many of them narrower: Hiragino
+/// sets `“` at 0.49em, `×` at 0.68em and `‐` at 0.33em, where Word for Mac's
+/// PDFs of ＭＳ 明朝 text advance `‐` and `π` by one em.
+#[rustfmt::skip]
+const CP932_DOUBLE_BYTE_SYMBOLS: &[(u32, u32)] = &[
+    (0x00A7, 0x00A8), (0x00B0, 0x00B1), (0x00B4, 0x00B4), (0x00B6, 0x00B6), (0x00D7, 0x00D7),
+    (0x00F7, 0x00F7), (0x0391, 0x03A1), (0x03A3, 0x03A9), (0x03B1, 0x03C1), (0x03C3, 0x03C9),
+    (0x0401, 0x0401), (0x0410, 0x044F), (0x0451, 0x0451), (0x2010, 0x2010), (0x2015, 0x2015),
+    (0x2018, 0x2019), (0x201C, 0x201D), (0x2020, 0x2021), (0x2025, 0x2026), (0x2030, 0x2030),
+    (0x2032, 0x2033), (0x203B, 0x203B), (0x2103, 0x2103), (0x2116, 0x2116), (0x2121, 0x2121),
+    (0x212B, 0x212B), (0x2160, 0x2169), (0x2170, 0x2179), (0x2190, 0x2193), (0x21D2, 0x21D2),
+    (0x21D4, 0x21D4), (0x2200, 0x2200), (0x2202, 0x2203), (0x2207, 0x2208), (0x220B, 0x220B),
+    (0x2211, 0x2211), (0x221A, 0x221A), (0x221D, 0x2220), (0x2225, 0x2225), (0x2227, 0x222C),
+    (0x222E, 0x222E), (0x2234, 0x2235), (0x223D, 0x223D), (0x2252, 0x2252), (0x2260, 0x2261),
+    (0x2266, 0x2267), (0x226A, 0x226B), (0x2282, 0x2283), (0x2286, 0x2287), (0x22A5, 0x22A5),
+    (0x22BF, 0x22BF), (0x2312, 0x2312), (0x2460, 0x2473), (0x2500, 0x2503), (0x250C, 0x250C),
+    (0x250F, 0x2510), (0x2513, 0x2514), (0x2517, 0x2518), (0x251B, 0x251D), (0x2520, 0x2520),
+    (0x2523, 0x2525), (0x2528, 0x2528), (0x252B, 0x252C), (0x252F, 0x2530), (0x2533, 0x2534),
+    (0x2537, 0x2538), (0x253B, 0x253C), (0x253F, 0x253F), (0x2542, 0x2542), (0x254B, 0x254B),
+    (0x25A0, 0x25A1), (0x25B2, 0x25B3), (0x25BC, 0x25BD), (0x25C6, 0x25C7), (0x25CB, 0x25CB),
+    (0x25CE, 0x25CF), (0x25EF, 0x25EF), (0x2605, 0x2606), (0x2640, 0x2640), (0x2642, 0x2642),
+    (0x266A, 0x266A), (0x266D, 0x266D), (0x266F, 0x266F),
+];
+
+fn is_cp932_double_byte_symbol(scalar: u32) -> bool {
+    CP932_DOUBLE_BYTE_SYMBOLS
+        .binary_search_by(|&(start, end)| {
+            if end < scalar {
+                std::cmp::Ordering::Less
+            } else if start > scalar {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
 /// The cell a single-scalar grapheme occupies in a Word fixed-pitch face, in
-/// em: 1 for the JIS full-width repertoire (CJK ideographs, kana, CJK symbols
-/// and punctuation, enclosed CJK and compatibility characters, full-width
-/// forms) and ½ for ASCII and half-width katakana. These faces set every
-/// glyph on that grid, so the advance follows from the character alone and
-/// Word's line breaks do not depend on which face a host substitutes for a
-/// missing ＭＳ 明朝 (jlsi/jade#469). Other characters return `None` and keep
-/// the host measurement.
+/// em: 1 for the double-byte repertoire of code page 932 (CJK ideographs,
+/// kana, CJK symbols and punctuation, enclosed CJK and compatibility
+/// characters, full-width forms, and the JIS symbols, Greek, Cyrillic and box
+/// drawing of [`CP932_DOUBLE_BYTE_SYMBOLS`]) and ½ for ASCII and half-width
+/// katakana. These faces set every glyph on that grid, so the advance follows
+/// from the character alone and Word's line breaks do not depend on which face
+/// a host substitutes for a missing ＭＳ 明朝 (jlsi/jade#469). Other characters
+/// return `None` and keep the host measurement.
 pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
     let mut chars = grapheme.chars();
     let ch = chars.next()?;
@@ -1649,6 +1697,7 @@ pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
         | 0xFF01..=0xFF60
         | 0xFFE0..=0xFFE6
         | 0x20000..=0x2FFFD => Some(1.0),
+        scalar if is_cp932_double_byte_symbol(scalar) => Some(1.0),
         _ => None,
     }
 }
@@ -2958,8 +3007,29 @@ mod tests {
             ("Ａ", Some(1.0)),
             ("㈱", Some(1.0)),
             ("￥", Some(1.0)),
+            ("…", Some(1.0)),
+            ("‐", Some(1.0)),
+            ("“", Some(1.0)),
+            ("’", Some(1.0)),
+            ("×", Some(1.0)),
+            ("°", Some(1.0)),
+            ("§", Some(1.0)),
+            ("π", Some(1.0)),
+            ("Ω", Some(1.0)),
+            ("Б", Some(1.0)),
+            ("①", Some(1.0)),
+            ("⑳", Some(1.0)),
+            ("→", Some(1.0)),
+            ("∈", Some(1.0)),
+            ("─", Some(1.0)),
+            ("●", Some(1.0)),
+            ("♪", Some(1.0)),
+            // Not in CP932, or only as an encode-only best fit.
             ("é", None),
-            ("…", None),
+            ("¢", None),
+            ("−", None),
+            ("‖", None),
+            ("ς", None),
             ("\t", None),
             ("か\u{3099}", None),
         ] {
@@ -2988,6 +3058,65 @@ mod tests {
         );
         assert_eq!(word_monospace_advance_px("10.50pt 'MS Mincho'", "é"), None);
         assert_eq!(word_monospace_advance_px("10.50pt 'Century'", "A"), None);
+    }
+
+    /// [`CP932_DOUBLE_BYTE_SYMBOLS`] is exactly what decoding every
+    /// double-byte Shift_JIS sequence yields outside the CJK ranges
+    /// `word_monospace_cell_em` already matches, less the user-defined area.
+    #[test]
+    fn cp932_double_byte_symbols_match_the_decode_table() {
+        let mut ranges = CP932_DOUBLE_BYTE_SYMBOLS.windows(2);
+        assert!(
+            ranges.all(|pair| pair[0].0 <= pair[0].1 && pair[0].1 + 1 < pair[1].0),
+            "ranges must be sorted, disjoint and merged"
+        );
+
+        let in_cjk_ranges = |scalar: u32| {
+            matches!(
+                scalar,
+                0x3000..=0x30FF
+                    | 0x31F0..=0x31FF
+                    | 0x3200..=0x33FF
+                    | 0x3400..=0x4DBF
+                    | 0x4E00..=0x9FFF
+                    | 0xF900..=0xFAFF
+                    | 0xFF01..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x20000..=0x2FFFD
+            )
+        };
+        let mut decoded = std::collections::BTreeSet::new();
+        for lead in (0x81..=0x9F_u8).chain(0xE0..=0xFC) {
+            for trail in (0x40..=0x7E_u8).chain(0x80..=0xFC) {
+                let bytes = [lead, trail];
+                let Some(text) = encoding_rs::SHIFT_JIS
+                    .decode_without_bom_handling_and_without_replacement(&bytes)
+                else {
+                    continue;
+                };
+                let mut chars = text.chars();
+                let (Some(ch), None) = (chars.next(), chars.next()) else {
+                    continue;
+                };
+                let scalar = ch as u32;
+                if !(0xE000..=0xF8FF).contains(&scalar) && !in_cjk_ranges(scalar) {
+                    decoded.insert(scalar);
+                }
+            }
+        }
+        let table: std::collections::BTreeSet<u32> = CP932_DOUBLE_BYTE_SYMBOLS
+            .iter()
+            .flat_map(|&(start, end)| start..=end)
+            .collect();
+        assert_eq!(table, decoded);
+        for scalar in decoded {
+            let grapheme = char::from_u32(scalar).unwrap().to_string();
+            assert_eq!(
+                word_monospace_cell_em(&grapheme),
+                Some(1.0),
+                "U+{scalar:04X}"
+            );
+        }
     }
 
     #[test]
