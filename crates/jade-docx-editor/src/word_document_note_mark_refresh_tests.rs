@@ -96,3 +96,67 @@ fn deciding_all_revisions_does_not_parse_the_notes_part_per_note() {
         );
     }
 }
+
+fn note_part_parses_for_formatting_review(notes: usize, decision: RevisionDecision) -> usize {
+    let mut executor = CommandExecutor::new();
+    let (mut document, _) = tracked_hello_with_footnotes(notes, &mut executor);
+    let end = document.paragraph_count() - 1;
+    let note_paragraphs: Vec<_> = (0..=end)
+        .filter(|&index| document.is_note_paragraph_surface(index))
+        .collect();
+    assert_eq!(note_paragraphs.len(), notes);
+    for &index in &note_paragraphs {
+        let text_end = document
+            .paragraph(index)
+            .unwrap()
+            .runs
+            .iter()
+            .map(|run| run.text.len())
+            .sum();
+        let rendered_end = document
+            .model_to_rendered_text_position(TextPosition::new(index, text_end))
+            .offset;
+        apply(
+            &mut document,
+            &mut executor,
+            json!([
+                { "type": "set_paragraph_alignment", "start_paragraph": index,
+                  "end_paragraph": index, "alignment": "center" },
+                { "type": "apply_bold", "start_paragraph": index, "start_offset": 0,
+                  "end_paragraph": index, "end_offset": rendered_end },
+            ]),
+        );
+    }
+    let stamps = document.formatting_revision_snapshots();
+    assert!(stamps.len() >= notes * 2);
+    let before = NOTE_PART_PARSES.with(|parses| parses.get());
+    assert_eq!(
+        document.decide_formatting_revisions(decision, 0, end, None, None),
+        Ok(stamps.len())
+    );
+    let parses = NOTE_PART_PARSES.with(|parses| parses.get()) - before;
+    assert!(document.formatting_revision_snapshots().is_empty());
+    for index in note_paragraphs {
+        let paragraph = document.paragraph(index).unwrap();
+        assert_eq!(
+            paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.alignment.as_deref())
+                == Some("center"),
+            decision == RevisionDecision::Accept
+        );
+    }
+    parses
+}
+
+#[test]
+fn deciding_formatting_changes_does_not_reparse_the_notes_part_per_revision() {
+    for decision in [RevisionDecision::Accept, RevisionDecision::Reject] {
+        assert_eq!(
+            note_part_parses_for_formatting_review(2, decision),
+            note_part_parses_for_formatting_review(12, decision),
+            "{decision:?}"
+        );
+    }
+}

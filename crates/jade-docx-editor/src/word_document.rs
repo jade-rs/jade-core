@@ -38168,6 +38168,16 @@ impl WordDocument {
         index: usize,
         parts: &'a mut NoteParts,
     ) -> Option<(&'a DocxXmlDocument, XmlNodeId)> {
+        self.note_paragraph_xml_mut_in(index, parts)
+            .map(|(raw, id)| (&*raw, id))
+    }
+
+    /// The shared XML of a note paragraph for a pass that edits the notes part.
+    fn note_paragraph_xml_mut_in<'a>(
+        &self,
+        index: usize,
+        parts: &'a mut NoteParts,
+    ) -> Option<(&'a mut DocxXmlDocument, XmlNodeId)> {
         let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
             return None;
         };
@@ -38177,7 +38187,7 @@ impl WordDocument {
         };
         let (_, raw) = slot
             .get_or_insert_with(|| self.parse_notes_part(*kind))
-            .as_ref()?;
+            .as_mut()?;
         let id = self.note_paragraph_xml_id(index, raw)?;
         Some((raw, id))
     }

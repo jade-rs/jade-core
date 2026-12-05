@@ -556,96 +556,105 @@ impl WordDocument {
                     })
             })
             .collect::<Vec<_>>();
-        for revision in &selected {
+        let mut note_parts = NoteParts::default();
+        for revisions in selected.chunk_by(|a, b| a.paragraph == b.paragraph) {
+            let index = revisions[0].paragraph;
             let paragraph = self
-                .paragraph(revision.paragraph)
+                .paragraph(index)
                 .ok_or("formatting revision paragraph missing")?;
-            let mut note = self.note_paragraph_xml(revision.paragraph);
+            let mut note = self.note_paragraph_xml_mut_in(index, &mut note_parts);
             let bound = note
                 .as_ref()
-                .map(|(_, raw, id)| bind_note_paragraph(paragraph, raw, *id));
-            let paragraph = bound.as_ref().unwrap_or(paragraph);
-            let (parent, property, change) = if revision.kind == "paragraphFormat" {
-                (paragraph.node_id, "w:pPr", "w:pPrChange")
-            } else if revision.paragraph_mark {
+                .map(|(raw, id)| bind_note_paragraph(paragraph, raw, *id));
+            for revision in revisions {
+                let paragraph = bound
+                    .as_ref()
+                    .or_else(|| self.paragraph(index))
+                    .ok_or("formatting revision paragraph missing")?;
                 let raw = note
                     .as_ref()
-                    .map(|(_, raw, _)| raw)
+                    .map(|(raw, _)| &**raw)
                     .or(self.raw_document.as_ref());
-                (
-                    paragraph
-                        .node_id
-                        .and_then(|id| raw?.element(id))
-                        .and_then(|p| child(p, "w:pPr"))
-                        .map(|p| p.id),
-                    "w:rPr",
-                    "w:rPrChange",
-                )
-            } else {
-                let mut offset = 0;
-                let run = paragraph.runs.iter().find(|run| {
-                    let from = offset;
-                    offset += run.text.len();
-                    from == revision.start_offset
-                        && offset == revision.end_offset
-                        && run.node_id.and_then(|id| {
-                            let raw = note
-                                .as_ref()
-                                .map(|(_, raw, _)| raw)
-                                .or(self.raw_document.as_ref())?;
-                            let change = child(child(raw.element(id)?, "w:rPr")?, "w:rPrChange")?;
-                            attr(change, "w:id")
-                        }) == revision.id
-                });
-                (run.and_then(|run| run.node_id), "w:rPr", "w:rPrChange")
-            };
-            let raw = if let Some((_, raw, _)) = note.as_mut() {
-                raw
-            } else if let Some(raw) = self.raw_document.as_mut() {
-                raw
-            } else {
-                continue;
-            };
-            let props = parent
-                .and_then(|id| raw.element(id))
-                .and_then(|parent| child(parent, property))
-                .cloned()
-                .ok_or("formatting revision properties missing")?;
-            let mut replacement = if decision == RevisionDecision::Reject {
-                child(&props, change)
-                    .and_then(|change| child(change, property))
+                let (parent, property, change) = if revision.kind == "paragraphFormat" {
+                    (paragraph.node_id, "w:pPr", "w:pPrChange")
+                } else if revision.paragraph_mark {
+                    (
+                        paragraph
+                            .node_id
+                            .and_then(|id| raw?.element(id))
+                            .and_then(|p| child(p, "w:pPr"))
+                            .map(|p| p.id),
+                        "w:rPr",
+                        "w:rPrChange",
+                    )
+                } else {
+                    let mut offset = 0;
+                    let run = paragraph.runs.iter().find(|run| {
+                        let from = offset;
+                        offset += run.text.len();
+                        from == revision.start_offset
+                            && offset == revision.end_offset
+                            && run.node_id.and_then(|id| {
+                                let raw = raw?;
+                                let change =
+                                    child(child(raw.element(id)?, "w:rPr")?, "w:rPrChange")?;
+                                attr(change, "w:id")
+                            }) == revision.id
+                    });
+                    (run.and_then(|run| run.node_id), "w:rPr", "w:rPrChange")
+                };
+                let raw = if let Some((raw, _)) = note.as_mut() {
+                    &mut **raw
+                } else if let Some(raw) = self.raw_document.as_mut() {
+                    raw
+                } else {
+                    continue;
+                };
+                let props = parent
+                    .and_then(|id| raw.element(id))
+                    .and_then(|parent| child(parent, property))
                     .cloned()
-                    .unwrap_or_else(|| raw.create_element(property, Vec::new(), Vec::new()))
-            } else {
-                props.clone()
-            };
-            if decision == RevisionDecision::Reject && property == "w:pPr" {
-                // Reject paragraph formatting without deleting the independently
-                // tracked paragraph mark or the paragraph's section boundary.
-                replacement.children.extend(props.children.iter().filter(|node|
-                    matches!(node, XmlNode::Element(e) if e.name == "w:rPr" || e.name == "w:sectPr")
-                ).cloned());
-            }
-            replacement.id = props.id;
-            replacement
-                .children
-                .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == change));
-            if let Some(parent) = parent.and_then(|id| raw.element_mut(id)) {
-                if let Some(node) = parent
+                    .ok_or("formatting revision properties missing")?;
+                let mut replacement = if decision == RevisionDecision::Reject {
+                    child(&props, change)
+                        .and_then(|change| child(change, property))
+                        .cloned()
+                        .unwrap_or_else(|| raw.create_element(property, Vec::new(), Vec::new()))
+                } else {
+                    props.clone()
+                };
+                if decision == RevisionDecision::Reject && property == "w:pPr" {
+                    // Reject paragraph formatting without deleting the independently
+                    // tracked paragraph mark or the paragraph's section boundary.
+                    replacement.children.extend(props.children.iter().filter(|node|
+                        matches!(node, XmlNode::Element(e) if e.name == "w:rPr" || e.name == "w:sectPr")
+                    ).cloned());
+                }
+                replacement.id = props.id;
+                replacement
                     .children
-                    .iter_mut()
-                    .find(|node| matches!(node, XmlNode::Element(e) if e.name == property))
-                {
-                    *node = XmlNode::Element(replacement);
+                    .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == change));
+                if let Some(parent_id) = parent {
+                    if let Some(node) = raw.element_mut(parent_id).and_then(|parent| {
+                        parent
+                            .children
+                            .iter_mut()
+                            .find(|node| matches!(node, XmlNode::Element(e) if e.name == property))
+                    }) {
+                        *node = XmlNode::Element(replacement);
+                        raw.rebuild_index_for_subtree(parent_id);
+                    }
                 }
             }
-            raw.rebuild_index();
-            if let Some((part, raw, _)) = note {
-                self.upsert_xml_part_content(
-                    &part,
-                    raw.to_string().map_err(|error| error.to_string())?,
-                );
-            }
+        }
+        for (part, raw) in [note_parts.footnotes, note_parts.endnotes]
+            .into_iter()
+            .filter_map(Option::flatten)
+        {
+            self.upsert_xml_part_content(
+                &part,
+                raw.to_string().map_err(|error| error.to_string())?,
+            );
         }
         if !selected.is_empty() {
             self.refresh_formatting_from_xml()?;
