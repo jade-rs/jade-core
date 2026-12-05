@@ -429,6 +429,11 @@ fn enter_at_coincident_floating_anchors_keeps_the_authored_side() {
             ["AB", "|1|2CDEF"],
         ),
         (body(&[t("AB"), floating(1), floating(2)]), ["AB|1|2", "EF"]),
+        (
+            body(&[t("AB"), floating(1), vml(), t("CD")]),
+            ["AB", "|1{V}CDEF"],
+        ),
+        (body(&[t("AB"), floating(1), vml()]), ["AB|1{V}", "EF"]),
     ] {
         check(
             "coincident floating anchors",
@@ -701,9 +706,9 @@ fn tracked_typing_next_to_a_drawing_at_an_end_of_its_run_leaves_it_to_the_run() 
 fn rejecting_tracked_deletion_restores_mixed_drawing_and_vml() {
     let seed = body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]);
     for (from, to, edited, accepted) in [
-        (1, 5, "A[B][|1][CD][{V}][G]HEF", "AHEF"),
+        (1, 5, "A[B][|1][CD][{V}G]HEF", "AHEF"),
         (1, 3, "A[B][|1][C]D{V}GHEF", "AD{V}GHEF"),
-        (4, 5, "AB|1CD[{V}][G]HEF", "AB|1CDHEF"),
+        (4, 5, "AB|1CD[{V}G]HEF", "AB|1CDHEF"),
     ] {
         check(
             &format!("tracked deletion of DrawingML and standalone VML [{from}, {to})"),

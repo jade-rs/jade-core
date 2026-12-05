@@ -1395,7 +1395,9 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
     }
 
     let mut right = runs.split_off(index);
-    let keep = |run: &Run| run_carries_content(run) || zero_width.keeps(run);
+    let keep = |run: &Run| {
+        run_carries_content(run) || zero_width.keeps(run) || run.keeps_trailing_floating_drawing()
+    };
     runs.retain(keep);
     right.retain(keep);
     right

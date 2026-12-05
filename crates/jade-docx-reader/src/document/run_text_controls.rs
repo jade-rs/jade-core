@@ -77,14 +77,15 @@ impl Run {
                 .text_controls
                 .as_ref()
                 .is_some_and(|controls| controls.trailing_floating_drawing)
-            && (self
+            // A legacy shape can exist only in the source XML.
+            && self
                 .image
                 .as_ref()
-                .is_some_and(|image| image.layout.kind == super::RunImageKind::Floating)
-                || self
-                    .text_box
-                    .as_ref()
-                    .is_some_and(|text_box| text_box.layout.kind == super::RunImageKind::Floating))
+                .is_none_or(|image| image.layout.kind == super::RunImageKind::Floating)
+            && self
+                .text_box
+                .as_ref()
+                .is_none_or(|text_box| text_box.layout.kind == super::RunImageKind::Floating)
     }
 
     /// Append authored XML character data. The parser appends explicit
