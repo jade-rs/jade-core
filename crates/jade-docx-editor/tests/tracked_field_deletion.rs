@@ -2831,6 +2831,34 @@ fn undo_restores_authored_link_and_content_control_runs() {
 }
 
 #[test]
+fn typing_in_a_link_with_an_empty_tc_result_keeps_the_field_after_the_text() {
+    let source = empty_field_package(concat!(
+        r#"<w:hyperlink w:anchor="Target"><w:r><w:t>Link</w:t></w:r>"#,
+        r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#,
+        "</w:hyperlink><w:r><w:t>Tail</w:t></w:r>",
+    ));
+    for tracked in [false, true] {
+        let document = if tracked {
+            tracking(&source)
+        } else {
+            common::load(&source)
+        };
+        let mut session = common::Session::new(document);
+        session.run(Box::new(InsertTextCommand::new(
+            SelectionRange::collapsed(TextPosition::new(0, 2)),
+            "New".into(),
+            None,
+        )));
+        let saved = first_paragraph(&session.xml());
+        assert!(has_live_field(&saved, r#" TC "Heading" \l 1 "#), "{saved}");
+        assert!(
+            saved.find("New").unwrap() < saved.find("<w:fldSimple").unwrap(),
+            "{saved}"
+        );
+    }
+}
+
+#[test]
 fn undo_restores_link_break_and_field_after_insertion_then_deletion() {
     let content = concat!(
         r#"<w:hyperlink w:anchor="Target"><w:r><w:br/></w:r>"#,
@@ -2855,6 +2883,22 @@ fn undo_restores_link_break_and_field_after_insertion_then_deletion() {
         let inserted_xml = common::part(&inserted, "word/document.xml");
         let saved = first_paragraph(&inserted_xml);
         assert!(has_live_field(&saved, r#" TC "Heading" \l 1 "#), "{saved}");
+        assert!(
+            saved.find("New").unwrap() < saved.find("<w:br").unwrap(),
+            "{saved}"
+        );
+        assert!(
+            saved.find("<w:br").unwrap() < saved.find("<w:fldSimple").unwrap(),
+            "{saved}"
+        );
+        if tracked {
+            let rejected_xml = decided(&inserted, false, None);
+            let original_xml = common::part(&before, "word/document.xml");
+            assert_eq!(
+                first_paragraph(&rejected_xml),
+                first_paragraph(&original_xml)
+            );
+        }
         session.run(Box::new(DeleteTextCommand::new(
             SelectionRange::new(TextPosition::new(0, 1), TextPosition::new(0, 4)),
             DeleteDirection::Backward,
