@@ -44294,7 +44294,7 @@ impl WordDocument {
             Some(break_templates.as_slice()),
             Some(page_break_templates.as_slice()),
             Some(tab_templates.as_slice()),
-            Some(preserved_inline_children.as_slice()),
+            preserved_inline_children,
         );
         let mut rebuilt_children = Vec::new();
         if let Some(rpr) = run_properties_element {
@@ -44384,7 +44384,8 @@ impl WordDocument {
         doc: &mut DocxXmlDocument,
         run: &Run,
     ) -> Option<(XmlElement, Option<XmlNodeId>)> {
-        let (text_nodes, text_id) = Self::build_run_text_nodes(doc, run, None, None, None, None);
+        let (text_nodes, text_id) =
+            Self::build_run_text_nodes(doc, run, None, None, None, Vec::new());
         let mut children = Vec::new();
 
         if let Some(rpr) = Self::sync_run_properties_node(doc, run, None) {
@@ -47128,7 +47129,7 @@ impl WordDocument {
         break_templates: Option<&[BreakTemplate]>,
         page_break_templates: Option<&[XmlElement]>,
         tab_templates: Option<&[TabTemplate]>,
-        preserved_inline_children: Option<&[PreservedRunChild]>,
+        preserved_inline_children: Vec<PreservedRunChild>,
     ) -> (Vec<XmlNode>, Option<XmlNodeId>) {
         let text = if run.text.is_empty() {
             run.field
@@ -47150,7 +47151,7 @@ impl WordDocument {
         // Most edits contain only text. Copy it directly into one node rather
         // than growing a temporary buffer one character at a time. Inline
         // markers and Word's special characters still use the templated path.
-        if preserved_inline_children.is_none_or(|children| children.is_empty())
+        if preserved_inline_children.is_empty()
             && run.symbols().is_empty()
             && !text.chars().any(|ch| {
                 matches!(
@@ -47186,9 +47187,7 @@ impl WordDocument {
             text.clear();
         };
 
-        let empty_preserved = [];
-        let preserved_inline_children = preserved_inline_children.unwrap_or(&empty_preserved);
-        let mut preserved_index = 0usize;
+        let mut preserved = preserved_inline_children.into_iter().peekable();
         let mut push_preserved_at_offset =
             |doc: &mut DocxXmlDocument,
              nodes: &mut Vec<XmlNode>,
@@ -47197,14 +47196,11 @@ impl WordDocument {
              offset: usize,
              current_char: Option<char>| {
                 let mut consumed_current_char = false;
-                while preserved_index < preserved_inline_children.len()
-                    && preserved_inline_children[preserved_index].offset == offset
-                {
-                    let preserved = &preserved_inline_children[preserved_index];
+                while let Some(preserved) = preserved.next_if(|child| child.offset == offset) {
                     match preserved.consumed_text {
                         Some(expected) if current_char == Some(expected) => {
                             push_text_node(doc, nodes, text, first_text_id);
-                            nodes.push(preserved.node.clone());
+                            nodes.push(preserved.node);
                             consumed_current_char = true;
                         }
                         Some(_) => {
@@ -47214,10 +47210,9 @@ impl WordDocument {
                         }
                         None => {
                             push_text_node(doc, nodes, text, first_text_id);
-                            nodes.push(preserved.node.clone());
+                            nodes.push(preserved.node);
                         }
                     }
-                    preserved_index += 1;
                 }
                 consumed_current_char
             };
@@ -47329,10 +47324,7 @@ impl WordDocument {
         );
 
         push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
-        while preserved_index < preserved_inline_children.len() {
-            nodes.push(preserved_inline_children[preserved_index].node.clone());
-            preserved_index += 1;
-        }
+        nodes.extend(preserved.map(|child| child.node));
 
         (nodes, first_text_id)
     }
@@ -73593,8 +73585,14 @@ mod tests {
                             insertion: None,
                         });
                     }
-                    let (nodes, first_id) =
-                        WordDocument::build_run_text_nodes(&mut raw, &run, None, None, None, None);
+                    let (nodes, first_id) = WordDocument::build_run_text_nodes(
+                        &mut raw,
+                        &run,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
                     if text.is_empty() {
                         assert!(nodes.is_empty());
                         assert!(first_id.is_none());
