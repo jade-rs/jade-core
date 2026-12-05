@@ -40,9 +40,8 @@ use crate::document::{
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
     attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
-    is_transparent_run_container,
-    paragraph_run_alternates, selected_run_alternate, DocxXmlDocument, DocxXmlError, XmlAttribute,
-    XmlElement, XmlNode, XmlNodeId,
+    is_transparent_run_container, paragraph_run_alternates, selected_run_alternate,
+    DocxXmlDocument, DocxXmlError, XmlAttribute, XmlElement, XmlNode, XmlNodeId,
 };
 use crate::field_datetime::{format_word_date, parse_core_property_datetime};
 use crate::number_format::format_note_marker;
@@ -38088,10 +38087,7 @@ impl WordDocument {
         block_paragraph_xml_ids(&note.body, note_xml, raw).unwrap_or_default()
     }
 
-    pub(crate) fn note_paragraph_xml(
-        &self,
-        index: usize,
-    ) -> Option<(String, DocxXmlDocument, XmlNodeId)> {
+    pub(crate) fn note_paragraph_xml(&self, index: usize) -> Option<NoteParagraphXml> {
         let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
             return None;
         };
@@ -42469,7 +42465,7 @@ impl WordDocument {
         tracing::instrument(skip_all, fields(paragraph_index))
     )]
     pub fn sync_paragraph_text(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::All);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::All, None);
     }
 
     /// Synchronizes a text-only edit without rewriting modeled drawing XML.
@@ -42478,12 +42474,16 @@ impl WordDocument {
     /// inserting beside an existing drawing use this path to keep the drawing
     /// subtree byte-for-byte equivalent apart from XML serialization.
     pub(crate) fn sync_paragraph_text_preserving_drawings(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None, None);
     }
 
     /// Synchronizes an object edit while keeping the other drawings as authored.
     pub(crate) fn sync_object_run(&mut self, paragraph_index: usize, run_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::Run(run_index));
+        self.sync_paragraph_text_with_options(
+            paragraph_index,
+            DrawingsToUpdate::Run(run_index),
+            None,
+        );
     }
 
     /// Synchronizes a character-formatting edit made with
@@ -42498,6 +42498,15 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
         restyled_runs: &[XmlNodeId],
+    ) {
+        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, None);
+    }
+
+    fn sync_paragraph_run_properties_in(
+        &mut self,
+        paragraph_index: usize,
+        restyled_runs: &[XmlNodeId],
+        note_xml: Option<NoteParagraphXml>,
     ) {
         // TC fields have no inline model run. Formatting splits text runs but
         // does not move text, so retain their source offsets and neighboring
@@ -42527,9 +42536,9 @@ impl WordDocument {
                     }
                 }
                 // A text box paragraph is written to the DrawingML box and its
-                // VML fallback, and a note's part is reparsed on every sync, so
-                // a run id does not address every element to reset. Rebuild
-                // those runs from the model as a split fragment instead.
+                // VML fallback, and a note's live run ids may be unbound or
+                // belong to a previous parse. Rebuild those runs from the
+                // model as split fragments.
                 _ => {
                     if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
                         for run in &mut paragraph.runs {
@@ -42543,7 +42552,7 @@ impl WordDocument {
                 }
             }
         }
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None, note_xml);
         if !tc_fields.is_empty() {
             if let Some(paragraph_id) = tc_paragraph_id {
                 if let Some(raw) = self.raw_document.as_mut() {
@@ -42861,17 +42870,18 @@ impl WordDocument {
         restored
     }
 
-    /// The XML bindings of the runs in a note paragraph and the note part
-    /// that holds them. Other paragraphs already carry their body bindings.
+    /// The source XML of a note paragraph and its run IDs in that part.
+    /// Other paragraphs already carry their body bindings.
     fn note_run_xml_ids(
         &self,
         index: usize,
         paragraph: &Paragraph,
-    ) -> Option<(DocxXmlDocument, Vec<Option<XmlNodeId>>)> {
-        let (_, raw, id) = self.note_paragraph_xml(index)?;
-        let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
+    ) -> Option<(NoteParagraphXml, Vec<Option<XmlNodeId>>)> {
+        let source = self.note_paragraph_xml(index)?;
+        let (_, raw, id) = &source;
+        let bound = formatting_revisions::bind_note_paragraph(paragraph, raw, *id);
         let ids = bound.runs.iter().map(|run| run.node_id).collect();
-        Some((raw, ids))
+        Some((source, ids))
     }
 
     /// Gives the runs at `runs` of `paragraph_index`, which were styled by
@@ -42942,7 +42952,7 @@ impl WordDocument {
         let note = self.note_run_xml_ids(paragraph_index, paragraph);
         let raw = note
             .as_ref()
-            .map(|(raw, _)| raw)
+            .map(|((_, raw, _), _)| raw)
             .or(self.raw_document.as_ref());
         let resolve_inherited = |character_style: Option<Rc<str>>| {
             let character = RunProperties {
@@ -43017,21 +43027,17 @@ impl WordDocument {
     /// a change of paragraph style. Without it a run taken out of a 9pt
     /// character style kept 9pt on screen and showed its paragraph's size
     /// once reopened.
-    pub(crate) fn restyle_runs_character_style(
+    fn restyle_runs_character_style(
         &mut self,
         paragraph_index: usize,
         changes: &[(usize, Option<Rc<str>>)],
-    ) {
+    ) -> Option<NoteParagraphXml> {
         if changes.is_empty() {
-            return;
+            return None;
         }
         let theme = self.loaded_theme_part();
-        let Some(styles) = self.styles_part.as_ref() else {
-            return;
-        };
-        let Some(paragraph) = self.paragraph(paragraph_index) else {
-            return;
-        };
+        let styles = self.styles_part.as_ref()?;
+        let paragraph = self.paragraph(paragraph_index)?;
         let paragraph_style = paragraph
             .properties
             .as_ref()
@@ -43039,7 +43045,7 @@ impl WordDocument {
         let note = self.note_run_xml_ids(paragraph_index, paragraph);
         let raw = note
             .as_ref()
-            .map(|(raw, _)| raw)
+            .map(|((_, raw, _), _)| raw)
             .or(self.raw_document.as_ref());
         let resolve_inherited = |style| {
             let character = RunProperties {
@@ -43098,6 +43104,19 @@ impl WordDocument {
         if let Some(theme) = theme.as_ref() {
             self.apply_theme_fonts_at(paragraph_index, theme);
         }
+        note.map(|(source, _)| source)
+    }
+
+    /// Resolves the new style and writes the runs. The notes part that
+    /// supplied their direct properties is still current during this edit.
+    pub(crate) fn sync_character_style_runs(
+        &mut self,
+        paragraph_index: usize,
+        changes: &[(usize, Option<Rc<str>>)],
+        restyled_runs: &[XmlNodeId],
+    ) {
+        let note_xml = self.restyle_runs_character_style(paragraph_index, changes);
+        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, note_xml);
     }
 
     /// Reads `styles.xml` again after an edit added to it, resolving theme
@@ -43374,11 +43393,12 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
         drawings: DrawingsToUpdate,
+        note_xml: Option<NoteParagraphXml>,
     ) {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             crate::commands::text_edit::normalize_ruby_bases(&mut paragraph.runs);
         }
-        self.sync_paragraph_xml(paragraph_index, drawings);
+        self.sync_paragraph_xml(paragraph_index, drawings, note_xml);
         // After the XML sync: it prunes emptied runs, which moves run indices
         // too.
         self.repoint_hosted_text_box_surfaces(paragraph_index);
@@ -43521,7 +43541,12 @@ impl WordDocument {
         }
     }
 
-    fn sync_paragraph_xml(&mut self, paragraph_index: usize, drawings: DrawingsToUpdate) {
+    fn sync_paragraph_xml(
+        &mut self,
+        paragraph_index: usize,
+        drawings: DrawingsToUpdate,
+        note_xml: Option<NoteParagraphXml>,
+    ) {
         if self.paragraph(paragraph_index).is_some_and(|paragraph| {
             paragraph
                 .runs
@@ -43685,6 +43710,7 @@ impl WordDocument {
                     paragraph_ordinal,
                     runs,
                     drawings,
+                    note_xml,
                 );
             }
         }
@@ -43854,11 +43880,17 @@ impl WordDocument {
         paragraph_ordinal: usize,
         runs: Vec<Run>,
         drawings: DrawingsToUpdate,
+        note_xml: Option<NoteParagraphXml>,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
+        if let Some((_, mut raw, paragraph)) = note_xml.filter(|(part, _, _)| part == &part_path) {
+            return self.write_note_paragraph_xml(&part_path, &mut raw, paragraph, runs, drawings);
+        }
         let existing = self
             .read_xml_part_content(&part_path)
             .ok_or_else(|| format!("missing {part_path}"))?;
+        #[cfg(test)]
+        NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
         let mut notes_doc = DocxXmlDocument::parse(&existing).map_err(|err| err.to_string())?;
         let note_element_id = notes_doc
             .root()
@@ -52787,6 +52819,9 @@ pub(crate) struct NoteParts {
     footnotes: Option<Option<(String, DocxXmlDocument)>>,
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
 }
+
+/// The notes part path, its parsed XML, and the paragraph's part-local ID.
+type NoteParagraphXml = (String, DocxXmlDocument, XmlNodeId);
 
 /// One note paragraph and its part-local XML, held until the edit is saved.
 pub(crate) struct NoteFieldEdit {

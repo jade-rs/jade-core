@@ -178,9 +178,7 @@ impl Command for SetCharacterStyleCommand {
                 }
             }
             ctx.document
-                .restyle_runs_character_style(paragraph_index, &changes);
-            ctx.document
-                .sync_paragraph_run_properties(paragraph_index, &restyled);
+                .sync_character_style_runs(paragraph_index, &changes, &restyled);
             if selects_mark {
                 super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
                     ctx.document,
