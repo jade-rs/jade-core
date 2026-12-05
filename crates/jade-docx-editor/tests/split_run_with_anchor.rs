@@ -1277,7 +1277,7 @@ fn moving_a_picture_beside_a_text_box_keeps_both() {
         let body = &layout(&bytes)[0];
         assert!(body.starts_with("AB|9in"), "{body}");
         assert!(body.ends_with("CD|1GHEF"), "{body}");
-        assert!(drawing_source(&bytes, 9).is_some());
+        assert_eq!(alternate_source(&bytes), alternate_source(&before));
         assert!(drawing_source(&bytes, 1).unwrap().contains(MOVED_EXTENT));
     }
     session.undo();
@@ -1288,6 +1288,90 @@ fn moving_a_picture_beside_a_text_box_keeps_both() {
     let typed = &layout(&export(&session.document))[0];
     assert!(typed.starts_with("AxB|9in"), "{typed}");
     assert!(typed.ends_with("CD|1GHEF"), "{typed}");
+}
+
+#[test]
+fn reanchoring_a_picture_keeps_another_objects_fallback() {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let picture_paragraph = |bytes: &[u8]| {
+        let xml = common::part(bytes, "word/document.xml");
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        parsed
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name((W, "body")))
+            .unwrap()
+            .children()
+            .filter(|node| node.has_tag_name((W, "p")))
+            .position(|paragraph| {
+                paragraph.descendants().any(|node| {
+                    node.has_tag_name((
+                        "http://schemas.openxmlformats.org/drawingml/2006/picture",
+                        "pic",
+                    ))
+                })
+            })
+    };
+    let box_children = format!("<w:r>{}</w:r>", text_box(&t("box")));
+    for (source_children, destination_children) in
+        [(&box_children[..], ""), ("", &box_children[..])]
+    {
+        let seed = common::package(
+            &format!(
+                "<w:p><w:r>{}</w:r>{source_children}</w:p><w:p><w:r>{}</w:r>{destination_children}</w:p>",
+                floating(1),
+                t("destination"),
+            ),
+            &[("a.png", common::png())],
+        );
+        let mut session = common::Session::new(common::load(&seed));
+        let destination = (1..session.document.paragraph_count())
+            .find(|&index| session.document.is_body_paragraph_surface(index))
+            .unwrap();
+        let before = export(&session.document);
+        let original_box = alternate_source(&before).unwrap();
+
+        session.run(Box::new(
+            TransformObjectCommand::new(
+                FloatingObjectTarget {
+                    paragraph_index: 0,
+                    run_index: 0,
+                    kind: FloatingObjectKind::Image,
+                },
+                FloatingObjectTransform {
+                    x: 40.0,
+                    y: 30.0,
+                    width: 200.0,
+                    height: 100.0,
+                    rotation_deg: 0.0,
+                },
+            )
+            .with_anchor_paragraph(destination),
+        ));
+        let after = export(&session.document);
+        assert_eq!(
+            alternate_source(&after).as_deref(),
+            Some(original_box.as_str())
+        );
+        assert_eq!(picture_paragraph(&after), Some(1));
+
+        session.undo();
+        let restored = export(&session.document);
+        assert_eq!(
+            alternate_source(&restored).as_deref(),
+            Some(original_box.as_str())
+        );
+        assert_eq!(picture_paragraph(&restored), Some(0));
+        session.redo();
+        assert_eq!(
+            alternate_source(&export(&session.document)).as_deref(),
+            Some(original_box.as_str())
+        );
+    }
 }
 
 /// A picture in both branches of an `mc:AlternateContent` block, the fallback
