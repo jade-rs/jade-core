@@ -402,11 +402,10 @@ impl Run {
 
     /// Copy a text slice, rebasing its source controls. Callers retain or clear
     /// XML node identities according to whether the source node also moves.
+    /// The work to copy text stays proportional to the size of the slice.
     pub fn with_text_range(&self, range: Range<usize>) -> Self {
         let text = self.text[range.clone()].to_string();
-        let mut run = self.clone();
-        run.text = text;
-        run.text_controls = self.text_controls.as_ref().and_then(|controls| {
+        let text_controls = self.text_controls.as_ref().and_then(|controls| {
             let controls = RunTextControls {
                 literal_soft_hyphens: controls
                     .literal_soft_hyphens
@@ -454,11 +453,30 @@ impl Run {
             (!controls.is_empty()).then(|| Box::new(controls))
         });
         // A slice without a drawing's place does not hold the drawings.
-        if !self.object_offsets().is_empty() && run.object_offsets().is_empty() {
-            run.image = None;
-            run.text_box = None;
+        let keeps_drawings = self.object_offsets().is_empty()
+            || text_controls
+                .as_ref()
+                .is_some_and(|controls| !controls.object_offsets.is_empty());
+        Self {
+            text,
+            text_controls,
+            properties: self.properties.clone(),
+            image: self.image.as_ref().filter(|_| keeps_drawings).cloned(),
+            text_box: self.text_box.as_ref().filter(|_| keeps_drawings).cloned(),
+            math: self.math.clone(),
+            field: self.field.clone(),
+            hyperlink: self.hyperlink.clone(),
+            node_id: self.node_id,
+            text_node_id: self.text_node_id,
+            revision_node_id: self.revision_node_id,
+            comment_reference_ids: self.comment_reference_ids.clone(),
+            footnote_reference_ids: self.footnote_reference_ids.clone(),
+            endnote_reference_ids: self.endnote_reference_ids.clone(),
+            note_separator: self.note_separator,
+            has_footnote_ref: self.has_footnote_ref,
+            has_endnote_ref: self.has_endnote_ref,
+            revision: self.revision.clone(),
         }
-        run
     }
 }
 
