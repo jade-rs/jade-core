@@ -137,23 +137,17 @@ fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXm
 }
 
 fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: Vec<(XmlNodeId, RunXmlBackup)>) {
-    for (id, backup) in snapshots {
-        let Some(run) = raw.element_mut(id) else {
-            continue;
-        };
-        match backup {
-            RunXmlBackup::WholeRun(source) => *run = source,
-            RunXmlBackup::Properties(properties) => {
-                run.children.retain(
-                    |child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"),
-                );
-                if let Some(properties) = properties {
-                    run.children.insert(0, XmlNode::Element(properties));
-                }
+    raw.edit_subtrees(snapshots, |run, backup| match backup {
+        RunXmlBackup::WholeRun(source) => *run = source,
+        RunXmlBackup::Properties(properties) => {
+            run.children.retain(
+                |child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"),
+            );
+            if let Some(properties) = properties {
+                run.children.insert(0, XmlNode::Element(properties));
             }
         }
-        raw.rebuild_index_for_subtree(id);
-    }
+    });
 }
 
 #[cfg(test)]
