@@ -87,6 +87,7 @@ impl EmojiFont {
                 id,
                 advance,
                 baseline_shift: ink.bottom.max(0.0),
+                text_size: size,
             },
         ))
     }

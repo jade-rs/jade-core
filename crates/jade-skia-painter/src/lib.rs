@@ -224,6 +224,7 @@ struct ColorGlyph {
     id: u16,
     advance: f32,
     baseline_shift: f32,
+    text_size: f32,
 }
 
 /// How far a synthesised italic leans: Chromium's and Skia's fake-italic skew.
@@ -281,6 +282,7 @@ struct SharedSurface {
     /// [`SkiaPainter::set_dark_paper`].
     dark_paper: std::cell::Cell<bool>,
     text_output_dpi: std::cell::Cell<Option<f64>>,
+    pdf_color_glyphs_at_text_size: std::cell::Cell<bool>,
 }
 
 enum PaintSurface {
@@ -317,6 +319,11 @@ impl SkiaPainter {
         self.shared
             .text_output_dpi
             .set(dpi.filter(|value| value.is_finite() && *value > 0.0));
+    }
+
+    /// Paints system colour glyphs at the text size in vector PDF.
+    pub fn set_pdf_color_glyphs_at_text_size(&self, enabled: bool) {
+        self.shared.pdf_color_glyphs_at_text_size.set(enabled);
     }
 
     /// The font on the current surface, including painter changes and the
@@ -454,6 +461,7 @@ impl SkiaPainter {
                 preserve_clipped_pdf_text: std::cell::Cell::new(false),
                 dark_paper: std::cell::Cell::new(false),
                 text_output_dpi: std::cell::Cell::new(None),
+                pdf_color_glyphs_at_text_size: std::cell::Cell::new(false),
             }),
         }
     }
@@ -965,15 +973,37 @@ impl SkiaPainter {
         color_glyph: Option<ColorGlyph>,
     ) {
         let (x, baseline) = origin;
-        let y = baseline - color_glyph.map_or(0.0, |glyph| glyph.baseline_shift);
+        let recording_scale = match &*self.shared.surface.borrow() {
+            PaintSurface::Recording { raster_scale, .. } => Some(*raster_scale),
+            _ => None,
+        };
+        let editor_scale = recording_scale.flatten();
+        let vector_pdf = recording_scale == Some(None);
+        let printed_color = color_glyph.filter(|_| {
+            vector_pdf && self.shared.pdf_color_glyphs_at_text_size.get()
+        });
+        let print_font = printed_color.map(|glyph| {
+            let mut printed = font.clone();
+            printed.set_size(glyph.text_size);
+            printed
+        });
+        let paint_font = print_font.as_ref().unwrap_or(font);
+        let baseline_shift = if let Some(glyph) = printed_color {
+            // Word for Mac places the nominal-size system bitmap at the
+            // text baseline with an eighth-em lift.
+            glyph.text_size / 8.0
+        } else {
+            color_glyph.map_or(0.0, |glyph| glyph.baseline_shift)
+        };
+        let y = baseline - baseline_shift;
         let mut builder = skia_safe::TextBlobBuilder::new();
-        if matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_)) {
+        if recording_scale.is_none() {
             builder
                 .alloc_run(font, glyphs.len(), (0.0, 0.0), None)
                 .copy_from_slice(glyphs);
         } else {
             let (run, utf8, clusters) =
-                builder.alloc_run_text(font, glyphs.len(), (0.0, 0.0), text.len(), None);
+                builder.alloc_run_text(paint_font, glyphs.len(), (0.0, 0.0), text.len(), None);
             run.copy_from_slice(glyphs);
             utf8.copy_from_slice(text.as_bytes());
             for (cluster, (offset, _)) in clusters.iter_mut().zip(text.char_indices()) {
@@ -983,12 +1013,6 @@ impl SkiaPainter {
         let Some(blob) = builder.make() else {
             return;
         };
-        let recording_scale = match &*self.shared.surface.borrow() {
-            PaintSurface::Recording { raster_scale, .. } => Some(*raster_scale),
-            _ => None,
-        };
-        let editor_scale = recording_scale.flatten();
-        let vector_pdf = recording_scale == Some(None);
         let style = self.shared.style.borrow();
         let decorative = recording_scale.is_some() && style.decorative_text;
         let decorative_contours = vector_pdf && style.decorative_text_path;
@@ -3236,6 +3260,38 @@ mod print_target_tests {
                 .any(|image| image.width > 64 && image.height > 64),
             "the embedded emoji should retain print-resolution pixels"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vector_pdf_can_paint_emoji_at_text_size_without_changing_its_advance() {
+        let render = |text_size| {
+            let painter = SkiaPainter::new_recording(80.0, 80.0).unwrap();
+            let font = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+            painter
+                .register_font_bytes("Math Fixture", 400, font)
+                .unwrap();
+            painter.set_font("14.667px 'Math Fixture'");
+            painter.set_pdf_color_glyphs_at_text_size(text_size);
+            let advance = painter.measure_text_metrics("😇").unwrap().width;
+            painter.fill_text("😇", 16.0, 40.0).unwrap();
+
+            let bytes = SkiaPainter::encode_pdf(&[painter]).unwrap();
+            let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+            let page = *pdf.get_pages().values().next().unwrap();
+            let image_width = pdf
+                .get_page_images(page)
+                .unwrap()
+                .iter()
+                .map(|image| image.width)
+                .max()
+                .expect("the colour glyph is embedded as an image");
+            (advance, image_width)
+        };
+        let (fitted_advance, fitted_width) = render(false);
+        let (nominal_advance, nominal_width) = render(true);
+        assert_eq!(fitted_advance, nominal_advance);
+        assert!(nominal_width > fitted_width);
     }
 
     #[cfg(target_os = "windows")]
