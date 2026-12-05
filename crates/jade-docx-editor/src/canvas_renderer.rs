@@ -3578,6 +3578,10 @@ impl ResolvedParagraphBorders {
             })
     }
 
+    fn closing_edge_extent(&self) -> Option<f64> {
+        self.bottom.as_ref().map(|edge| edge.space_px + edge.width_px)
+    }
+
     fn incoming_in_flow(
         &self,
         flow: (usize, usize),
@@ -31246,7 +31250,6 @@ where
             .filter(|planned| {
                 keep_lines_enabled
                     && band_count > 1
-                    && paragraph_borders.is_none()
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                     && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
@@ -31266,7 +31269,18 @@ where
                         })
                     })
                     .fold(0.0, f64::max);
-                paragraph_height - last_height + last_fit
+                let edge_fit = lines
+                    .last()
+                    .filter(|line| matches!(line.break_kind, LineBreakKind::ParagraphEnd))
+                    .and(paragraph_borders.as_ref())
+                    .and_then(|borders| {
+                        borders
+                            .outgoing
+                            .and_then(ParagraphBorderAfter::divider_fit_extent)
+                            .or_else(|| borders.closing_edge_extent())
+                    })
+                    .unwrap_or(0.0);
+                paragraph_height - last_height + last_fit + edge_fit
             });
 
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
@@ -31284,7 +31298,20 @@ where
                 .or(kept_auto_height)
                 .unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
+                let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
+                if kept_raster_height.is_some()
+                    && flow != (self.current_page_number, self.column_index)
+                {
+                    if let Some(borders) = paragraph_borders
+                        .as_ref()
+                        .filter(|borders| borders.incoming.is_none())
+                    {
+                        // The opening edge was reserved before the whole
+                        // paragraph moved to this page or column.
+                        self.current_y += borders.incoming_divider_extent();
+                    }
+                }
                 keep_lines_handled = true;
             }
         }
@@ -32788,9 +32815,15 @@ where
                 0.0
             };
             let flexible_raster_line = flexible_word_line.filter(|_| has_inline_object);
+            let kept_raster_final_line = flexible_word_line.filter(|_| {
+                kept_raster_height.is_some()
+                    && line_index + 1 == lines_len
+                    && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
+            });
+            let flexible_fit_line = flexible_raster_line.or(kept_raster_final_line);
             let fit_height = if tall_picture {
                 line_box_height.max(-object_top + picture_offset)
-            } else if let Some(bounds) = flexible_raster_line {
+            } else if let Some(bounds) = flexible_fit_line {
                 // The raster and text must fit; trailing proportional leading
                 // can cross the page foot without moving the line.
                 line_box_height - bounds.trailing_leading
@@ -32861,16 +32894,14 @@ where
                             .and_then(ParagraphBorderAfter::divider_fit_extent)
                             .or_else(|| {
                                 borders
-                                    .bottom
-                                    .as_ref()
+                                    .closing_edge_extent()
                                     .filter(|_| {
-                                        borders.incoming.is_some() || flexible_raster_line.is_some()
+                                        borders.incoming.is_some() || flexible_fit_line.is_some()
                                     })
-                                    .map(|edge| {
+                                    .map(|extent| {
                                         // Reserve the closing edge with the fitting
                                         // band. Paint it after the authored advance.
-                                        edge.space_px + edge.width_px + single_spaced_fit()
-                                            - fit_height
+                                        extent + single_spaced_fit() - fit_height
                                     })
                             })
                     })
