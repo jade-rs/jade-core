@@ -18,6 +18,7 @@ use super::*;
 // Page-fixed wrap edges can pick up fractional-pixel rounding.
 const PAGE_FLOAT_TOUCH_EPSILON_PX: f64 = 0.01;
 /// A floating object of the paragraph after the one being laid out.
+#[derive(Clone)]
 pub(super) struct LookaheadObject {
     run_index: usize,
     kind: FloatingObjectKind,
@@ -26,6 +27,71 @@ pub(super) struct LookaheadObject {
     layout: RunImageLayout,
     allow_overlap: Option<bool>,
     grouped_square_picture: bool,
+    anchor_column: Option<(f64, f64)>,
+}
+
+/// The first page-fixed drawings in a continuous section that starts in
+/// columns on the outgoing section's physical page.
+pub(super) struct ContinuousSectionFloats {
+    opening: usize,
+    section: usize,
+    section_end: usize,
+    anchor: usize,
+    anchor_before_page_end: bool,
+    leading_columns: usize,
+    opening_column_breaks: Vec<(usize, usize)>,
+    deferred_advance: Option<ContinuousAnchorAdvance>,
+    deferred_page: Cell<Option<usize>>,
+    shared_page: Cell<Option<usize>>,
+    columns: ColumnLayout,
+    objects: Vec<LookaheadObject>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContinuousAnchorAdvance {
+    BeforeParagraph,
+    AtLeadingColumnBreak,
+    KeepColumnBreak,
+    KeepOpeningColumnBreak,
+}
+
+impl ContinuousSectionFloats {
+    pub(super) fn advance_for(
+        &self,
+        element: usize,
+        page: usize,
+    ) -> Option<ContinuousAnchorAdvance> {
+        if self.deferred_page.get() == Some(page)
+            && self
+                .opening_column_breaks
+                .last()
+                .is_some_and(|&(marker, _)| marker == element)
+        {
+            return Some(ContinuousAnchorAdvance::AtLeadingColumnBreak);
+        }
+        if self.shared_page.get() == Some(page)
+            && self
+                .opening_column_breaks
+                .iter()
+                .any(|&(marker, _)| marker == element)
+        {
+            return Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak);
+        }
+        if element != self.anchor {
+            return None;
+        }
+        if self.deferred_page.get() == Some(page) {
+            self.deferred_advance
+        } else if self.shared_page.get() == Some(page) {
+            Some(ContinuousAnchorAdvance::KeepColumnBreak)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn moves_anchor(&self, element: usize, page: usize) -> bool {
+        element == self.anchor && self.deferred_page.get() == Some(page)
+    }
 }
 
 /// The floating objects of the next body paragraph, offered to the paragraph
@@ -33,6 +99,8 @@ pub(super) struct LookaheadObject {
 pub(super) struct FloatLookahead {
     /// Body element index of the paragraph that anchors the objects.
     anchor_element: usize,
+    source_element: usize,
+    continuous_section: Option<Rc<ContinuousSectionFloats>>,
     /// How far below the end of the current paragraph's space after the
     /// anchor paragraph starts (its collapsed space before), px.
     anchor_gap: f64,
@@ -52,6 +120,23 @@ impl FloatLookahead {
         self.anchor_element
     }
 
+    pub(super) fn crosses_section(&self) -> bool {
+        self.continuous_section.is_some()
+    }
+
+    pub(super) fn record_continuous_fit(&self, page: usize, fits: bool) {
+        if let Some(continuous) = &self.continuous_section {
+            if continuous.deferred_advance.is_some() || !continuous.opening_column_breaks.is_empty()
+            {
+                if fits {
+                    continuous.shared_page.set(Some(page));
+                } else {
+                    continuous.deferred_page.set(Some(page));
+                }
+            }
+        }
+    }
+
     pub(super) fn has_page_top_bottom(&self) -> bool {
         self.objects
             .iter()
@@ -60,8 +145,9 @@ impl FloatLookahead {
 
     pub(super) fn needs_windows_drawing_measurement(&self) -> bool {
         let multiple = self.objects.len() > 1;
-        jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        !self.crosses_section()
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && self.objects.iter().any(|object| {
                 object.allow_overlap.is_some()
                     && ((multiple && object.allow_overlap == Some(false))
@@ -89,6 +175,7 @@ pub(super) struct FloatLookaheadPin {
 pub(super) struct FloatLookaheadApplied {
     pub(super) anchor_element: usize,
     pub(super) natural_height: f64,
+    pub(super) pin_anchor: bool,
 }
 
 struct LookaheadExclusion {
@@ -146,6 +233,91 @@ pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
 
 pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     top_bottom_drawing(layout) && page_positioned(layout)
+}
+
+pub(super) fn column_relative_page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+    page_top_bottom_drawing(layout)
+        && layout.simple_position.is_none()
+        && layout
+            .position_h
+            .as_ref()
+            .and_then(|position| position.relative_from.as_deref())
+            == Some("column")
+}
+
+/// Advance within a section's columns and report whether the break ends a
+/// physical page. Non-break characters end the leading break sequence.
+pub(super) fn advance_leading_break(
+    ch: char,
+    column: &mut usize,
+    column_count: usize,
+) -> Option<bool> {
+    match ch {
+        jade_docx_reader::COLUMN_BREAK_CHAR if *column + 1 < column_count => {
+            *column += 1;
+            Some(false)
+        }
+        PAGE_BREAK_CHAR | jade_docx_reader::COLUMN_BREAK_CHAR => {
+            *column = 0;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn first_leading_page_end(
+    paragraph: &Paragraph,
+    mut column: usize,
+    column_count: usize,
+) -> Option<(usize, usize)> {
+    for (run_index, run) in paragraph.runs.iter().enumerate() {
+        if run_has_inline_drawing(run) {
+            return None;
+        }
+        for (offset, ch) in run.text.char_indices() {
+            if advance_leading_break(ch, &mut column, column_count)? {
+                return Some((run_index, offset));
+            }
+        }
+    }
+    None
+}
+
+fn run_has_inline_drawing(run: &jade_docx_reader::Run) -> bool {
+    run.math.is_some()
+        || run
+            .image
+            .as_ref()
+            .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
+        || run
+            .text_box
+            .as_ref()
+            .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
+}
+
+fn leading_drawing_column(
+    paragraph: &Paragraph,
+    drawing_run: usize,
+    mut column: usize,
+    column_count: usize,
+) -> Option<usize> {
+    for (index, run) in paragraph.runs[..=drawing_run].iter().enumerate() {
+        if run_has_inline_drawing(run) {
+            return None;
+        }
+        let before_drawing = if index == drawing_run {
+            run.text
+                .get(..run.object_offsets().last().copied().unwrap_or(0))?
+        } else {
+            &run.text
+        };
+        for ch in before_drawing.chars() {
+            if advance_leading_break(ch, &mut column, column_count)? {
+                return None;
+            }
+        }
+    }
+    Some(column)
 }
 
 pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
@@ -238,6 +410,257 @@ impl<P: Painter> CanvasRenderer<P>
 where
     P::Error: PainterError,
 {
+    pub(super) fn continuous_section_floats(
+        &self,
+        document: &Document,
+        outgoing: &jade_docx_reader::SectionRange,
+        incoming: &jade_docx_reader::SectionRange,
+        section: usize,
+    ) -> Option<Vec<Rc<ContinuousSectionFloats>>> {
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            || self.pageless_mode
+            || self.column_layout.count() != 1
+            || self
+                .document_east_asian_rules
+                .compatibility_mode
+                .is_none_or(|mode| mode > 15)
+            || incoming.properties.as_ref()?.section_type.as_deref() != Some("continuous")
+            || outgoing.end != incoming.start
+            || Self::resolve_section_page_settings(outgoing.properties.as_ref(), document)
+                != Self::resolve_section_page_settings(incoming.properties.as_ref(), document)
+        {
+            return None;
+        }
+        let columns = self.column_layout_for_section(incoming.properties.as_ref(), document);
+        let count = columns.count();
+        if count < 2 {
+            return None;
+        }
+        let elements = &document.body.as_ref()?.elements;
+        let mut anchors = Vec::new();
+        let mut column = 0;
+        let mut opening_column_breaks = Vec::new();
+        let mut exact_opening_height = 0.0;
+        let opening_limit =
+            (self.effective_body_bottom() - self.effective_body_top()).max(0.0) * count as f64;
+        for anchor in incoming.start..incoming.end.min(elements.len()) {
+            let Some(paragraph) = elements[anchor].as_paragraph() else {
+                break;
+            };
+            if paragraph.properties.as_ref().is_some_and(|props| {
+                props.frame.is_some()
+                    || props.section.is_some()
+                    || props.page_break_before.unwrap_or(false)
+            }) {
+                break;
+            }
+            let first_break = first_leading_page_end(paragraph, column, count);
+            if first_break.is_none()
+                && paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+            {
+                break;
+            }
+            let mut objects = Vec::new();
+            for (run_index, run) in paragraph.runs.iter().enumerate() {
+                if run.revision.is_some()
+                    || first_break.is_some_and(|(boundary_run, boundary_offset)| {
+                        run_index > boundary_run
+                            || (run_index == boundary_run
+                                && run
+                                    .object_offsets()
+                                    .last()
+                                    .is_none_or(|&at| at > boundary_offset))
+                    })
+                {
+                    continue;
+                }
+                let (kind, width, height, layout) = if let Some(text_box) = run.text_box.as_ref() {
+                    (
+                        FloatingObjectKind::TextBox,
+                        text_box.width_px,
+                        text_box.height_px,
+                        &text_box.layout,
+                    )
+                } else if let Some(image) = run
+                    .image
+                    .as_ref()
+                    .filter(|image| image.data_uri.is_some() && image.chart.is_none())
+                {
+                    (
+                        FloatingObjectKind::Image,
+                        image.width_px,
+                        image.height_px,
+                        &image.layout,
+                    )
+                } else {
+                    continue;
+                };
+                if !page_top_bottom_drawing(layout) {
+                    continue;
+                }
+                let drawing_column =
+                    leading_drawing_column(paragraph, run_index, column, count).unwrap_or(column);
+                objects.push(LookaheadObject {
+                    run_index,
+                    kind,
+                    width,
+                    height,
+                    layout: layout.clone(),
+                    allow_overlap: None,
+                    grouped_square_picture: false,
+                    anchor_column: Some((
+                        columns.start_x(drawing_column),
+                        columns.width(drawing_column),
+                    )),
+                });
+            }
+            if !objects.is_empty() {
+                let leading_columns = paragraph
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.text.chars())
+                    .take_while(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                    .count();
+                let deferred_advance = if first_break.is_none() && leading_columns == 1 {
+                    let first = &objects[0];
+                    if first.anchor_column == Some((columns.start_x(column), columns.width(column)))
+                    {
+                        Some(ContinuousAnchorAdvance::BeforeParagraph)
+                    } else {
+                        Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                    }
+                } else {
+                    None
+                };
+                anchors.push(Rc::new(ContinuousSectionFloats {
+                    opening: incoming.start,
+                    section,
+                    section_end: incoming.end,
+                    anchor,
+                    anchor_before_page_end: first_break.is_some(),
+                    leading_columns,
+                    opening_column_breaks: opening_column_breaks.clone(),
+                    deferred_advance,
+                    deferred_page: Cell::new(None),
+                    shared_page: Cell::new(None),
+                    columns: columns.clone(),
+                    objects,
+                }));
+            }
+            // A standalone column break starts another column on the
+            // same physical page. Its trailing empty line belongs there.
+            // Hard page breaks and mixed-content breaks end this scan.
+            if first_break.is_some()
+                || paragraph
+                    .runs
+                    .iter()
+                    .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+            {
+                break;
+            }
+            if paragraph
+                .runs
+                .iter()
+                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR))
+            {
+                let stand_alone = paragraph.runs.iter().all(|run| {
+                    run.revision.is_none()
+                        && run.image.is_none()
+                        && run.text_box.is_none()
+                        && run.math.is_none()
+                        && run.field.is_none()
+                        && run.footnote_reference_ids.is_empty()
+                        && run.endnote_reference_ids.is_empty()
+                        && run
+                            .text
+                            .chars()
+                            .all(|ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                });
+                if !stand_alone {
+                    break;
+                }
+                column += paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.len())
+                    .sum::<usize>();
+                opening_column_breaks.push((anchor, column));
+            }
+            // Exact line spacing gives a lower bound on the opening's
+            // height. Once even that cannot fit in the physical page's
+            // columns, later paragraphs cannot contribute wrap here.
+            if let Some(spacing) = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.spacing.as_ref())
+            {
+                if spacing.line_rule.as_deref() == Some("exact") {
+                    if let Ok(height) = self.resolve_paragraph_line_height_points(paragraph) {
+                        exact_opening_height += points_to_px(height);
+                    }
+                    if exact_opening_height > opening_limit {
+                        break;
+                    }
+                }
+            }
+        }
+        (!anchors.is_empty()).then_some(anchors)
+    }
+
+    pub(super) fn float_lookahead_into_continuous_section(
+        &self,
+        elements: &[BodyElement],
+        index: usize,
+        continuous: &Rc<ContinuousSectionFloats>,
+    ) -> Option<FloatLookahead> {
+        if continuous.deferred_page.get() == Some(self.current_page_number) {
+            return None;
+        }
+        let paragraph = elements.get(index)?.as_paragraph()?;
+        if paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.frame.is_some())
+            || paragraph.runs.is_empty()
+            || paragraph.runs.iter().any(|run| {
+                run.text
+                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+            })
+        {
+            return None;
+        }
+        let anchor = elements.get(continuous.anchor)?.as_paragraph()?;
+        let current_line_pt = self.resolve_paragraph_line_height_points(paragraph).ok()?;
+        let anchor_line_pt = self.resolve_paragraph_line_height_points(anchor).ok()?;
+        let after = if self.contextual_suppresses_spacing_after(index) {
+            0.0
+        } else {
+            jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                paragraph,
+                current_line_pt,
+                self.paragraph_spacing_grid_pitch_pt(paragraph),
+            )
+        };
+        Some(FloatLookahead {
+            anchor_element: continuous.anchor,
+            source_element: index,
+            continuous_section: Some(Rc::clone(continuous)),
+            anchor_gap: 0.0,
+            anchor_spacing: after,
+            anchor_line_height: points_to_px(anchor_line_pt),
+            section_end: continuous.section_end,
+            space_after: after,
+            modern: self.document_east_asian_rules.compatibility_mode == Some(15),
+            preceding_column_break: false,
+            anchor_starts_with_page_break: continuous.anchor_before_page_end,
+            objects: continuous.objects.clone(),
+        })
+    }
+
     /// The objects the body paragraph at `index` must wrap around ahead of
     /// their anchor, the next paragraph. Cheap rejections first: this runs
     /// for every body paragraph.
@@ -309,32 +732,27 @@ where
         {
             return None;
         }
-        let first_break = anchor
+        let preceding_column_breaks = paragraph
             .runs
             .iter()
-            .position(|run| run.text.contains(PAGE_BREAK_CHAR));
-        let anchor_runs = if let Some(first) = first_break {
-            let before = &anchor.runs[..first];
-            // A fixed drawing ahead of a leading hard break stays on the
-            // earlier page. Text and drawings beyond that break cannot wrap it.
-            if !windows
-                || !anchor.runs[first].text.starts_with(PAGE_BREAK_CHAR)
-                || before.iter().any(|run| {
-                    !run.text.is_empty()
-                        || run.math.is_some()
-                        || run
-                            .image
-                            .as_ref()
-                            .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
-                        || run
-                            .text_box
-                            .as_ref()
-                            .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
-                })
-            {
+            .flat_map(|run| run.text.chars())
+            .filter(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+            .count();
+        let column_count = self.column_layout.count();
+        let anchor_column = self.column_index + preceding_column_breaks;
+        let first_break = windows
+            .then(|| first_leading_page_end(anchor, anchor_column % column_count, column_count))
+            .flatten();
+        // Compatibility with ordinary nonleading page breaks, which cannot
+        // offer the next paragraph's drawings to this paragraph.
+        if first_break.is_none() && page_break(anchor) {
+            return None;
+        }
+        let anchor_runs = if let Some((run_index, _)) = first_break {
+            if anchor_column >= column_count {
                 return None;
             }
-            before
+            &anchor.runs[..=run_index]
         } else {
             &anchor.runs
         };
@@ -342,10 +760,34 @@ where
         let objects = anchor_runs
             .iter()
             .enumerate()
-            .filter(|(_, run)| run.revision.is_none())
+            .filter(|(run_index, run)| {
+                run.revision.is_none()
+                    && first_break.is_none_or(|(break_run, break_offset)| {
+                        *run_index < break_run
+                            || run
+                                .object_offsets()
+                                .last()
+                                .is_some_and(|&offset| offset <= break_offset)
+                    })
+            })
             .filter_map(|(run_index, run)| {
                 let on_earlier_page = |layout: &RunImageLayout| {
                     first_break.is_none() || page_top_bottom_drawing(layout)
+                };
+                let drawing_column = |layout: &RunImageLayout| {
+                    if !windows
+                        || column_count <= 1
+                        || anchor_column >= column_count
+                        || !column_relative_page_top_bottom_drawing(layout)
+                    {
+                        return None;
+                    }
+                    let column =
+                        leading_drawing_column(anchor, run_index, anchor_column, column_count)?;
+                    Some((
+                        self.column_layout.start_x(column),
+                        self.column_layout.width(column),
+                    ))
                 };
                 if let Some(text_box) = run.text_box.as_ref() {
                     if !on_earlier_page(&text_box.layout) {
@@ -359,6 +801,7 @@ where
                         layout: text_box.layout.clone(),
                         allow_overlap: self.windows_shape_overlap_option(text_box),
                         grouped_square_picture: false,
+                        anchor_column: drawing_column(&text_box.layout),
                     });
                 }
                 let image = run.image.as_ref()?;
@@ -370,6 +813,7 @@ where
                     layout: image.layout.clone(),
                     allow_overlap: self.windows_picture_overlap_option(image),
                     grouped_square_picture: line_wrap_companion && line_square_picture(image),
+                    anchor_column: drawing_column(&image.layout),
                 })
             })
             .collect::<Vec<_>>();
@@ -401,16 +845,15 @@ where
         };
         Some(FloatLookahead {
             anchor_element,
+            source_element: index,
+            continuous_section: None,
             anchor_gap,
             anchor_spacing: after + anchor_gap,
             anchor_line_height: points_to_px(anchor_line_pt),
             section_end,
             space_after: after,
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
-            preceding_column_break: paragraph
-                .runs
-                .iter()
-                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)),
+            preceding_column_break: preceding_column_breaks != 0,
             anchor_starts_with_page_break: first_break.is_some(),
             objects,
         })
@@ -615,7 +1058,7 @@ where
                         height: region.height,
                         rotation_deg: region.rotation_deg,
                     },
-                    column,
+                    object.anchor_column.or(column),
                 )?;
                 if object.grouped_square_picture {
                     bounds.top = square_picture_wrap_top(bounds.top, trailing_auto_leading);
@@ -682,6 +1125,19 @@ where
             // surface; these exclusions describe only its current surface.
             return Ok(false);
         }
+        if let Some(continuous) = lookahead.continuous_section.as_ref() {
+            return self.continuous_float_stays_on_page(
+                lookahead,
+                continuous,
+                natural_end,
+                bottom,
+                options,
+                numbering_part,
+                counter,
+                deleted,
+                section,
+            );
+        }
         if lookahead.anchor_starts_with_page_break {
             // The anchor's text starts on the next page; only the preceding
             // paragraph and the fixed wrap band have to fit on this one.
@@ -730,6 +1186,197 @@ where
         Ok(required <= available + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn continuous_float_stays_on_page(
+        &mut self,
+        lookahead: &FloatLookahead,
+        continuous: &ContinuousSectionFloats,
+        natural_end: f64,
+        bottom: f64,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        counter: &NumberingCounter,
+        deleted: &HashMap<String, Vec<u32>>,
+        section: usize,
+    ) -> Result<bool, JsValue> {
+        let Some(document) = self.last_document.clone() else {
+            return Ok(false);
+        };
+        let Some(body) = document.body.as_ref() else {
+            return Ok(false);
+        };
+        let outgoing_start = lookahead.source_element + 1;
+        let Some(outgoing) = body.elements.get(outgoing_start..continuous.opening) else {
+            return Ok(false);
+        };
+        if outgoing.iter().any(|element| {
+            element.as_paragraph().is_none_or(|paragraph| {
+                paragraph.runs.iter().any(|run| {
+                    run.text
+                        .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+                })
+            })
+        }) {
+            return Ok(false);
+        }
+        let saved_y = self.current_y;
+        let saved_spacing = self.trailing_spacing_after;
+        self.current_y = natural_end + lookahead.space_after;
+        self.trailing_spacing_after = Some(TrailingParagraphSpacing::new(
+            self.current_page_number,
+            self.column_index,
+            self.current_y,
+            lookahead.space_after,
+        ));
+        let result = (|| {
+            let available = bottom - self.current_y;
+            let remaining = if outgoing.is_empty() {
+                0.0
+            } else {
+                self.measure_elements_height(
+                    outgoing,
+                    options,
+                    numbering_part,
+                    counter,
+                    deleted,
+                    outgoing_start,
+                    section,
+                    keep_next::Measure::Whole { past: available },
+                )?
+            };
+            self.current_y += remaining;
+            let available = bottom - self.current_y;
+            let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+            if available < -epsilon {
+                return Ok(false);
+            }
+            let start = self.current_y;
+            let mut columns = continuous.columns.clone();
+            columns.section_top = Some((self.current_page_number, start));
+            let saved_columns = std::mem::replace(&mut self.column_layout, columns);
+            let saved_column = std::mem::replace(&mut self.column_index, 0);
+            self.trailing_spacing_after = None;
+            let fits = (|| {
+                let mut prefix_start = continuous.opening;
+                for &(marker, destination) in &continuous.opening_column_breaks {
+                    let available = bottom - self.current_y;
+                    let before = self.measure_elements_height(
+                        &body.elements[prefix_start..marker],
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        prefix_start,
+                        continuous.section,
+                        keep_next::Measure::Whole { past: available },
+                    )?;
+                    if before > available + epsilon {
+                        return Ok(false);
+                    }
+                    self.current_y = start;
+                    self.column_index = destination;
+                    self.trailing_spacing_after = None;
+                    let Some(paragraph) = body.elements[marker].as_paragraph() else {
+                        return Ok(false);
+                    };
+                    let mut empty = paragraph.clone();
+                    for run in &mut empty.runs {
+                        run.replace_text_range(0..run.text.len(), "");
+                    }
+                    let tail = BodyElement::from_paragraph(empty);
+                    let marker_height = self.measure_elements_height(
+                        std::slice::from_ref(&tail),
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        marker,
+                        continuous.section,
+                        keep_next::Measure::Whole {
+                            past: bottom - start,
+                        },
+                    )?;
+                    self.current_y += marker_height;
+                    prefix_start = marker + 1;
+                }
+                let available = bottom - self.current_y;
+                let opening_height = if prefix_start == continuous.anchor {
+                    0.0
+                } else {
+                    self.measure_elements_height(
+                        &body.elements[prefix_start..continuous.anchor],
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        prefix_start,
+                        continuous.section,
+                        keep_next::Measure::Whole { past: available },
+                    )?
+                };
+                if opening_height > available + epsilon {
+                    return Ok(false);
+                }
+                if continuous.anchor_before_page_end {
+                    return Ok(true);
+                }
+                // The opening occupies column zero. Text after the anchor's
+                // leading column break starts at the section top in its own
+                // column, so the two heights do not add.
+                let Some(paragraph) = body.elements[continuous.anchor].as_paragraph() else {
+                    return Ok(false);
+                };
+                if continuous.leading_columns == 0 {
+                    self.current_y += opening_height;
+                    let measured = self.measure_keep_next_group(
+                        &body.elements[continuous.anchor..=continuous.anchor],
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        continuous.anchor,
+                        continuous.section,
+                    )?;
+                    return Ok(self.current_y + measured <= bottom + epsilon);
+                }
+                self.column_index = (self.column_index + continuous.leading_columns)
+                    .min(self.column_layout.count() - 1);
+                self.current_y = start;
+                let mut anchor = paragraph.clone();
+                for run in &mut anchor.runs {
+                    let n = run
+                        .text
+                        .chars()
+                        .take_while(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                        .count();
+                    if n != 0 {
+                        run.replace_text_range(0..n, "");
+                    }
+                    if !run.text.is_empty() {
+                        break;
+                    }
+                }
+                let tail = BodyElement::from_paragraph(anchor);
+                let measured = self.measure_keep_next_group(
+                    std::slice::from_ref(&tail),
+                    options,
+                    numbering_part,
+                    counter,
+                    deleted,
+                    continuous.anchor,
+                    continuous.section,
+                )?;
+                Ok(start + measured <= bottom + epsilon)
+            })();
+            self.column_layout = saved_columns;
+            self.column_index = saved_column;
+            fits
+        })();
+        self.current_y = saved_y;
+        self.trailing_spacing_after = saved_spacing;
+        result
+    }
+
     /// Gives the look-ahead's text boxes that fit their text the height
     /// they are drawn at (see [`Self::fitted_text_box_height`]), which
     /// `float_lookahead_for` cannot measure.
@@ -763,6 +1410,39 @@ where
         }
     }
 
+    pub(super) fn float_lookahead_wrap_top(
+        &self,
+        lookahead: &FloatLookahead,
+        paragraph_index: usize,
+    ) -> f64 {
+        if !lookahead.crosses_section() {
+            // Ordinary within-section lookahead keeps its existing priority.
+            return f64::NEG_INFINITY;
+        }
+        let anchor_index = paragraph_index + (lookahead.anchor_element - lookahead.source_element);
+        lookahead
+            .objects
+            .iter()
+            .filter_map(|object| {
+                self.floating_object_wrap_exclusion_in_column(
+                    FloatingObjectTarget {
+                        paragraph_index: anchor_index,
+                        run_index: object.run_index,
+                        kind: object.kind,
+                    },
+                    object.width.unwrap_or(lookahead.anchor_line_height),
+                    object.height.unwrap_or(lookahead.anchor_line_height),
+                    &object.layout,
+                    self.current_y,
+                    lookahead.anchor_line_height,
+                    object.anchor_column,
+                    None,
+                )
+                .map(|bounds| bounds.top)
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Wrap exclusions for the next paragraph's objects that this paragraph
     /// must wrap around, given its lines laid out without them. `None` when
     /// none applies.
@@ -783,6 +1463,8 @@ where
         vertical_wrap_leading: f64,
         collision_transforms: &HashMap<usize, FloatingObjectTransform>,
     ) -> Option<Vec<FloatExclusion>> {
+        let anchor_paragraph_index =
+            paragraph_index + (lookahead.anchor_element - lookahead.source_element);
         let last = natural_lines.last()?;
         let text_width = last
             .clusters
@@ -835,7 +1517,9 @@ where
                             object.kind,
                             &object.layout,
                             transform,
-                            Some((self.current_column_x(), self.current_column_width())),
+                            object
+                                .anchor_column
+                                .or(Some((self.current_column_x(), self.current_column_width()))),
                         )
                         .map(|bounds| (bounds, true, page_vertical));
                 }
@@ -851,9 +1535,9 @@ where
                 } else {
                     line_height
                 };
-                self.floating_object_wrap_exclusion(
+                self.floating_object_wrap_exclusion_in_column(
                     FloatingObjectTarget {
-                        paragraph_index: paragraph_index + 1,
+                        paragraph_index: anchor_paragraph_index,
                         run_index: object.run_index,
                         kind: object.kind,
                     },
@@ -862,6 +1546,8 @@ where
                     &object.layout,
                     anchor_top,
                     object_line_height,
+                    object.anchor_column,
+                    None,
                 )
                 .map(|bounds| (bounds, false, page_vertical))
             })
@@ -960,6 +1646,8 @@ mod tests {
         ];
         let mut lookahead = FloatLookahead {
             anchor_element: 1,
+            source_element: 0,
+            continuous_section: None,
             anchor_gap: 0.0,
             anchor_spacing: 0.0,
             anchor_line_height: 14.0,
@@ -976,6 +1664,7 @@ mod tests {
                 layout: text_box.layout.clone(),
                 allow_overlap: None,
                 grouped_square_picture: false,
+                anchor_column: None,
             }],
         };
         renderer.fit_lookahead_text_boxes(&mut lookahead, &elements);

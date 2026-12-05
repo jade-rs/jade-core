@@ -1625,7 +1625,7 @@ fn step_over_struck_text(runs: &[Run], offset: usize, direction: DeleteDirection
 /// there, so a second Backspace after one that tracked a join reaches the
 /// text before that mark. It stops where an untracked one would: at the
 /// edge of a table cell, a note or a text box.
-fn past_struck_content(
+pub(super) fn past_struck_content(
     document: &WordDocument,
     mut at: TextPosition,
     direction: DeleteDirection,

@@ -8,6 +8,7 @@ fn reference_cells() -> Vec<Option<f64>> {
     for (first, last, width) in [
         (0x20, 0x7e, 0.5),
         (0xff61, 0xff9f, 0.5),
+        (0x2010, 0x2010, 1.0),
         (0x3000, 0x30ff, 1.0),
         (0x31f0, 0x31ff, 1.0),
         (0x3200, 0x33ff, 1.0),

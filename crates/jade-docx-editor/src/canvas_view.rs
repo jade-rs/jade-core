@@ -1720,7 +1720,10 @@ impl Drop for RendererDocumentCacheGuard {
 }
 
 impl OffscreenDocumentView {
-    fn inline_image_delete_target(
+    /// The inline picture a collapsed caret's Backspace or Delete takes, and
+    /// the caret offset it leaves: public for the tests.
+    #[doc(hidden)]
+    pub fn inline_image_delete_target(
         word_doc: &WordDocument,
         selection: SelectionRange,
         direction: DeleteDirection,
@@ -1728,60 +1731,16 @@ impl OffscreenDocumentView {
         if !selection.is_collapsed() {
             return None;
         }
-
-        let paragraph = word_doc.paragraph(selection.focus.paragraph)?;
-        let mut offset = 0usize;
-        let mut preceding_whitespace_start: Option<usize> = None;
-        for (run_index, run) in paragraph.runs.iter().enumerate() {
-            if let Some(text_box) = run.text_box.as_ref() {
-                if matches!(text_box.layout.kind, RunImageKind::Inline) {
-                    offset = offset.saturating_add(text_box.text.len());
-                    preceding_whitespace_start = None;
-                }
-            }
-
-            if let Some(image) = run.image.as_ref() {
-                // One already marked deleted is stepped over, as deleted
-                // text is.
-                let deleted = run.revision.as_ref().is_some_and(|mark| mark.is_deletion());
-                if matches!(image.layout.kind, RunImageKind::Inline) && !deleted {
-                    let start = offset;
-                    let visual_start = preceding_whitespace_start.unwrap_or(start);
-                    let should_delete = match direction {
-                        DeleteDirection::Backward => selection.focus.offset == start,
-                        DeleteDirection::Forward => {
-                            selection.focus.offset == start
-                                || selection.focus.offset == visual_start
-                        }
-                    };
-                    if should_delete {
-                        return Some((
-                            FloatingObjectTarget {
-                                paragraph_index: selection.focus.paragraph,
-                                run_index,
-                                kind: FloatingObjectKind::Image,
-                            },
-                            visual_start,
-                        ));
-                    }
-                    preceding_whitespace_start = None;
-                    continue;
-                }
-            }
-
-            let run_start = offset;
-            offset = offset.saturating_add(run.text.len());
-            preceding_whitespace_start =
-                if !run.text.is_empty() && run.text.chars().all(char::is_whitespace) {
-                    Some(run_start)
-                } else if run.text.is_empty() {
-                    preceding_whitespace_start
-                } else {
-                    None
-                };
-        }
-
-        None
+        // The picture the headless path takes, so the canvas and it agree:
+        // tracked, past what is already deleted. An inline text box is left
+        // to the headless path.
+        crate::commands::inline_objects::inline_object_beside_caret(
+            word_doc,
+            selection.focus,
+            direction == DeleteDirection::Backward,
+        )
+        .filter(|(target, _)| target.kind == FloatingObjectKind::Image)
+        .map(|(target, caret)| (target, caret.offset))
     }
 
     fn clear_composition_preview_in_state(
