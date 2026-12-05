@@ -858,6 +858,12 @@ impl SkiaPainter {
         if text.is_empty() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(ch) = text.chars().next().filter(|ch| ch.len_utf8() == text.len()) {
+            let glyph = Self::glyph_for_char(&font.typeface(), ch);
+            self.draw_glyphs(text, &[glyph], font, (x, y), paint, None);
+            return;
+        }
         let glyphs = font.str_to_glyphs_vec(text);
         self.draw_glyphs(text, &glyphs, font, (x, y), paint, None);
     }
@@ -1295,6 +1301,35 @@ impl SkiaPainter {
         })
     }
 
+    fn glyph_for_char(typeface: &Typeface, ch: char) -> u16 {
+        #[cfg(target_os = "macos")]
+        {
+            // CoreText repeats the character map lookup when the same face
+            // is used on another page. The glyph ID is independent of size.
+            const MAX_CACHED_GLYPHS: usize = 8192;
+            thread_local! {
+                static GLYPHS: RefCell<HashMap<(u32, char), u16>> = RefCell::default();
+            }
+            GLYPHS.with(|glyphs| {
+                let mut glyphs = glyphs.borrow_mut();
+                let key = (typeface.unique_id(), ch);
+                if let Some(&glyph) = glyphs.get(&key) {
+                    return glyph;
+                }
+                let glyph = typeface.unichar_to_glyph(ch as i32);
+                if glyphs.len() >= MAX_CACHED_GLYPHS {
+                    glyphs.clear();
+                }
+                glyphs.insert(key, glyph);
+                glyph
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            typeface.unichar_to_glyph(ch as i32)
+        }
+    }
+
     fn matches_font_program(typeface: &Typeface, program: &FontProgram) -> bool {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1358,7 +1393,7 @@ impl SkiaPainter {
         // character with fallback.
         if text
             .chars()
-            .any(|ch| typeface.unichar_to_glyph(ch as i32) == 0)
+            .any(|ch| Self::glyph_for_char(&typeface, ch) == 0)
         {
             return false;
         }
@@ -1781,7 +1816,7 @@ impl SkiaPainter {
         let Some(first) = text.chars().next() else {
             return font;
         };
-        if font.typeface().unichar_to_glyph(first as i32) != 0 {
+        if Self::glyph_for_char(&font.typeface(), first) != 0 {
             return font;
         }
         let style = self.shared.style.borrow();
@@ -1789,7 +1824,7 @@ impl SkiaPainter {
         let covers = |index: usize| {
             fonts
                 .get(index)
-                .is_some_and(|entry| entry.typeface.unichar_to_glyph(first as i32) != 0)
+                .is_some_and(|entry| Self::glyph_for_char(&entry.typeface, first) != 0)
         };
         // The descriptor's later families first, then whichever registered
         // face has the character, nearest the weight and style asked for.
@@ -1843,10 +1878,7 @@ impl SkiaPainter {
             let mut segments = Vec::new();
             for (offset, cluster) in text.grapheme_indices(true) {
                 let shaped = color_emoji::shape(cluster, size, |ch| {
-                    self.font_covering(cluster)
-                        .typeface()
-                        .unichar_to_glyph(ch as i32)
-                        != 0
+                    Self::glyph_for_char(&self.font_covering(cluster).typeface(), ch) != 0
                 });
                 if let Some((font, glyph)) = shaped {
                     segments.extend(self.plain_segments(&text[start..offset]));
@@ -3196,6 +3228,29 @@ mod print_target_tests {
                 .collect::<Vec<_>>(),
             [1, 0]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_single_glyphs_match_skia_per_face() {
+        let plain = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        let script = include_bytes!("../../jade-docx-layout/tests/fixtures/math-script-font.ttf");
+        let plain = SkiaPainter::load_typeface(plain, 0).unwrap();
+        let script = SkiaPainter::load_typeface(script, 0).unwrap();
+        assert_eq!(plain.unichar_to_glyph('s' as i32), 0);
+        assert_ne!(script.unichar_to_glyph('s' as i32), 0);
+        for typeface in [&plain, &script] {
+            for size in [12.0, 24.0] {
+                let font = Font::from_typeface(typeface.clone(), size);
+                for text in ["s", "x", "∫", "𠮷", "\u{fe0f}"] {
+                    let ch = text.chars().next().unwrap();
+                    assert_eq!(
+                        [SkiaPainter::glyph_for_char(typeface, ch)],
+                        font.str_to_glyphs_vec(text).as_slice()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
