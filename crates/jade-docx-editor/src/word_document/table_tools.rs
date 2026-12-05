@@ -3194,6 +3194,25 @@ mod tests {
             ),
             None,
         );
+        let mut annotated = load(&source);
+        for (start_paragraph, start_offset, end_paragraph, end_offset) in
+            [(3, 1, 3, 4), (4, 3, 6, 2)]
+        {
+            apply(
+                &mut annotated,
+                HeadlessCommand::AddComment {
+                    start_paragraph,
+                    start_offset: Some(start_offset),
+                    end_paragraph,
+                    end_offset: Some(end_offset),
+                    text: "Keep this range".into(),
+                    author: Some("Reviewer".into()),
+                    initials: None,
+                    date: Some("2026-12-05T00:00:00Z".into()),
+                },
+            );
+        }
+        let source = annotated.export_docx().unwrap();
         let mut sequential = load(&source);
         sequential.convert_table_to_text(0, "paragraph").unwrap();
         assert!(sequential.defer_table_join_removals(1, 7).is_some());
