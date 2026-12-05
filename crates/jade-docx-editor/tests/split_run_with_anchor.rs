@@ -557,10 +557,18 @@ fn text_of_several_bytes_a_character_keeps_the_drawing_in_place() {
 /// was put at the first's, and a tracked deletion over both kept one.
 #[test]
 fn two_drawings_in_one_run_keep_their_places() {
-    for (name, seed) in [
-        ("two floating", two()),
-        ("inline then floating", inline_then_floating()),
+    // An inline picture is a character of its own, after `AB`; a floating
+    // one takes no place among the characters.
+    for (name, seed, w) in [
+        ("two floating", two(), 0),
+        (
+            "inline then floating",
+            inline_then_floating(),
+            '\u{fffc}'.len_utf8(),
+        ),
     ] {
+        // `at(n)` is the offset after the `n`th letter.
+        let at = |n: usize| if n > 2 { n + w } else { n };
         for (offset, expected) in [
             (1, "AxB|1CD|2GHEF"),
             (3, "AB|1CxD|2GHEF"),
@@ -569,27 +577,29 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: typing at {offset}"),
                 &seed,
-                typing(offset),
+                typing(at(offset)),
                 gives(&[expected]),
             );
         }
         check(
             &format!("{name}: Backspace at 4"),
             &seed,
-            backspace(4),
+            backspace(at(4)),
             gives(&["AB|1C|2GHEF"]),
         );
+        // The selection holds the inline picture's character, not the
+        // floating anchors.
         check(
             &format!("{name}: deleting [1, 5)"),
             &seed,
-            replace(1, 5, ""),
-            gives(&["A|1|2HEF"]),
+            replace(1, at(5), ""),
+            gives(&[if w == 0 { "A|1|2HEF" } else { "A|2HEF" }]),
         );
         for (from, to) in [(0, 1), (1, 5), (0, 8)] {
             check(
                 &format!("{name}: bold [{from}, {to})"),
                 &seed,
-                bold(from, to),
+                bold(at(from), at(to)),
                 gives(&["AB|1CD|2GHEF"]),
             );
         }
@@ -597,7 +607,7 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: Enter at {offset}"),
                 &seed,
-                enter(offset),
+                enter(at(offset)),
                 gives(&expected),
             );
         }
@@ -605,26 +615,26 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: Enter at {offset}"),
                 &seed,
-                enter(offset),
+                enter(at(offset)),
                 gives(&expected),
             );
         }
         check(
             &format!("{name}: tracked typing at 5"),
             &seed,
-            typing(5),
+            typing(at(5)),
             tracked(&["AB|1CD|2G+(x)HEF"], &["AB|1CD|2GxHEF"], &["AB|1CD|2GHEF"]),
         );
         check(
             &format!("{name}: tracked deletion over both"),
             &seed,
-            replace(1, 5, ""),
+            replace(1, at(5), ""),
             tracked(&["A[B][|1][CD][|2][G]HEF"], &["AHEF"], &["AB|1CD|2GHEF"]),
         );
         check(
             &format!("{name}: tracked deletion of everything"),
             &seed,
-            replace(0, 8, ""),
+            replace(0, at(8), ""),
             tracked(&["[AB][|1][CD][|2][GH][EF]"], &[""], &["AB|1CD|2GHEF"]),
         );
     }
@@ -806,4 +816,212 @@ fn adjacent_inline_pictures_in_one_run_have_individual_edit_positions() {
     assert_eq!(export(&session.document), before);
     session.redo();
     assert_eq!(export(&session.document), after);
+}
+
+/// The source of each `w:pict`, `w:object` and `mc:AlternateContent` in
+/// `xml`, in document order, with whether it sits in a `w:del`.
+fn object_sources_marked(xml: &str) -> Vec<(String, bool)> {
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    let is_object = |node: &roxmltree::Node| {
+        node.has_tag_name((W, "pict"))
+            || node.has_tag_name((W, "object"))
+            || node.has_tag_name((MC, "AlternateContent"))
+    };
+    parsed
+        .descendants()
+        .filter(is_object)
+        .filter(|node| !node.ancestors().skip(1).any(|a| is_object(&a)))
+        .map(|node| {
+            let deleted = node.ancestors().any(|a| a.has_tag_name((W, "del")));
+            (xml[node.range()].to_string(), deleted)
+        })
+        .collect()
+}
+
+fn object_sources(xml: &str) -> Vec<String> {
+    object_sources_marked(xml)
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect()
+}
+
+/// `xml`'s object sources that sit in a `w:del`.
+fn deleted_object_sources(xml: &str) -> Vec<String> {
+    object_sources_marked(xml)
+        .into_iter()
+        .filter_map(|(source, deleted)| deleted.then_some(source))
+        .collect()
+}
+
+/// A tracked deletion over objects the model does not edit wraps their
+/// source in `w:del` unchanged: rejecting it gives each back byte for byte,
+/// accepting it removes them, and undo and redo give the package back.
+#[test]
+fn a_tracked_deletion_keeps_unmodelled_object_sources_byte_for_byte() {
+    let both_branches = format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(1),
+        floating(2),
+    );
+    // The range deleted: by default the whole first run.
+    type Range = Option<(usize, usize)>;
+    let cases: Vec<(&str, String, Range)> = vec![
+        ("VML in its own run", body(&[vml()]), Some((0, usize::MAX))),
+        ("VML in text", body(&[t("AB"), vml(), t("CD")]), None),
+        (
+            "VML beside a floating drawing, B..G",
+            body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]),
+            Some((1, 5)),
+        ),
+        (
+            "VML beside a floating drawing, whole run",
+            body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]),
+            None,
+        ),
+        ("object in its own run", body(&[object_preview()]), None),
+        (
+            "object in text",
+            body(&[t("AB"), object_preview(), t("CD")]),
+            None,
+        ),
+        (
+            "object beside a floating drawing",
+            body(&[t("AB"), floating(1), t("CD"), object_preview(), t("GH")]),
+            None,
+        ),
+        (
+            "alternate content with a drawing in both branches",
+            body(&[t("AB"), both_branches.clone(), t("CD")]),
+            None,
+        ),
+        (
+            "alternate content in its own run",
+            body(&[both_branches]),
+            Some((0, usize::MAX)),
+        ),
+    ];
+    for (name, seed, range) in cases {
+        let mut session = common::Session::new(load(&seed));
+        apply(
+            &mut session,
+            json!([{ "type": "start_change_tracking", "author": "Me" }]),
+        );
+        let before = export(&session.document);
+        let sources = object_sources(&common::part(&before, "word/document.xml"));
+        assert!(!sources.is_empty(), "{name}: seed has objects");
+        // The whole first run: everything before the run `EF`.
+        // The whole first run is everything before `EF`; `usize::MAX` is
+        // the paragraph's end.
+        let len = session.document.rendered_paragraph_len(0);
+        let (from, to) = range.unwrap_or((0, len - "EF".len()));
+        let to = to.min(len);
+        apply(&mut session, replace(from, to, ""));
+        let after = export(&session.document);
+        let xml = common::part(&after, "word/document.xml");
+        assert_eq!(object_sources(&xml), sources, "{name}: live");
+        assert_eq!(deleted_object_sources(&xml), sources, "{name}: in w:del");
+        let reopened = export(&common::load(&after));
+        assert_eq!(
+            object_sources(&common::part(&reopened, "word/document.xml")),
+            sources,
+            "{name}: reopened"
+        );
+        for accept in [false, true] {
+            let mut document = common::load(&after);
+            if accept {
+                document.accept_revisions(None, None, None, None).unwrap();
+            } else {
+                document.reject_revisions(None, None, None, None).unwrap();
+            }
+            let decided = common::part(&export(&document), "word/document.xml");
+            let expected = if accept { Vec::new() } else { sources.clone() };
+            let label = if accept { "accepted" } else { "rejected" };
+            assert_eq!(object_sources(&decided), expected, "{name}: {label}");
+            assert!(
+                deleted_object_sources(&decided).is_empty(),
+                "{name}: {label} leaves no deletion"
+            );
+        }
+        session.undo();
+        assert!(export(&session.document) == before, "{name}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{name}: redo");
+    }
+}
+
+/// A legacy object in a run with text and a floating drawing gets a run of
+/// its own; the run's text stays editable around it.
+#[test]
+fn an_object_beside_a_floating_drawing_leaves_the_text_to_the_run() {
+    let seed = body(&[t("AB"), floating(1), t("CD"), object_preview(), t("GH")]);
+    assert_eq!(layout(&export(&load(&seed))), ["AB|1CD{O}GHEF"]);
+    assert_eq!(load(&seed).rendered_paragraph_text(0), "ABCD\u{fffc}GHEF");
+    check(
+        "typing before the drawing",
+        &seed,
+        typing(1),
+        gives(&["AxB|1CD{O}GHEF"]),
+    );
+    check(
+        "typing after the object",
+        &seed,
+        typing(8),
+        gives(&["AB|1CD{O}GxHEF"]),
+    );
+    check(
+        "Enter between the drawing and the object",
+        &seed,
+        enter(3),
+        gives(&["AB|1C", "D{O}GHEF"]),
+    );
+    check(
+        "tracked deletion over both",
+        &seed,
+        replace(1, 8, ""),
+        tracked(&["A[B][|1][CD][{O}][G]HEF"], &["AHEF"], &["AB|1CD{O}GHEF"]),
+    );
+}
+
+/// Moving and resizing a floating picture anchored among its run's text
+/// patches its frame where it is; the run's text stays around it.
+#[test]
+fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let mut session = common::Session::new(load(&one()));
+    session.run(Box::new(TransformObjectCommand::new(
+        FloatingObjectTarget {
+            paragraph_index: 0,
+            run_index: 0,
+            kind: FloatingObjectKind::Image,
+        },
+        FloatingObjectTransform {
+            x: 40.0,
+            y: 30.0,
+            width: 200.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+        },
+    )));
+    let after = export(&session.document);
+    assert_eq!(layout(&after), ["AB|1CDEF"]);
+    let xml = common::part(&after, "word/document.xml");
+    assert!(
+        xml.contains(r#"<wp:extent cx="1905000" cy="952500"/>"#),
+        "{xml}"
+    );
+    assert_eq!(layout(&export(&common::load(&after))), ["AB|1CDEF"]);
+    // Undoing a frame edit writes the frame back from the model, for a
+    // picture in a run of its own too, so only the layout and the extent are
+    // compared.
+    session.undo();
+    let undone = export(&session.document);
+    assert_eq!(layout(&undone), ["AB|1CDEF"]);
+    assert!(common::part(&undone, "word/document.xml")
+        .contains(r#"<wp:extent cx="457200" cy="304800"/>"#));
+    session.redo();
+    assert_eq!(export(&session.document), after, "redo");
 }

@@ -140,9 +140,14 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                     if let Some(run) = runs.pop() {
                         // A run holds at most one inline object in the model,
                         // even when there is no text between its objects.
+                        // Floating drawings stay with the text, each at its
+                        // offset among the run's characters.
                         let split_inline_objects = run.children.len() > 1
                             && run.children.iter().all(|&(_, kind)| {
-                                matches!(kind, ChildKind::InlineObject | ChildKind::Text)
+                                matches!(
+                                    kind,
+                                    ChildKind::InlineObject | ChildKind::Text | ChildKind::Drawing
+                                )
                             });
                         let cuts = run.children.windows(2).filter(|pair| {
                             matches!(pair[0].1, ChildKind::FieldMarker)
