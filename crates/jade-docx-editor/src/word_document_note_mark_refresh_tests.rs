@@ -199,3 +199,47 @@ fn recording_formatting_changes_does_not_reparse_a_notes_part_per_note() {
         );
     }
 }
+#[test]
+fn formatting_undo_opens_note_parts_only_for_bound_run_snapshots() {
+    use crate::commands::set_run_format::SetRunFormatCommand;
+    use crate::commands::Command;
+    use jade_docx_headless_api::HeadlessRunFormat;
+
+    for bound in [false, true] {
+        let mut document = executor::block_on(WordDocument::load(
+            &build_footnote_docx(),
+            &Options {
+                render_footnotes: true,
+                ..Options::default()
+            },
+        ))
+        .unwrap();
+        let index = document.footnote_paragraph_index("2").unwrap();
+        if bound {
+            let (_, raw, id) = document.note_paragraph_xml(index).unwrap();
+            let paragraph = document.paragraph_mut(index).unwrap();
+            *paragraph = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
+        }
+        let range = SelectionRange::new(TextPosition::new(index, 1), TextPosition::new(index, 4));
+        let mut command = SetRunFormatCommand::new(
+            range,
+            HeadlessRunFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut selection = Some(range);
+
+        let parses = || NOTE_PART_PARSES.with(std::cell::Cell::get);
+        let before = parses();
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        command.apply(&mut ctx).unwrap();
+        assert_eq!(parses() - before, usize::from(bound), "backup");
+        assert!(exported_part_xml(ctx.document, "word/footnotes.xml").contains("<w:b/>"));
+
+        let before = parses();
+        command.undo(&mut ctx).unwrap();
+        assert_eq!(parses() - before, usize::from(bound), "undo");
+        assert!(!exported_part_xml(ctx.document, "word/footnotes.xml").contains("<w:b/>"));
+    }
+}

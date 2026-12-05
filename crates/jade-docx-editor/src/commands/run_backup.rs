@@ -2,6 +2,7 @@ use rustc_hash::FxHashMap;
 
 use crate::document::Run;
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
+use crate::word_document::NoteParts;
 
 use super::paragraph_undo::needs_full_run_xml;
 use super::{CommandContext, CommandError, CommandResult};
@@ -32,16 +33,22 @@ pub(crate) fn capture_paragraph_runs(
     }
 
     let mut backups = Vec::with_capacity(end.saturating_sub(start) + 1);
+    let mut notes = NoteParts::default();
     for paragraph_index in start..=end {
         let paragraph = ctx
             .document
             .paragraph(paragraph_index)
             .ok_or(CommandError::ParagraphUnavailable)?;
         let run_xml = if ctx.document.is_note_paragraph_surface(paragraph_index) {
-            ctx.document
-                .note_paragraph_xml(paragraph_index)
-                .map(|(_, raw, _)| capture_run_xml(&raw, &paragraph.runs))
-                .unwrap_or_default()
+            // Ordinary note runs have no part-local XML bindings to save.
+            if paragraph.runs.iter().any(|run| run.node_id.is_some()) {
+                ctx.document
+                    .note_paragraph_xml_in(paragraph_index, &mut notes)
+                    .map(|(raw, _)| capture_run_xml(raw, &paragraph.runs))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         } else {
             ctx.document
                 .raw_document
@@ -74,6 +81,11 @@ pub(crate) fn restore_paragraph_runs(
         paragraph.runs = backup.runs;
         ctx.document
             .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
+        // The sync already wrote the note part. Reopen it only when the
+        // backup has source XML to restore.
+        if backup.run_xml.is_empty() {
+            continue;
+        }
         // The model normalizes some authored properties (for example, a font
         // name shadowed by its theme). Undo must restore that source XML too.
         if ctx
