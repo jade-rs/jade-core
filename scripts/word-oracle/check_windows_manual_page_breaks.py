@@ -2021,7 +2021,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         column_picture_border_variants, consecutive_picture_column_break_variants,
         is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
-        last_wide_picture_column_variants, small_picture_border_variants,
+        last_wide_picture_column_variants, picture_column_break_across_page_variants,
+        small_picture_border_variants,
         three_unequal_picture_column_boundary_variants, three_unequal_picture_column_variants,
         unequal_picture_column_boundary_variants,
         unequal_picture_column_split_variants, unequal_picture_column_variants,
@@ -2069,6 +2070,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _, _ in authored_picture_column_flow_variants())),
         ('proportional-picture-border-double-break', 'a9254146e3b32c22b4988b0244632d65b21b6aa407e8fd21d5019570db6b7f5c',
          (case for case, _ in consecutive_picture_column_break_variants())),
+        ('proportional-picture-border-next-page', '585cfc5d49864c6ad6730fca0475f4bf2d2c16292e26a9d2547868f436b5132e',
+         (case for case, _, _ in picture_column_break_across_page_variants())),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',

@@ -68126,6 +68126,22 @@
     {
       "fixture": "word-windows-picture-join-before-wide-end-double-lead-page-205",
       "docx_sha256": "075586c7b95146caf1845fe1a3a1adb7cf37a02f8b6508ee3b55b82998dc6a27"
+    },
+    {
+      "fixture": "word-windows-picture-box-3-leading-column-breaks",
+      "docx_sha256": "4ed564e6d8ac05cacd8a33f3ced1346b5b8e131e1fe51c75d95965ce8dc17614"
+    },
+    {
+      "fixture": "word-windows-picture-box-4-leading-column-breaks",
+      "docx_sha256": "6f9eadaf1291236ba3a5a2cb1ec40e37268c078be33f37ffe4795fbb3b1e7329"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-3-leading-column-breaks",
+      "docx_sha256": "510224334ea141bb3aa89e991aaf76e70bb7f116cfefc688fbb52904cf548451"
+    },
+    {
+      "fixture": "word-windows-picture-join-before-4-leading-column-breaks",
+      "docx_sha256": "64edadee4db3dbad5e9e95a196b0d49eac5e2d7f8e019b69f8d32883a423e0d3"
     }
   ]
 }
