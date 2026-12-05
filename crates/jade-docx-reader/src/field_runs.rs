@@ -42,7 +42,7 @@ impl ChildKind {
             | b"w:lastRenderedPageBreak" => Self::Text,
             // A drawing with its fallback is one drawing (an inline one when
             // its choice is; see `normalize`).
-            b"w:drawing" | b"mc:AlternateContent" => Self::Drawing,
+            b"w:drawing" | b"w:pict" | b"mc:AlternateContent" => Self::Drawing,
             b"w:object" => Self::InlineObject,
             _ => Self::Other,
         }
@@ -101,12 +101,19 @@ fn may_have_mixed_objects(xml: &[u8]) -> bool {
             .any(|start| !is_standalone_object(xml, start, opening, closing))
     };
     let drawing = b"<w:drawing";
-    let mixed_drawing = memmem::find(xml, drawing).is_some_and(|first| {
+    let pict = b"<w:pict";
+    let first_drawing = memmem::find(xml, drawing);
+    let first_pict = memmem::find(xml, pict);
+    first_drawing.is_some_and(|first| {
         let rest = &xml[first + drawing.len()..];
-        (memmem::find(rest, drawing).is_some() || memmem::find(rest, b"inline").is_some())
+        (first_pict.is_some()
+            || memmem::find(rest, drawing).is_some()
+            || memmem::find(rest, b"inline").is_some())
             && mixed(drawing, b"</w:drawing>")
-    });
-    mixed_drawing || mixed(b"<w:object", b"</w:object>")
+    }) || first_pict.is_some_and(|first| {
+        let rest = &xml[first + pict.len()..];
+        (first_drawing.is_some() || memmem::find(rest, pict).is_some()) && mixed(pict, b"</w:pict>")
+    }) || mixed(b"<w:object", b"</w:object>")
 }
 
 /// Split runs with mixed field markers, inline objects, or multiple drawings.
@@ -229,6 +236,31 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use crate::{docx_xml::attach_document_xml_ids, BodyElement, DocumentParser};
+
+    #[test]
+    fn vml_pictures_keep_their_own_slots_in_mixed_runs() {
+        let modern = "<w:drawing><wp:anchor/></w:drawing>";
+        let legacy = "<w:pict><v:shape/></w:pict>";
+        for (first, second) in [(modern, legacy), (legacy, modern), (legacy, legacy)] {
+            let input = format!(
+                "<w:r><w:rPr><w:b/></w:rPr>{first}<w:t>Between</w:t>{second}<w:t>After</w:t></w:r>"
+            );
+            let first_run = format!("<w:r><w:rPr><w:b/></w:rPr>{first}<w:t>Between</w:t></w:r>");
+            let second_run = format!("<w:r><w:rPr><w:b/></w:rPr>{second}<w:t>After</w:t></w:r>");
+            assert_eq!(super::normalize(&input).unwrap(), first_run + &second_run);
+        }
+    }
+
+    #[test]
+    fn alternate_content_keeps_its_vml_fallback_in_the_same_run() {
+        let xml = concat!(
+            "<w:r><w:t>Before</w:t><mc:AlternateContent>",
+            r#"<mc:Choice Requires="wp14"><w:drawing><wp:anchor/></w:drawing></mc:Choice>"#,
+            "<mc:Fallback><w:pict><v:shape/></w:pict></mc:Fallback>",
+            "</mc:AlternateContent><w:t>After</w:t></w:r>",
+        );
+        assert_eq!(super::normalize(xml).unwrap(), xml);
+    }
 
     #[test]
     fn floating_drawings_keep_their_order_across_a_break() {
