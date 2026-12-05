@@ -2052,6 +2052,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _ in unequal_picture_column_split_variants())),
         ('proportional-picture-border-unequal-three-controls', '360690d591efb2076052e7146ad80b2a2fcfa53889bc3de309098de584a435d7',
          (case for case, _ in three_unequal_picture_column_variants(controls=True))),
+        ('proportional-picture-border-unequal-three-fit', '4267637ae92a45d8ca8711ff2759cc8a1d76e5074f0e246320bbdec236b1dd66',
+         (case for case, _ in three_unequal_picture_column_variants(controls=False))),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
