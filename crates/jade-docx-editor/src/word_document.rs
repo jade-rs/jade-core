@@ -43751,6 +43751,11 @@ impl WordDocument {
         // (see `patch_image_drawing_element`) rather than rebuilt.
         let mut existing_image_drawing: Option<XmlElement> = None;
         let mut image_alternate_content: Option<(XmlElement, usize, usize)> = None;
+        // Where that picture was among the run's text and other children,
+        // for a run that also holds text (a floating picture anchored in
+        // it), which is rebuilt there rather than after the run properties.
+        let mut rebuilt_image_offset = 0;
+        let mut rebuilt_image_child_index = 0;
         let mut preserved_text_box_drawing = false;
         let mut preserved_image_drawing = false;
         // A box saved only as VML, rebuilt as DrawingML: its `w:txbxContent`,
@@ -43785,6 +43790,7 @@ impl WordDocument {
                 if matches!(element.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"));
             let preserved_before = preserved_inline_children.len();
             let rebuilt_before = existing_text_box_drawing.is_some() || vml_text_box_replaced;
+            let image_before = existing_image_drawing.is_some();
             match child {
                 XmlNode::Element(mut element)
                     if matches!(element.name.as_str(), "w:instrText" | "w:delInstrText") =>
@@ -43975,6 +43981,8 @@ impl WordDocument {
                         // into it, so a drag or resize reaches the package and
                         // the picture's effects, a group's shapes or a
                         // SmartArt's references are still there.
+                        rebuilt_image_offset = logical_offset;
+                        rebuilt_image_child_index = preserved_inline_children.len();
                         existing_image_drawing = Some(element);
                     }
                 }
@@ -43992,6 +44000,8 @@ impl WordDocument {
                         if let XmlNode::Element(choice) = &mut element.children[choice_index] {
                             if let XmlNode::Element(drawing) = choice.children.remove(drawing_index)
                             {
+                                rebuilt_image_offset = logical_offset;
+                                rebuilt_image_child_index = preserved_inline_children.len();
                                 existing_image_drawing = Some(drawing);
                             }
                             image_alternate_content = Some((element, choice_index, drawing_index));
@@ -44061,6 +44071,8 @@ impl WordDocument {
                     && (existing_text_box_drawing.is_some() || vml_text_box_replaced)
                 {
                     DrawingSlot::RebuiltTextBox
+                } else if !image_before && existing_image_drawing.is_some() {
+                    DrawingSlot::RebuiltImage
                 } else {
                     DrawingSlot::Taken
                 });
@@ -44086,6 +44098,7 @@ impl WordDocument {
                         preserved_inline_children[index].offset = offset
                     }
                     DrawingSlot::RebuiltTextBox => rebuilt_text_box_offset = offset,
+                    DrawingSlot::RebuiltImage => rebuilt_image_offset = offset,
                     DrawingSlot::Taken => {}
                 }
             }
@@ -44150,6 +44163,23 @@ impl WordDocument {
                 },
             );
         }
+        // A picture anchored among the run's text is rebuilt where it was
+        // there, as a text box is; the text path below writes no picture.
+        if has_serialized_text && !preserved_image_drawing && existing_image_drawing.is_some() {
+            if let Some(image) = run.image.as_ref() {
+                let drawing =
+                    Self::create_image_drawing_element(doc, image, existing_image_drawing.take());
+                let node = Self::wrap_rebuilt_image(drawing, image_alternate_content.take());
+                preserved_inline_children.insert(
+                    rebuilt_image_child_index.min(preserved_inline_children.len()),
+                    PreservedRunChild {
+                        offset: rebuilt_image_offset,
+                        node,
+                        consumed_text: None,
+                    },
+                );
+            }
+        }
         if places_drawings {
             // The text builder places the children in order, each at its
             // offset (`build_run_text_nodes`).
@@ -44163,21 +44193,10 @@ impl WordDocument {
             if let Some(image) = run.image.as_ref().filter(|_| !preserved_image_drawing) {
                 let drawing =
                     Self::create_image_drawing_element(doc, image, existing_image_drawing.take());
-                match image_alternate_content.take() {
-                    Some((mut alternate, choice_index, drawing_index)) => {
-                        if let XmlNode::Element(choice) = &mut alternate.children[choice_index] {
-                            let at = drawing_index.min(choice.children.len());
-                            choice.children.insert(at, XmlNode::Element(drawing));
-                        }
-                        // As for a text box: the fallback describes the
-                        // object before this edit and would be read instead.
-                        alternate.children.retain(|child| {
-                            !matches!(child, XmlNode::Element(element) if element.name == "mc:Fallback")
-                        });
-                        run_element.children.push(XmlNode::Element(alternate));
-                    }
-                    None => run_element.children.push(XmlNode::Element(drawing)),
-                }
+                run_element.children.push(Self::wrap_rebuilt_image(
+                    drawing,
+                    image_alternate_content.take(),
+                ));
             }
             run_element.children.extend(
                 preserved_inline_children
@@ -44206,6 +44225,27 @@ impl WordDocument {
         rebuilt_children.extend(text_nodes);
         run_element.children = rebuilt_children;
         Some((run_element, text_id))
+    }
+
+    /// A rebuilt picture's `w:drawing`, put back in the
+    /// `mc:AlternateContent` choice it was taken out of, if any.
+    fn wrap_rebuilt_image(
+        drawing: XmlElement,
+        alternate_content: Option<(XmlElement, usize, usize)>,
+    ) -> XmlNode {
+        let Some((mut alternate, choice_index, drawing_index)) = alternate_content else {
+            return XmlNode::Element(drawing);
+        };
+        if let XmlNode::Element(choice) = &mut alternate.children[choice_index] {
+            let at = drawing_index.min(choice.children.len());
+            choice.children.insert(at, XmlNode::Element(drawing));
+        }
+        // As for a text box: the fallback describes the object before this
+        // edit and would be read instead.
+        alternate.children.retain(
+            |child| !matches!(child, XmlNode::Element(element) if element.name == "mc:Fallback"),
+        );
+        XmlNode::Element(alternate)
     }
 
     fn create_run_element(
@@ -50375,6 +50415,8 @@ enum DrawingSlot {
     Preserved(usize),
     /// Rebuilt as the run's text box.
     RebuiltTextBox,
+    /// Rebuilt as the run's picture.
+    RebuiltImage,
     /// Taken to be rebuilt in the run's drawing, or dropped.
     Taken,
 }
