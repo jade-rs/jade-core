@@ -1948,6 +1948,8 @@ def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
          (case for case in flexible_picture_variants() if case[3] == 'baseline'), 2),
         ('flexible-text-controls', 'f026f8e2fb489294f90dc22a4cc698758ca00e805e0d94243bf3dee793da8c79',
          (case for case in flexible_text_variants() if case[3] != 'bottom'), 0),
+        ('flexible-text-bottom', '7098960c6c70cfe5eae413aedf45cceace437614793825eb97bec2dd77318a68',
+         (case for case in flexible_text_variants() if case[3] == 'bottom'), 0),
     ):
         check_continuous_text_break_capture(
             group, digest, cases, output_dir, native_executable, system_fonts,

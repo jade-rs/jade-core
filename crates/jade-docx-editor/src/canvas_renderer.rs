@@ -32285,7 +32285,19 @@ where
                         _ => ascent * (1.0 - share) - descent * share,
                     }
                 } else {
-                    alignment_shift(top, bottom)
+                    let shift = alignment_shift(top, bottom);
+                    if !has_inline_object
+                        && !paragraph_style.exact_line_spacing
+                        && paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && paragraph_style.word_grid_line_sizing.is_none()
+                        && alignment_share == Some(1.0)
+                    {
+                        // Bottom alignment shares half the difference in font descents.
+                        shift * 0.5
+                    } else {
+                        shift
+                    }
                 };
                 prepared.text_alignment_shift = shift;
                 prepared.fragment.baseline_shift_px += shift;
