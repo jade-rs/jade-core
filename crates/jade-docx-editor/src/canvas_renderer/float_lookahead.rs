@@ -55,10 +55,7 @@ impl FloatLookahead {
                 object.allow_overlap.is_some()
                     && ((multiple && object.allow_overlap == Some(false))
                         || ((multiple || object.kind == FloatingObjectKind::TextBox)
-                            && object.layout.simple_position.is_none()
-                            && object.layout.position_v.as_ref().is_some_and(|position| {
-                                position.relative_from.as_deref() == Some("line")
-                            })))
+                            && line_positioned(&object.layout)))
             })
     }
 }
@@ -80,11 +77,43 @@ pub(super) struct FloatLookaheadApplied {
     pub(super) natural_height: f64,
 }
 
-/// Square-wrapped floating objects only: the probes show nothing else.
+/// Square-wrapped floating objects.
 fn lookahead_layout(layout: &RunImageLayout) -> bool {
     matches!(layout.kind, RunImageKind::Floating)
         && matches!(layout.wrap, WrapMode::Square)
         && !layout.behind_doc
+}
+
+fn line_positioned(layout: &RunImageLayout) -> bool {
+    layout.simple_position.is_none()
+        && layout
+            .position_v
+            .as_ref()
+            .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
+}
+
+pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {
+    layout.kind == RunImageKind::Floating
+        && layout.wrap == WrapMode::TopAndBottom
+        && !layout.behind_doc
+        && !layout.hidden()
+        && line_positioned(layout)
+}
+
+pub(super) fn has_single_floating_drawing(paragraph: &Paragraph) -> bool {
+    paragraph
+        .runs
+        .iter()
+        .flat_map(|run| {
+            run.image
+                .iter()
+                .map(|image| &image.layout)
+                .chain(run.text_box.iter().map(|text_box| &text_box.layout))
+        })
+        .filter(|layout| layout.kind == RunImageKind::Floating && !layout.hidden())
+        .take(2)
+        .count()
+        == 1
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -154,6 +183,15 @@ where
             return None;
         }
         let anchor = elements.get(anchor_element)?.as_paragraph()?;
+        let windows_modern = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.document_east_asian_rules.compatibility_mode == Some(15);
+        let shape_wraps = |layout: &RunImageLayout| {
+            lookahead_layout(layout)
+                || (windows_modern
+                    && line_top_bottom_shape(layout)
+                    && has_single_floating_drawing(anchor))
+        };
         if !anchor.runs.iter().any(|run| {
             run.image
                 .as_ref()
@@ -161,7 +199,7 @@ where
                 || run
                     .text_box
                     .as_ref()
-                    .is_some_and(|text_box| lookahead_layout(&text_box.layout))
+                    .is_some_and(|text_box| shape_wraps(&text_box.layout))
         }) {
             return None;
         }
@@ -191,7 +229,7 @@ where
             .filter(|(_, run)| run.revision.is_none())
             .filter_map(|(run_index, run)| {
                 if let Some(text_box) = run.text_box.as_ref() {
-                    return lookahead_layout(&text_box.layout).then(|| LookaheadObject {
+                    return shape_wraps(&text_box.layout).then(|| LookaheadObject {
                         run_index,
                         kind: FloatingObjectKind::TextBox,
                         width: text_box.width_px,
@@ -426,43 +464,41 @@ where
         };
         let registered = measurer.object_debug_regions.borrow();
         let column = Some((self.current_column_x(), self.current_column_width()));
-        let exclusions =
-            lookahead
-                .objects
-                .iter()
-                .filter_map(|object| {
-                    let region = registered.iter().find(|region| {
-                        region.run_index == object.run_index
-                            && !region.inline_picture
-                            && region.kind == object.kind
-                            && region.page == self.current_page_number
-                    })?;
-                    let bounds = self.floating_wrap_exclusion_for_transform(
-                        object.kind,
-                        &object.layout,
-                        FloatingObjectTransform {
-                            x: region.x,
-                            y: region.y,
-                            width: region.width,
-                            height: region.height,
-                            rotation_deg: region.rotation_deg,
-                        },
-                        column,
-                    )?;
-                    // Line-relative shapes wrap the preceding paragraph when they
-                    // reach its line box, excluding extra automatic leading below it.
-                    let wrap_end = if lookahead.modern
-                        && object.kind == FloatingObjectKind::TextBox
-                        && object.layout.position_v.as_ref().is_some_and(|position| {
-                            position.relative_from.as_deref() == Some("line")
-                        }) {
-                        natural_end - trailing_auto_leading
-                    } else {
-                        natural_end
-                    };
-                    (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
-                })
-                .collect::<Vec<_>>();
+        let exclusions = lookahead
+            .objects
+            .iter()
+            .filter_map(|object| {
+                let region = registered.iter().find(|region| {
+                    region.run_index == object.run_index
+                        && !region.inline_picture
+                        && region.kind == object.kind
+                        && region.page == self.current_page_number
+                })?;
+                let bounds = self.floating_wrap_exclusion_for_transform(
+                    object.kind,
+                    &object.layout,
+                    FloatingObjectTransform {
+                        x: region.x,
+                        y: region.y,
+                        width: region.width,
+                        height: region.height,
+                        rotation_deg: region.rotation_deg,
+                    },
+                    column,
+                )?;
+                // Line-relative shapes wrap the preceding paragraph when they
+                // reach its line box, excluding extra automatic leading below it.
+                let wrap_end = if lookahead.modern
+                    && object.kind == FloatingObjectKind::TextBox
+                    && line_positioned(&object.layout)
+                {
+                    natural_end - trailing_auto_leading
+                } else {
+                    natural_end
+                };
+                (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
+            })
+            .collect::<Vec<_>>();
         Ok((!exclusions.is_empty()).then_some(exclusions))
     }
 
