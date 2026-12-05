@@ -47,6 +47,14 @@ def keep_next_picture_border_variants():
         yield f'{base}-keep-next-border-{mode}-page-{height}', seed, mode, height
 
 
+def small_picture_border_variants():
+    for (pitch, align), mode, height in product(
+        ((360, 'center'), (480, 'baseline')), ('bottom', 'box', 'join-before', 'join-after'), (146, 157, 172),
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{align}-8'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
 def generate_bordered_pictures(output, fixtures=FIXTURES, *, cases=None, space=2):
     if cases is None:
         cases = bordered_picture_variants()
