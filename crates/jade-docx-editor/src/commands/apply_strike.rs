@@ -121,14 +121,11 @@ impl Command for ApplyStrikeCommand {
                     properties.double_strike = Some(self.enabled && self.double);
                 },
             );
-            ctx.document
-                .sync_paragraph_run_properties(paragraph_index, &restyled);
-            if selects_mark {
-                super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                    ctx.document,
-                    paragraph_index,
-                );
-            }
+            ctx.document.sync_paragraph_run_properties_with_mark(
+                paragraph_index,
+                &restyled,
+                selects_mark,
+            );
         }
 
         *ctx.selection = Some(self.range);

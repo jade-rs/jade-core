@@ -38244,6 +38244,7 @@ impl WordDocument {
                     note.paragraph,
                     runs,
                     DrawingsToUpdate::None,
+                    &mut None,
                 )
             })
         } else {
@@ -42465,7 +42466,7 @@ impl WordDocument {
         tracing::instrument(skip_all, fields(paragraph_index))
     )]
     pub fn sync_paragraph_text(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::All, None);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::All);
     }
 
     /// Synchronizes a text-only edit without rewriting modeled drawing XML.
@@ -42474,16 +42475,12 @@ impl WordDocument {
     /// inserting beside an existing drawing use this path to keep the drawing
     /// subtree byte-for-byte equivalent apart from XML serialization.
     pub(crate) fn sync_paragraph_text_preserving_drawings(&mut self, paragraph_index: usize) {
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None, None);
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
     }
 
     /// Synchronizes an object edit while keeping the other drawings as authored.
     pub(crate) fn sync_object_run(&mut self, paragraph_index: usize, run_index: usize) {
-        self.sync_paragraph_text_with_options(
-            paragraph_index,
-            DrawingsToUpdate::Run(run_index),
-            None,
-        );
+        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::Run(run_index));
     }
 
     /// Synchronizes a character-formatting edit made with
@@ -42499,14 +42496,27 @@ impl WordDocument {
         paragraph_index: usize,
         restyled_runs: &[XmlNodeId],
     ) {
-        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, None);
+        self.sync_paragraph_run_properties_with_mark(paragraph_index, restyled_runs, false);
+    }
+
+    pub(crate) fn sync_paragraph_run_properties_with_mark(
+        &mut self,
+        paragraph_index: usize,
+        restyled_runs: &[XmlNodeId],
+        selects_mark: bool,
+    ) {
+        let sync = NoteParagraphSync {
+            source: None,
+            mark: selects_mark.then_some(paragraph_index),
+        };
+        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, sync);
     }
 
     fn sync_paragraph_run_properties_in(
         &mut self,
         paragraph_index: usize,
         restyled_runs: &[XmlNodeId],
-        note_xml: Option<NoteParagraphXml>,
+        mut note: NoteParagraphSync,
     ) {
         // TC fields have no inline model run. Formatting splits text runs but
         // does not move text, so retain their source offsets and neighboring
@@ -42552,7 +42562,7 @@ impl WordDocument {
                 }
             }
         }
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None, note_xml);
+        self.sync_paragraph_text_in(paragraph_index, DrawingsToUpdate::None, &mut note);
         if !tc_fields.is_empty() {
             if let Some(paragraph_id) = tc_paragraph_id {
                 if let Some(raw) = self.raw_document.as_mut() {
@@ -42562,6 +42572,11 @@ impl WordDocument {
                     raw.rebuild_index_for_subtree(paragraph_id);
                 }
             }
+        }
+        if let Some(index) = note.mark {
+            crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                self, index,
+            );
         }
     }
 
@@ -43114,9 +43129,13 @@ impl WordDocument {
         paragraph_index: usize,
         changes: &[(usize, Option<Rc<str>>)],
         restyled_runs: &[XmlNodeId],
+        selects_mark: bool,
     ) {
-        let note_xml = self.restyle_runs_character_style(paragraph_index, changes);
-        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, note_xml);
+        let note = NoteParagraphSync {
+            source: self.restyle_runs_character_style(paragraph_index, changes),
+            mark: selects_mark.then_some(paragraph_index),
+        };
+        self.sync_paragraph_run_properties_in(paragraph_index, restyled_runs, note);
     }
 
     /// Reads `styles.xml` again after an edit added to it, resolving theme
@@ -43393,12 +43412,20 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
         drawings: DrawingsToUpdate,
-        note_xml: Option<NoteParagraphXml>,
+    ) {
+        self.sync_paragraph_text_in(paragraph_index, drawings, &mut NoteParagraphSync::default());
+    }
+
+    fn sync_paragraph_text_in(
+        &mut self,
+        paragraph_index: usize,
+        drawings: DrawingsToUpdate,
+        note: &mut NoteParagraphSync,
     ) {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             crate::commands::text_edit::normalize_ruby_bases(&mut paragraph.runs);
         }
-        self.sync_paragraph_xml(paragraph_index, drawings, note_xml);
+        self.sync_paragraph_xml(paragraph_index, drawings, note);
         // After the XML sync: it prunes emptied runs, which moves run indices
         // too.
         self.repoint_hosted_text_box_surfaces(paragraph_index);
@@ -43545,7 +43572,7 @@ impl WordDocument {
         &mut self,
         paragraph_index: usize,
         drawings: DrawingsToUpdate,
-        note_xml: Option<NoteParagraphXml>,
+        note: &mut NoteParagraphSync,
     ) {
         if self.paragraph(paragraph_index).is_some_and(|paragraph| {
             paragraph
@@ -43710,7 +43737,7 @@ impl WordDocument {
                     paragraph_ordinal,
                     runs,
                     drawings,
-                    note_xml,
+                    note,
                 );
             }
         }
@@ -43880,11 +43907,20 @@ impl WordDocument {
         paragraph_ordinal: usize,
         runs: Vec<Run>,
         drawings: DrawingsToUpdate,
-        note_xml: Option<NoteParagraphXml>,
+        note: &mut NoteParagraphSync,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
-        if let Some((_, mut raw, paragraph)) = note_xml.filter(|(part, _, _)| part == &part_path) {
-            return self.write_note_paragraph_xml(&part_path, &mut raw, paragraph, runs, drawings);
+        if let Some((_, mut raw, paragraph)) =
+            note.source.take().filter(|(part, _, _)| part == &part_path)
+        {
+            return self.write_note_paragraph_xml(
+                &part_path,
+                &mut raw,
+                paragraph,
+                runs,
+                drawings,
+                &mut note.mark,
+            );
         }
         let existing = self
             .read_xml_part_content(&part_path)
@@ -43925,7 +43961,14 @@ impl WordDocument {
                 )
             })?;
 
-        self.write_note_paragraph_xml(&part_path, &mut notes_doc, paragraph_id, runs, drawings)
+        self.write_note_paragraph_xml(
+            &part_path,
+            &mut notes_doc,
+            paragraph_id,
+            runs,
+            drawings,
+            &mut note.mark,
+        )
     }
 
     fn write_note_paragraph_xml(
@@ -43935,6 +43978,7 @@ impl WordDocument {
         paragraph_id: XmlNodeId,
         mut runs: Vec<Run>,
         drawings: DrawingsToUpdate,
+        mark: &mut Option<usize>,
     ) -> Result<(), String> {
         let old_children = {
             let paragraph_element = notes_doc
@@ -43959,9 +44003,25 @@ impl WordDocument {
         if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
             paragraph_element.children = new_children;
         }
-        notes_doc.rebuild_index_for_subtree(paragraph_id);
+        let mark_written = mark.is_some_and(|index| {
+            let properties = self
+                .paragraph(index)
+                .and_then(|paragraph| paragraph.properties.as_ref())
+                .and_then(|properties| properties.mark_run_properties.as_ref());
+            crate::commands::paragraph_property_sync::try_sync_note_paragraph_mark(
+                notes_doc,
+                paragraph_id,
+                properties,
+            )
+        });
+        if !mark_written {
+            notes_doc.rebuild_index_for_subtree(paragraph_id);
+        }
         let serialized = self.serialize_story_part(notes_doc)?;
         self.upsert_xml_part_content(part_path, serialized);
+        if mark_written {
+            *mark = None;
+        }
         Ok(())
     }
 
@@ -52822,6 +52882,13 @@ pub(crate) struct NoteParts {
 
 /// The notes part path, its parsed XML, and the paragraph's part-local ID.
 type NoteParagraphXml = (String, DocxXmlDocument, XmlNodeId);
+
+#[derive(Default)]
+struct NoteParagraphSync {
+    source: Option<NoteParagraphXml>,
+    /// The surface whose mark still needs to be written.
+    mark: Option<usize>,
+}
 
 /// One note paragraph and its part-local XML, held until the edit is saved.
 pub(crate) struct NoteFieldEdit {
