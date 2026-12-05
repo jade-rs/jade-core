@@ -31400,7 +31400,12 @@ where
                 needs_widow_control
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
-                    && self.column_layout.count() == 2
+                    && self.column_layout.count() > 1
+                    && self
+                        .column_layout
+                        .widths
+                        .windows(2)
+                        .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS)
                     && band_count == 2
                     && lines.len() == 2
                     && matches!(lines[0].break_kind, LineBreakKind::Soft)
@@ -31430,11 +31435,16 @@ where
                     > self.effective_body_bottom()
                         + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
             {
-                // Try the next column for both lines. An oversized pair can
-                // split once it has reached the first column of a new page.
-                self.ensure_space(fit)?;
-                if self.current_page_number == flow.0 && self.column_index != flow.1 {
-                    self.ensure_space(fit + opening)?;
+                // Try the remaining columns for both lines. An oversized pair
+                // can split once it reaches the first column of a new page.
+                let mut required = fit;
+                for _ in flow.1..self.column_layout.count() {
+                    let column = self.column_index;
+                    self.ensure_space(required)?;
+                    if self.current_page_number != flow.0 || self.column_index == column {
+                        break;
+                    }
+                    required = fit + opening;
                 }
                 if borders.incoming.is_none() && flow != (self.current_page_number, self.column_index) {
                     self.current_y += opening;
