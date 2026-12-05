@@ -1008,6 +1008,7 @@ const DARK_MODE_TEXT_COLOR: &str = "#f5f8ff";
 // Word keeps CJK glyph boxes tight to the top of the computed line box.
 // Reserving extra leading below text avoids artificial gaps right after tables.
 const LINE_TOP_LEADING_SHARE: f64 = 0.0;
+const EXACT_LINE_BASELINE_SHARE: f64 = 0.8;
 
 /// Resolve the fraction of a line box's spare leading that sits *above* the
 /// content from a paragraph's `w:textAlignment` token (ECMA-376 Part 1
@@ -24487,7 +24488,7 @@ where
         let exact_line_baseline_share =
             (matches!(text_alignment, None | Some("auto" | "baseline"))
                 && paragraph_style.exact_line_spacing)
-                .then_some(0.8);
+                .then_some(EXACT_LINE_BASELINE_SHARE);
         // Capture a "paragraph start" seek snapshot at the actual paragraph top (after spacing-before).
         // This is used as an anchor for starting re-layout from a dirty paragraph without scanning
         // the prefix paragraphs.
@@ -32234,19 +32235,58 @@ where
                 Some("bottom") => Some(1.0),
                 _ => None,
             };
+            let windows_exact_text_or_raster = paragraph_style.exact_line_spacing
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && (!has_inline_object
+                    || wrapped_line.clusters.iter().all(|cluster| {
+                        cluster.inline_object.is_none()
+                            || inline_images.get(&cluster.start).is_some_and(|(_, image)| {
+                                image.data_uri.is_some()
+                                    && image.shape_group.is_none()
+                                    && !has_ink_strokes(image)
+                                    && image.layout.rotation_deg.unwrap_or(0.0) == 0.0
+                                    && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
+                            })
+                    }));
+            let windows_exact_text_alignment = windows_exact_text_or_raster
+                && alignment_share.is_some()
+                && (has_inline_object || !prepared_segments.is_empty());
+            // Align the requested edge or center to the exact baseline.
+            // Raster height does not move that anchor in Word for Windows.
             let alignment_shift = |top: f64, bottom: f64| {
                 alignment_share
                     .filter(|_| top.is_finite() && bottom.is_finite())
                     .map_or(0.0, |share| {
-                        (min_top_offset - top) * (1.0 - share)
-                            + (max_bottom_offset - bottom) * share
+                        if windows_exact_text_alignment {
+                            -top * (1.0 - share) - bottom * share
+                        } else {
+                            (min_top_offset - top) * (1.0 - share)
+                                + (max_bottom_offset - bottom) * share
+                        }
                     })
             };
             for prepared in &mut prepared_segments {
-                let shift = alignment_shift(
-                    prepared.top_offset - prepared.style.baseline_shift_px,
-                    prepared.bottom_offset - prepared.style.baseline_shift_px,
-                );
+                let top = prepared.top_offset - prepared.style.baseline_shift_px;
+                let bottom = prepared.bottom_offset - prepared.style.baseline_shift_px;
+                let shift = if let Some(share) = alignment_share.filter(|_| windows_exact_text_alignment) {
+                    let descriptor = prepared.glyph_steps.first().map_or_else(
+                        || prepared.style.descriptor_for(ScriptCategory::Latin),
+                        |glyph| prepared.style.resolved.descriptor_for_slot(glyph.font_slot).as_ref(),
+                    );
+                    let (ascent, descent) =
+                        jade_docx_layout::line_metrics::word_windows_exact_alignment_font_box_px(
+                            descriptor,
+                        )
+                        .unwrap_or((-top, bottom));
+                    match paragraph_style.text_alignment.as_deref() {
+                        // Word uses half the descent for bottom-aligned text.
+                        Some("bottom") => -descent * 0.5,
+                        _ => ascent * (1.0 - share) - descent * share,
+                    }
+                } else {
+                    alignment_shift(top, bottom)
+                };
                 prepared.text_alignment_shift = shift;
                 prepared.fragment.baseline_shift_px += shift;
             }
@@ -32276,23 +32316,17 @@ where
             } else {
                 0.0
             };
-            // Ordinary raster pictures use the authored exact baseline.
-            // Other inline objects keep their existing anchor calculation.
-            let exact_line_baseline_share = exact_line_baseline_share.filter(|_| {
-                paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    || !has_inline_object
-                    || wrapped_line.clusters.iter().all(|cluster| {
-                        cluster.inline_object.is_none()
-                            || inline_images.get(&cluster.start).is_some_and(|(_, image)| {
-                                image.data_uri.is_some()
-                                    && image.shape_group.is_none()
-                                    && !has_ink_strokes(image)
-                                    && image.layout.rotation_deg.unwrap_or(0.0) == 0.0
-                                    && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
-                            })
-                    })
-            });
+            let exact_line_baseline_share = if windows_exact_text_alignment
+                || (windows_exact_text_or_raster && has_inline_object)
+            {
+                Some(EXACT_LINE_BASELINE_SHARE)
+            } else {
+                exact_line_baseline_share.filter(|_| {
+                    paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        || !has_inline_object
+                })
+            };
             let top_leading = match exact_line_baseline_share {
                 Some(share) => line_height * share + min_top_offset,
                 None if paragraph_style.exact_line_spacing
@@ -32632,6 +32666,24 @@ where
             ));
             let baseline = top + top_leading - min_top_offset;
             let absolute_top = self.page_offset_y + top;
+            let (paint_top, paint_bottom) = if windows_exact_text_alignment {
+                let text_bounds = prepared_segments.iter().map(|prepared| {
+                    let shift = prepared.text_alignment_shift;
+                    (prepared.top_offset + shift, prepared.bottom_offset + shift)
+                });
+                let object_bounds = wrapped_line.clusters.iter().filter_map(|cluster| {
+                    let (top, bottom) = cluster.inline_object_bounds_px()?;
+                    let shift = alignment_shift(top, bottom);
+                    Some((top + shift, bottom + shift))
+                });
+                text_bounds
+                    .chain(object_bounds)
+                    .fold((min_top_offset, max_bottom_offset), |(top, bottom), bounds| {
+                        (top.min(bounds.0), bottom.max(bounds.1))
+                    })
+            } else {
+                (min_top_offset, max_bottom_offset)
+            };
             // ADVANCE \y puts the line holding it at a position down the page
             // (Word ignores it in headers, footers and notes).
             let advance_line_shift = if paragraph_style
@@ -32673,8 +32725,8 @@ where
                         && band_ink_escapes_band(
                             plan.local_top,
                             plan.local_bottom,
-                            baseline + min_top_offset,
-                            baseline + max_bottom_offset,
+                            baseline + paint_top,
+                            baseline + paint_bottom,
                         )
                     {
                         self.band_redraw_escalate = true;
@@ -33448,8 +33500,13 @@ where
             line_layout.fragments = fragments.into();
 
             let context = self.host.painter();
-            let content_top = baseline + min_top_offset;
-            let content_bottom = content_top + content_height;
+            let content_top = baseline + paint_top;
+            let paint_content_height = if windows_exact_text_alignment {
+                (paint_bottom - paint_top).max(1.0)
+            } else {
+                content_height
+            };
+            let content_bottom = content_top + paint_content_height;
             let (mut ink_above, mut ink_below) = (0.0_f64, 0.0_f64);
             if !paragraph_style.exact_line_spacing {
                 // Thai mark stacks can extend above the nominal box of the
@@ -33485,7 +33542,7 @@ where
             }
             line_layout.content_top = content_top - ink_above;
             line_layout.absolute_content_top = self.page_offset_y + line_layout.content_top;
-            line_layout.content_height = content_height + ink_above + ink_below;
+            line_layout.content_height = paint_content_height + ink_above + ink_below;
 
             // Comment anchors are model offsets (see above).
             let model_line =
@@ -33513,9 +33570,9 @@ where
                 line_layout.content_height,
                 self.host.device_pixel_ratio(),
             );
-            if paragraph_style.exact_line_spacing {
-                // Fixed pitch clips excess content; the ordinary guard grows
-                // to include ink and would defeat that authored constraint.
+            if paragraph_style.exact_line_spacing && !windows_exact_text_alignment {
+                // Follow the exact line box unless Word paints explicitly
+                // aligned text past its fixed pitch.
                 let dpr = self.host.device_pixel_ratio().max(1.0);
                 clip_top = (top * dpr).floor() / dpr;
                 clip_height = ((top + line_height) * dpr).ceil() / dpr - clip_top;

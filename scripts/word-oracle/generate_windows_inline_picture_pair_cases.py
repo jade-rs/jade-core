@@ -81,3 +81,25 @@ def generate_shifted_inline(output, fixtures=FIXTURES):
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
+
+
+def aligned_inline_variants():
+    for alignment, second_height in product(('baseline', 'top', 'center', 'bottom'), (8, 28)):
+        yield f'word-windows-inline-pair-exact-align-{alignment}-{second_height}', alignment, second_height
+
+
+def generate_aligned_inline(output, fixtures=FIXTURES):
+    seed = 'word-windows-mixed-picture-inline-inline-alternate-separate'
+    for name, alignment, second_height in aligned_inline_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        first, alternate, first_inline, second_inline = paragraph_content(xml)
+        first_picture = '<w:r>' + resize(first_inline, 14) + '</w:r>'
+        second_picture = '<w:r>' + resize(second_inline, second_height) + '</w:r>'
+        xml = xml[:first.start()] + first_picture + xml[first.end():alternate.start()] + second_picture + xml[alternate.end():]
+        paragraph = xml.rindex('<w:p>', 0, first.start())
+        close = xml.index('</w:pPr>', paragraph)
+        xml = xml[:close] + f'<w:textAlignment w:val="{alignment}"/>' + xml[close:]
+        parts['word/document.xml'] = xml.encode()
+        write(output / (name + '.docx'), parts)
+        yield name
