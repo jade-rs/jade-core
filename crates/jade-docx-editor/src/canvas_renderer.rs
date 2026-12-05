@@ -26259,6 +26259,23 @@ where
         self.deferred_section_page_break |= section_consumes_final_break;
         let object_only =
             has_inline_objects && run_styles.iter().all(|style| style.inline_object.is_some());
+        let proportional_raster_mark_pitch = (has_inline_objects
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+                .is_some_and(|multiple| multiple > 0.0 && multiple != 1.0))
+        .then(|| {
+            let mark = paragraph
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.mark_run_properties.as_ref());
+            let effective = self.effective_run_properties(paragraph, mark);
+            let style = self.resolve_applied_run_style_cached(effective.as_ref());
+            word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                .map(points_to_px)
+        })
+        .flatten();
         let text_single_line_spacing = !has_inline_objects
             && !layout_text.is_empty()
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -27386,6 +27403,7 @@ where
                     wrap_style,
                     facing_indent.is_some(),
                     paragraph_mark_font_box,
+                    proportional_raster_mark_pitch,
                     object_line_extra_px,
                     minimum_picture_line,
                     &styles,
@@ -30491,7 +30509,7 @@ where
         line: &WrappedLine,
         alignment: Option<f64>,
         inline_images: &HashMap<usize, (usize, &RunImage)>,
-        mark_line_height: f64,
+        mark_line_height: Option<f64>,
         minimum: Option<jade_docx_layout::line_metrics::WordProportionalLineSizing>,
         multiple: f64,
     ) -> Option<text_alignment::FlexibleWordLine> {
@@ -30544,13 +30562,14 @@ where
             previous_font_slot?;
         }
         let content_height = above + below;
-        if multiple != 1.0 && font_pitch == 0.0 {
-            return None;
-        }
         let leading = if font_pitch > 0.0 {
             minimum.map_or(0.0, |spacing| spacing.minimum_extra_above_px(content_height))
         } else {
-            (mark_line_height - content_height).max(0.0)
+            if picture_height <= 0.0 {
+                return None;
+            }
+            font_pitch = mark_line_height?;
+            (font_pitch - content_height).max(0.0)
         };
         // Word varies the text font pitch. The raster box keeps its height.
         // A compressed line also moves the reference relative to the ink
@@ -30575,6 +30594,7 @@ where
         paragraph_style: &ParagraphStyle,
         reapply_facing_indent: bool,
         paragraph_mark_font_box: Option<(f64, f64)>,
+        proportional_raster_mark_pitch: Option<f64>,
         object_line_extra_px: Option<f64>,
         minimum_picture_line: bool,
         run_styles: &[RunStyle],
@@ -31066,7 +31086,11 @@ where
                         line,
                         alignment,
                         inline_images,
-                        line_height,
+                        if proportional {
+                            proportional_raster_mark_pitch
+                        } else {
+                            Some(line_height)
+                        },
                         minimum_spacing,
                         multiple.unwrap_or(1.0),
                     )
