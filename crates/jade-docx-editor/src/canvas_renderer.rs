@@ -31246,7 +31246,6 @@ where
             .filter(|planned| {
                 keep_lines_enabled
                     && band_count > 1
-                    && paragraph_borders.is_none()
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                     && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
@@ -31284,7 +31283,20 @@ where
                 .or(kept_auto_height)
                 .unwrap_or(paragraph_height);
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
+                let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
+                if kept_raster_height.is_some()
+                    && flow != (self.current_page_number, self.column_index)
+                {
+                    if let Some(borders) = paragraph_borders
+                        .as_ref()
+                        .filter(|borders| borders.incoming.is_none())
+                    {
+                        // The opening edge was reserved before the whole
+                        // paragraph moved to this page or column.
+                        self.current_y += borders.incoming_divider_extent();
+                    }
+                }
                 keep_lines_handled = true;
             }
         }
