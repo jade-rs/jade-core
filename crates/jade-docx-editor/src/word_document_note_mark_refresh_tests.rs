@@ -160,3 +160,42 @@ fn deciding_formatting_changes_does_not_reparse_the_notes_part_per_revision() {
         );
     }
 }
+
+fn note_part_parses_for_recorded_formatting(notes: usize, edit_note: bool) -> usize {
+    let mut executor = CommandExecutor::new();
+    let (mut document, body) = tracked_hello_with_footnotes(notes, &mut executor);
+    let (paragraph, end) = if edit_note {
+        let index = (0..document.paragraph_count())
+            .find(|&index| document.is_note_paragraph_surface(index))
+            .unwrap();
+        let end = document
+            .model_to_rendered_text_position(TextPosition::new(index, 3))
+            .offset;
+        (index, end)
+    } else {
+        (body, 1)
+    };
+    let before = NOTE_PART_PARSES.with(|parses| parses.get());
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "apply_bold", "start_paragraph": paragraph, "start_offset": 0,
+                 "end_paragraph": paragraph, "end_offset": end }]),
+    );
+    let parses = NOTE_PART_PARSES.with(|parses| parses.get()) - before;
+    let stamps = document.formatting_revision_snapshots();
+    assert!(!stamps.is_empty());
+    assert!(stamps.iter().all(|stamp| stamp.paragraph == paragraph));
+    parses
+}
+
+#[test]
+fn recording_formatting_changes_does_not_reparse_a_notes_part_per_note() {
+    for edit_note in [false, true] {
+        assert_eq!(
+            note_part_parses_for_recorded_formatting(2, edit_note),
+            note_part_parses_for_recorded_formatting(12, edit_note),
+            "edit_note={edit_note}"
+        );
+    }
+}

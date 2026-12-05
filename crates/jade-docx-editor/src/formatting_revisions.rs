@@ -65,6 +65,12 @@ fn signature(element: Option<&XmlElement>) -> String {
 
 type RunChanges = HashMap<XmlNodeId, (Box<crate::document::RunPropertiesChange>, XmlElement)>;
 
+/// The paragraph model and note parts before a tracked formatting command.
+pub(crate) struct FormattingBefore {
+    paragraphs: Vec<(usize, Paragraph, Option<NoteKind>)>,
+    notes: NoteParts,
+}
+
 /// Note XML is reparsed on each edit. Bind only a temporary paragraph clone:
 /// storing these part-local IDs on the live model would alias body IDs.
 pub(super) fn bind_note_paragraph(
@@ -328,69 +334,79 @@ fn record_paragraph_changes(
 }
 
 impl WordDocument {
-    pub(crate) fn formatting_before(&self) -> Vec<(usize, Paragraph, Option<DocxXmlDocument>)> {
-        (0..self.paragraph_count())
+    pub(crate) fn formatting_before(&self) -> FormattingBefore {
+        let mut notes = NoteParts::default();
+        let paragraphs = (0..self.paragraph_count())
             .filter_map(|index| {
                 let paragraph = self.paragraph(index)?;
-                if self.is_note_paragraph_surface(index) {
-                    let (_, raw, id) = self.note_paragraph_xml(index)?;
-                    Some((index, bind_note_paragraph(paragraph, &raw, id), Some(raw)))
+                if let Some(ParagraphSurface::Note { kind, .. }) =
+                    self.paragraph_surfaces.get(index)
+                {
+                    let (raw, id) = self.note_paragraph_xml_in(index, &mut notes)?;
+                    Some((index, bind_note_paragraph(paragraph, raw, id), Some(*kind)))
                 } else {
                     Some((index, paragraph.clone(), None))
                 }
             })
-            .collect()
+            .collect();
+        FormattingBefore { paragraphs, notes }
     }
 
     pub(crate) fn record_formatting_changes(
         &mut self,
-        before: &[(usize, Paragraph, Option<DocxXmlDocument>)],
+        before: &FormattingBefore,
         old_raw: &DocxXmlDocument,
     ) -> Result<(), String> {
         let Some(session) = self.recording_revision_session() else {
             return Ok(());
         };
         let mut seen_ids = std::collections::HashSet::new();
-        for (index, old, old_note_raw) in before {
+        let mut notes = NoteParts::default();
+        for (index, old, kind) in &before.paragraphs {
             let Some(mut current) = self.paragraph(*index).cloned() else {
                 continue;
             };
-            let mut changes = if let Some(old_raw) = old_note_raw {
-                let (part, mut raw, id) = self
-                    .note_paragraph_xml(*index)
+            let (old_raw, raw) = if let Some(kind) = kind {
+                let old_part = match kind {
+                    NoteKind::Footnote => &before.notes.footnotes,
+                    NoteKind::Endnote => &before.notes.endnotes,
+                };
+                let (_, old_raw) = old_part
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("original note XML is missing")?;
+                let (raw, id) = self
+                    .note_paragraph_xml_mut_in(*index, &mut notes)
                     .ok_or("note paragraph XML is missing")?;
-                current = bind_note_paragraph(&current, &raw, id);
-                let changes = record_paragraph_changes(
-                    old,
-                    &current,
-                    old_raw,
-                    &mut raw,
-                    &session,
-                    &mut self.next_revision_id,
-                    &mut seen_ids,
-                );
-                self.upsert_xml_part_content(
-                    &part,
-                    raw.to_string().map_err(|error| error.to_string())?,
-                );
-                changes
+                current = bind_note_paragraph(&current, raw, id);
+                (old_raw, raw)
             } else {
                 let Some(raw) = self.raw_document.as_mut() else {
                     continue;
                 };
-                record_paragraph_changes(
-                    old,
-                    &current,
-                    old_raw,
-                    raw,
-                    &session,
-                    &mut self.next_revision_id,
-                    &mut seen_ids,
-                )
+                (old_raw, raw)
             };
-            let mark_parent = self
-                .paragraph_xml_element(*index)
-                .and_then(|p| child(&p, "w:pPr").map(|p| p.id));
+            let mut changes = record_paragraph_changes(
+                old,
+                &current,
+                old_raw,
+                raw,
+                &session,
+                &mut self.next_revision_id,
+                &mut seen_ids,
+            );
+            let paragraph_properties = current
+                .node_id
+                .and_then(|id| raw.element(id))
+                .and_then(|paragraph| child(paragraph, "w:pPr"));
+            let mark_parent = paragraph_properties.map(|properties| properties.id);
+            let note_change = kind.map(|_| {
+                let change = paragraph_properties.and_then(|props| child(props, "w:pPrChange"));
+                (
+                    change.is_some(),
+                    change.and_then(|change| attr(change, "w:author")),
+                )
+            });
             // Preserve the stamp in the semantic model too: the next run
             // serialization must not erase a direct OOXML property revision.
             if let Some(paragraph) = self.paragraph_mut(*index) {
@@ -425,21 +441,27 @@ impl WordDocument {
                     }
                 }
             }
-            if old_note_raw.is_some() {
-                let change = self.paragraph_xml_element(*index).and_then(|p| {
-                    child(&p, "w:pPr")
-                        .and_then(|p| child(p, "w:pPrChange"))
-                        .cloned()
-                });
+            if let Some((has_change, author)) = note_change {
                 if let Some(paragraph) = self.paragraph_mut(*index) {
                     let props = paragraph.properties.get_or_insert_with(Default::default);
-                    props.has_format_change = change.is_some();
-                    props.format_change_author = change
-                        .as_ref()
-                        .and_then(|c| attr(c, "w:author"))
-                        .map(Into::into);
+                    props.has_format_change = has_change;
+                    props.format_change_author = author.map(Into::into);
                 }
             }
+        }
+        self.write_formatting_note_parts(notes)
+    }
+
+    /// Serializes each note part once after the revision pass.
+    fn write_formatting_note_parts(&mut self, notes: NoteParts) -> Result<(), String> {
+        for (part, raw) in [notes.footnotes, notes.endnotes]
+            .into_iter()
+            .filter_map(Option::flatten)
+        {
+            self.upsert_xml_part_content(
+                &part,
+                raw.to_string().map_err(|error| error.to_string())?,
+            );
         }
         Ok(())
     }
@@ -647,15 +669,7 @@ impl WordDocument {
                 }
             }
         }
-        for (part, raw) in [note_parts.footnotes, note_parts.endnotes]
-            .into_iter()
-            .filter_map(Option::flatten)
-        {
-            self.upsert_xml_part_content(
-                &part,
-                raw.to_string().map_err(|error| error.to_string())?,
-            );
-        }
+        self.write_formatting_note_parts(note_parts)?;
         if !selected.is_empty() {
             self.refresh_formatting_from_xml()?;
             self.refresh_revision_counter();
