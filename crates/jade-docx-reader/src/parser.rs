@@ -12322,8 +12322,8 @@ mod tests {
                 .read_event_into(&mut reference_buf)
                 .map_err(|err| err.to_string());
             assert_eq!(actual, expected, "{xml:?}");
-            assert_eq!(source.0.buffer_position(), reference.buffer_position());
-            assert_eq!(source.0.error_position(), reference.error_position());
+            assert_eq!(source.reader.buffer_position(), reference.buffer_position());
+            assert_eq!(source.reader.error_position(), reference.error_position());
             if matches!(actual, Err(_) | Ok(Event::Eof)) {
                 break;
             }
