@@ -130,3 +130,45 @@ def generate_fixed_picture_break_anchor_order_cases(output, fixtures=FIXTURES):
         ).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def fixed_picture_combined_break_run_variants():
+    for kind, mode, position in product(('page', 'column'), (14, 15), (0, 1)):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-{kind}-leading-compat{mode}'
+        order = ('before', 'after')[position]
+        yield f'{seed}-same-run-{order}-break', seed, 1, position, True
+
+
+def fixed_picture_consecutive_page_break_variants():
+    for mode, position in product((14, 15), range(3)):
+        seed = f'word-windows-edge-fixed-top-bottom-flow-page-leading-compat{mode}'
+        yield f'{seed}-double-break-drawing-position{position}', seed, 2, position, False
+
+
+def generate_fixed_picture_break_sequences(output, variants, fixtures):
+    for name, seed, break_count, position, combine_run in variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        drawing = re.search(DRAWING_RUN, text)
+        hard_break = re.search(r'<w:r><w:br w:type="(?:page|column)"/></w:r>', text)
+        assert hard_break is not None and drawing is not None and hard_break.end() < drawing.start(), name
+        drawing_run, break_run = drawing[0], hard_break[0]
+        if combine_run:
+            drawing_run = drawing_run.removeprefix('<w:r>').removesuffix('</w:r>')
+            break_run = break_run.removeprefix('<w:r>').removesuffix('</w:r>')
+        sequence = break_run * position + drawing_run + break_run * (break_count - position)
+        if combine_run:
+            sequence = '<w:r>' + sequence + '</w:r>'
+        parts['word/document.xml'] = (
+            text[:hard_break.start()] + sequence + text[hard_break.end():drawing.start()] + text[drawing.end():]
+        ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_fixed_picture_combined_break_run_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_break_sequences(output, fixed_picture_combined_break_run_variants, fixtures)
+
+
+def generate_fixed_picture_consecutive_page_break_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_break_sequences(output, fixed_picture_consecutive_page_break_variants, fixtures)
