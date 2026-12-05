@@ -1430,6 +1430,18 @@ def check_mixed_vertical_wrap(output_dir, native_executable, system_fonts):
     )
 
 
+def check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import short_mixed_wrap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'short-mixed-vertical-wrap' / f'word-{WORD_VERSION}.zip',
+        'c79c9af6f3a1dbb4d5e710c2bfe527bc420fa4bc8fa9a1aafd3443f7fc1a2637',
+        {name for name, *_ in short_mixed_wrap_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1600,6 +1612,7 @@ def check(output_dir, native_executable, system_fonts):
     check_line_top_bottom_offsets(output_dir, native_executable, system_fonts)
     check_mixed_vertical_wrap_controls(output_dir, native_executable, system_fonts)
     check_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
+    check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
