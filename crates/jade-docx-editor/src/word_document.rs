@@ -39,7 +39,8 @@ use crate::document::{
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
-    attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
+    attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
+    is_transparent_run_container,
     paragraph_run_alternates, selected_run_alternate, DocxXmlDocument, DocxXmlError, XmlAttribute,
     XmlElement, XmlNode, XmlNodeId,
 };
@@ -38069,8 +38070,7 @@ impl WordDocument {
         )
     }
 
-    /// Bind the note model to its fresh XML before counting editable paragraphs.
-    /// Display equations have `w:p` wrappers but no editable paragraph surface.
+    /// Resolve editable note paragraphs against their fresh part XML.
     fn note_paragraph_element_ids(
         &self,
         kind: NoteKind,
@@ -38078,22 +38078,6 @@ impl WordDocument {
         note_xml: &XmlElement,
         raw: &DocxXmlDocument,
     ) -> Vec<XmlNodeId> {
-        fn collect(blocks: &[BodyElement], ids: &mut Vec<XmlNodeId>) -> Option<()> {
-            for block in blocks {
-                match block {
-                    BodyElement::Paragraph(paragraph) => ids.push(paragraph.node_id?),
-                    BodyElement::Table(table) => {
-                        for row in &table.rows {
-                            for cell in &row.cells {
-                                collect(&cell.blocks, ids)?;
-                            }
-                        }
-                    }
-                    BodyElement::Math(_) => {}
-                }
-            }
-            Some(())
-        }
         let Some(note) = self
             .document
             .as_ref()
@@ -38101,14 +38085,7 @@ impl WordDocument {
         else {
             return Vec::new();
         };
-        let mut blocks = note.body.clone();
-        clear_block_xml_ids(&mut blocks);
-        attach_block_xml_ids(&mut blocks, note_xml, raw);
-        let mut ids = Vec::new();
-        if collect(&blocks, &mut ids).is_none() {
-            return Vec::new();
-        }
-        ids
+        block_paragraph_xml_ids(&note.body, note_xml, raw).unwrap_or_default()
     }
 
     pub(crate) fn note_paragraph_xml(
