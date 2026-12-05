@@ -1637,62 +1637,53 @@ pub(crate) fn merge_run_properties(target: &mut RunProperties, source: &RunPrope
     }
 }
 
-fn split_run_into_break_segments(run: Run) -> Vec<Run> {
+fn needs_break_split(run: &Run) -> bool {
     // A source run keeps its raw XML identity, including whether Word encoded
-    // an existing newline as w:cr or w:br. Newly authored runs are split below.
-    if (!run.text.contains('\n')
-        && !run.text.contains(PAGE_BREAK_STR)
-        && !run.text.contains(crate::document::COLUMN_BREAK_CHAR))
-        || run.node_id.is_some()
-        || run.image.is_some()
-        || run.text_box.is_some()
-        || run.math.is_some()
-        || run.field.is_some()
-    {
-        return vec![run];
-    }
+    // an existing newline as w:cr or w:br.
+    run.node_id.is_none()
+        && run.image.is_none()
+        && run.text_box.is_none()
+        && run.math.is_none()
+        && run.field.is_none()
+        && (run.text.contains('\n')
+            || run.text.contains(PAGE_BREAK_STR)
+            || run.text.contains(crate::document::COLUMN_BREAK_CHAR))
+}
 
-    let mut segments = Vec::new();
-    let mut template = run.clone();
-    template.node_id = None;
-    template.text_node_id = None;
-
+fn append_break_segments(mut run: Run, segments: &mut Vec<Run>) {
+    run.text_node_id = None;
     let mut start = 0;
     for (offset, ch) in run.text.char_indices() {
         if ch == '\n' || ch == PAGE_BREAK_CHAR || ch == crate::document::COLUMN_BREAK_CHAR {
             if start < offset {
-                segments.push(template.with_text_range(start..offset));
+                segments.push(run.with_text_range(start..offset));
             }
             let end = offset + ch.len_utf8();
-            segments.push(template.with_text_range(offset..end));
+            segments.push(run.with_text_range(offset..end));
             start = end;
         }
     }
     if start < run.text.len() {
-        segments.push(template.with_text_range(start..run.text.len()));
-    }
-
-    if segments.is_empty() {
-        vec![run]
-    } else {
-        segments
+        segments.push(run.with_text_range(start..run.text.len()));
     }
 }
 
 /// ランに含まれるソフト改行 (`\n`) や手動改ページ (`PAGE_BREAK_CHAR`) を専用ランへ分割する。
 #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
 pub fn normalize_break_runs(runs: &mut Vec<Run>) {
-    if runs.iter().all(|run| {
-        !run.text.contains('\n')
-            && !run.text.contains(PAGE_BREAK_STR)
-            && !run.text.contains(crate::document::COLUMN_BREAK_CHAR)
-    }) {
+    let Some(first_split) = runs.iter().position(needs_break_split) else {
         return;
-    }
+    };
 
     let mut normalized = Vec::with_capacity(runs.len());
-    for run in runs.drain(..) {
-        normalized.extend(split_run_into_break_segments(run));
+    let mut source = std::mem::take(runs).into_iter();
+    normalized.extend(source.by_ref().take(first_split));
+    for run in source {
+        if needs_break_split(&run) {
+            append_break_segments(run, &mut normalized);
+        } else {
+            normalized.push(run);
+        }
     }
     *runs = normalized;
 }
@@ -1903,6 +1894,20 @@ mod tests {
             ruby_layout(&runs),
             [("Y", Some(false)), ("b", None), ("Z", Some(false))]
         );
+    }
+
+    #[test]
+    fn normalize_break_runs_reuses_the_buffer_for_authored_breaks() {
+        let mut authored_break = text_run("\n");
+        authored_break.node_id = Some(XmlNodeId::new(7));
+        let mut runs = vec![text_run("Before"), authored_break, text_run("After")];
+        let source = runs.as_ptr();
+
+        normalize_break_runs(&mut runs);
+
+        assert_eq!(runs.as_ptr(), source);
+        assert_eq!(runs[1].node_id, Some(XmlNodeId::new(7)));
+        assert_eq!(runs[1].text, "\n");
     }
 
     #[test]
