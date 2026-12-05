@@ -1231,7 +1231,15 @@ impl DocumentParser {
                                 hyperlink: hyperlink_stack.last().cloned(),
                                 node_id: None,
                                 text_node_id: None,
-                                text_controls: None,
+                                text_controls: crate::field_runs::keeps_trailing_floating_drawing(
+                                    e,
+                                )
+                                .then(|| {
+                                    Box::new(RunTextControls {
+                                        trailing_floating_drawing: true,
+                                        ..Default::default()
+                                    })
+                                }),
                                 revision_node_id: None,
                                 comment_reference_ids: Vec::new(),
                                 footnote_reference_ids: Vec::new(),

@@ -48982,6 +48982,7 @@ impl WordDocument {
                     literal_soft_hyphens: literal_offsets,
                     break_clears,
                     object_offsets: Vec::new(),
+                    trailing_floating_drawing: false,
                 })
             });
         Some((combined, pieces.len()))

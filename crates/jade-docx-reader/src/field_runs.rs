@@ -4,14 +4,49 @@
 use std::{borrow::Cow, ops::Range};
 
 use memchr::{memmem, memrchr};
-use quick_xml::{events::Event, Reader};
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader, Writer,
+};
+
+const DRAWING_AFFINITY_NS: &[u8] = b"urn:jade:drawing-affinity:v1";
+const MC_NS: &[u8] = b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 struct Run {
     depth: usize,
     opening: Range<usize>,
     properties: Option<Range<usize>>,
-    child: Option<(usize, ChildKind)>,
-    children: Vec<(usize, ChildKind)>,
+    child: Option<Child>,
+    children: Vec<Child>,
+}
+
+struct Child {
+    start: usize,
+    kind: ChildKind,
+    adds_text: bool,
+    text_start: Option<(usize, bool)>,
+}
+
+impl Child {
+    fn start(element: &BytesStart, start: usize, content: usize) -> Self {
+        let name = element.name();
+        let name = name.as_ref();
+        let kind = ChildKind::from_name(name);
+        let text_start = matches!(name, b"w:t" | b"w:delText").then(|| {
+            let preserve = element.attributes().flatten().any(|attr| {
+                attr.key.as_ref() == b"xml:space" && attr.value.as_ref() == b"preserve"
+            });
+            (content, preserve)
+        });
+        Self {
+            start,
+            kind,
+            adds_text: kind == ChildKind::Text
+                && name != b"w:lastRenderedPageBreak"
+                && text_start.is_none(),
+            text_start,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,12 +85,105 @@ impl ChildKind {
 }
 
 impl Run {
-    fn finish_child(&mut self, start: usize, end: usize, kind: ChildKind) {
-        if kind == ChildKind::Properties {
-            self.properties = Some(start..end);
+    fn finish_child(&mut self, mut child: Child, end: usize, content_end: usize, xml: &str) {
+        if child.kind == ChildKind::Properties {
+            self.properties = Some(child.start..end);
         } else {
-            self.children.push((start, kind));
+            if let Some((start, preserve)) = child.text_start {
+                let content = &xml[start..content_end.max(start)];
+                child.adds_text = if preserve {
+                    !content.is_empty()
+                } else {
+                    !content.trim().is_empty()
+                };
+            }
+            self.children.push(child);
         }
+    }
+}
+
+/// The generated run may start at the same offset as following text even
+/// though its drawing was at the end of its original, authored run.
+pub(crate) fn keeps_trailing_floating_drawing(element: &BytesStart) -> bool {
+    if memmem::find(element.as_ref(), DRAWING_AFFINITY_NS).is_none() {
+        return false;
+    }
+    let Some(namespace) = element.attributes().flatten().find(|attr| {
+        attr.key.as_ref().starts_with(b"xmlns:") && attr.value.as_ref() == DRAWING_AFFINITY_NS
+    }) else {
+        return false;
+    };
+    let prefix = &namespace.key.as_ref()[b"xmlns:".len()..];
+    element.attributes().flatten().any(|attr| {
+        attr.key.as_ref().strip_prefix(prefix) == Some(b":trailing") && attr.value.as_ref() == b"1"
+    })
+}
+
+fn trailing_drawing_opening(opening: &str) -> quick_xml::Result<String> {
+    let Event::Start(source) = Reader::from_str(opening).read_event()? else {
+        unreachable!("a source run opening is a start tag");
+    };
+    let attributes = source.attributes().collect::<Result<Vec<_>, _>>()?;
+    let prefix = std::iter::once("jdrawing".to_string())
+        .chain((1..).map(|index| format!("jdrawing{index}")))
+        .find(|prefix| {
+            let declaration = format!("xmlns:{prefix}");
+            let qualified = format!("{prefix}:");
+            !attributes.iter().any(|attr| {
+                attr.key.as_ref() == declaration.as_bytes()
+                    || attr.key.as_ref().starts_with(qualified.as_bytes())
+            })
+        })
+        .expect("an unused namespace prefix");
+    let decl = format!("xmlns:{prefix}");
+    let trailing = format!("{prefix}:trailing");
+    let mut run = BytesStart::new("w:r");
+    let mut ignorable = Vec::new();
+    let mut declares_mc = false;
+    for attribute in attributes {
+        match attribute.key.as_ref() {
+            b"mc:Ignorable" => ignorable.extend_from_slice(&attribute.value),
+            key => {
+                declares_mc |= key == b"xmlns:mc";
+                run.push_attribute(attribute);
+            }
+        }
+    }
+    if !declares_mc {
+        run.push_attribute((b"xmlns:mc".as_slice(), MC_NS));
+    }
+    if !ignorable.is_empty() {
+        ignorable.push(b' ');
+    }
+    ignorable.extend_from_slice(prefix.as_bytes());
+    run.push_attribute((b"mc:Ignorable".as_slice(), ignorable.as_slice()));
+    run.push_attribute((decl.as_bytes(), DRAWING_AFFINITY_NS));
+    run.push_attribute((trailing.as_bytes(), b"1".as_slice()));
+    let mut writer = Writer::new(Vec::new());
+    writer.write_event(Event::Start(run))?;
+    Ok(String::from_utf8(writer.into_inner()).expect("a UTF-8 run opening"))
+}
+
+fn drawing_cuts(children: &[Child], cuts: &mut Vec<(usize, bool)>) {
+    let mut previous: Option<(usize, usize)> = None;
+    let mut offset = 0;
+    let end = children.iter().filter(|child| child.adds_text).count();
+    for (index, child) in children.iter().enumerate() {
+        if child.kind == ChildKind::Drawing {
+            if let Some((earlier, earlier_offset)) = previous {
+                if earlier_offset == offset && offset < end && earlier > 0 {
+                    // A group inside the text all follows a split at its
+                    // anchor. Keep its first drawing off the preceding run.
+                    let start = children[earlier].start;
+                    if cuts.last().is_none_or(|&(position, _)| position != start) {
+                        cuts.push((start, false));
+                    }
+                }
+                cuts.push((child.start, offset > 0 && offset == end));
+            }
+            previous = Some((index, offset));
+        }
+        offset += usize::from(child.adds_text);
     }
 }
 
@@ -128,12 +256,17 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             Event::Start(element) => {
                 if let Some(run) = runs.last_mut() {
                     if depth == run.depth {
-                        run.child = Some((start, ChildKind::from_name(element.name().as_ref())));
+                        run.child = Some(Child::start(&element, start, end));
                     } else if element.local_name().as_ref() == b"inline" {
                         // `wp:inline` directly in the `w:drawing`, or in the
                         // drawing of an `mc:AlternateContent` choice.
-                        if let Some((child_start, kind @ ChildKind::Drawing)) = run.child.as_mut() {
-                            let alternate = xml[*child_start..].starts_with("<mc:AlternateContent");
+                        if let Some(Child {
+                            start,
+                            kind: kind @ ChildKind::Drawing,
+                            ..
+                        }) = run.child.as_mut()
+                        {
+                            let alternate = xml[*start..].starts_with("<mc:AlternateContent");
                             let at = if alternate { 3 } else { 1 };
                             if depth == run.depth + at {
                                 *kind = ChildKind::InlineObject;
@@ -154,7 +287,7 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             }
             Event::Empty(element) => {
                 if let Some(run) = runs.last_mut().filter(|run| depth == run.depth) {
-                    run.finish_child(start, end, ChildKind::from_name(element.name().as_ref()));
+                    run.finish_child(Child::start(&element, start, end), end, end, xml);
                 }
             }
             Event::End(element) => {
@@ -164,44 +297,67 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                         // several drawings share a run, split before the next
                         // drawing so none overwrites the first in the model.
                         let split_inline_objects = run.children.len() > 1
-                            && run.children.iter().all(|&(_, kind)| {
+                            && run.children.iter().all(|child| {
                                 matches!(
-                                    kind,
+                                    child.kind,
                                     ChildKind::InlineObject | ChildKind::Text | ChildKind::Drawing
                                 )
                             });
-                        let mut has_floating_drawing = false;
+                        let mut cuts = Vec::new();
+                        let boundaries =
+                            run.children
+                                .windows(2)
+                                .enumerate()
+                                .filter_map(|(index, pair)| {
+                                    let previous = pair[0].kind;
+                                    let next = pair[1].kind;
+                                    (previous == ChildKind::FieldMarker
+                                        || next == ChildKind::FieldMarker
+                                        || (split_inline_objects
+                                            && (previous == ChildKind::InlineObject
+                                                || next == ChildKind::InlineObject)))
+                                        .then_some(index + 1)
+                                });
+                        let mut chunk_start = 0;
+                        for chunk_end in boundaries.chain([run.children.len()]) {
+                            if chunk_start > 0 {
+                                cuts.push((run.children[chunk_start].start, false));
+                            }
+                            drawing_cuts(&run.children[chunk_start..chunk_end], &mut cuts);
+                            chunk_start = chunk_end;
+                        }
                         let mut opening = None;
-                        for pair in run.children.windows(2) {
-                            let previous = pair[0].1;
-                            let next = pair[1].1;
-                            has_floating_drawing |= previous == ChildKind::Drawing;
-                            let split = previous == ChildKind::FieldMarker
-                                || next == ChildKind::FieldMarker
-                                || (split_inline_objects
-                                    && (previous == ChildKind::InlineObject
-                                        || next == ChildKind::InlineObject))
-                                || (has_floating_drawing && next == ChildKind::Drawing);
-                            if !split {
+                        let mut trailing_opening = None;
+                        for (position, trailing) in cuts {
+                            let source = &xml[run.opening.clone()];
+                            if trailing && trailing_opening.is_none() {
+                                let mut tagged = String::from("</w:r>");
+                                tagged.push_str(&trailing_drawing_opening(source)?);
+                                if let Some(properties) = run.properties.clone() {
+                                    tagged.push_str(&xml[properties]);
+                                }
+                                trailing_opening = Some(tagged);
+                            }
+                            if let Some(tagged) = trailing_opening.as_ref().filter(|_| trailing) {
+                                insertions.push((position, tagged.clone()));
                                 continue;
                             }
-                            has_floating_drawing = false;
                             let opening = opening.get_or_insert_with(|| {
                                 let mut opening = String::from("</w:r>");
-                                opening.push_str(&xml[run.opening.clone()]);
+                                opening.push_str(source);
                                 if let Some(properties) = run.properties.clone() {
                                     opening.push_str(&xml[properties]);
                                 }
                                 opening
                             });
-                            insertions.push((pair[1].0, opening.clone()));
+                            insertions.push((position, opening.clone()));
                         }
                     }
                 }
                 depth -= 1;
                 if let Some(run) = runs.last_mut().filter(|run| depth == run.depth) {
-                    if let Some((start, kind)) = run.child.take() {
-                        run.finish_child(start, end, kind);
+                    if let Some(child) = run.child.take() {
+                        run.finish_child(child, end, start, xml);
                     }
                 }
             }

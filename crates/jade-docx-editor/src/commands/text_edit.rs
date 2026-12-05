@@ -1216,13 +1216,14 @@ impl ZeroWidthRuns {
     /// or text box is not: it is drawn after the caret Word shows behind a
     /// mark ("AB¹|🖼CD"), and Enter there moves it down (#1153).
     fn stays_before_split(&self, run: &Run) -> bool {
-        self.references_before_split
-            && run.text.is_empty()
-            && !crate::word_document::WordDocument::is_inline_object_run(run)
-            && (!run.footnote_reference_ids.is_empty()
-                || !run.endnote_reference_ids.is_empty()
-                || run.field.is_some()
-                || self.keeps(run))
+        run.keeps_trailing_floating_drawing()
+            || (self.references_before_split
+                && run.text.is_empty()
+                && !crate::word_document::WordDocument::is_inline_object_run(run)
+                && (!run.footnote_reference_ids.is_empty()
+                    || !run.endnote_reference_ids.is_empty()
+                    || run.field.is_some()
+                    || self.keeps(run)))
     }
 }
 

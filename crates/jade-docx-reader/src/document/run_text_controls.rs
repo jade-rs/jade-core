@@ -19,6 +19,10 @@ pub struct RunTextControls {
     /// them to one piece (`Run::split_off_text`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_offsets: Vec<usize>,
+    /// A run created for a drawing that originally ended the preceding text
+    /// run. A paragraph break at this offset keeps that drawing with the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trailing_floating_drawing: bool,
 }
 
 /// Which piece of a split run takes a drawing sitting right at the split.
@@ -62,10 +66,27 @@ impl RunTextControls {
         self.literal_soft_hyphens.is_empty()
             && self.break_clears.is_empty()
             && self.object_offsets.is_empty()
+            && !self.trailing_floating_drawing
     }
 }
 
 impl Run {
+    pub fn keeps_trailing_floating_drawing(&self) -> bool {
+        self.text.is_empty()
+            && self
+                .text_controls
+                .as_ref()
+                .is_some_and(|controls| controls.trailing_floating_drawing)
+            && (self
+                .image
+                .as_ref()
+                .is_some_and(|image| image.layout.kind == super::RunImageKind::Floating)
+                || self
+                    .text_box
+                    .as_ref()
+                    .is_some_and(|text_box| text_box.layout.kind == super::RunImageKind::Floating))
+    }
+
     /// Append authored XML character data. The parser appends explicit
     /// `w:softHyphen` controls separately, so they acquire no literal marker.
     pub(crate) fn append_source_text(&mut self, text: &str) {
@@ -248,6 +269,7 @@ impl Run {
                 literal_soft_hyphens: literals,
                 break_clears,
                 object_offsets,
+                trailing_floating_drawing: controls.trailing_floating_drawing,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -333,6 +355,8 @@ impl Run {
                     })
                     .map(|offset| offset - range.start)
                     .collect(),
+                trailing_floating_drawing: controls.trailing_floating_drawing
+                    && self.text.is_empty(),
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });
