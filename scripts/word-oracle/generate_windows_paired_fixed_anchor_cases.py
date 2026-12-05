@@ -133,6 +133,17 @@ def horizontal_precision_variants():
         yield name, seed, reference, base + Fraction(delta, 12700), 182
 
 
+def horizontal_emu_variants():
+    seed = 'word-windows-paired-fixed-anchor-no-overlap-page-equal'
+    for reference, delta in product(('page', 'margin'), (-1, 0, 1)):
+        if reference == 'page' and delta == 0:
+            continue
+        tag = ('one-before', 'exact', 'one-after')[delta + 1]
+        name = f'word-windows-paired-fixed-anchor-horizontal-{reference}-contact-{tag}'
+        base = 220 if reference == 'page' else 160
+        yield name, seed, reference, base + Fraction(delta, 12700), 182
+
+
 def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=FIXTURES):
     for name, seed, reference, offset, height in cases:
         parts = read_seed(fixtures, seed)
@@ -146,5 +157,33 @@ def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=F
         updated = set_offset('H', reference, offset, picture[0])
         updated = updated.replace('allowOverlap="1"', 'allowOverlap="0"')
         parts['word/document.xml'] = (xml[:picture.start()] + updated + xml[picture.end():]).encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+
+def mixed_anchor_run_variants():
+    for marker, height, form in product(
+        ('column', 'page', 'column-column'), (182, 196), ('suffix', 'whole')
+    ):
+        seed = f'word-windows-paired-fixed-anchor-{marker}-horizontal-page-{height}'
+        name = f'word-windows-paired-fixed-anchor-{marker}-mixed-run-{form}-{height}'
+        yield name, seed, form
+
+
+def generate_paired_fixed_anchor_mixed_runs(output, fixtures=FIXTURES):
+    text_run = re.compile(r'<w:r>(<w:rPr>.*?</w:rPr>)(<w:t>Paint order sample line 2</w:t>)</w:r>')
+    for name, seed, form in mixed_anchor_run_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        drawings = list(re.finditer(DRAWING_RUN, xml))
+        assert len(drawings) == 3, name
+        last = drawings[-1]
+        tail = text_run.match(xml, last.end())
+        assert tail is not None, name
+        first = last if form == 'suffix' else drawings[-2]
+        bodies = re.findall(r'<w:r>(.*?)</w:r>', xml[first.start():last.end()])
+        assert len(bodies) in (1, 3, 4), name
+        shared_run = '<w:r>' + tail[1] + ''.join(bodies) + tail[2] + '</w:r>'
+        parts['word/document.xml'] = (xml[:first.start()] + shared_run + xml[tail.end():]).encode()
         write(output / (name + '.docx'), parts)
         yield name

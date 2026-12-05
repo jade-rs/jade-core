@@ -64862,6 +64862,74 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-right-635emu",
       "docx_sha256": "b676739e78dea7cc1a59fe3f0a07f8f43bc8b7208c22ddf9d379e1979b79832b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-mixed-run-suffix-182",
+      "docx_sha256": "366fc4d4f79f031efc92a889b11fff5c9fce17387f4f672b1b50c7b3be153481"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-mixed-run-suffix-196",
+      "docx_sha256": "ccf43af27892e3a30872e83a6a0441523a997d156966675ede01d854eca364d3"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-mixed-run-whole-182",
+      "docx_sha256": "83708b1657870fec648f31a70b0c1e99a3412fe7d57c8e2cc3bc6b4b8f27b217"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-mixed-run-whole-196",
+      "docx_sha256": "32562d39e2eac96f7e721c3662f7e902932459fc046dde0b8b608263195b6295"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-mixed-run-suffix-182",
+      "docx_sha256": "acb8cc8a56234dcbbb6de756a176186d604e2bd31aae8c86a754a9fd4c260129"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-mixed-run-suffix-196",
+      "docx_sha256": "e02081f333e3003f296a4de155c0cb1a6c1bc194fc7af9610ff174ee4b515b2a"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-mixed-run-whole-182",
+      "docx_sha256": "c59930ee3e1fcf85508b83e9a684f1d421fe72f07d888e99379cd6243703241f"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-mixed-run-whole-196",
+      "docx_sha256": "410e8a7ae37dcd382875391c8ee68f71191ef4fb7265edb65b67d371699aea67"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-mixed-run-suffix-182",
+      "docx_sha256": "e893a47c08b4ece1c507a0bbd0bbc03f3c956d966920ffc55872f91304eebc6a"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-mixed-run-suffix-196",
+      "docx_sha256": "1adf94ada9a99cb9c76f373238e08fe6952f8996a790eda250f9966ba80b19b9"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-mixed-run-whole-182",
+      "docx_sha256": "dba937b698ff54977728899fa40e08bdf7db17b8f8482398e4418429477597f3"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-mixed-run-whole-196",
+      "docx_sha256": "3d278474c11e20c88538f22cb60453caa5c944d63ffe3014b470e4a8eafa5168"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-exact",
+      "docx_sha256": "88ae5b531f89f755007068ebb68823a8fff094a8517b3d31f97afe23adea5989"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-one-after",
+      "docx_sha256": "90c56b314b5032e2c3d09e4ff5b030422ea71d2b493495c3646198776555bb93"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-margin-contact-one-before",
+      "docx_sha256": "31cba63bbeeb0ec42878bd96d04354916a96a6a63001e2e6ffde76f32dd32755"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-one-after",
+      "docx_sha256": "51bb4d14abfd9e59bbb5540012d2b19ebc2636d1751f72c554c8c93adfae55d5"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-horizontal-page-contact-one-before",
+      "docx_sha256": "ca7786c408603eb9d6c1709330cd05f88711a28a1d406911ea2f8b2da0c311c3"
     }
   ]
 }

@@ -83,21 +83,26 @@ fn is_standalone_object(xml: &[u8], start: usize, open: &[u8], close: &[u8]) -> 
         )
 }
 
-fn may_have_mixed_inline_objects(xml: &[u8]) -> bool {
+fn may_have_mixed_objects(xml: &[u8]) -> bool {
     let mixed = |opening: &[u8], closing: &[u8]| {
         memmem::Finder::new(opening)
             .find_iter(xml)
             .any(|start| !is_standalone_object(xml, start, opening, closing))
     };
-    (memmem::find(xml, b"inline").is_some() && mixed(b"<w:drawing", b"</w:drawing>"))
-        || mixed(b"<w:object", b"</w:object>")
+    let drawing = b"<w:drawing";
+    let mixed_drawing = memmem::find(xml, drawing).is_some_and(|first| {
+        let rest = &xml[first + drawing.len()..];
+        (memmem::find(rest, drawing).is_some() || memmem::find(rest, b"inline").is_some())
+            && mixed(drawing, b"</w:drawing>")
+    });
+    mixed_drawing || mixed(b"<w:object", b"</w:object>")
 }
 
-/// Split mixed field-marker and inline-object runs in normalized WordprocessingML.
+/// Split runs with mixed field markers, inline objects, or multiple drawings.
 /// All existing bytes remain in order; new runs copy the source attributes
 /// and run properties. Already separated runs remain borrowed and unchanged.
 pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
-    if !xml.contains("w:fldChar") && !may_have_mixed_inline_objects(xml.as_bytes()) {
+    if !xml.contains("w:fldChar") && !may_have_mixed_objects(xml.as_bytes()) {
         return Ok(Cow::Borrowed(xml));
     }
     let mut reader = Reader::from_str(xml);
@@ -138,10 +143,9 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
             Event::End(element) => {
                 if element.name().as_ref() == b"w:r" {
                     if let Some(run) = runs.pop() {
-                        // A run holds at most one inline object in the model,
-                        // even when there is no text between its objects.
-                        // Floating drawings stay with the text, each at its
-                        // offset among the run's characters.
+                        // A floating drawing can share a run with text. If
+                        // several drawings share a run, split before the next
+                        // drawing so none overwrites the first in the model.
                         let split_inline_objects = run.children.len() > 1
                             && run.children.iter().all(|&(_, kind)| {
                                 matches!(
@@ -149,15 +153,22 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
                                     ChildKind::InlineObject | ChildKind::Text | ChildKind::Drawing
                                 )
                             });
-                        let cuts = run.children.windows(2).filter(|pair| {
-                            matches!(pair[0].1, ChildKind::FieldMarker)
-                                || matches!(pair[1].1, ChildKind::FieldMarker)
-                                || (split_inline_objects
-                                    && (pair[0].1 == ChildKind::InlineObject
-                                        || pair[1].1 == ChildKind::InlineObject))
-                        });
+                        let mut has_floating_drawing = false;
                         let mut opening = None;
-                        for pair in cuts {
+                        for pair in run.children.windows(2) {
+                            let previous = pair[0].1;
+                            let next = pair[1].1;
+                            has_floating_drawing |= previous == ChildKind::Drawing;
+                            let split = previous == ChildKind::FieldMarker
+                                || next == ChildKind::FieldMarker
+                                || (split_inline_objects
+                                    && (previous == ChildKind::InlineObject
+                                        || next == ChildKind::InlineObject))
+                                || (has_floating_drawing && next == ChildKind::Drawing);
+                            if !split {
+                                continue;
+                            }
+                            has_floating_drawing = false;
                             let opening = opening.get_or_insert_with(|| {
                                 let mut opening = String::from("</w:r>");
                                 opening.push_str(&xml[run.opening.clone()]);
@@ -201,6 +212,22 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use crate::{docx_xml::attach_document_xml_ids, BodyElement, DocumentParser};
+
+    #[test]
+    fn floating_drawings_keep_their_order_across_a_break() {
+        let xml = concat!(
+            "<w:p><w:r><w:rPr><w:b/></w:rPr>",
+            "<w:drawing><wp:anchor/></w:drawing><w:br/>",
+            "<w:drawing><wp:anchor/></w:drawing><w:t>After</w:t></w:r></w:p>",
+        );
+        let expected = concat!(
+            "<w:p><w:r><w:rPr><w:b/></w:rPr>",
+            "<w:drawing><wp:anchor/></w:drawing><w:br/></w:r>",
+            "<w:r><w:rPr><w:b/></w:rPr>",
+            "<w:drawing><wp:anchor/></w:drawing><w:t>After</w:t></w:r></w:p>",
+        );
+        assert_eq!(super::normalize(xml).unwrap(), expected);
+    }
 
     #[test]
     fn mixed_field_runs_keep_text_properties_and_raw_bindings() {
