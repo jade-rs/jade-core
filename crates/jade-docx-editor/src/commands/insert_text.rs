@@ -207,12 +207,16 @@ impl InsertTextCommand {
                         }
                         continue;
                     }
-                    let spans = ctx
+                    let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            (spans, stretch)
+                        })
                         .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
+                    for (span_start, span_end) in stretch.iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             index,
                             *span_start,
@@ -429,13 +433,17 @@ impl InsertTextCommand {
                     if from >= to && (index != start.paragraph || self.text.is_empty()) {
                         continue;
                     }
-                    let spans = ctx
+                    let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            (spans, stretch)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in joined_spans(&spans).iter().rev() {
+                        for (span_start, span_end) in stretch.iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -660,7 +668,9 @@ impl InsertTextCommand {
                         .iter()
                         .map(|run| run.text.len())
                         .sum::<usize>();
-                    for (from, to) in joined_spans(&unprotected_spans).iter().rev() {
+                    let stretch =
+                        joined_spans(&previous_runs, &unprotected_spans, start_offset, end_offset);
+                    for (from, to) in stretch.iter().rev() {
                         ctx.document
                             .apply_deletion_revision(start.paragraph, *from, to - from);
                     }
@@ -879,12 +889,15 @@ impl InsertTextCommand {
                         }
                         continue;
                     }
-                    let spans = ctx
+                    let stretch = ctx
                         .document
                         .paragraph(paragraph_index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            joined_spans(&paragraph.runs, &spans, from, to)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
-                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
+                    for (span_start, span_end) in stretch.iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             paragraph_index,
                             *span_start,
