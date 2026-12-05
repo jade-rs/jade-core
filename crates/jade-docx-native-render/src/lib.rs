@@ -282,12 +282,8 @@ impl SkiaRenderHost {
             }
             PdfRenderingMode::Vector => SkiaPainter::new_recording(width, height)?,
         };
-        if options.rendering == PdfRenderingMode::Vector
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-        {
-            first.set_text_output_dpi(Some(600.0));
-            first.set_preserve_clipped_pdf_text(true);
+        if options.rendering == PdfRenderingMode::Vector {
+            Self::configure_word_vector_surface(&first);
         }
         for face in &fonts.faces {
             face.register_on(&first);
@@ -357,13 +353,8 @@ impl SkiaRenderHost {
             surface.set_dark_paper(self.dark_paper.get());
             surface
         };
-        if self.recording
-            && self.pdf_options.rendering == PdfRenderingMode::Vector
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-        {
-            surface.set_text_output_dpi(Some(600.0));
-            surface.set_preserve_clipped_pdf_text(true);
+        if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
+            Self::configure_word_vector_surface(&surface);
         }
         // Parsed faces, not bytes. A new Skia surface starts with none, and a
         // document that paginates mid-render creates surfaces on the hot path —
@@ -373,6 +364,18 @@ impl SkiaRenderHost {
             face.register_on(&surface);
         }
         Some(surface)
+    }
+
+    fn configure_word_vector_surface(surface: &SkiaPainter) {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+
+        match word_layout_platform() {
+            WordLayoutPlatform::Windows => {
+                surface.set_text_output_dpi(Some(600.0));
+                surface.set_preserve_clipped_pdf_text(true);
+            }
+            WordLayoutPlatform::Mac => surface.set_pdf_color_glyphs_at_text_size(true),
+        }
     }
 
     fn ensure_page_size(&mut self, index: usize, width: f64, height: f64) {
