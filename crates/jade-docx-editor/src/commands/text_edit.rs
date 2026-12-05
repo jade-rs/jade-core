@@ -1835,7 +1835,7 @@ mod tests {
                         });
                         run.revision_node_id = Some(XmlNodeId::new(id.raw() + 64));
                     }
-                    6 => run.footnote_reference_ids.push(1),
+                    6 => run.footnote_reference_ids.push("1".into()),
                     7 => zero_width.insert(id, FieldChars { closes: 1, opens: 0 }),
                     8 => zero_width.insert(id, FieldChars { closes: 0, opens: 1 }),
                     9 => {
