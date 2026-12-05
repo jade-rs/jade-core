@@ -1458,3 +1458,36 @@ fn undo_restores_the_ordered_controls_of_a_mixed_drawing_run() {
         );
     }
 }
+
+#[test]
+fn live_edits_keep_word_symbols_with_their_authored_font() {
+    let symbol = r#"<w:sym w:font="Symbol" w:char="F041"/>"#;
+    for (leading_text, command) in [
+        ("AB", typing(1)),
+        ("AB", backspace(1)),
+        ("AB", bold(2, 5)),
+        ("AB", enter(1)),
+        ("Aı", upper(0, 6)),
+    ] {
+        let seed = body(&[t(leading_text), symbol.into(), floating(1), t("CD")]);
+        let mut session = common::Session::new(load(&seed));
+        let before = export(&session.document);
+        apply(&mut session, command.clone());
+        let after = export(&session.document);
+        for bytes in [&after, &export(&common::load(&after))] {
+            let xml = common::part(bytes, "word/document.xml");
+            assert_eq!(xml.matches("<w:sym ").count(), 1, "{command}: {xml}");
+            assert!(xml.contains(symbol), "{command}: {xml}");
+        }
+        session.undo();
+        assert!(export(&session.document) == before, "{command}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{command}: redo");
+    }
+
+    let seed = body(&[t("AB"), symbol.into(), floating(1), t("CD")]);
+    let mut session = common::Session::new(load(&seed));
+    apply(&mut session, replace(2, 5, "X"));
+    let xml = common::part(&export(&session.document), "word/document.xml");
+    assert!(!xml.contains("<w:sym "), "{xml}");
+}

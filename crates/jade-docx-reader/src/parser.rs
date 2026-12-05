@@ -2815,7 +2815,18 @@ impl DocumentParser {
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
-                                run.text.push(ch);
+                                let attributes = e
+                                    .attributes()
+                                    .flatten()
+                                    .filter_map(|attribute| {
+                                        let value = attribute
+                                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                            .ok()?;
+                                        let name = String::from_utf8_lossy(attribute.key.as_ref());
+                                        Some((name.into_owned(), value.into_owned()))
+                                    })
+                                    .collect();
+                                run.append_symbol(ch, attributes);
                                 paragraph_text_len += ch.len_utf8();
                             } else {
                                 current_run_field_text.push(ch);
