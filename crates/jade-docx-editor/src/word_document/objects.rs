@@ -78,12 +78,9 @@ fn clip_references(element: &XmlElement, ids: &mut HashSet<String>) {
     }
 }
 
-/// Sets the `z-index` of the VML copy in `drawing`'s `mc:Fallback` to stack
-/// it at `relative_height`, as its DrawingML anchor now does: the shapes
-/// right inside each `w:pict` (a group's children stack within the group).
-/// Word writes a shape behind the text at its height less 503316480.
-fn stack_vml_copy(drawing: &mut XmlElement, z_index: i64) {
-    fn walk(element: &mut XmlElement, z_index: i64) {
+/// Keeps the fallback at the same height as the selected DrawingML anchor.
+fn stack_drawing_fallback(drawing: &mut XmlElement, height: u32, z_index: i64) {
+    fn walk(element: &mut XmlElement, height: u32, z_index: i64) {
         for node in &mut element.children {
             let XmlNode::Element(child) = node else {
                 continue;
@@ -92,13 +89,17 @@ fn stack_vml_copy(drawing: &mut XmlElement, z_index: i64) {
                 set_vml_z_index(child, z_index);
                 continue;
             }
+            if element.name == "w:drawing" && child.name == "wp:anchor" {
+                crate::drawing_xml::set_attr(child, "relativeHeight", Some(height.to_string()));
+                continue;
+            }
             if child.name != "w:txbxContent" {
-                walk(child, z_index);
+                walk(child, height, z_index);
             }
         }
     }
     if let Some(fallback) = crate::drawing_xml::child_mut(drawing, "mc:Fallback") {
-        walk(fallback, z_index);
+        walk(fallback, height, z_index);
     }
 }
 
@@ -165,7 +166,7 @@ fn set_floating_height(
         let frame = crate::drawing_xml::child_mut(drawing, "wp:anchor")
             .ok_or("the drawing has no floating frame")?;
         crate::drawing_xml::set_attr(frame, "relativeHeight", Some(height.to_string()));
-        stack_vml_copy(object, z_index);
+        stack_drawing_fallback(object, height, z_index);
     } else {
         let shape = object
             .children
@@ -223,6 +224,183 @@ fn vml_stack_index(height: u32, behind_text: bool) -> i64 {
         }
 }
 
+fn has_shared_drawing_source(run: &XmlElement) -> bool {
+    use crate::drawing_xml::elements;
+    let mut sources = elements(run).filter(|element| {
+        matches!(
+            element.name.as_str(),
+            "w:drawing" | "w:pict" | "mc:AlternateContent"
+        )
+    });
+    let Some(first) = sources.next() else {
+        return false;
+    };
+    if sources.next().is_some() {
+        return true;
+    }
+    match first.name.as_str() {
+        "w:pict" => elements(first)
+            .filter(|shape| is_vml_shape(shape))
+            .nth(1)
+            .is_some(),
+        "mc:AlternateContent" => WordDocument::alternate_content_choice_drawing(first)
+            .and_then(|(choice, _)| match &first.children[choice] {
+                XmlNode::Element(choice) => Some(choice),
+                _ => None,
+            })
+            .is_some_and(|choice| {
+                elements(choice)
+                    .filter(|child| child.name == "w:drawing")
+                    .nth(1)
+                    .is_some()
+            }),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct XmlFloatingHeight {
+    object: XmlNodeId,
+    height: u32,
+    vml: bool,
+}
+
+fn drawingml_anchor_height(
+    drawing: &XmlElement,
+    object: &XmlElement,
+    behind_text: bool,
+) -> Option<XmlFloatingHeight> {
+    use crate::drawing_xml::{child, get_attr};
+    let anchor = child(drawing, "wp:anchor")?;
+    let behind = matches!(get_attr(anchor, "behindDoc"), Some("1" | "true" | "on"));
+    (behind == behind_text).then(|| XmlFloatingHeight {
+        object: object.id,
+        height: get_attr(anchor, "relativeHeight")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(BASE_RELATIVE_HEIGHT),
+        vml: false,
+    })
+}
+
+fn vml_shape_height(shape: &XmlElement, behind_text: bool) -> Option<XmlFloatingHeight> {
+    let style = crate::drawing_xml::get_attr(shape, "style")?;
+    let mut floating = false;
+    let mut z_index = None;
+    for declaration in style
+        .split(';')
+        .filter_map(|item| item.trim().split_once(':'))
+    {
+        let (name, value) = declaration;
+        match name {
+            "position" => floating = value.trim().eq_ignore_ascii_case("absolute"),
+            "z-index" => z_index = value.trim().parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+    let behind = z_index.is_some_and(|value| value < 0);
+    (floating && behind == behind_text).then(|| XmlFloatingHeight {
+        object: shape.id,
+        height: z_index
+            .and_then(|value| {
+                let offset = if behind {
+                    i64::from(VML_BEHIND_OFFSET)
+                } else {
+                    0
+                };
+                u32::try_from(value + offset).ok()
+            })
+            .unwrap_or(BASE_RELATIVE_HEIGHT),
+        vml: true,
+    })
+}
+
+/// Read the authored stack, including drawings that share a run but have
+/// no model slot of their own. A compatibility fallback is the same object
+/// as its selected DrawingML copy, so it does not get a separate rank.
+fn xml_floating_stack(raw: &DocxXmlDocument, behind_text: bool) -> Vec<XmlFloatingHeight> {
+    use crate::drawing_xml::child;
+
+    fn visit(element: &XmlElement, behind_text: bool, stack: &mut Vec<XmlFloatingHeight>) {
+        let descend = |element: &XmlElement, stack: &mut Vec<XmlFloatingHeight>| {
+            for node in &element.children {
+                if let XmlNode::Element(child) = node {
+                    visit(child, behind_text, stack);
+                }
+            }
+        };
+        match element.name.as_str() {
+            "w:drawing" => {
+                stack.extend(drawingml_anchor_height(element, element, behind_text));
+                descend(element, stack);
+            }
+            "mc:AlternateContent" => {
+                if let Some((choice_index, drawing_index)) =
+                    WordDocument::alternate_content_choice_drawing(element)
+                {
+                    if let XmlNode::Element(choice) = &element.children[choice_index] {
+                        for (index, node) in choice.children.iter().enumerate() {
+                            let XmlNode::Element(drawing) = node else {
+                                continue;
+                            };
+                            if index == drawing_index {
+                                stack.extend(drawingml_anchor_height(
+                                    drawing,
+                                    element,
+                                    behind_text,
+                                ));
+                                descend(drawing, stack);
+                            } else {
+                                visit(drawing, behind_text, stack);
+                            }
+                        }
+                    }
+                } else if let Some(fallback) = child(element, "mc:Fallback") {
+                    descend(fallback, stack);
+                }
+            }
+            "w:pict" => {
+                for node in &element.children {
+                    if let XmlNode::Element(shape) = node {
+                        if is_vml_shape(shape) {
+                            stack.extend(vml_shape_height(shape, behind_text));
+                        }
+                    }
+                }
+                descend(element, stack);
+            }
+            "w:object" => {}
+            _ => descend(element, stack),
+        }
+    }
+
+    let mut stack = Vec::new();
+    visit(raw.root(), behind_text, &mut stack);
+    stack
+}
+
+fn compact_xml_floating_stack(
+    raw: &mut DocxXmlDocument,
+    stack: Vec<XmlFloatingHeight>,
+    ranks: &HashMap<u32, u32>,
+    behind_text: bool,
+) -> Result<(), String> {
+    for entry in stack {
+        let height = ranks[&entry.height];
+        if height == entry.height {
+            continue;
+        }
+        let object = raw
+            .element_mut(entry.object)
+            .ok_or("the drawing disappeared")?;
+        if entry.vml {
+            set_vml_z_index(object, vml_stack_index(height, behind_text));
+        } else {
+            set_floating_height(object, behind_text, height)?;
+        }
+    }
+    Ok(())
+}
+
 /// The normal Word spacing, or the largest step that still fits in the
 /// range shared by DrawingML and the text-relative VML layers.
 pub(crate) fn floating_stack_step(last_index: u32) -> Result<u32, String> {
@@ -259,40 +437,59 @@ pub(crate) enum TrackedObjectDeletion {
 }
 
 impl WordDocument {
-    fn floating_stack(
-        &self,
-        behind_text: bool,
-    ) -> impl Iterator<Item = (FloatingObjectTarget, u32)> + '_ {
+    fn floating_layouts(&self) -> impl Iterator<Item = &RunImageLayout> {
         (0..self.paragraph_count())
-            .filter_map(|index| self.paragraph(index).map(|paragraph| (index, paragraph)))
-            .flat_map(move |(paragraph_index, paragraph)| {
-                paragraph
-                    .runs
+            .filter_map(|index| self.paragraph(index))
+            .flat_map(|paragraph| &paragraph.runs)
+            .flat_map(|run| {
+                run.image
                     .iter()
-                    .enumerate()
-                    .filter_map(move |(run_index, run)| {
-                        let (kind, layout) = if let Some(image) = &run.image {
-                            (FloatingObjectKind::Image, &image.layout)
-                        } else {
-                            (FloatingObjectKind::TextBox, &run.text_box.as_ref()?.layout)
-                        };
-                        (layout.kind != RunImageKind::Inline && layout.behind_doc == behind_text)
-                            .then_some((
-                                FloatingObjectTarget {
-                                    paragraph_index,
-                                    run_index,
-                                    kind,
-                                },
-                                layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT),
-                            ))
-                    })
+                    .map(|image| &image.layout)
+                    .chain(run.text_box.iter().map(|text_box| &text_box.layout))
             })
+            .filter(|layout| layout.kind != RunImageKind::Inline)
     }
 
-    /// Reserves the whole batch after one scan. Stay in the range that also
-    /// keeps negative VML z-index values for the behind-text layer. At the
-    /// ceiling, compact only the selected layer, preserving order and ties.
-    /// The snapshot lets the caller undo compaction along with its own edit.
+    fn floating_front(&self, behind_text: bool) -> (Option<u32>, bool) {
+        let mut front = None;
+        let mut shared_source = false;
+        for index in 0..self.paragraph_count() {
+            let Some(paragraph) = self.paragraph(index) else {
+                continue;
+            };
+            for run in &paragraph.runs {
+                if run.image.is_none() && run.text_box.is_none() {
+                    continue;
+                }
+                let layouts = run
+                    .image
+                    .iter()
+                    .map(|image| &image.layout)
+                    .chain(run.text_box.iter().map(|text_box| &text_box.layout));
+                for layout in layouts {
+                    if layout.kind != RunImageKind::Inline && layout.behind_doc == behind_text {
+                        front =
+                            front.max(Some(layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT)));
+                    }
+                }
+                if !shared_source {
+                    // A note may have additional drawings in its own XML part.
+                    shared_source = self.is_note_paragraph_surface(index)
+                        || run.object_offsets().len() > 1
+                        || run
+                            .node_id
+                            .and_then(|id| self.raw_document.as_ref()?.element(id))
+                            .is_some_and(has_shared_drawing_source);
+                }
+            }
+        }
+        (front, shared_source)
+    }
+
+    /// Reserves the whole batch. At the ceiling, compact only the selected
+    /// layer, including unmodeled drawings from runs that hold several.
+    /// Equal heights stay equal. The snapshot lets the caller undo compaction
+    /// along with its own edit.
     pub(crate) fn reserve_floating_heights(
         &mut self,
         behind_text: bool,
@@ -308,37 +505,110 @@ impl WordDocument {
         if count == 0 {
             return Ok(heights);
         }
-        let front = self
-            .floating_stack(behind_text)
-            .map(|(_, height)| height)
-            .max();
-        let first = front.map_or(u64::from(BASE_RELATIVE_HEIGHT), |height| {
-            u64::from(height) + u64::from(RELATIVE_HEIGHT_STEP)
-        });
-        let last = first + u64::from(count - 1) * u64::from(RELATIVE_HEIGHT_STEP);
-        if last < u64::from(VML_BEHIND_OFFSET) {
+        self.ensure_roundtrip_xml()
+            .map_err(|error| error.to_string())?;
+        let modeled = || {
+            self.floating_layouts()
+                .filter(|layout| layout.behind_doc == behind_text)
+                .map(|layout| layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT))
+        };
+        let begin = |front: Option<u32>| {
+            front.map_or(u64::from(BASE_RELATIVE_HEIGHT), |height| {
+                u64::from(height) + u64::from(RELATIVE_HEIGHT_STEP)
+            })
+        };
+        let fits = |first: u64| {
+            first + u64::from(count - 1) * u64::from(RELATIVE_HEIGHT_STEP)
+                < u64::from(VML_BEHIND_OFFSET)
+        };
+        let (front, shared_source) = self.floating_front(behind_text);
+        let first = begin(front);
+        if fits(first) && !shared_source {
             heights.first = first as u32;
             return Ok(heights);
         }
-        let mut stack: Vec<_> = self.floating_stack(behind_text).collect();
-        stack.sort_unstable_by_key(|&(_, height)| height);
-        let groups = stack.chunk_by(|a, b| a.1 == b.1);
-        let group_count =
-            u32::try_from(groups.clone().count()).map_err(|_| "too many floating objects")?;
+
+        let body = self
+            .raw_document
+            .as_ref()
+            .map(|raw| xml_floating_stack(raw, behind_text))
+            .unwrap_or_default();
+        let notes: Vec<_> = [NoteKind::Footnote, NoteKind::Endnote]
+            .into_iter()
+            .filter_map(|kind| self.parse_notes_part(kind))
+            .map(|(part, raw)| {
+                let stack = xml_floating_stack(&raw, behind_text);
+                (part, raw, stack)
+            })
+            .filter(|(_, _, stack)| !stack.is_empty())
+            .collect();
+        let mut stack: Vec<_> = modeled()
+            .chain(body.iter().map(|entry| entry.height))
+            .chain(
+                notes
+                    .iter()
+                    .flat_map(|(_, _, stack)| stack.iter().map(|entry| entry.height)),
+            )
+            .collect();
+        let first = begin(stack.iter().copied().max());
+        if fits(first) {
+            heights.first = first as u32;
+            return Ok(heights);
+        }
+        stack.sort_unstable();
+        stack.dedup();
+        let group_count = u32::try_from(stack.len()).map_err(|_| "too many floating objects")?;
         let last_index = group_count
             .checked_add(count - 1)
             .ok_or("too many floating objects")?;
         heights.step = floating_stack_step(last_index)?;
+        let ranks: HashMap<_, _> = stack
+            .into_iter()
+            .enumerate()
+            .map(|(index, old)| (old, BASE_RELATIVE_HEIGHT + index as u32 * heights.step))
+            .collect();
         let snapshot = self
             .snapshot_including_package()
             .ok_or("document is missing")?;
-        for (index, group) in groups.enumerate() {
-            let height = BASE_RELATIVE_HEIGHT + index as u32 * heights.step;
-            for &(target, previous) in group {
-                if height != previous {
-                    if let Err(error) = self.restack_object(target, height) {
-                        self.restore_snapshot(snapshot);
-                        return Err(error);
+        let update_xml = (|| {
+            if let Some(raw) = self.raw_document.as_mut() {
+                compact_xml_floating_stack(raw, body, &ranks, behind_text)?;
+            }
+            for (part, mut raw, stack) in notes {
+                if !stack
+                    .iter()
+                    .any(|entry| ranks[&entry.height] != entry.height)
+                {
+                    continue;
+                }
+                compact_xml_floating_stack(&mut raw, stack, &ranks, behind_text)?;
+                self.upsert_xml_part_content(
+                    &part,
+                    raw.to_string().map_err(|error| error.to_string())?,
+                );
+            }
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = update_xml {
+            self.restore_snapshot(snapshot);
+            return Err(error);
+        }
+        for index in 0..self.paragraph_count() {
+            if let Some(paragraph) = self.paragraph_mut(index) {
+                for run in &mut paragraph.runs {
+                    let layouts = run
+                        .image
+                        .iter_mut()
+                        .map(|image| &mut image.layout)
+                        .chain(run.text_box.iter_mut().map(|text_box| &mut text_box.layout));
+                    for layout in layouts.filter(|layout| {
+                        layout.kind != RunImageKind::Inline && layout.behind_doc == behind_text
+                    }) {
+                        let old = layout.relative_height.unwrap_or(BASE_RELATIVE_HEIGHT);
+                        let height = ranks[&old];
+                        if height != old {
+                            layout.relative_height = Some(height);
+                        }
                     }
                 }
             }

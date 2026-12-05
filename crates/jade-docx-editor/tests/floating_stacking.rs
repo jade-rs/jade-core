@@ -929,3 +929,148 @@ fn a_pasted_vml_only_box_gains_its_own_z_index() {
     assert_eq!(added[0].1.height, None);
     assert_eq!(added[0].1.z_index, Some(i64::from(FRONT + STEP)));
 }
+
+#[test]
+fn stack_compaction_keeps_both_drawings_in_a_mixed_run_ordered() {
+    let picture = |name: &str, id: u32, height: u32| {
+        common::floating_picture(name, "", "")
+            .trim_start_matches("<w:r>")
+            .trim_end_matches("</w:r>")
+            .replace("251659264", &height.to_string())
+            .replace("id=\"1\"", &format!("id=\"{id}\""))
+    };
+    for (first, second, text) in [
+        (FRONT, u32::MAX, "CD"),
+        (u32::MAX, FRONT, "CD"),
+        (u32::MAX, FRONT, ""),
+        (FRONT + 2 * STEP, FRONT, "CD"),
+    ] {
+        let one = picture("First", 11, first);
+        let two = picture("Second", 12, second);
+        let source = alternate_box("Copy source", 3, FRONT - 2 * STEP, false);
+        let body = format!(
+            "<w:p><w:r>{one}<w:t>{text}</w:t>{two}</w:r></w:p><w:p>{source}</w:p>{}",
+            "<w:p/>".repeat(6)
+        );
+        let package = common::package(&body, &[("p.png", common::png())]);
+        let mut session = Session::new(common::load(&package));
+        let before = stacked(&export(&session.document));
+        assert_eq!(before[0].1.height, Some(first));
+        assert_eq!(before[1].1.height, Some(second));
+        edit(&mut session, |session| paste(session, 1));
+        let objects = stacked(&export(&session.document));
+        let [new_first, new_second, pasted] =
+            [0, 1, 3].map(|index| objects[index].1.height.unwrap());
+        assert_eq!(
+            new_first.cmp(&new_second),
+            first.cmp(&second),
+            "{objects:?}"
+        );
+        assert!(
+            new_first.max(new_second) < pasted && pasted < BEHIND as u32,
+            "{objects:?}"
+        );
+        assert_eq!(relative_height(&session.document, 0), Some(new_second));
+    }
+}
+
+#[test]
+fn a_legacy_shape_retained_only_in_xml_still_gets_a_stack_rank() {
+    let drawing = common::floating_picture("Drawing", "", "")
+        .trim_start_matches("<w:r>")
+        .trim_end_matches("</w:r>")
+        .to_owned();
+    let vml = vml_shape("Legacy", Some(BEHIND - 1));
+    let vml = vml.trim_start_matches("<w:r>").trim_end_matches("</w:r>");
+    let source = alternate_box("Copy source", 3, FRONT - 2 * STEP, false);
+    let body = format!(
+        "<w:p><w:r>{drawing}<w:t>CD</w:t>{vml}</w:r></w:p><w:p>{source}</w:p>{}",
+        "<w:p/>".repeat(6)
+    );
+    let mut session = Session::new(common::load(&common::package(
+        &body,
+        &[("p.png", common::png())],
+    )));
+    let before = stacked(&export(&session.document));
+    assert_eq!(before[1].1.z_index, Some(BEHIND - 1));
+    edit(&mut session, |session| paste(session, 1));
+    let objects = stacked(&export(&session.document));
+    let new_drawing = i64::from(objects[0].1.height.unwrap());
+    let new_legacy = objects[1].1.z_index.unwrap();
+    let pasted = i64::from(objects[3].1.height.unwrap());
+    assert!(
+        new_drawing < new_legacy && new_legacy < pasted && pasted < BEHIND,
+        "{objects:?}"
+    );
+}
+
+#[test]
+fn a_pict_with_two_vml_shapes_keeps_both_stack_ranks() {
+    let low = i64::from(FRONT);
+    let high = BEHIND - 1;
+    for (first, second) in [(low, high), (high, low)] {
+        let first_shape = vml_shape("VML first", Some(first));
+        let second_shape = vml_shape("VML second", Some(second));
+        let pict = format!(
+            "{}{}",
+            first_shape.strip_suffix("</w:pict></w:r>").unwrap(),
+            second_shape.strip_prefix("<w:r><w:pict>").unwrap(),
+        );
+        let source = alternate_box("Copy source", 3, FRONT - 2 * STEP, false);
+        let body = format!("<w:p>{pict}</w:p><w:p>{source}</w:p>{}", "<w:p/>".repeat(6));
+        let mut session = Session::new(common::load(&common::package(&body, &[])));
+        let original = stacked(&export(&session.document));
+        assert_eq!(original[0].1.z_index, Some(first));
+        assert_eq!(original[1].1.z_index, Some(second));
+
+        edit(&mut session, |session| paste(session, 1));
+        let objects = stacked(&export(&session.document));
+        let new_first = objects[0].1.z_index.unwrap();
+        let new_second = objects[1].1.z_index.unwrap();
+        let pasted = i64::from(objects[3].1.height.unwrap());
+        assert_eq!(
+            new_first.cmp(&new_second),
+            first.cmp(&second),
+            "{objects:?}"
+        );
+        assert!(
+            new_first.max(new_second) < pasted && pasted < BEHIND,
+            "{objects:?}"
+        );
+    }
+}
+
+#[test]
+fn compaction_updates_a_drawingml_fallback_with_its_choice() {
+    let picture = |name| {
+        common::floating_picture(name, "", "")
+            .trim_start_matches("<w:r>")
+            .trim_end_matches("</w:r>")
+            .replace("251659264", &u32::MAX.to_string())
+    };
+    let choice = picture("Primary");
+    let fallback = picture("Fallback").replace("id=\"1\"", "id=\"2\"");
+    let source = alternate_box("Copy source", 3, FRONT - STEP, false);
+    let body = format!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent></w:r></w:p><w:p>{source}</w:p>{}",
+        "<w:p/>".repeat(6),
+    );
+    let package = common::package(&body, &[("p.png", common::png())]);
+    let mut session = Session::new(common::load(&package));
+    edit(&mut session, |session| paste(session, 1));
+
+    let bytes = export(&session.document);
+    let xml = common::part(&bytes, "word/document.xml");
+    let xml = roxmltree::Document::parse(&xml).unwrap();
+    let anchor = |name| {
+        xml.descendants()
+            .find(|node| node.has_tag_name((WP, "docPr")) && node.attribute("name") == Some(name))
+            .and_then(|node| node.parent())
+            .and_then(|node| node.attribute("relativeHeight"))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert_eq!(anchor("Primary"), anchor("Fallback"));
+    assert!(anchor("Primary") < BEHIND as u32);
+}
