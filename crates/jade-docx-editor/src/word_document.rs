@@ -49291,9 +49291,12 @@ impl WordDocument {
             }) else {
                 break;
             };
-            let XmlNode::Element(wrapper) = container.children.remove(index) else {
+            let XmlNode::Element(mut wrapper) = container.children.remove(index) else {
                 unreachable!("the wrapper is an element");
             };
+            // Runs already removed by this review cannot keep a piece of
+            // the old revision behind or split a surviving control.
+            Self::remove_deleted_runs_in_container(&mut wrapper, runs);
             // Another run leaves this wrapper too when its mark no longer
             // calls for it; one no model run owns stays.
             let wrapper_name = wrapper.name.clone();
@@ -50297,14 +50300,15 @@ fn revision_holds(name: &str, mark: Option<&RevisionMark>) -> bool {
     }
 }
 
-/// The ids of the `w:r` elements in `element`.
+/// The source IDs of the runs in `element`. A ruby's guide belongs to
+/// the base text and has no revision mark of its own.
 fn run_element_ids(element: &XmlElement) -> Vec<XmlNodeId> {
     let mut ids = Vec::new();
     for node in &element.children {
         if let XmlNode::Element(child) = node {
-            if child.name == "w:r" {
+            if child.name == "w:r" && !is_ruby_run(child) {
                 ids.push(child.id);
-            } else {
+            } else if child.name != "w:rt" {
                 ids.extend(run_element_ids(child));
             }
         }

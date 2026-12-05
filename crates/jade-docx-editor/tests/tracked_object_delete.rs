@@ -1634,6 +1634,45 @@ fn deciding_runs_in_a_control_keeps_the_control_whole() {
     }
 }
 
+#[test]
+fn accepting_all_revisions_keeps_nested_controls_whole() {
+    let plain = r#"<w:r><w:t>b</w:t></w:r>"#;
+    let ruby = concat!(
+        r#"<w:r><w:ruby><w:rubyPr><w:hps w:val="10"/></w:rubyPr>"#,
+        r#"<w:rt><w:r><w:t>bee</w:t></w:r></w:rt>"#,
+        r#"<w:rubyBase><w:r><w:t>b</w:t></w:r></w:rubyBase></w:ruby></w:r>"#,
+    );
+    for (base, annotated) in [(plain, false), (ruby, true)] {
+        let body = format!(
+            concat!(
+                r#"<w:p><w:hyperlink w:anchor="x"><w:ins w:id="1" w:author="O">"#,
+                r#"<w:sdt><w:sdtPr><w:alias w:val="Outer"/><w:id w:val="77"/></w:sdtPr><w:sdtContent>"#,
+                r#"<w:r><w:t>a</w:t></w:r><w:sdt><w:sdtPr><w:alias w:val="Inner"/><w:id w:val="88"/></w:sdtPr><w:sdtContent>"#,
+                r#"{}<w:del w:id="2" w:author="O"><w:r><w:delText>c</w:delText></w:r></w:del>"#,
+                r#"</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:ins></w:hyperlink></w:p>"#,
+            ),
+            base
+        );
+        let mut document = common::load(&common::package(&body, &[]));
+        assert!(document.accept_revisions(None, None, None, None).unwrap() > 0);
+        let saved = export(&document);
+        let xml = document_xml(&saved);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let controls: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "sdt")))
+            .collect();
+        assert_eq!(controls.len(), 2, "{xml}");
+        assert!(controls[1].ancestors().any(|node| node == controls[0]), "{xml}");
+        assert_eq!(xml.contains("<w:rt><w:r><w:t>bee</w:t>"), annotated, "{xml}");
+        assert_eq!(
+            reopened_marks(&saved),
+            vec![("a".to_string(), None, false), ("b".to_string(), None, false)],
+            "{xml}"
+        );
+    }
+}
+
 /// The pieces a decision cuts from one revision, side by side again, are
 /// one element, as the file had them: three runs left three `w:del`s.
 #[test]
