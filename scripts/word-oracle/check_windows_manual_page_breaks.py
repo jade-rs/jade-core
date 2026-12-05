@@ -1506,6 +1506,28 @@ def check_picture_first_vertical_wrap(output_dir, native_executable, system_font
     )
 
 
+def check_mixed_wrap_overlap_references(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_wrap_overlap_cases import (
+        mixed_square_overlap_reference_variants, page_fixed_contour_overlap_variants,
+        page_fixed_mixed_wrap_variants,
+    )
+
+    for group, digest, variants in (
+        ('mixed-wrap-anchor-reference', 'f140b30a8e3b023359985dd434de593acb0e4f8468ce67d77d49733c5915819b',
+         mixed_square_overlap_reference_variants()),
+        ('fixed-picture-mixed-wrap-overlap', 'badafacc1b902b1d6f4760b8fb1e985e5cb731004def2e16a8b763258cb1d03e',
+         page_fixed_mixed_wrap_variants()),
+        ('fixed-picture-contour-overlap', '164405a9dd131a12ecd32de622dcd3a813c9814662f85f59ced78b58e3667d40',
+         page_fixed_contour_overlap_variants()),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
 def check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
 
@@ -1705,6 +1727,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_first_square_controls(output_dir, native_executable, system_fonts)
     check_picture_first_square_lookahead(output_dir, native_executable, system_fonts)
     check_line_square_overlap_flags(output_dir, native_executable, system_fonts)
+    check_mixed_wrap_overlap_references(output_dir, native_executable, system_fonts)
     check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
     check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts)
     check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
