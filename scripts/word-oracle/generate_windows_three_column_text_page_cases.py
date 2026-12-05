@@ -53,3 +53,21 @@ def generate_three_column_fit(output, fixtures=FIXTURES):
 
 def generate_three_column_clipped_fit(output, fixtures=FIXTURES):
     yield from generate(output, fit_variants(True), fixtures)
+
+
+def final_column_variants():
+    for width, height in product(('equal', 'unequal'), (196, 212, 238)):
+        name = f'word-windows-text-page-three-columns-final-column-{width}-{height}'
+        source = f'word-windows-text-page-three-columns-after-column-{width}-{height}'
+        yield name, source
+
+
+def generate_three_column_final_column(output, fixtures=FIXTURES):
+    for name, source in final_column_variants():
+        parts = read_seed(fixtures, source)
+        marker = b'<w:br w:type="column"/>'
+        xml = parts['word/document.xml']
+        assert xml.count(marker) == 1, name
+        parts['word/document.xml'] = xml.replace(marker, marker * 2)
+        write(output / (name + '.docx'), parts)
+        yield name
