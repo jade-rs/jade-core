@@ -871,8 +871,8 @@ impl WordDocument {
                     continue;
                 }
                 if defer_by_row {
-                    // Rows with section breaks or text boxes may need their
-                    // own surface rebuilds. Keep batching the other rows.
+                    // Rows with section breaks may need their own surface
+                    // rebuilds. Keep batching the other rows.
                     let row_batch = row
                         .iter()
                         .all(|&count| count > 0)
@@ -909,8 +909,8 @@ impl WordDocument {
     }
 
     /// These joins touch only adjacent body paragraphs under one XML parent.
-    /// Sections and text boxes require immediate removals. Footnote surfaces
-    /// can follow their new hosts without renumbering the body surfaces.
+    /// Sections require immediate removals. Hosted stories can follow their
+    /// new paragraph without renumbering the other body surfaces.
     fn defer_table_join_removals(
         &self,
         start: usize,
@@ -935,9 +935,6 @@ impl WordDocument {
                     .properties
                     .as_ref()
                     .is_some_and(|props| props.section.is_some())
-                || paragraph.runs.iter().any(|run| {
-                    run.text_box.is_some()
-                })
             {
                 return None;
             }
@@ -948,12 +945,20 @@ impl WordDocument {
         })
     }
 
-    /// The next paragraph's footnotes now follow the surviving paragraph,
-    /// before the empty source slot. Keep all other body indices stable for
-    /// the remaining joins. Unreferenced notes can follow the last body
-    /// paragraph too, so move only notes the source paragraph referenced.
-    fn move_joined_footnote_surfaces(&mut self, source: usize, notes: &[String]) {
-        let hosted = self.paragraph_surfaces[source + 1..]
+    /// Move the joined paragraph's stories ahead of its empty body slot.
+    /// Text boxes come before either paragraph's notes, and their run
+    /// indices must point at the merged runs.
+    fn move_joined_table_stories(&mut self, host: usize, source: usize, notes: &[String]) {
+        let ParagraphSurface::Body { path: source_path } = &self.paragraph_surfaces[source] else {
+            return;
+        };
+        let source_boxes = self.paragraph_surfaces[source + 1..]
+            .iter()
+            .take_while(|surface| Self::surface_text_box_host(surface) == Some(source_path))
+            .count();
+        // Unreferenced notes can also follow the last paragraph. Move only
+        // the notes that the source paragraph referenced.
+        let source_notes = self.paragraph_surfaces[source + 1 + source_boxes..]
             .iter()
             .take_while(|surface| match surface {
                 ParagraphSurface::Note {
@@ -973,14 +978,42 @@ impl WordDocument {
                 _ => false,
             })
             .count();
-        if hosted > 0 {
-            let body = self
-                .body_surface_indices
-                .binary_search(&source)
-                .expect("the joined paragraph has a body surface until its removal");
-            self.paragraph_surfaces[source..=source + hosted].rotate_left(1);
-            self.body_surface_indices[body] = source + hosted;
+        let hosted = source_boxes + source_notes;
+        if hosted == 0 {
+            return;
         }
+        let boxes = if source_boxes > 0 {
+            let ParagraphSurface::Body { path: host_path } = &self.paragraph_surfaces[host] else {
+                return;
+            };
+            let first_box = host + 1;
+            let host_boxes = self.paragraph_surfaces[first_box..source]
+                .iter()
+                .take_while(|surface| Self::surface_text_box_host(surface) == Some(host_path))
+                .count();
+            let mut boxes = Vec::with_capacity(host_boxes + source_boxes);
+            if let Some(paragraph) = self.paragraph(host) {
+                Self::enumerate_paragraph_text_boxes(paragraph, host_path, &mut boxes);
+            }
+            if boxes.len() != host_boxes + source_boxes {
+                self.rebuild_paragraph_surfaces();
+                return;
+            }
+            Some((first_box, host_boxes, boxes))
+        } else {
+            None
+        };
+        self.paragraph_surfaces[source..=source + hosted].rotate_left(1);
+        if let Some((first_box, host_boxes, boxes)) = boxes {
+            let first_note = first_box + host_boxes;
+            self.paragraph_surfaces[first_note..source + source_boxes].rotate_right(source_boxes);
+            self.paragraph_surfaces[first_box..first_box + boxes.len()].clone_from_slice(&boxes);
+        }
+        let body = self
+            .body_surface_indices
+            .binary_search(&source)
+            .expect("the joined paragraph has a body surface until its removal");
+        self.body_surface_indices[body] = source + hosted;
     }
 
     /// The index in the body's elements of the top-level body paragraph at
@@ -1098,7 +1131,8 @@ impl WordDocument {
         let next = self
             .surface_of_top_level_element(body_index + 1)
             .ok_or("the paragraph after it has no surface")?;
-        let moved_footnotes = if deferred.is_some() {
+        let batch = deferred.is_some();
+        let moved_footnotes = if batch {
             self.paragraph(next)
                 .map(Self::paragraph_footnote_reference_ids)
                 .unwrap_or_default()
@@ -1143,8 +1177,8 @@ impl WordDocument {
         DeleteTextCommand::new(range, direction)
             .apply_with_body_removals(&mut ctx, deferred)
             .map_err(|error| format!("{error:?}"))?;
-        if !moved_footnotes.is_empty() {
-            self.move_joined_footnote_surfaces(next, &moved_footnotes);
+        if batch {
+            self.move_joined_table_stories(surface, next, &moved_footnotes);
         }
         Ok(())
     }
@@ -3267,6 +3301,61 @@ mod tests {
         };
         for note_column in [0, 1, 2] {
             assert_eq!(qualify(12, note_column), qualify(36, note_column));
+        }
+    }
+
+    #[test]
+    fn table_rows_with_text_boxes_batch_without_rebuilding_each_row() {
+        let qualify = |rows, columns: &[usize]| {
+            let mut document = load(&long_table_package(&long_table_cells(rows), &[]));
+            for row in (0..rows).rev() {
+                let first = 1 + 3 * row;
+                for &column in columns.iter().rev() {
+                    let host = first + column;
+                    document.insert_text_box_at(host, 0).unwrap();
+                    document.paragraph_mut(host + 1).unwrap().runs[0].text =
+                        format!("Box in row {row}, column {column}");
+                    document.sync_paragraph_text(host + 1);
+                }
+                document.insert_footnote_at(first, 0, "Row note").unwrap();
+            }
+            let source = document.export_docx().unwrap();
+            let mut sequential = load(&source);
+            sequential.convert_table_to_text(0, "paragraph").unwrap();
+            for row in (0..rows).rev() {
+                for boundary in [2 + 3 * row, 1 + 3 * row] {
+                    sequential
+                        .join_body_paragraphs_with(boundary, "\t", None)
+                        .unwrap();
+                }
+            }
+            let expected = sequential.export_docx().unwrap();
+
+            let mut batched = load(&source);
+            let index_before = DocxXmlDocument::full_index_rebuilds();
+            let surfaces_before = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            apply(&mut batched, convert_first_table_with_tabs());
+            let walks = (
+                DocxXmlDocument::full_index_rebuilds() - index_before,
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()) - surfaces_before,
+            );
+            assert!(batched.export_docx().unwrap() == expected, "{rows} rows");
+            for row in 0..rows {
+                let host = batched.surface_of_top_level_element(1 + row).unwrap();
+                for (offset, column) in columns.iter().enumerate() {
+                    let surface = host + 1 + offset;
+                    assert!(batched.is_text_box_paragraph_surface(surface));
+                    assert_eq!(
+                        paragraph_plain_text(batched.paragraph(surface).unwrap()),
+                        format!("Box in row {row}, column {column}")
+                    );
+                }
+                assert!(batched.is_note_paragraph_surface(host + 1 + columns.len()));
+            }
+            walks
+        };
+        for columns in [&[0][..], &[1], &[2], &[0, 1, 2]] {
+            assert_eq!(qualify(12, columns), qualify(36, columns));
         }
     }
 
