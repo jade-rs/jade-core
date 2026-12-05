@@ -4,7 +4,7 @@
 
 use super::{BodyElement, ParagraphSurface, PathEntry, Table, TableCellRectangle, WordDocument};
 use crate::commands::snapshot_edit::SnapshotEditCommand;
-use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
+use crate::docx_xml::{DocxXmlDocument, XmlAttribute, XmlElement, XmlNode, XmlNodeId};
 use jade_docx_reader::docx_xml::attach_table_xml_ids;
 use std::ops::Range;
 
@@ -23,6 +23,29 @@ impl PartialEq for NestedTableClipboard {
 }
 
 impl NestedTableClipboard {
+    /// Builds a clipboard grid from a table layout. Text and objects in its
+    /// paragraphs become slots for the destination's already pasted content.
+    pub fn from_layout(mut table: Table) -> Option<Self> {
+        let paragraphs = empty_table(&mut table)?;
+        if paragraphs == 0 {
+            return None;
+        }
+        let mut raw = DocxXmlDocument::parse(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+        ).ok()?;
+        let grid = write_layout(&mut raw, &mut table)?;
+        Some(Self {
+            table,
+            grid,
+            paragraphs,
+        })
+    }
+
+    /// The grid's rows, cell geometry, and paragraph and nested table slots.
+    pub fn layout(&self) -> &Table {
+        &self.table
+    }
+
     /// Number of copied body paragraphs, including paragraphs in nested cells.
     pub fn paragraph_count(&self) -> usize {
         self.paragraphs
@@ -426,6 +449,71 @@ impl TableCrop {
         row.children.extend(cells);
         Some(row)
     }
+}
+
+fn elements_named_mut<'a>(
+    parent: &'a mut XmlElement,
+    name: &'static str,
+) -> impl Iterator<Item = &'a mut XmlElement> {
+    parent
+        .children
+        .iter_mut()
+        .filter_map(move |node| match node {
+            XmlNode::Element(element) if element.name == name => Some(element),
+            _ => None,
+        })
+}
+
+fn write_layout(raw: &mut DocxXmlDocument, table: &mut Table) -> Option<XmlElement> {
+    if table.rows.is_empty() {
+        return None;
+    }
+    for row in &table.rows {
+        if row.cells.is_empty() {
+            return None;
+        }
+        row.cells
+            .iter()
+            .try_fold(row.grid_before.unwrap_or(0) as usize, |column, cell| {
+                column.checked_add(cell.span.unwrap_or(1).max(1) as usize)
+            })?;
+    }
+
+    let mut grid = WordDocument::create_table_element(raw, table);
+    for (grid_row, row) in elements_named_mut(&mut grid, "w:tr").zip(&mut table.rows) {
+        for (grid_cell, cell) in elements_named_mut(grid_row, "w:tc").zip(&mut row.cells) {
+            let mut contents = std::mem::take(&mut grid_cell.children)
+                .into_iter()
+                .peekable();
+            let mut properties = match contents.next_if(|node| is_element(node, "w:tcPr")) {
+                Some(XmlNode::Element(properties)) => properties,
+                _ => empty_element("w:tcPr"),
+            };
+            if let Some(fill) = cell
+                .style
+                .get("background-color")
+                .and_then(|color| WordDocument::normalize_hex_color(color).ok())
+            {
+                let mut shading = empty_element("w:shd");
+                shading.attributes.push(XmlAttribute {
+                    name: "w:fill".into(),
+                    value: fill,
+                });
+                properties.children.push(XmlNode::Element(shading));
+            }
+            if !properties.children.is_empty() {
+                grid_cell.children.push(XmlNode::Element(properties));
+            }
+            for block in &mut cell.blocks {
+                grid_cell.children.push(match block {
+                    BodyElement::Paragraph(_) => contents.next()?,
+                    BodyElement::Table(table) => XmlNode::Element(write_layout(raw, table)?),
+                    BodyElement::Math(_) => return None,
+                });
+            }
+        }
+    }
+    Some(grid)
 }
 
 fn empty_table(table: &mut Table) -> Option<usize> {
