@@ -426,43 +426,43 @@ where
         };
         let registered = measurer.object_debug_regions.borrow();
         let column = Some((self.current_column_x(), self.current_column_width()));
-        let exclusions = lookahead
-            .objects
-            .iter()
-            .filter_map(|object| {
-                let region = registered.iter().find(|region| {
-                    region.run_index == object.run_index
-                        && !region.inline_picture
-                        && region.kind == object.kind
-                        && region.page == self.current_page_number
-                })?;
-                let bounds = self.floating_wrap_exclusion_for_transform(
-                    object.kind,
-                    &object.layout,
-                    FloatingObjectTransform {
-                        x: region.x,
-                        y: region.y,
-                        width: region.width,
-                        height: region.height,
-                        rotation_deg: region.rotation_deg,
-                    },
-                    column,
-                )?;
-                // Line-relative shapes wrap the preceding paragraph when they
-                // reach its line box, excluding extra automatic leading below it.
-                let wrap_end = if lookahead.modern
-                    && object.kind == FloatingObjectKind::TextBox
-                    && object.layout.position_v.as_ref().is_some_and(|position| {
-                        position.relative_from.as_deref() == Some("line")
-                    })
-                {
-                    natural_end - trailing_auto_leading
-                } else {
-                    natural_end
-                };
-                (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
-            })
-            .collect::<Vec<_>>();
+        let exclusions =
+            lookahead
+                .objects
+                .iter()
+                .filter_map(|object| {
+                    let region = registered.iter().find(|region| {
+                        region.run_index == object.run_index
+                            && !region.inline_picture
+                            && region.kind == object.kind
+                            && region.page == self.current_page_number
+                    })?;
+                    let bounds = self.floating_wrap_exclusion_for_transform(
+                        object.kind,
+                        &object.layout,
+                        FloatingObjectTransform {
+                            x: region.x,
+                            y: region.y,
+                            width: region.width,
+                            height: region.height,
+                            rotation_deg: region.rotation_deg,
+                        },
+                        column,
+                    )?;
+                    // Line-relative shapes wrap the preceding paragraph when they
+                    // reach its line box, excluding extra automatic leading below it.
+                    let wrap_end = if lookahead.modern
+                        && object.kind == FloatingObjectKind::TextBox
+                        && object.layout.position_v.as_ref().is_some_and(|position| {
+                            position.relative_from.as_deref() == Some("line")
+                        }) {
+                        natural_end - trailing_auto_leading
+                    } else {
+                        natural_end
+                    };
+                    (bounds.top < wrap_end && bounds.bottom > saved_y).then_some(bounds)
+                })
+                .collect::<Vec<_>>();
         Ok((!exclusions.is_empty()).then_some(exclusions))
     }
 
