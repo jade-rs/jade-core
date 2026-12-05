@@ -38333,11 +38333,13 @@ impl WordDocument {
         paragraph
             .children
             .iter()
-            .filter(|node| {
-                !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
-            })
+            .filter(|node| Self::is_inline_paragraph_child(node))
             .cloned()
             .collect()
+    }
+
+    fn is_inline_paragraph_child(node: &XmlNode) -> bool {
+        !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
     }
 
     /// The inline XML (all but `w:pPr`) of each copy of paragraph `index`,
@@ -39971,11 +39973,12 @@ impl WordDocument {
     /// Detach the XML content before the join reuses its node IDs. Keeping the
     /// empty paragraph in its original slot lets the next join use the same
     /// indices without shifting the body model, XML paths or paragraph surfaces.
+    /// Returns the detached inline nodes in document order.
     pub(crate) fn defer_body_paragraph_removal(
         &mut self,
         surface: usize,
         deferred: &mut DeferredBodyParagraphRemovals,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<XmlNode>, String> {
         let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(surface) else {
             return Err("a paragraph to remove has no body surface".into());
         };
@@ -40009,10 +40012,12 @@ impl WordDocument {
             .ok_or("a paragraph to remove has no XML element")?
             .children
             .len();
-        raw.remove_child_nodes(id, &(0..count).collect::<Vec<_>>())
+        let mut inline = raw
+            .remove_child_nodes(id, &(0..count).collect::<Vec<_>>())
             .map_err(|error| error.to_string())?;
         deferred.entries.push((body_index, position));
-        Ok(())
+        inline.retain(Self::is_inline_paragraph_child);
+        Ok(inline)
     }
 
     fn finish_deferred_body_paragraph_removals(

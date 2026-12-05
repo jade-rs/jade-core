@@ -203,7 +203,8 @@ impl DeleteTextCommand {
             .paragraph(paragraph_index)
             .cloned()
             .ok_or(CommandError::ParagraphUnavailable)?;
-        let tail_inline_xml = ctx.document.paragraph_inline_xml_copies(paragraph_index);
+        let tail_inline_xml =
+            removes_immediately.then(|| ctx.document.paragraph_inline_xml_copies(paragraph_index));
 
         // Backspace deletes the previous paragraph's mark and keeps this one
         // (Word stores a section's properties on the mark that ends it): a
@@ -224,13 +225,16 @@ impl DeleteTextCommand {
             std::mem::take(&mut paragraph.runs)
         };
 
-        if let Some(deferred) = deferred {
-            ctx.document
+        let tail_inline_xml = if let Some(deferred) = deferred {
+            let inline = ctx
+                .document
                 .defer_body_paragraph_removal(paragraph_index, deferred)
                 .map_err(CommandError::Custom)?;
+            vec![Some(inline)]
         } else {
             remove_paragraph_at_checked(ctx, paragraph_index)?;
-        }
+            tail_inline_xml.unwrap_or_default()
+        };
         ctx.document
             .append_paragraph_inline_xml_copies(prev_index, tail_inline_xml)
             .map_err(CommandError::Custom)?;
@@ -1308,8 +1312,14 @@ impl DeleteTextCommand {
             .paragraph(end.paragraph)
             .cloned()
             .ok_or(CommandError::ParagraphUnavailable)?;
-        let (mut tail_inline_xml, transferred_comment_reference_runs) =
-            range_tail_inline_xml(ctx, start.paragraph, end.paragraph, end_offset);
+        // With adjacent body paragraphs and the tail cut at its start, all
+        // inline XML moves as authored. The removal returns those same nodes.
+        let moves_whole_tail = deferred.is_some() && end_offset == 0;
+        let (mut tail_inline_xml, transferred_comment_reference_runs) = if moves_whole_tail {
+            (Vec::new(), Vec::new())
+        } else {
+            range_tail_inline_xml(ctx, start.paragraph, end.paragraph, end_offset)
+        };
         folded.forget_transferred_references(&transferred_comment_reference_runs);
         let retained_len = folded.retained_len();
         folded.prepend_moved_code(ctx, &mut tail_inline_xml);
@@ -1347,9 +1357,13 @@ impl DeleteTextCommand {
             .map_err(CommandError::Custom)?;
         let removes_immediately = deferred.is_none();
         if let Some(deferred) = deferred {
-            ctx.document
+            let inline = ctx
+                .document
                 .defer_body_paragraph_removal(end.paragraph, deferred)
                 .map_err(CommandError::Custom)?;
+            if moves_whole_tail {
+                tail_inline_xml.push(Some(inline));
+            }
         } else {
             for idx in (start.paragraph + 1..=end.paragraph).rev() {
                 remove_paragraph_at_checked(ctx, idx)?;
@@ -1910,6 +1924,9 @@ impl FoldedSelection {
         let mut retained_styles = Vec::new();
         let mut moved_code = HashSet::new();
         for (index, paragraph) in (start_paragraph..).zip(&paragraphs) {
+            if index == end_paragraph && index != start_paragraph && end_offset == 0 {
+                break;
+            }
             let paragraph_style = style_of(paragraph).map(str::to_string);
             let mut selected = paragraph.runs.clone();
             if index == start_paragraph {
