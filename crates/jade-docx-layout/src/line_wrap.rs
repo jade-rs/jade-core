@@ -11792,7 +11792,15 @@ fn mac_squeeze_admits(
         candidate_auto_space_leading,
         punctuation,
     );
-    let shrink = budget.shrink();
+    // Word for Mac uses the blanks between characters to decide whether to
+    // keep the candidate. The blank before a centred mark at the start is
+    // still available when placing the characters of the completed line.
+    let leading_blank = if punctuation {
+        clusters.first().map_or(0.0, line_start_centred_blank)
+    } else {
+        0.0
+    };
+    let shrink = budget.shrink() - leading_blank;
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
     }
@@ -22046,6 +22054,29 @@ mod tests {
                 mac_squeeze_first_line(&text, k, refused, &style),
                 k - 1,
                 "k={k} commas={commas:?} refuses at {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_squeeze_keeps_math_textbox_paragraph_line_breaks() {
+        let style = mac_punctuation_test_style();
+        for (text, width, first_line_chars) in [
+            (
+                "・図と同じ扱いで、任意の位置に配置するときは、右クリック",
+                258.88,
+                25,
+            ),
+            (
+                "・任意の位置に配置するときは、あらかじめ数式を作成しておき",
+                255.20,
+                24,
+            ),
+        ] {
+            assert_eq!(
+                mac_squeeze_first_line(text, 25, 25.0 * 10.5 - width, &style),
+                first_line_chars,
+                "{text}"
             );
         }
     }
