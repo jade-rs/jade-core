@@ -1485,6 +1485,19 @@ def check_picture_first_vertical_wrap(output_dir, native_executable, system_font
     )
 
 
+def check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-first-full-width-overlap-flags' / f'word-{WORD_VERSION}.zip',
+        '75f58af6323dae0437fd5152026c74b8a97bae59d4703e9802dddc781381bd00',
+        {name for name, *_ in picture_first_vertical_variants(('01', '10'))},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
 def check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_vertical_wrap_cases import short_picture_first_wrap_variants
 
@@ -1671,6 +1684,7 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_first_square_controls(output_dir, native_executable, system_fonts)
     check_picture_first_square_lookahead(output_dir, native_executable, system_fonts)
     check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
+    check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts)
     check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
