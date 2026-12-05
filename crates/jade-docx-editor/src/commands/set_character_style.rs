@@ -6,7 +6,9 @@
 //! every occurrence. Nothing could set it before, so a document that used
 //! character styles could be read but never edited without losing them.
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::mutate_run_properties;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties};
@@ -91,11 +93,10 @@ impl Command for SetCharacterStyleCommand {
 
         let style: Option<Rc<str>> = resolved.map(|id| Rc::from(id.as_str()));
 
-        for backup in backups {
+        format_paragraph_runs(ctx.document, backups, |document, backup, notes| {
             let paragraph_index = backup.paragraph_index;
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
+            let zero_width = document.zero_width_runs(paragraph_index);
+            let paragraph = document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let paragraph_len = paragraph_len(paragraph);
@@ -123,13 +124,14 @@ impl Command for SetCharacterStyleCommand {
                     .style = style.clone();
             }
             if range_start >= range_end {
+                document.flush_note_run_batch(notes.take());
                 if selects_mark {
                     super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
+                        document,
                         paragraph_index,
                     );
                 }
-                continue;
+                return Ok(());
             }
 
             let style = style.clone();
@@ -177,13 +179,15 @@ impl Command for SetCharacterStyleCommand {
                     changes.push((index, before.cloned()));
                 }
             }
-            ctx.document.sync_character_style_runs(
+            document.sync_character_style_runs(
                 paragraph_index,
                 &changes,
                 &restyled,
                 selects_mark,
+                notes,
             );
-        }
+            Ok(())
+        })?;
 
         *ctx.selection = Some(self.range);
         Ok(())

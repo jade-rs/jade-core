@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use jade_docx_headless_api::{HeadlessEastAsianLayout, HeadlessRunFormat, HeadlessThemeColor};
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::{apply_run_properties, mutate_run_properties};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
@@ -80,85 +82,93 @@ impl Command for SetRunFormatCommand {
         let layout_id = (start.paragraph as i64) * 65_536 + start.offset as i64 + 1;
         let format = &self.format;
 
-        for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
-                .paragraph_mut(paragraph_index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            let paragraph_len = paragraph_len(paragraph);
-            let range_start = if paragraph_index == start.paragraph {
-                start.offset.min(paragraph_len)
-            } else {
-                0
-            };
-            let range_end = if paragraph_index == end.paragraph {
-                end.offset.min(paragraph_len)
-            } else {
-                paragraph_len
-            };
-            let paragraph_style = paragraph.properties.as_ref().and_then(|p| p.style.clone());
-            let selects_mark = paragraph_index < end.paragraph;
-            if selects_mark {
-                self.previous_mark_properties
-                    .push((paragraph_index, paragraph.properties.clone()));
-                let properties = paragraph
-                    .properties
-                    .get_or_insert_with(Default::default)
-                    .mark_run_properties
-                    .get_or_insert_with(Default::default);
-                apply_to_properties(
-                    properties,
-                    format,
-                    layout_id,
-                    styles.as_ref(),
-                    paragraph_style.as_deref(),
-                );
-            }
-            if range_start >= range_end {
+        format_paragraph_runs(
+            ctx.document,
+            start.paragraph..=end.paragraph,
+            |document, paragraph_index, notes| {
+                let zero_width = document.zero_width_runs(paragraph_index);
+                let paragraph = document
+                    .paragraph_mut(paragraph_index)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                let paragraph_len = paragraph_len(paragraph);
+                let range_start = if paragraph_index == start.paragraph {
+                    start.offset.min(paragraph_len)
+                } else {
+                    0
+                };
+                let range_end = if paragraph_index == end.paragraph {
+                    end.offset.min(paragraph_len)
+                } else {
+                    paragraph_len
+                };
+                let paragraph_style = paragraph.properties.as_ref().and_then(|p| p.style.clone());
+                let selects_mark = paragraph_index < end.paragraph;
                 if selects_mark {
-                    super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
-                        paragraph_index,
-                    );
-                }
-                continue;
-            }
-            let mut restyled = Vec::new();
-            if let Some(props) = font_props.as_ref() {
-                // Merged, so the font properties are recorded as the run's
-                // own rather than as inherited from its style.
-                restyled.extend(apply_run_properties(
-                    &mut paragraph.runs,
-                    range_start,
-                    range_end,
-                    props,
-                    &zero_width,
-                ));
-            }
-            restyled.extend(mutate_run_properties(
-                &mut paragraph.runs,
-                range_start,
-                range_end,
-                &zero_width,
-                |props| {
-                    materialize_edited_visual_effects(
-                        props,
+                    self.previous_mark_properties
+                        .push((paragraph_index, paragraph.properties.clone()));
+                    let properties = paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .mark_run_properties
+                        .get_or_insert_with(Default::default);
+                    apply_to_properties(
+                        properties,
                         format,
+                        layout_id,
                         styles.as_ref(),
                         paragraph_style.as_deref(),
                     );
-                    apply_patch(props, format, layout_id);
-                },
-            ));
-            restyled.sort_by_key(|id| id.raw());
-            restyled.dedup();
-            ctx.document.sync_paragraph_run_properties_with_mark(
-                paragraph_index,
-                &restyled,
-                selects_mark,
-            );
-        }
+                }
+                if range_start >= range_end {
+                    document.flush_note_run_batch(notes.take());
+                    if selects_mark {
+                        super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            document,
+                            paragraph_index,
+                        );
+                    }
+                    return Ok(());
+                }
+                let mut restyled = Vec::new();
+                if let Some(props) = font_props.as_ref() {
+                    // Merged, so the font properties are recorded as the run's
+                    // own rather than as inherited from its style.
+                    restyled.extend(apply_run_properties(
+                        &mut paragraph.runs,
+                        range_start,
+                        range_end,
+                        props,
+                        &zero_width,
+                    ));
+                }
+                restyled.extend(mutate_run_properties(
+                    &mut paragraph.runs,
+                    range_start,
+                    range_end,
+                    &zero_width,
+                    |props| {
+                        materialize_edited_visual_effects(
+                            props,
+                            format,
+                            styles.as_ref(),
+                            paragraph_style.as_deref(),
+                        );
+                        apply_patch(props, format, layout_id);
+                    },
+                ));
+                restyled.sort_by_key(|id| id.raw());
+                restyled.dedup();
+                document.sync_batched_run_properties(
+                    paragraph_index,
+                    selects_mark.then(|| paragraph_index + 1),
+                    &restyled,
+                    selects_mark,
+                    notes,
+                );
+                Ok(())
+            },
+        )?;
+
         *ctx.selection = Some(self.range);
         Ok(())
     }

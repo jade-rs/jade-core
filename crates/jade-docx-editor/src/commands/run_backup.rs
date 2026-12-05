@@ -2,7 +2,7 @@ use rustc_hash::FxHashMap;
 
 use crate::document::Run;
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
-use crate::word_document::NoteParts;
+use crate::word_document::{NoteParts, NoteRunBatch, WordDocument};
 
 use super::paragraph_undo::needs_full_run_xml;
 use super::{CommandContext, CommandError, CommandResult};
@@ -73,7 +73,7 @@ pub(crate) fn restore_paragraph_runs(
     let mut note_runs = None;
     while let Some(backup) = backups.next() {
         let Some(paragraph) = ctx.document.paragraph_mut(backup.paragraph_index) else {
-            ctx.document.save_restored_note_runs(note_runs);
+            ctx.document.flush_note_run_batch(note_runs);
             return Err(CommandError::ParagraphUnavailable);
         };
         // Formatting edits keep run ids, so a restored run can land on an
@@ -86,15 +86,16 @@ pub(crate) fn restore_paragraph_runs(
                 .peek()
                 .filter(|next| next.run_xml.is_empty())
                 .map(|next| next.paragraph_index);
-            ctx.document.sync_restored_run_properties(
+            ctx.document.sync_batched_run_properties(
                 backup.paragraph_index,
                 next,
                 &restyled,
+                false,
                 &mut note_runs,
             );
             continue;
         }
-        ctx.document.save_restored_note_runs(note_runs.take());
+        ctx.document.flush_note_run_batch(note_runs.take());
         ctx.document
             .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
         // The model normalizes some authored properties (for example, a font
@@ -112,8 +113,22 @@ pub(crate) fn restore_paragraph_runs(
             restore_run_xml(raw, backup.run_xml);
         }
     }
-    ctx.document.save_restored_note_runs(note_runs);
+    ctx.document.flush_note_run_batch(note_runs);
     Ok(())
+}
+
+/// Saves adjacent note writes on both successful and partial formatting edits.
+pub(super) fn format_paragraph_runs<T>(
+    document: &mut WordDocument,
+    paragraphs: impl IntoIterator<Item = T>,
+    mut format: impl FnMut(&mut WordDocument, T, &mut Option<NoteRunBatch>) -> CommandResult<()>,
+) -> CommandResult<()> {
+    let mut notes = None;
+    let result = paragraphs
+        .into_iter()
+        .try_for_each(|paragraph| format(document, paragraph, &mut notes));
+    document.flush_note_run_batch(notes);
+    result
 }
 
 fn restyled_run_ids(current: &[Run], restored: &[Run]) -> Vec<XmlNodeId> {

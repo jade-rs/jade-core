@@ -249,12 +249,22 @@ fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
     use crate::commands::set_character_style::SetCharacterStyleCommand;
     use crate::commands::Command;
 
+    let options = Options {
+        render_footnotes: true,
+        ..Options::default()
+    };
+    let mut document =
+        executor::block_on(WordDocument::load(&build_footnote_docx(), &options)).unwrap();
+    let part = "word/footnotes.xml";
+    let mut xml = exported_part_xml(&document, part);
+    xml.insert_str(
+        xml.rfind("</w:footnote>").unwrap(),
+        r#"<w:p><w:r><w:rPr><w:i w:val="0"/><w:lang w:val="fr-FR"/></w:rPr><w:t>Another paragraph</w:t></w:r></w:p>"#,
+    );
+    document.upsert_xml_part_content(part, xml);
     let mut document = executor::block_on(WordDocument::load(
-        &build_footnote_docx(),
-        &Options {
-            render_footnotes: true,
-            ..Options::default()
-        },
+        &document.export_docx().unwrap(),
+        &options,
     ))
     .unwrap();
     document.styles_part = Some(
@@ -264,7 +274,7 @@ fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
         .unwrap(),
     );
     let index = document.footnote_paragraph_index("2").unwrap();
-    let range = SelectionRange::new(TextPosition::new(index, 2), TextPosition::new(index, 6));
+    let range = SelectionRange::new(TextPosition::new(index, 2), TextPosition::new(index + 1, 6));
     let mut command = SetCharacterStyleCommand::new(range, Some("Accent".to_string()));
     let mut selection = Some(range);
     let mut ctx = CommandContext::new(&mut document, &mut selection);
@@ -272,7 +282,10 @@ fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
     let before = NOTE_PART_PARSES.with(std::cell::Cell::get);
     command.apply(&mut ctx).unwrap();
     let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
-    assert!(exported_part_xml(ctx.document, "word/footnotes.xml").contains("w:val=\"Accent\""));
+    let xml = exported_part_xml(ctx.document, part);
+    assert_eq!(xml.matches(r#"w:val="Accent""#).count(), 3);
+    assert!(xml.contains(r#"w:lang w:val="fr-FR""#));
+    assert!(xml.contains(r#"w:i w:val="0""#));
     assert_eq!(
         parses, 1,
         "character style apply should parse the note once"
@@ -336,8 +349,8 @@ fn run_format_writes_a_selected_note_mark_with_its_text() {
         assert_eq!(xml.contains("Previous author"), revised_mark);
         assert_eq!(
             parses,
-            2 + usize::from(revised_mark),
-            "one write per formatted note paragraph when its mark carries ordinary properties"
+            if revised_mark { 3 } else { 1 },
+            "ordinary note paragraphs and their selected marks share one parse"
         );
 
         command.undo(&mut ctx).unwrap();
