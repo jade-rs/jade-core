@@ -54,6 +54,55 @@ fn docx_with_math_font(body: &str, math_font: Option<&str>) -> Vec<u8> {
 const FRACTION: &str = "<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>";
 
 #[test]
+fn mac_display_integral_uses_the_fallback_math_variant() {
+    use jade_docx_editor::canvas_renderer::WORD_MATH_FALLBACK_FAMILY;
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+    use jade_docx_native_render::{FaceSpec, NativeDocument};
+
+    let fallback = common::repo_path("crates/jade-docx-layout/tests/fixtures/math-font.ttf");
+    let text = common::repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+    let face = |family, path| FaceSpec {
+        family,
+        weight: 400,
+        path,
+    };
+    let faces = [
+        face(WORD_MATH_FALLBACK_FAMILY, &fallback),
+        face("Arial", &text),
+    ];
+    let faces_with_authored = [
+        face(WORD_MATH_FALLBACK_FAMILY, &fallback),
+        face("Arial", &text),
+        face("Cambria Math", &fallback),
+    ];
+    let math = "<m:oMath><m:nary><m:naryPr><m:chr m:val=\"∫\"/></m:naryPr><m:sub><m:r><m:t>0</m:t></m:r></m:sub><m:sup><m:r><m:t>1</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>";
+    let display = docx(&format!("<w:p><m:oMathPara>{math}</m:oMathPara></w:p>"));
+    let inline = docx(&format!("<w:p><w:r><w:t>Inline </w:t></w:r>{math}</w:p>"));
+    for (platform, bytes, faces, prepared) in [
+        (WordLayoutPlatform::Mac, &display, &faces[..], 1),
+        (WordLayoutPlatform::Mac, &inline, &faces[..], 0),
+        (WordLayoutPlatform::Mac, &display, &faces_with_authored[..], 0),
+        (WordLayoutPlatform::Windows, &display, &faces[..], 0),
+    ] {
+        set_word_layout_platform(platform);
+        let document = NativeDocument::open(bytes, 816.0, 1056.0, faces).unwrap();
+        let stats = document.renderer().math_font_stats();
+        let fallback = stats["fonts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|font| font["family"] == WORD_MATH_FALLBACK_FAMILY);
+        assert_eq!(
+            fallback
+                .and_then(|font| font["cached_glyphs"].as_u64())
+                .unwrap_or(0),
+            prepared,
+            "{stats}"
+        );
+    }
+}
+
+#[test]
 fn a_custom_math_face_survives_page_rebuild_and_pdf_export() {
     use jade_docx_native_render::{FaceSpec, NativeDocument, PdfExportOptions, PdfRenderingMode};
     let fixture = common::repo_path("crates/jade-docx-layout/tests/fixtures/math-font.ttf");

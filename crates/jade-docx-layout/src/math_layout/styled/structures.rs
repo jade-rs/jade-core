@@ -818,7 +818,17 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
             self.style = run_properties(control, self.style, self.options.text_family).style;
         }
         let bound = self.font_bound();
-        let enlarge = if self.display && !bound && !self.options.uniform {
+        let unbound_display = self.display && !bound && !self.options.uniform;
+        #[cfg(feature = "opentype-math")]
+        let fallback_variant = if unbound_display && integral && self.level == 0 {
+            self.context
+                .fallback_display_integral(&symbol, self.sized_style())
+        } else {
+            None
+        };
+        #[cfg(feature = "opentype-math")]
+        let unbound_display = unbound_display && fallback_variant.is_none();
+        let enlarge = if unbound_display {
             if integral {
                 1.6
             } else {
@@ -833,7 +843,13 @@ impl<'a, C: StyledMathMeasure> Builder<'_, 'a, C> {
             self.display_operator = self.display;
         }
         let saved_prev = self.prev.take();
-        let (sym0, sym1, mut sym) = self.piece(|b| b.text(&symbol))?;
+        let (sym0, sym1, mut sym) = self.piece(|b| {
+            #[cfg(feature = "opentype-math")]
+            if let Some(glyph) = fallback_variant {
+                return b.text_with_prepared_glyph(&symbol, glyph);
+            }
+            b.text(&symbol)
+        })?;
         self.prev = saved_prev;
         #[cfg(feature = "opentype-math")]
         {

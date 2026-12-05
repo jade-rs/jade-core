@@ -1474,6 +1474,10 @@ impl TableMathContext {
                 &options,
                 #[cfg(feature = "opentype-math")]
                 self.fonts.get(style.family).map(Rc::as_ref),
+                #[cfg(feature = "opentype-math")]
+                self.fonts
+                    .get(super::math::WORD_MATH_FALLBACK_FAMILY)
+                    .map(Rc::as_ref),
             )?;
             math.plan = Some(Rc::new(super::math::OwnedMathPlan::from_plan(&plan)));
         }
@@ -1541,6 +1545,10 @@ impl TableMathContext {
             },
             #[cfg(feature = "opentype-math")]
             self.fonts.get(style.family).map(Rc::as_ref),
+            #[cfg(feature = "opentype-math")]
+            self.fonts
+                .get(super::math::WORD_MATH_FALLBACK_FAMILY)
+                .map(Rc::as_ref),
         )?;
         Ok(use_plan(plan, style))
     }
