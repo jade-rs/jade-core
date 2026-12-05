@@ -2376,3 +2376,156 @@ fn splitting_an_inserted_field_keeps_a_marker_before_a_skipped_empty_run() {
     let paragraph = first_paragraph(&common::part(&saved, "word/document.xml"));
     assert_eq!(bookmarked_text(&paragraph), "23", "{paragraph}");
 }
+
+/// #1422: zero-width fields with an empty result: a TC or XE entry, or an
+/// empty REF, with no runs, an empty `w:r`, or an empty `w:t`.
+const EMPTY_RESULT_FIELDS: [&str; 7] = [
+    r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#,
+    r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r/></w:fldSimple>"#,
+    r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "></w:fldSimple>"#,
+    r#"<w:fldSimple w:instr=" XE &quot;Heading&quot; "/>"#,
+    r#"<w:fldSimple w:instr=" XE &quot;Heading&quot; "><w:r><w:t/></w:r></w:fldSimple>"#,
+    r#"<w:fldSimple w:instr=" REF Target "/>"#,
+    r#"<w:fldSimple w:instr=" REF Target "><w:r><w:t/></w:r></w:fldSimple>"#,
+];
+
+fn instruction_of(field: &str) -> String {
+    let xml = format!(r#"<root xmlns:w="{W}">{field}</root>"#);
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    parsed
+        .descendants()
+        .find_map(|node| node.attribute((W, "instr")))
+        .unwrap()
+        .to_string()
+}
+
+/// Whether `paragraph` holds the live field `instruction`, as a simple
+/// field or as a complex one, with no deleted field code.
+fn has_live_field(paragraph: &str, instruction: &str) -> bool {
+    let parsed = parse(paragraph);
+    let simple = parsed.descendants().any(|node| {
+        node.has_tag_name("fldSimple") && node.attribute((W, "instr")) == Some(instruction)
+    });
+    let complex = parsed
+        .descendants()
+        .any(|node| node.has_tag_name("instrText") && node.text() == Some(instruction));
+    (simple || complex)
+        && !parsed
+            .descendants()
+            .any(|node| node.has_tag_name("delInstrText"))
+}
+
+/// A package whose first paragraph is `content`, and a second paragraph
+/// with the bookmark a REF names.
+fn empty_field_package(content: &str) -> Vec<u8> {
+    common::package(
+        &format!(
+            r#"<w:p>{content}</w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+        ),
+        &[],
+    )
+}
+
+/// Tracks deleting `start..end` of the first paragraph of `source` and
+/// checks undo and redo; returns the saved bytes.
+fn track_deletion(source: &[u8], start: usize, end: usize, context: &str) -> Vec<u8> {
+    let mut session = common::Session::new(tracking(source));
+    let before = export(&session.document);
+    session.run(Box::new(DeleteTextCommand::new(
+        SelectionRange::new(TextPosition::new(0, start), TextPosition::new(0, end)),
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    session.undo();
+    assert!(export(&session.document) == before, "{context}: undo");
+    session.redo();
+    assert!(export(&session.document) == after, "{context}: redo");
+    session.undo();
+    assert!(export(&session.document) == before, "{context}: undo again");
+    after
+}
+
+#[test]
+fn tracked_deletions_beside_an_empty_result_field_keep_it() {
+    let text = "<w:r><w:t>Heading</w:t></w:r>";
+    let tail = "<w:r><w:t>Tail</w:t></w:r>";
+    for field in EMPTY_RESULT_FIELDS {
+        let instruction = instruction_of(field);
+        for (content, start, end, shown) in [
+            (format!("{text}{field}"), 6, 7, "Heading"),
+            (format!("{field}{text}"), 0, 1, "Heading"),
+            (format!("{text}{field}{tail}"), 6, 7, "HeadingTail"),
+            (format!("{text}{field}{tail}"), 7, 8, "HeadingTail"),
+        ] {
+            let context = format!("{content} [{start}, {end})");
+            let after = track_deletion(&empty_field_package(&content), start, end, &context);
+            let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+            assert!(saved.contains("<w:del "), "{context}: {saved}");
+            assert!(has_live_field(&saved, &instruction), "{context}: {saved}");
+            for (label, bytes) in [
+                ("saved", after.clone()),
+                ("reopened", export(&common::load(&after))),
+            ] {
+                let reopened = first_paragraph(&common::part(&bytes, "word/document.xml"));
+                assert!(
+                    has_live_field(&reopened, &instruction),
+                    "{context} {label}: {reopened}"
+                );
+                let rejected = first_paragraph(&decided(&bytes, false, None));
+                assert_eq!(
+                    shown_text(&parse(&rejected)),
+                    shown,
+                    "{context} {label}: {rejected}"
+                );
+                assert!(
+                    has_live_field(&rejected, &instruction),
+                    "{context} {label}: reject: {rejected}"
+                );
+                let accepted = first_paragraph(&decided(&bytes, true, None));
+                assert!(
+                    has_live_field(&accepted, &instruction),
+                    "{context} {label}: accept: {accepted}"
+                );
+            }
+        }
+    }
+}
+
+/// A deletion over the text on both sides of an empty XE or REF takes the
+/// field whole: accepting leaves no field, rejecting gives it back.
+#[test]
+fn a_tracked_deletion_over_an_empty_result_field_takes_it_whole() {
+    let text = "<w:r><w:t>Heading</w:t></w:r>";
+    let tail = "<w:r><w:t>Tail</w:t></w:r>";
+    for field in &EMPTY_RESULT_FIELDS[3..] {
+        let instruction = instruction_of(field);
+        let content = format!("{text}{field}{tail}");
+        let context = format!("{content} [6, 8)");
+        let after = track_deletion(&empty_field_package(&content), 6, 8, &context);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        assert!(saved.contains("<w:delInstrText"), "{context}: {saved}");
+        assert!(!saved.contains("<w:fldSimple"), "{context}: {saved}");
+        for (label, bytes) in [
+            ("saved", after.clone()),
+            ("reopened", export(&common::load(&after))),
+        ] {
+            let accepted = first_paragraph(&decided(&bytes, true, None));
+            let parsed = parse(&accepted);
+            assert!(
+                !parsed.descendants().any(|node| is_field_part(&node)),
+                "{context} {label}: accept: {accepted}"
+            );
+            assert_eq!(shown_text(&parsed), "Headinail", "{context} {label}");
+            let rejected = first_paragraph(&decided(&bytes, false, None));
+            assert_eq!(
+                shown_text(&parse(&rejected)),
+                "HeadingTail",
+                "{context} {label}: {rejected}"
+            );
+            assert!(
+                has_live_field(&rejected, &instruction),
+                "{context} {label}: reject: {rejected}"
+            );
+        }
+    }
+}
