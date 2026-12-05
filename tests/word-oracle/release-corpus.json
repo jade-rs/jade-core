@@ -64602,6 +64602,42 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-overlap-order-page-first",
       "docx_sha256": "98984b67d924b00a7b7796642c927bd71bd4a4d53c7ee65e82322f9ff87a331d"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-bottom-beyond",
+      "docx_sha256": "ed35719a0da3f22f77106d26b745871c0dd5a2e17cc44a0ae9b723cd6b90ad1f"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-bottom-partial",
+      "docx_sha256": "b2e836a7c0cf79f8494d5f39be2adc7ab00a27813722213e4078f6daefb5bb03"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-bottom-touch",
+      "docx_sha256": "cdb6dc03776dd656e3f5ba027faa1eeb6c5705e05f78508bdfd9bbce5c327304"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-left-beyond",
+      "docx_sha256": "3dcce86de1f891d8c853abff3b93bfc124bd6a24ec5dc53acc5fe6151e3c5ab0"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-left-partial",
+      "docx_sha256": "a40688ef8717b934151cbb8d91334e4735af1c8924ee562e3e70c305150aef81"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-right-beyond",
+      "docx_sha256": "ce05fc72d1df4a3a3c5a35e35b4a5ddbb0b5eaf7e470a4b1fcf66853cee44791"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-right-partial",
+      "docx_sha256": "2f86edc7cd2ad2faea2f461fd2d4d50837a37e2b8b57d51ee77ae1011e0969d6"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-top-beyond",
+      "docx_sha256": "8732582675228cdd407f46b1e00a66f697710c87e151270ad1de061070146009"
+    },
+    {
+      "fixture": "word-windows-raster-paper-edge-top-partial",
+      "docx_sha256": "b6d2b66554e65654e3a6fc3a9fb282563becefe9a53f9a270ed56ccde95eba73"
     }
   ]
 }

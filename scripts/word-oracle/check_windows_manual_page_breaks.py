@@ -1778,6 +1778,16 @@ def check_paired_fixed_anchor_paper_edge(output_dir, native_executable, system_f
     )
 
 
+def check_raster_paper_edge_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_raster_paper_edge_cases import paper_edge_controls
+
+    check_continuous_text_break_capture(
+        'raster-paper-edge-controls', '7047c23bd78c538d97170662f70e1424d1ffccd64f40f7506eeab9ed008a7146',
+        paper_edge_controls(), output_dir, native_executable, system_fonts,
+        total_pictures=None,
+    )
+
+
 def check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_fonts):
     from generate_windows_paired_fixed_anchor_cases import (
         no_overlap_variants, overlap_neighbor_variants, overlap_order_variants,
@@ -2333,6 +2343,7 @@ def check(output_dir, native_executable, system_fonts):
     check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_paper_edge(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_fonts)
+    check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
