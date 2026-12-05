@@ -48820,6 +48820,7 @@ impl WordDocument {
             unreachable!("the run's holder is an element");
         };
         let mut after_children = Self::copy_run_container_properties(doc, &element);
+        let after_content_start = after_children.len();
         after_children.extend(after);
         let mut after = doc.create_element_preserving_child_ids(
             element.name.clone(),
@@ -48850,9 +48851,10 @@ impl WordDocument {
                 middle_children,
             );
             element.children.extend(Self::unless_runless(inner_before));
-            after
-                .children
-                .splice(0..0, Self::unless_runless(inner_after));
+            after.children.splice(
+                after_content_start..after_content_start,
+                Self::unless_runless(inner_after),
+            );
             middle
         };
         (element, XmlNode::Element(middle), after)
