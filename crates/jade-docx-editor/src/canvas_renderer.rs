@@ -27017,6 +27017,7 @@ where
                             numbering_ascent,
                         )
                     };
+                    let natural_height = height_of(&natural, style);
                     let transforms = self.windows_lookahead_collision_transforms(
                         &lookahead,
                         paragraph_index,
@@ -27040,7 +27041,7 @@ where
                         style,
                         self.current_y,
                         self.current_y,
-                        height_of(&natural, style),
+                        natural_height,
                         bottom_border,
                         line_height,
                         float_line_bottom_leading,
@@ -27097,9 +27098,10 @@ where
                             );
                             continue;
                         }
+                        let cleared_height = height_of(&lines, &cleared);
                         if let Some(anchor_column) = self.lookahead_anchor_flow_column(
                             &lookahead,
-                            height_of(&lines, &cleared),
+                            cleared_height,
                             bottom_border,
                             options,
                             numbering_part,
@@ -27118,6 +27120,14 @@ where
                                     Some((self.current_page_number, bounds));
                             }
                             *style = cleared;
+                        } else if self.column_index > 0
+                            && next_column == self.column_layout.count()
+                            && self.current_y + natural_height + bottom_border <= bottom + epsilon
+                            && cleared_height > natural_height + epsilon
+                        {
+                            // There is no further column on this page. Keep
+                            // the suffix and move the drawing with its anchor.
+                            defer_fixed_anchor_from_page = Some(self.current_page_number);
                         }
                     }
                 }

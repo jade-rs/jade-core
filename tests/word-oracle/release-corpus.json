@@ -64350,6 +64350,30 @@
     {
       "fixture": "word-windows-text-page-three-columns-after-column-unequal-182",
       "docx_sha256": "0093384617e256c8c7b453aa52991d6a9bf7a75c4644d3f5e867459f39787419"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-equal-196",
+      "docx_sha256": "7b7f4934be57581e7eded7c7fc192a953e338a42fe483b94141636d280335c53"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-equal-212",
+      "docx_sha256": "fcebab4d1a6a58bd710982a1b43b6cb9a922d43bc6f32d11dae85837ce330a35"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-equal-238",
+      "docx_sha256": "06c1de0cf5d04bb810c82a4b0ef48778ba042322f7915276be37364606fa075c"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-unequal-196",
+      "docx_sha256": "13d95d66ad5d897afeead558f42f01d06f50bf115293f3a8d4089c80b77b5760"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-unequal-212",
+      "docx_sha256": "eb096f970eec6f64347a041c8e591a15d06623b8549cec7c2e0b8d89412f0bd4"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-final-column-unequal-238",
+      "docx_sha256": "3e24fb5d76ab7113d0f15049d0887da51e40330348090bcc64082929fc306719"
     }
   ]
 }
