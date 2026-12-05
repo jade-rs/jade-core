@@ -31398,6 +31398,9 @@ where
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() == 2
             && rewrap_after_column_move
+            && !keep_lines_enabled
+            && !self.current_paragraph_keep_next
+            && !first_line_positioned
             && !reapply_facing_indent
             && !text.contains('\t');
         let picture_bands_fit =
@@ -31424,9 +31427,7 @@ where
                 (needs_widow_control
                     || can_probe_unequal_columns
                         && widow_control_enabled
-                        && !keep_lines_enabled
-                        && !keep_next_handled
-                        && !first_line_positioned)
+                        && lines.len() == 1)
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
                     && self.column_layout.count() > 1
@@ -33420,10 +33421,13 @@ where
                     (paragraph_base_x, default_right_limit)
                 };
                 let flow = (self.current_page_number, self.column_index);
+                // Rewrapping a suffix in another column resets its line index.
+                // The opening edge belongs to the paragraph's first painted band.
+                let first_border_band = line_index == 0 && (!windows_box || first_border_flow.is_none());
                 if windows_box {
                     first_border_flow.get_or_insert(flow);
                 }
-                let incoming = if line_index != 0 {
+                let incoming = if !first_border_band {
                     None
                 } else if leading_page_breaks == 0 {
                     borders.incoming_in_flow(flow, top)
@@ -33433,7 +33437,7 @@ where
                 // Word starts the box below the added leading of its first
                 // minimum-height line. The bottom of the band stays in place.
                 let border_top_inset =
-                    if windows_box && line_index == 0 && borders.incoming.is_none() {
+                    if windows_box && first_border_band && borders.incoming.is_none() {
                         windows_minimum_leading
                     } else {
                         0.0
@@ -33445,7 +33449,7 @@ where
                     border_right,
                     top + border_top_inset,
                     line_box_height - border_top_inset,
-                    line_index == 0 && (borders.incoming.is_none() || incoming.is_some()),
+                    first_border_band && (borders.incoming.is_none() || incoming.is_some()),
                     line_index + 1 == lines_len,
                     windows_box,
                     incoming,
