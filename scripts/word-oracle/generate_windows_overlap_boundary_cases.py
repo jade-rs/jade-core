@@ -1,0 +1,88 @@
+"""Generate Word overlap specimens around paint layers and contact boundaries."""
+
+from itertools import product
+import re
+
+from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_mixed_drawing_overlap_cases import mixed_drawing_document
+from generate_windows_script_cases import write
+
+WRAPS = {
+    'none': '<wp:wrapNone/>',
+    'square': '<wp:wrapSquare wrapText="bothSides"/>',
+    'vertical': '<wp:wrapTopAndBottom/>',
+}
+
+
+def wrapped_behind_text_variants():
+    for wrap, index, flags, mode in product(('square', 'vertical'), (0, 1), ('00', '11'), (14, 15)):
+        name = f'word-windows-edge-behind-wrap-picture-{wrap}-shape-none-behind{index}-flags{flags}-compat{mode}'
+        seed = f'word-windows-edge-fixed-overlap-picture-{wrap}-shape-none-same-{flags}'
+        yield name, seed, index, mode
+
+
+def generate_wrapped_behind_text_cases(output, fixtures=FIXTURES):
+    for name, seed, index, mode in wrapped_behind_text_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        anchors = list(re.finditer(r'<wp:anchor\b.*?</wp:anchor>', xml))
+        assert len(anchors) == 2, name
+        anchor = anchors[index]
+        changed = anchor[0].replace('behindDoc="0"', 'behindDoc="1"')
+        assert changed != anchor[0], name
+        parts['word/document.xml'] = (xml[:anchor.start()] + changed + xml[anchor.end():]).encode()
+        if mode == 14:
+            settings, count = re.subn(
+                rb'(<w:compatSetting\b(?=[^>]*w:name="compatibilityMode")[^>]*w:val=")15(")',
+                rb'\g<1>14\2', parts['word/settings.xml'],
+            )
+            assert count == 1, name
+            parts['word/settings.xml'] = settings
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def vertical_drawing_contact_variants():
+    gaps = ((-2540, 'm200'), (-1270, 'm100'), (-952, 'm075'), (-635, 'm050'), (-318, 'm025'), (0, 'zero'))
+    for (gap, label), effect, mode in product(gaps, (0, 3), (14, 15)):
+        name = f'word-windows-edge-drawing-vertical-contact-{label}-effect{effect}-compat{mode}'
+        yield name, gap, effect, mode
+
+
+def generate_vertical_drawing_contact_cases(output, fixtures=FIXTURES):
+    for name, gap, effect, mode in vertical_drawing_contact_variants():
+        variant = (name, 'shape-shape', 'none', 'same', '00', (117, 72, 134, 114 + effect), mode, (42, 42))
+        parts = mixed_drawing_document(fixtures, variant)
+        text = parts['word/document.xml'].decode()
+        first, second = re.finditer(r'<wp:anchor\b.*?</wp:anchor>', text)
+        contact = (114 + effect) * 12700
+        vertical = rf'(<wp:positionV relativeFrom="page"><wp:posOffset>){contact}(</wp:posOffset>)'
+        other, count = re.subn(vertical, rf'\g<1>{contact + gap}\2', second[0])
+        assert count == 1, name
+        adjusted, count = re.subn(
+            r'<wp:effectExtent [^>]*/>', f'<wp:effectExtent l="0" t="0" r="0" b="{effect * 12700}"/>', first[0],
+        )
+        assert count == 1, name
+        parts['word/document.xml'] = (
+            text[:first.start()] + adjusted + text[first.end():second.start()] + other + text[second.end():]
+        ).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def three_picture_mixed_wrap_variants(wrap_orders=(('square', 'none', 'square'), ('none', 'square', 'none'))):
+    for wraps, location, flags in product(wrap_orders, ('body', 'right'), ('000', '101')):
+        name = f'word-windows-edge-three-picture-mixed-overlap-{location}-{"-".join(wraps)}-flags{flags}'
+        seed = f'word-windows-edge-three-picture-overlap-{location}-none-flags{flags}-compat15'
+        yield name, seed, wraps
+
+
+def generate_three_picture_mixed_wrap_cases(output, fixtures=FIXTURES, *, variants=three_picture_mixed_wrap_variants):
+    for name, seed, wraps in variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        assert text.count(WRAPS['none']) == 3, name
+        settings = iter(wraps)
+        parts['word/document.xml'] = re.sub(re.escape(WRAPS['none']), lambda _: WRAPS[next(settings)], text).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
