@@ -5967,6 +5967,7 @@ where
     /// Keeps the next paragraph's objects where the first pass put them
     /// after the paragraph above grew around them.
     float_lookahead_pin: Option<float_lookahead::FloatLookaheadPin>,
+    continuous_anchor_advance: Option<float_lookahead::ContinuousAnchorAdvance>,
     /// The join planned for the next body paragraph (see `paragraph_join`).
     paragraph_join: Option<paragraph_join::ParagraphJoin>,
     /// Body element index of the last paragraph of the current join.
@@ -12008,6 +12009,7 @@ where
             paragraph_frame_debug_regions: Vec::new(),
             float_lookahead: None,
             float_lookahead_pin: None,
+            continuous_anchor_advance: None,
             paragraph_join: None,
             paragraph_join_last: None,
             paragraph_join_surfaces: std::collections::BTreeMap::new(),
@@ -19689,6 +19691,7 @@ where
             let mut truncated = false;
             let start_section_index = seek_snapshot.as_ref().map(|s| s.section_index).unwrap_or(0);
             let mut section_mark_top = None;
+            let mut pending_continuous_floats = None;
             self.deferred_section_page_break = false;
             'sections: for (index, section) in sections.iter().enumerate().skip(start_section_index)
             {
@@ -19736,6 +19739,8 @@ where
                 } else {
                     None
                 };
+                let incoming_continuous_floats = pending_continuous_floats.take();
+                pending_continuous_floats = continuous_floats.clone();
                 // Word balances a section's columns on its last page when a
                 // continuous section follows (§17.18.77 `continuous`).
                 self.column_balance = None;
@@ -19848,6 +19853,14 @@ where
                     // preceding text. Ordinary documents skip this scan.
                     self.float_lookahead = if horizontal_float_wrap {
                         self.float_lookahead_for(&body.elements, body_element_index, end)
+                            .filter(|lookahead| {
+                                incoming_continuous_floats.as_ref().is_none_or(|floats| {
+                                    !floats.moves_anchor(
+                                        lookahead.anchor_element(),
+                                        self.current_page_number,
+                                    )
+                                })
+                            })
                             .or_else(|| {
                                 self.float_lookahead_into_continuous_section(
                                     &body.elements,
@@ -19919,6 +19932,17 @@ where
                             self.section_mark_flow_page = Some(self.current_page_number);
                         }
                     }
+                    let deferred_anchor = incoming_continuous_floats.as_ref().and_then(
+                        |floats: &Rc<float_lookahead::ContinuousSectionFloats>| {
+                            floats.advance_for(body_element_index, self.current_page_number)
+                        },
+                    );
+                    if deferred_anchor
+                        == Some(float_lookahead::ContinuousAnchorAdvance::BeforeParagraph)
+                    {
+                        self.force_page_break()?;
+                    }
+                    self.continuous_anchor_advance = deferred_anchor;
                     self.rendering_endnote_section_mark = endnote_section_mark;
                     let result = self.render_body_element(
                         element,
@@ -19931,6 +19955,7 @@ where
                     );
                     self.rendering_endnote_section_mark = false;
                     self.section_mark_flow_page = None;
+                    self.continuous_anchor_advance = None;
                     result?;
                     if empty_section_mark
                         && flow_before == (self.current_page_number, self.column_index)
@@ -25519,6 +25544,18 @@ where
         if paragraph_format_changed {
             format_change_ranges.push((0, current_pos.max(1)));
         }
+        if self.continuous_anchor_advance
+            == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
+        {
+            // On the preceding page the drawing and the cleared heading did
+            // not fit together. Use the leading break to reach a fresh page
+            // while retaining the authored column break in selection text.
+            debug_text.get_or_insert_with(|| layout_text.clone());
+            layout_text.replace_range(0..1, "\u{000C}");
+        }
         let model_decoration_text = self.has_active_decoration_plugins().then(|| {
             Rc::new(ModelDecorationText::from_runs(
                 paragraph_index,
@@ -26547,10 +26584,14 @@ where
                         deleted_numbering_offsets,
                         section_index,
                     )?;
-                if fixed_page_clearance && !same_flow && !lookahead.crosses_section() {
-                    // If the cleared bands cannot share the page with the
-                    // anchor, Word moves the anchor and keeps this paragraph.
-                    defer_fixed_anchor_from_page = Some(self.current_page_number);
+                if fixed_page_clearance {
+                    if lookahead.crosses_section() {
+                        lookahead.record_continuous_fit(self.current_page_number, same_flow);
+                    } else if !same_flow {
+                        // If the cleared bands cannot share the page with the
+                        // anchor, Word moves the anchor and keeps this paragraph.
+                        defer_fixed_anchor_from_page = Some(self.current_page_number);
+                    }
                 }
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
                     if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
@@ -27817,7 +27858,20 @@ where
             self.register_styled_paragraph(paragraph, paragraph_index, start_page, style);
         }
         self.place_remaining_footnote_references(paragraph_index)?;
-        if defer_fixed_anchor_from_page == Some(self.current_page_number) {
+        if defer_fixed_anchor_from_page == Some(self.current_page_number)
+            || (self.continuous_anchor_advance
+                == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                && self.current_page_number == float_anchor_page + 1
+                && self.column_index == 0
+                && self.current_y
+                    > self.effective_body_bottom()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                && self
+                    .last_document
+                    .as_ref()
+                    .and_then(|document| document.sections.get(section_index))
+                    .is_some_and(|section| body_element_index + 1 < section.end))
+        {
             self.force_page_break()?;
         }
         Ok(())
@@ -30350,9 +30404,17 @@ where
         }
         let section_break_without_content =
             section_consumes_final_break && text == jade_docx_reader::PAGE_BREAK_STR;
-        let keep_lines_enabled = keep_lines_enabled && !section_break_without_content;
-        let keep_next_enabled = keep_next_enabled && !section_break_without_content;
-        let widow_control_enabled = widow_control_enabled && !section_break_without_content;
+        // A leading column break that was placed by continuous-section fit
+        // has no text band in the old column. Apply keep and widow rules when
+        // the text restarts in the destination column.
+        let placed_leading_column_break = self.continuous_anchor_advance
+            == Some(float_lookahead::ContinuousAnchorAdvance::KeepColumnBreak)
+            && owns_fixed_clearance
+            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let before_content = section_break_without_content || placed_leading_column_break;
+        let keep_lines_enabled = keep_lines_enabled && !before_content;
+        let keep_next_enabled = keep_next_enabled && !before_content;
+        let widow_control_enabled = widow_control_enabled && !before_content;
 
         // Keep the arena borrow independent of `self` while render helpers
         // continue mutating renderer state.
@@ -30519,7 +30581,7 @@ where
         // for it, as above). When the whole paragraph fits but that line does
         // not, Word moves the last line, or the last two under widow control,
         // or the whole paragraph when it cannot split.
-        let keep_next_property = self.current_paragraph_keep_next && !section_break_without_content;
+        let keep_next_property = self.current_paragraph_keep_next && !before_content;
         if keep_next_property
             && !keep_lines_handled
             && !keep_next_handled
@@ -31744,14 +31806,33 @@ where
                         && *column == self.column_index
                 })
                 .map(|(_, _, top, bottom)| (top, bottom));
-            let skipped_float_height =
-                paragraph_style.skipped_float_height_before(line_index, line_height);
+            let column_break_marker = placed_leading_column_break
+                && line_index == 0
+                && break_kind == LineBreakKind::Column;
+            let mut skipped_float_height = if column_break_marker {
+                0.0
+            } else {
+                paragraph_style.skipped_float_height_before(line_index, line_height)
+            };
+            let moved_continuous_anchor = self.continuous_anchor_advance
+                == Some(float_lookahead::ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                && self.column_index == 0;
+            if moved_continuous_anchor
+                && owns_fixed_clearance
+                && line_index == 0
+                && self.current_y
+                    <= self.current_column_top()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+            {
+                skipped_float_height = skipped_float_height
+                    .min((self.effective_body_bottom() - self.current_y).max(0.0));
+            }
             // The first line can clear its own fixed anchor at the top of a
             // fresh page, even if the line box extends below the body margin.
             let keeps_fixed_anchor_line = owns_fixed_clearance
                 && line_index == 0
                 && leading_page_breaks == 0
-                && self.column_layout.count() == 1
+                && (self.column_layout.count() == 1 || moved_continuous_anchor)
                 && skipped_float_height > 0.0
                 && self.current_y
                     <= self.current_column_top()
@@ -31861,10 +31942,12 @@ where
             };
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
-            let section_only_mark = self.rendering_endnote_section_mark
+            let section_only_mark = column_break_marker
+                || self.rendering_endnote_section_mark
                 || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
             let needs_vertical_space = !self.rendering_endnote_section_mark
+                && !column_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             if !already_positioned && needs_vertical_space {
                 let single_spaced_fit = || {
@@ -32459,7 +32542,16 @@ where
                 let mut line_end_x = line_start_x;
 
                 if show_formatting_marks {
-                    if let Some(symbol) = formatting_mark_symbol(break_kind) {
+                    let authored_break = if moved_continuous_anchor
+                        && line_index == 0
+                        && break_kind == LineBreakKind::Page
+                        && text.starts_with(PAGE_BREAK_CHAR)
+                    {
+                        LineBreakKind::Column
+                    } else {
+                        break_kind
+                    };
+                    if let Some(symbol) = formatting_mark_symbol(authored_break) {
                         let mark_properties = wrapped_line.break_properties.clone();
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();

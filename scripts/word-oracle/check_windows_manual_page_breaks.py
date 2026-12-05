@@ -1498,6 +1498,42 @@ def check_fixed_picture_continuous_sections(output_dir, native_executable, syste
         )
 
 
+def check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import fit_variants, overflow_variants
+
+    groups = (
+        ('fixed-column-section-fit', '41d4be066fa69b986368d433931556ad9bc5c2df19147d882613d4e9c97c1eca', fit_variants()),
+        ('fixed-column-section-overflow', 'ea31b240a739fbe1a6ba745d05df3e2561805106e0c9dd162a9ec37edeeb38ed', overflow_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {'word-windows-continuous-drawing-' + suffix for suffix, *_ in variants},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import terminal_overflow_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-column-overflow-terminal' / f'word-{WORD_VERSION}.zip',
+        'a38d97bb959d7315381230afea7c11d67a41d10128280ad6f06e957c41ebb365',
+        {name for name, _ in terminal_overflow_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2016,6 +2052,8 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_legacy_column_positions(output_dir, native_executable, system_fonts)
     check_fixed_picture_column_section_controls(output_dir, native_executable, system_fonts)
     check_fixed_picture_continuous_sections(output_dir, native_executable, system_fonts)
+    check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts)
+    check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

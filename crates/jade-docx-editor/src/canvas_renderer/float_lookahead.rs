@@ -38,8 +38,42 @@ pub(super) struct ContinuousSectionFloats {
     section_end: usize,
     anchor: usize,
     anchor_before_page_end: bool,
+    leading_columns: usize,
+    deferred_advance: Option<ContinuousAnchorAdvance>,
+    deferred_page: Cell<Option<usize>>,
+    shared_page: Cell<Option<usize>>,
     columns: ColumnLayout,
     objects: Vec<LookaheadObject>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContinuousAnchorAdvance {
+    BeforeParagraph,
+    AtLeadingColumnBreak,
+    KeepColumnBreak,
+}
+
+impl ContinuousSectionFloats {
+    pub(super) fn advance_for(
+        &self,
+        element: usize,
+        page: usize,
+    ) -> Option<ContinuousAnchorAdvance> {
+        if element != self.anchor {
+            return None;
+        }
+        if self.deferred_page.get() == Some(page) {
+            self.deferred_advance
+        } else if self.shared_page.get() == Some(page) {
+            Some(ContinuousAnchorAdvance::KeepColumnBreak)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn moves_anchor(&self, element: usize, page: usize) -> bool {
+        element == self.anchor && self.deferred_page.get() == Some(page)
+    }
 }
 
 /// The floating objects of the next body paragraph, offered to the paragraph
@@ -70,6 +104,18 @@ impl FloatLookahead {
 
     pub(super) fn crosses_section(&self) -> bool {
         self.continuous_section.is_some()
+    }
+
+    pub(super) fn record_continuous_fit(&self, page: usize, fits: bool) {
+        if let Some(continuous) = &self.continuous_section {
+            if continuous.deferred_advance.is_some() {
+                if fits {
+                    continuous.shared_page.set(Some(page));
+                } else {
+                    continuous.deferred_page.set(Some(page));
+                }
+            }
+        }
     }
 
     pub(super) fn has_page_top_bottom(&self) -> bool {
@@ -442,12 +488,32 @@ where
                 });
             }
             if !objects.is_empty() {
+                let leading_columns = paragraph
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.text.chars())
+                    .take_while(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                    .count();
+                let deferred_advance = if first_break.is_none() && leading_columns == 1 {
+                    let first = &objects[0];
+                    if first.anchor_column == Some((columns.start_x(0), columns.width(0))) {
+                        Some(ContinuousAnchorAdvance::BeforeParagraph)
+                    } else {
+                        Some(ContinuousAnchorAdvance::AtLeadingColumnBreak)
+                    }
+                } else {
+                    None
+                };
                 return Some(Rc::new(ContinuousSectionFloats {
                     opening: incoming.start,
                     section,
                     section_end: incoming.end,
                     anchor,
                     anchor_before_page_end: first_break.is_some(),
+                    leading_columns,
+                    deferred_advance,
+                    deferred_page: Cell::new(None),
+                    shared_page: Cell::new(None),
                     columns,
                     objects,
                 }));
@@ -470,6 +536,9 @@ where
         index: usize,
         continuous: &Rc<ContinuousSectionFloats>,
     ) -> Option<FloatLookahead> {
+        if continuous.deferred_page.get() == Some(self.current_page_number) {
+            return None;
+        }
         let paragraph = elements.get(index)?.as_paragraph()?;
         if paragraph
             .properties
@@ -1069,8 +1138,7 @@ where
         }) {
             return Ok(false);
         }
-        let incoming_end = continuous.anchor + usize::from(!continuous.anchor_before_page_end);
-        let Some(incoming) = body.elements.get(continuous.opening..incoming_end) else {
+        let Some(opening) = body.elements.get(continuous.opening..continuous.anchor) else {
             return Ok(false);
         };
         let saved_y = self.current_y;
@@ -1101,31 +1169,87 @@ where
             self.current_y += remaining;
             let available = bottom - self.current_y;
             let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
-            if available < -epsilon || incoming.is_empty() {
-                return Ok(available >= -epsilon);
+            if available < -epsilon {
+                return Ok(false);
             }
+            let start = self.current_y;
             let mut columns = continuous.columns.clone();
-            columns.section_top = Some((self.current_page_number, self.current_y));
+            columns.section_top = Some((self.current_page_number, start));
             let saved_columns = std::mem::replace(&mut self.column_layout, columns);
             let saved_column = std::mem::replace(&mut self.column_index, 0);
             self.trailing_spacing_after = None;
-            let measured = self.measure_elements_height(
-                incoming,
-                options,
-                numbering_part,
-                counter,
-                deleted,
-                continuous.opening,
-                continuous.section,
-                if continuous.anchor_before_page_end {
-                    keep_next::Measure::Whole { past: available }
+            let fits = (|| {
+                let opening_height = if opening.is_empty() {
+                    0.0
                 } else {
-                    keep_next::Measure::GroupHead
-                },
-            );
+                    self.measure_elements_height(
+                        opening,
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        continuous.opening,
+                        continuous.section,
+                        keep_next::Measure::Whole { past: available },
+                    )?
+                };
+                if opening_height > available + epsilon {
+                    return Ok(false);
+                }
+                if continuous.anchor_before_page_end {
+                    return Ok(true);
+                }
+                // The opening occupies column zero. Text after the anchor's
+                // leading column break starts at the section top in its own
+                // column, so the two heights do not add.
+                let Some(paragraph) = body.elements[continuous.anchor].as_paragraph() else {
+                    return Ok(false);
+                };
+                if continuous.leading_columns == 0 {
+                    self.current_y += opening_height;
+                    let measured = self.measure_keep_next_group(
+                        &body.elements[continuous.anchor..=continuous.anchor],
+                        options,
+                        numbering_part,
+                        counter,
+                        deleted,
+                        continuous.anchor,
+                        continuous.section,
+                    )?;
+                    return Ok(self.current_y + measured <= bottom + epsilon);
+                }
+                self.column_index = continuous
+                    .leading_columns
+                    .min(self.column_layout.count() - 1);
+                let mut anchor = paragraph.clone();
+                for run in &mut anchor.runs {
+                    let n = run
+                        .text
+                        .chars()
+                        .take_while(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+                        .count();
+                    if n != 0 {
+                        run.replace_text_range(0..n, "");
+                    }
+                    if !run.text.is_empty() {
+                        break;
+                    }
+                }
+                let tail = BodyElement::from_paragraph(anchor);
+                let measured = self.measure_keep_next_group(
+                    std::slice::from_ref(&tail),
+                    options,
+                    numbering_part,
+                    counter,
+                    deleted,
+                    continuous.anchor,
+                    continuous.section,
+                )?;
+                Ok(start + measured <= bottom + epsilon)
+            })();
             self.column_layout = saved_columns;
             self.column_index = saved_column;
-            Ok(measured? <= available + epsilon)
+            fits
         })();
         self.current_y = saved_y;
         self.trailing_spacing_after = saved_spacing;

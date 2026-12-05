@@ -115,3 +115,50 @@ def generate_section_opening_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = text.encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def fit_variants():
+    for position in (0, 1):
+        for height in (210, 216, 222, 228, 240, 260):
+            if (position, height) != (1, 210):
+                yield f'fit-{height}-anchor{position}', position, height
+
+
+def overflow_variants():
+    for height in (160, 184, 210):
+        yield f'short{height}', 1, height
+
+
+def generate_short_section_cases(output, variants, fixtures=FIXTURES):
+    for ending, position, height in variants():
+        seed = PREFIX + f'single-column-relative-anchor{position}-continuous-equal'
+        name = 'word-windows-continuous-drawing-' + ending
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode().replace('w:h="15840"', f'w:h="{height * 20}"')
+        parts['word/document.xml'] = text.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_section_fit_cases(output, fixtures=FIXTURES):
+    yield from generate_short_section_cases(output, fit_variants, fixtures)
+
+
+def generate_section_overflow_cases(output, fixtures=FIXTURES):
+    yield from generate_short_section_cases(output, overflow_variants, fixtures)
+
+
+def terminal_overflow_variants():
+    for ending, _, _ in overflow_variants():
+        seed = 'word-windows-continuous-drawing-' + ending
+        yield seed + '-terminal', seed
+
+
+def generate_section_terminal_overflow_cases(output, fixtures=FIXTURES):
+    for name, seed in terminal_overflow_variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        _, _, _, after1, after2 = re.finditer(PARAGRAPH, text)
+        parts['word/document.xml'] = (text[:after1.start()] + text[after2.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
