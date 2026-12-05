@@ -39783,11 +39783,12 @@ impl WordDocument {
         let Some(&at) = path.as_slice().last() else {
             return false;
         };
-        // A field inside a tracked insertion was inserted whole: its code
-        // is part of that insertion too, as Word saves it.
-        let insertion = raw
-            .element(parent_id)
-            .filter(|parent| parent.name == "w:ins")
+        // An insertion around the whole field also owns the code when
+        // there is a hyperlink or content control between it and the field.
+        let insertion = std::iter::successors(Some(parent_id), |id| raw.parent_id(*id))
+            .map_while(|id| raw.element(id))
+            .take_while(|ancestor| ancestor.name != "w:p")
+            .find(|ancestor| ancestor.name == "w:ins")
             .map(|parent| {
                 let attribute = |name: &str| {
                     parent
