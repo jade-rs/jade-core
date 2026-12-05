@@ -4073,7 +4073,7 @@ fn normalized_fill_color(color: &str) -> String {
 }
 
 /// Float exclusions are accumulated while walking body elements. Seek replay
-/// cannot currently restore that state, so documents that need horizontal
+/// cannot currently restore that state, so documents that need float
 /// wrapping conservatively render their prefix until exclusions are added to
 /// the seek snapshot itself.
 fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
@@ -4091,7 +4091,11 @@ fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
             || run
                 .text_box
                 .as_ref()
-                .is_some_and(|text_box| drawing_wraps(&text_box.layout))
+                .is_some_and(|text_box| {
+                    drawing_wraps(&text_box.layout)
+                        || (float_lookahead::line_top_bottom_shape(&text_box.layout)
+                            && float_lookahead::has_single_floating_drawing(paragraph))
+                })
     })
 }
 
@@ -19802,9 +19806,8 @@ where
                             self.active_keep_next_group_end = Some(last);
                         }
                     }
-                    // The existing snapshot fact covers every square-wrapped
-                    // body drawing. Ordinary documents need no per-paragraph
-                    // lookahead scan, on either Word platform.
+                    // The snapshot records body drawings that can wrap
+                    // preceding text. Ordinary documents skip this scan.
                     self.float_lookahead = if horizontal_float_wrap {
                         self.float_lookahead_for(&body.elements, body_element_index, end)
                             .map(|mut lookahead| {
@@ -25550,7 +25553,7 @@ where
         let single_vertical_wrap_shape = matches!(
             floating_paint_objects.as_slice(),
             [FloatingPaintObject::TextBox { text_box, .. }]
-                if text_box.layout.wrap == WrapMode::TopAndBottom && !text_box.layout.behind_doc
+                if float_lookahead::line_top_bottom_shape(&text_box.layout)
         );
         let pin_line_anchors = single_vertical_wrap_shape
             || ((floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())

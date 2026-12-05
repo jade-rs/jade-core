@@ -91,14 +91,28 @@ fn line_positioned(layout: &RunImageLayout) -> bool {
         })
 }
 
-fn lookahead_shape_layout(layout: &RunImageLayout) -> bool {
-    lookahead_layout(layout)
-        || (jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && matches!(layout.kind, RunImageKind::Floating)
-            && layout.wrap == WrapMode::TopAndBottom
-            && !layout.behind_doc
-            && line_positioned(layout))
+pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {
+    layout.kind == RunImageKind::Floating
+        && layout.wrap == WrapMode::TopAndBottom
+        && !layout.behind_doc
+        && !layout.hidden()
+        && line_positioned(layout)
+}
+
+pub(super) fn has_single_floating_drawing(paragraph: &Paragraph) -> bool {
+    paragraph
+        .runs
+        .iter()
+        .flat_map(|run| {
+            run.image
+                .iter()
+                .map(|image| &image.layout)
+                .chain(run.text_box.iter().map(|text_box| &text_box.layout))
+        })
+        .filter(|layout| layout.kind == RunImageKind::Floating && !layout.hidden())
+        .take(2)
+        .count()
+        == 1
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -168,6 +182,15 @@ where
             return None;
         }
         let anchor = elements.get(anchor_element)?.as_paragraph()?;
+        let windows_modern = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.document_east_asian_rules.compatibility_mode == Some(15);
+        let shape_wraps = |layout: &RunImageLayout| {
+            lookahead_layout(layout)
+                || (windows_modern
+                    && line_top_bottom_shape(layout)
+                    && has_single_floating_drawing(anchor))
+        };
         if !anchor.runs.iter().any(|run| {
             run.image
                 .as_ref()
@@ -175,7 +198,7 @@ where
                 || run
                     .text_box
                     .as_ref()
-                    .is_some_and(|text_box| lookahead_shape_layout(&text_box.layout))
+                    .is_some_and(|text_box| shape_wraps(&text_box.layout))
         }) {
             return None;
         }
@@ -205,7 +228,7 @@ where
             .filter(|(_, run)| run.revision.is_none())
             .filter_map(|(run_index, run)| {
                 if let Some(text_box) = run.text_box.as_ref() {
-                    return lookahead_shape_layout(&text_box.layout).then(|| LookaheadObject {
+                    return shape_wraps(&text_box.layout).then(|| LookaheadObject {
                         run_index,
                         kind: FloatingObjectKind::TextBox,
                         width: text_box.width_px,
