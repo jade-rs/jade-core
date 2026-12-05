@@ -5,6 +5,7 @@ import re
 
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
 from generate_windows_mixed_drawing_overlap_cases import mixed_drawing_document
+from generate_windows_picture_stack_cases import set_offset
 from generate_windows_script_cases import write
 
 WRAPS = {
@@ -137,3 +138,55 @@ def generate_fixed_top_bottom_single_cases(output, fixtures=FIXTURES):
 
 def three_picture_fixed_top_bottom_variants():
     yield from three_picture_mixed_wrap_variants((('vertical', 'none', 'square'),))
+
+
+def fixed_top_bottom_reference_variants():
+    heights = ((914400, '72'), (1021080, '80p4'))
+    for reference, (height, label), kind in product(('margin-column', 'simple'), heights, ('picture', 'shape')):
+        name = f'word-windows-edge-fixed-top-bottom-lookahead-{kind}-{reference}-y{label}'
+        seed = f'word-windows-edge-fixed-top-bottom-lookahead-{kind}-y{label}-compat15'
+        yield name, seed, reference, height
+
+
+def generate_fixed_top_bottom_reference_cases(output, fixtures=FIXTURES):
+    for name, seed, reference, height in fixed_top_bottom_reference_variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        anchor = re.search(r'<wp:anchor\b.*?</wp:anchor>', text)
+        assert anchor is not None, name
+        if reference == 'margin-column':
+            changed = set_offset('H', 'column', 57, anchor[0])
+            changed, count = re.subn(
+                r'<wp:positionV relativeFrom="page"><wp:posOffset>\d+</wp:posOffset></wp:positionV>',
+                f'<wp:positionV relativeFrom="margin"><wp:posOffset>{height - 640080}</wp:posOffset></wp:positionV>',
+                changed,
+            )
+        else:
+            changed = anchor[0].replace('simplePos="0"', 'simplePos="1"')
+            changed, count = re.subn(
+                r'<wp:simplePos x="\d+" y="\d+"/>', f'<wp:simplePos x="1485900" y="{height}"/>', changed,
+            )
+            assert 'simplePos="1"' in changed, name
+        assert count == 1, name
+        parts['word/document.xml'] = (text[:anchor.start()] + changed + text[anchor.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def fixed_top_bottom_legacy_auto_variants():
+    for height in ('74', '75p8', '76', '79', '82'):
+        seed = f'word-windows-edge-fixed-top-bottom-lookahead-one-picture-auto-y{height}'
+        yield seed + '-compat14', seed
+
+
+def generate_fixed_top_bottom_legacy_auto_cases(output, fixtures=FIXTURES):
+    for name, seed in fixed_top_bottom_legacy_auto_variants():
+        parts = read_seed(fixtures, seed)
+        settings, count = re.subn(
+            rb'(<w:compatSetting\b(?=[^>]*w:name="compatibilityMode")[^>]*w:val=")15(")',
+            rb'\g<1>14\2', parts['word/settings.xml'],
+        )
+        assert count == 1, name
+        parts['word/settings.xml'] = settings
+        write(output / f'{name}.docx', parts)
+        yield name
