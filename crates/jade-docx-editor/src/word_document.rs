@@ -48253,7 +48253,7 @@ impl WordDocument {
                         }
                         XmlNode::Element(element)
                             if Self::element_contains_any_run(element)
-                                && !Self::is_zero_width_field_container(element)
+                                && !Self::holds_only_zero_width_fields(element)
                                 && !Self::element_contains_any_remaining_run(
                                     element, runs, run_index,
                                 ) => {}
@@ -48408,6 +48408,26 @@ impl WordDocument {
                                         runs[run_index].node_id = None;
                                         continue;
                                     }
+                                    // The empty result run of a result-less
+                                    // simple field (a TC or XE entry saved as
+                                    // `<w:r><w:t/></w:r>`), here or in a link
+                                    // or content control, has nothing to
+                                    // write, so it stays as written, out of
+                                    // any revision decided since. Rebuilt, it
+                                    // lost its `w:t`; not written, the walk
+                                    // ended with nothing updated and dropped
+                                    // the container with the instruction.
+                                    if Self::keep_empty_field_result_run(
+                                        doc,
+                                        &mut container,
+                                        &runs[run_index],
+                                        runs,
+                                    ) {
+                                        previous_run_id = Some(run_id);
+                                        updated += 1;
+                                        run_index += 1;
+                                        continue;
+                                    }
                                     let Some((updated_container, updated_run_id, text_id)) =
                                         Self::update_run_in_container(
                                             doc,
@@ -48418,21 +48438,6 @@ impl WordDocument {
                                             in_field_instruction(&runs[run_index]),
                                         )
                                     else {
-                                        // The empty result run of a result-less
-                                        // simple field (a TC or XE entry saved
-                                        // as `<w:r><w:t/></w:r>`) has nothing
-                                        // to write, so it stays as written.
-                                        // Ended here with nothing updated, the
-                                        // container was dropped with its
-                                        // instruction.
-                                        if Self::is_zero_width_field_container(&container)
-                                            && runs[run_index].text.is_empty()
-                                        {
-                                            previous_run_id = Some(run_id);
-                                            updated += 1;
-                                            run_index += 1;
-                                            continue;
-                                        }
                                         break;
                                     };
                                     container = updated_container;
@@ -49006,7 +49011,7 @@ impl WordDocument {
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
-                            && !Self::is_zero_width_field_container(element) => {}
+                            && !Self::holds_only_zero_width_fields(element) => {}
                     XmlNode::Element(element) if Self::is_modeled_equation(doc, element) => {}
                     _ => new_children.push(node),
                 }
@@ -50061,6 +50066,57 @@ impl WordDocument {
     /// of it what is after ([`Self::split_around_run`]), so no neighbour
     /// leaves its own revision with the run. Pieces of the same revision
     /// that end up side by side are one element again.
+    /// Whether `run`, an empty run, is the result of a result-less
+    /// `w:fldSimple` in `container` (or `container` itself), which keeps it
+    /// as written. The run leaves any revision wrapper there that its mark
+    /// no longer calls for.
+    fn keep_empty_field_result_run(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run: &Run,
+        runs: &[Run],
+    ) -> bool {
+        let Some(run_id) = run.node_id else {
+            return false;
+        };
+        if !run.text.is_empty() || !Self::element_contains_run_id(container, run_id) {
+            return false;
+        }
+        if Self::is_zero_width_field_container(container) {
+            Self::lift_run_out_of_decided_revision(doc, container, run, runs);
+            // Out of a rejected deletion, its empty `w:delText` is live text.
+            let deleted = run.revision.as_ref().is_some_and(RevisionMark::is_deletion);
+            fn undelete(element: &mut XmlElement, run_id: XmlNodeId) {
+                for child in &mut element.children {
+                    let XmlNode::Element(child) = child else {
+                        continue;
+                    };
+                    if child.id == run_id {
+                        for part in &mut child.children {
+                            if let XmlNode::Element(part) = part {
+                                if part.name == "w:delText" {
+                                    part.name = "w:t".to_string();
+                                }
+                            }
+                        }
+                    } else {
+                        undelete(child, run_id);
+                    }
+                }
+            }
+            if !deleted {
+                undelete(container, run_id);
+            }
+            return true;
+        }
+        container.children.iter_mut().any(|child| match child {
+            XmlNode::Element(element) if element.name != "w:r" => {
+                Self::keep_empty_field_result_run(doc, element, run, runs)
+            }
+            _ => false,
+        })
+    }
+
     fn lift_run_out_of_decided_revision(
         doc: &mut DocxXmlDocument,
         container: &mut XmlElement,
@@ -50709,6 +50765,24 @@ impl WordDocument {
             XmlNode::Element(child_element) => Self::element_contains_any_run(child_element),
             _ => false,
         })
+    }
+
+    /// Whether `element` is a result-less `w:fldSimple`, or a container
+    /// with no text that holds one (a link or content control around a TC
+    /// entry). The runs in it may have no model run, but it is kept: it
+    /// holds a field instruction and no text to duplicate.
+    fn holds_only_zero_width_fields(element: &XmlElement) -> bool {
+        fn holds_field(element: &XmlElement) -> bool {
+            WordDocument::is_zero_width_field_container(element)
+                || element.children.iter().any(|child| {
+                    matches!(child, XmlNode::Element(child)
+                        if child.name != "w:r" && holds_field(child))
+                })
+        }
+        Self::is_zero_width_field_container(element)
+            || (element.name != "w:r"
+                && Self::display_len_for_element(element) == 0
+                && holds_field(element))
     }
 
     fn is_zero_width_field_container(element: &XmlElement) -> bool {
