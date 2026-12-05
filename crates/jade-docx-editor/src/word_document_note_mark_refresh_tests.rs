@@ -278,3 +278,71 @@ fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
         "character style apply should parse the note once"
     );
 }
+
+#[test]
+fn run_format_writes_a_selected_note_mark_with_its_text() {
+    use crate::commands::set_run_format::SetRunFormatCommand;
+    use crate::commands::Command;
+    use jade_docx_headless_api::HeadlessRunFormat;
+
+    for revised_mark in [false, true] {
+        let options = Options {
+            render_footnotes: true,
+            ..Options::default()
+        };
+        let mut document =
+            executor::block_on(WordDocument::load(&build_footnote_docx(), &options)).unwrap();
+        let part = "word/footnotes.xml";
+        let mut xml = exported_part_xml(&document, part);
+        let note_end = xml.rfind("</w:footnote>").unwrap();
+        xml.insert_str(
+            note_end,
+            "<w:p><w:r><w:t>Earlier second paragraph</w:t></w:r></w:p>",
+        );
+        if revised_mark {
+            let reference = xml.find("<w:footnoteRef/>").unwrap();
+            let paragraph = xml[..reference].rfind("<w:p>").unwrap();
+            xml.insert_str(
+                paragraph + "<w:p>".len(),
+                r#"<w:pPr><w:rPr><w:ins w:id="19" w:author="Previous author"/></w:rPr></w:pPr>"#,
+            );
+        }
+        document.upsert_xml_part_content(part, xml);
+        let mut document = executor::block_on(WordDocument::load(
+            &document.export_docx().unwrap(),
+            &options,
+        ))
+        .unwrap();
+        let index = document.footnote_paragraph_index("2").unwrap();
+        assert!(document.is_note_paragraph_surface(index + 1));
+        let range =
+            SelectionRange::new(TextPosition::new(index, 2), TextPosition::new(index + 1, 3));
+        let mut command = SetRunFormatCommand::new(
+            range,
+            HeadlessRunFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut selection = Some(range);
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+
+        let before = NOTE_PART_PARSES.with(std::cell::Cell::get);
+        command.apply(&mut ctx).unwrap();
+        let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
+        let xml = exported_part_xml(ctx.document, part);
+        assert!(xml.contains("<w:pPr><w:rPr>"));
+        assert!(xml.contains("<w:b/>"));
+        assert_eq!(xml.contains("Previous author"), revised_mark);
+        assert_eq!(
+            parses,
+            2 + usize::from(revised_mark),
+            "one write per formatted note paragraph when its mark carries ordinary properties"
+        );
+
+        command.undo(&mut ctx).unwrap();
+        let xml = exported_part_xml(ctx.document, part);
+        assert!(!xml.contains("<w:b/>"));
+        assert_eq!(xml.contains("Previous author"), revised_mark);
+    }
+}

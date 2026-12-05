@@ -20,8 +20,7 @@ pub use alternate::{paragraph_run_alternates, selected_run_alternate};
 pub use mapping::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids, attach_table_xml_ids,
     attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
-    is_transparent_run_container,
-    normalized_legacy_horizontal_merge_cell, DocxMappingError,
+    is_transparent_run_container, normalized_legacy_horizontal_merge_cell, DocxMappingError,
 };
 
 pub(crate) mod alternate;
@@ -1528,6 +1527,12 @@ pub struct XmlElement {
 }
 
 impl XmlElement {
+    /// Whether the serializer writes this element's immediate children in
+    /// their current order. Descendants and write-time metadata are separate.
+    pub fn children_follow_schema_order(&self, parent: Option<&str>) -> bool {
+        schema::schema_order(self, parent).is_none()
+    }
+
     fn from_bytes_start(e: &quick_xml::events::BytesStart<'_>) -> Result<Self, DocxXmlError> {
         let name = String::from_utf8(e.name().as_ref().to_vec())
             .map_err(|err| DocxXmlError::Malformed(err.to_string()))?;

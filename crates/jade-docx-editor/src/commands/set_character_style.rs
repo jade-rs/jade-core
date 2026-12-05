@@ -177,14 +177,12 @@ impl Command for SetCharacterStyleCommand {
                     changes.push((index, before.cloned()));
                 }
             }
-            ctx.document
-                .sync_character_style_runs(paragraph_index, &changes, &restyled);
-            if selects_mark {
-                super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                    ctx.document,
-                    paragraph_index,
-                );
-            }
+            ctx.document.sync_character_style_runs(
+                paragraph_index,
+                &changes,
+                &restyled,
+                selects_mark,
+            );
         }
 
         *ctx.selection = Some(self.range);
