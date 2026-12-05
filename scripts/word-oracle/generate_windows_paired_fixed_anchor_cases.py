@@ -108,6 +108,21 @@ def horizontal_span_variants():
         yield name, seed, 'page', offset, 182
 
 
+def horizontal_unequal_variants():
+    for marker, height in product(('column', 'page', 'column-column'), (182, 196)):
+        seed = f'word-windows-page-break-drawing-pair-anchor-{marker}-unequal-{height}'
+        for reference in ('page', 'margin'):
+            name = f'word-windows-paired-fixed-anchor-{marker}-horizontal-{reference}-unequal-{height}'
+            yield name, seed, reference, 80 if reference == 'page' else 20, height
+
+
+def horizontal_contact_variants(offsets=(171, 172, 173, 219, 221)):
+    seed = 'word-windows-paired-fixed-anchor-no-overlap-page-equal'
+    for offset in offsets:
+        name = f'word-windows-paired-fixed-anchor-page-horizontal-contact-{offset}'
+        yield name, seed, 'page', offset, 182
+
+
 def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=FIXTURES):
     for name, seed, reference, offset, height in cases:
         parts = read_seed(fixtures, seed)
@@ -119,6 +134,7 @@ def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=F
         assert len(drawings) == 3, name
         picture = drawings[-1]
         updated = set_offset('H', reference, offset, picture[0])
+        updated = updated.replace('allowOverlap="1"', 'allowOverlap="0"')
         parts['word/document.xml'] = (xml[:picture.start()] + updated + xml[picture.end():]).encode()
         write(output / (name + '.docx'), parts)
         yield name

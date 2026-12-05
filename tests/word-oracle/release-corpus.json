@@ -64742,6 +64742,74 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-page-horizontal-span-226",
       "docx_sha256": "4498c976b79cc716e48bf15f06dc786cbd88c10d5f694dd304b72387525e3e5a"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-horizontal-margin-unequal-182",
+      "docx_sha256": "1e71dfc25ac8e494702e5a9dd7d47cb55d5c5ac7eaf2fcde6abbd928ce20771b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-horizontal-margin-unequal-196",
+      "docx_sha256": "f58c82ebf1ad7b11ccac4fe1b4d6d24ba4d1a46069c20c1b55ee95415a951382"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-horizontal-page-unequal-182",
+      "docx_sha256": "b6c6b4613f94b155010f516cc1727102363082220d0b5147721c562912f1c328"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-column-horizontal-page-unequal-196",
+      "docx_sha256": "73d88483e151bd826e014f7415da59a22fbbabc643a792224d84d73a8c88558d"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-horizontal-margin-unequal-182",
+      "docx_sha256": "b392a21b743b9e19c1bff267b9417d51e388d22caefe60725eb5902d92d9724c"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-horizontal-margin-unequal-196",
+      "docx_sha256": "25f6d7545d141e87b94f49a2b0358338751d957ebc2cfc362353433de6f9bf2b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-horizontal-page-unequal-182",
+      "docx_sha256": "68290a220882a6e12d45ab29ae19772b0ee953800fff40ef16b19ca947e2e6bc"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-column-horizontal-page-unequal-196",
+      "docx_sha256": "09e2d3696ac9de5b9b23468f0aa2d1ae13398304a43199ab110b94bbe2950ccb"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-margin-unequal-182",
+      "docx_sha256": "a90dbaf75796b2d20e7067e4e2ea4f0ace5c33fca1eca1873ddb0883bb4a1364"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-margin-unequal-196",
+      "docx_sha256": "3549ab25154ebf7a72a9e7d90751c8b4754673fed9dd9a8a271220509d8e693b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-page-unequal-182",
+      "docx_sha256": "1a51c39a82a04a21e86445a6e39f8710262c65fd7edbd1a830b442efa11714cb"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-page-unequal-196",
+      "docx_sha256": "f6437483c7100a8765d41dbb380f89676dddae59845ed75632299626f652af7f"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-171",
+      "docx_sha256": "cae29fe88497bf3041e7a2a83ca5d77baea6dcf1b4de4f23cb8272923e330c45"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-172",
+      "docx_sha256": "cecaddfde3fded291a5e0eb06d8ec642d2b528529c182f81e0c123a249a102bf"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-173",
+      "docx_sha256": "03f7c05c0e6f7fa71e97485ec4d3827cf65b6908b871143e5cc0951410c842c6"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-219",
+      "docx_sha256": "b63ef6a09d35287bba4c34fc28c7525385d97599cfe80d5977dab6fb00931be1"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-page-horizontal-contact-221",
+      "docx_sha256": "865ba49b8d01a8a7f3c9d80be6cf34ddd3ca96da0a917d52f327867d605d57df"
     }
   ]
 }
