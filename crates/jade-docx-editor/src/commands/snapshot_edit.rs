@@ -333,9 +333,11 @@ impl PackageSnapshotCommand {
             self.inner.apply(ctx)?;
         }
 
-        let orphaned = before.as_ref().map_or_else(Vec::new, |before| {
+        let mut orphaned = before.as_ref().map_or_else(Vec::new, |before| {
             before.removed_after(&ctx.document.comment_anchor_ids())
         });
+        // The inner command may have deleted a comment itself.
+        orphaned.retain(|id| ctx.document.comments.contains_key(*id));
         let undo = match snapshot {
             Some(snapshot) => {
                 if let Err(error) = delete_orphaned_comments(ctx.document, &orphaned) {
