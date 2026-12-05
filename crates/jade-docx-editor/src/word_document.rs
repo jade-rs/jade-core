@@ -34,7 +34,8 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, COLUMN_BREAK_STR,
+    PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
@@ -36474,7 +36475,32 @@ impl WordDocument {
         let (mut left, mut middle, tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
-                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
+                let tail = split_runs_at_preserving_source_with_binding(
+                    &mut paragraph.runs,
+                    end,
+                    &zero_width,
+                    crate::document::DrawingAtSplit::After,
+                    |inserted, existing| {
+                        // If all of the head was just typed before an authored
+                        // break, the original element still describes the tail.
+                        // Its binding keeps the break in its original container.
+                        if inserted.text.len() == length
+                            && matches!(
+                                existing.text.as_str(),
+                                "\n" | PAGE_BREAK_STR | COLUMN_BREAK_STR
+                            )
+                            && inserted.field.is_none()
+                            && inserted.image.is_none()
+                            && inserted.text_box.is_none()
+                            && inserted.node_id.is_some()
+                            && existing.node_id.is_none()
+                        {
+                            existing.node_id = inserted.node_id.take();
+                            existing.text_node_id = inserted.text_node_id.take();
+                            existing.revision_node_id = inserted.revision_node_id.take();
+                        }
+                    },
+                );
                 // A drawing right before the typed text stays with the text
                 // in front of it: the typed text's run is new, and would
                 // write the drawing again, as a copy only the insertion
@@ -50546,6 +50572,19 @@ impl WordDocument {
             if element.name == "w:r" {
                 return element.children.is_empty()
                     || runs.iter().any(|run| run.node_id == Some(element.id));
+            }
+            // An empty saved result may have no run in the model. The
+            // original field is still present even if we updated another run
+            // in its container.
+            if element.name == "w:fldSimple"
+                && element.children.iter().all(|child| match child {
+                    XmlNode::Element(child) => {
+                        child.name == "w:fldData" || Self::is_contentless_run_element(child)
+                    }
+                    _ => true,
+                })
+            {
+                return true;
             }
             if element.name == "mc:AlternateContent" {
                 Self::remove_deleted_runs_in_container(element, runs, run_alternates);
