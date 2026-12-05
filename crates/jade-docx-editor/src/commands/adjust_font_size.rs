@@ -7,7 +7,7 @@
 //! derived from the toolbar label) is exactly what this command replaces.
 
 use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
-use super::text_edit::apply_run_properties;
+use super::text_edit::{merge_run_properties, mutate_run_property_segments};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties, RunProperties};
 use jade_docx_layout::selection::SelectionRange;
@@ -172,9 +172,7 @@ impl Command for AdjustFontSizeCommand {
         self.previous_mark_properties.clear();
 
         for paragraph_index in start.paragraph..=end.paragraph {
-            // Collect per-run segments and their target sizes before mutating:
-            // `apply_run_properties` splits runs, but byte offsets over the
-            // paragraph text stay stable, so the collected ranges remain valid.
+            // Resolve all per-run sizes before splitting the selection endpoints.
             let segments: Vec<(usize, usize, f32)> = {
                 let paragraph = ctx
                     .document
@@ -258,7 +256,7 @@ impl Command for AdjustFontSizeCommand {
                     .mark_run_properties
                     .get_or_insert_with(Default::default);
                 // Use the same direct size patch as text runs, including szCs.
-                super::text_edit::merge_run_properties(
+                merge_run_properties(
                     mark_properties,
                     &RunProperties {
                         font_size: Some(new_size),
@@ -280,20 +278,20 @@ impl Command for AdjustFontSizeCommand {
                 .document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let mut restyled = Vec::new();
-            for (seg_start, seg_end, new_size) in &segments {
-                let props = RunProperties {
-                    font_size: Some(*new_size),
-                    ..Default::default()
-                };
-                restyled.extend(apply_run_properties(
-                    &mut paragraph.runs,
-                    *seg_start,
-                    *seg_end,
-                    &props,
-                    &zero_width,
-                ));
-            }
+            let restyled = mutate_run_property_segments(
+                &mut paragraph.runs,
+                &segments,
+                &zero_width,
+                |target, size| {
+                    merge_run_properties(
+                        target,
+                        &RunProperties {
+                            font_size: Some(size),
+                            ..Default::default()
+                        },
+                    );
+                },
+            );
             ctx.document
                 .sync_paragraph_run_properties(paragraph_index, &restyled);
         }
