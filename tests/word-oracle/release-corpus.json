@@ -65370,6 +65370,142 @@
     {
       "fixture": "word-windows-inline-pair-single-align-top-8",
       "docx_sha256": "7ab0c86ff713e95593150291a76db995373be71f828929331fcb21553a311e88"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-auto-12",
+      "docx_sha256": "c8a0f63983780f19e79d05ceb8719e42126fbc02a2e7d45f327bc586f36fb475"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-auto-16",
+      "docx_sha256": "34d6694ee29de707036a5dc873008b31bf1a1174b1fa9542568420b593ca0192"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-auto-4",
+      "docx_sha256": "4be6f0e197d1efd29e8e7c587458c39b075bb9abb2288e3ebd304886ac6b13d2"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-auto-8",
+      "docx_sha256": "f6ef4d574d4080fd42de83d0c408f93c8326ea6c31adac9d614c9a55eeb3701c"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-baseline-12",
+      "docx_sha256": "f86c7a82bef1a4a2a9db822c8bd2c53a0d0bd0d1a86253309eea42771428e198"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-baseline-16",
+      "docx_sha256": "17c06e05e5bace71f00ea6f3e26eadb1fdce7c6c5c89e5742f1eb708fbd29ae3"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-baseline-4",
+      "docx_sha256": "bca45e21ebf2ef6a17ef1d454d54ac495b7dbd3f92b4ebf008fb5dc72c6e5a65"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-baseline-8",
+      "docx_sha256": "a86c80ae74e3dab8186fefd0474407e9f71f69bff5c4d28eb4b2d67bfca23d4c"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-default-12",
+      "docx_sha256": "6fb8b19559137a4db2c7f59bef069d5d791d1e9c336a4155f5577df89d2fe764"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-default-16",
+      "docx_sha256": "c459e4c4e9f8d2f1f97e2a82c8c3d08fe11b6a2f2ccc4e3fe9b85807e60f24fb"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-default-4",
+      "docx_sha256": "b3bbf1caa5ed15b0676ad6b0f0273ac04cbfa43f73b402923f610a742c4dcf30"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-picture-only-default-8",
+      "docx_sha256": "087656db2d1903eb3a64fa0cd4b7949b974925a12a1e7c6436d1cb66ae39c761"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-short-bottom",
+      "docx_sha256": "a7cd238b702fc91689b73051563d788747b87d883b9d0b2da2d8c803bfd79f8f"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-short-center",
+      "docx_sha256": "97b08506cee7b350cdc5a4f6120fc06ee8d7c6a16de24c42a6d1d133d59e41e8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-short-top",
+      "docx_sha256": "ab79e49bb2f75ae8e67df50cc683c3ae75dbfbe31d62994b1c0b6947844d4cbd"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-tall-bottom",
+      "docx_sha256": "4d97315680306ef38e67c776efeb97ccf7ee931397331a1ddc0c4c3449b8f2b8"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-tall-center",
+      "docx_sha256": "6ef2ad6b8c3680dc8ecdaaf25dba95fcd28a93610d289063dc713d04dbfd845e"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-tall-top",
+      "docx_sha256": "efc02a610bc66f4a3aec66f293065eda2f0cfbb6941a4c5a992395682369a321"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-objects-tall-bottom",
+      "docx_sha256": "3c22ca891745f768df562fd5e84d6c17268f8e1a089a36fb81498188b18c531e"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-objects-tall-center",
+      "docx_sha256": "1f1b13f3b61e6cc785e4181d6405ac64d804dd160cce08945b3da0a28903da32"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-objects-tall-top",
+      "docx_sha256": "4b9f439526bea5b65841734051fa49f565d210de145179f8a12abbcd78065eda"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-short-bottom",
+      "docx_sha256": "ede3c7f6ec02d1d5e9712d39a07bc099ce05d07be0af67c070cc081b148f67d3"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-short-center",
+      "docx_sha256": "341c87fdf45eecd7c3dfc7b07d2a4b637a905820781cd980e99e9c3f6c56676d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-short-top",
+      "docx_sha256": "1aa0614960a7ccc8b672a34d89a3efbce898e21cabe50828218d527155fb0dcf"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-bottom",
+      "docx_sha256": "425f8aa8c5cf295a440f5456f0191b3428c18ac73c08bb4e61216043db77e39f"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-center",
+      "docx_sha256": "5cf7960982a5333dea78f0c722762029a4cf431a44b4d4e67358f9e2a588a632"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-top",
+      "docx_sha256": "f98b02e5de55cf9d7b37a66ac9968f579976d5c5297db396e98fb59e3e24ad0e"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-objects-short-bottom",
+      "docx_sha256": "85653c264aa34bb556f9c3750d01763e67bdb1eaf935100e421c98452754d18d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-objects-short-center",
+      "docx_sha256": "73f78270ee9bcf02d83b474d0e5cbbddd8f3e133fa1e42289ac4f0b8697cad46"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-objects-short-top",
+      "docx_sha256": "97306ba58971870dae289bd5d38969aa67cbe0f878aee51b9116ace06a657386"
+    },
+    {
+      "fixture": "word-windows-inline-pair-minimum-align-arial-tall-top-page-fit",
+      "docx_sha256": "f6119b9171b7b5724ba7e032bf329d7097e9808c0e3fe363209f45167a9a082b"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-bottom-page-fit",
+      "docx_sha256": "dbb77c6194e6d3da6ac9e1c68c1ea0c32873def3d72e5ab8cdf47f9c140b3820"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-center-page-fit",
+      "docx_sha256": "e763cde01bd267924e939186115b8ceee6bce0a2208d405ec764dc745364e417"
+    },
+    {
+      "fixture": "word-windows-inline-pair-single-align-calibri-tall-top-page-fit",
+      "docx_sha256": "781087a9bdeb98dd3801851508e38e4e296e6d84c903cecebe306479c09872d6"
     }
   ]
 }

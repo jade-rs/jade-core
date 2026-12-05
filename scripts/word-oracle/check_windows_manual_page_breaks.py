@@ -1940,7 +1940,8 @@ def check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
 
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_flexible_line_alignment_cases import (
-        flexible_picture_variants, flexible_text_variants,
+        flexible_picture_font_variants, flexible_picture_variants, flexible_text_variants,
+        short_picture_baseline_variants,
     )
 
     for group, digest, cases, pictures in (
@@ -1948,6 +1949,10 @@ def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
          (case for case in flexible_picture_variants() if case[3] == 'baseline'), 2),
         ('flexible-picture-explicit-alignment', '6208c45ed4327b0af12c41925ff99ad628501c314dec94ae4abea67ae6a6f021',
          (case for case in flexible_picture_variants() if case[3] != 'baseline'), 2),
+        ('flexible-picture-only-baselines', '7070aa6326abfff9bc1c7df54bdcc14d0fcbeff141ea7f7245db0e0c7b3e8f57',
+         short_picture_baseline_variants(), 2),
+        ('flexible-picture-font-controls', 'b4101b14cf69ba55f1b0e0e5f6f00a6a9a9173dec9803492609b1be5995c0ae0',
+         flexible_picture_font_variants(), 2),
         ('flexible-text-controls', 'f026f8e2fb489294f90dc22a4cc698758ca00e805e0d94243bf3dee793da8c79',
          (case for case in flexible_text_variants() if case[3] != 'bottom'), 0),
         ('flexible-text-bottom', '7098960c6c70cfe5eae413aedf45cceace437614793825eb97bec2dd77318a68',
@@ -1957,6 +1962,16 @@ def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
             group, digest, cases, output_dir, native_executable, system_fonts,
             total_pictures=pictures,
         )
+
+
+def check_flexible_picture_page_fit(output_dir, native_executable, system_fonts):
+    from generate_windows_flexible_line_alignment_cases import flexible_picture_page_fit_variants
+
+    check_continuous_text_break_capture(
+        'flexible-picture-page-fit', '908d23ffea11cb52bbd7bacf4de42fa6ed1765b772f77d865b32d5c16f3efd88',
+        flexible_picture_page_fit_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
 
 
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
@@ -2508,6 +2523,7 @@ def check(output_dir, native_executable, system_fonts):
     check_inline_picture_pairs(output_dir, native_executable, system_fonts)
     check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
+    check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
