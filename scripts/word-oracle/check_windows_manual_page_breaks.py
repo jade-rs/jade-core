@@ -1939,11 +1939,15 @@ def check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
 
 
 def check_word_content_compatibility(output_dir, native_executable, system_fonts):
-    from generate_windows_word_content_compatibility_cases import alternate_variants, monospace_variants
+    from generate_windows_word_content_compatibility_cases import (
+        alternate_variants, monospace_variants, run_alternate_variants,
+    )
 
     for group, digest, cases in (
         ('paragraph-alternates', 'cddaebb702003961a4260c088a5fa0e19c13b64bd61dc41e221474352801fedd',
          alternate_variants()),
+        ('run-alternates', '0b3ed758f539f33274547466ba8de1565715314a8796d841be77eae411b26467',
+         run_alternate_variants()),
         ('ms-fullwidth-symbols', 'af7e26837e4a1a079b7948c64093ab58f8839d3701dd38770c4130c1cb7cf34f',
          monospace_variants()),
     ):
@@ -2007,6 +2011,18 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
         'proportional-picture-keep-lines', '15a3b029a5576828f343289487a82640b9977ed0f87635430fa4322aecc7b3fa',
         (case for case in kept_picture_line_variants() if is_keep_lines_regression(case)),
         output_dir, native_executable, system_fonts, total_pictures=2,
+    )
+
+
+def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
+    from generate_windows_bordered_proportional_picture_cases import (
+        bordered_picture_variants, is_border_fit_regression,
+    )
+
+    check_continuous_text_break_capture(
+        'proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
+        (case for case in bordered_picture_variants() if not is_border_fit_regression(case)),
+        output_dir, native_executable, system_fonts,
     )
 
 
@@ -2609,6 +2625,7 @@ def check(output_dir, native_executable, system_fonts):
     check_proportional_picture_only(output_dir, native_executable, system_fonts)
     check_proportional_page_fit(output_dir, native_executable, system_fonts)
     check_kept_proportional_lines(output_dir, native_executable, system_fonts)
+    check_bordered_proportional_pictures(output_dir, native_executable, system_fonts)
     check_mixed_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)

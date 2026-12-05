@@ -1,0 +1,53 @@
+from itertools import product
+import re
+
+from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
+from generate_windows_script_cases import write
+
+BORDER = '<w:{0} w:val="single" w:sz="8" w:space="2" w:color="174D81"/>'
+
+
+def bordered_picture_variants():
+    for mode, pitch, height in product(
+        ('bottom', 'box', 'join-before', 'join-after'), (360, 480), (147, 153, 163, 173)
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-baseline-28'
+        yield f'{seed}-border-{mode}-page-{height}', seed, mode, height
+
+
+def generate_bordered_pictures(output, fixtures=FIXTURES):
+    for name, seed, mode, height in bordered_picture_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        paragraphs = tuple(re.finditer(r'<w:p>.*?</w:p>', xml, re.S))
+        assert len(paragraphs) == 4, name
+        assert all(f'Paint order sample line {i}' in p[0] for i, p in enumerate(paragraphs, 1))
+        targets = {'bottom': (1,), 'box': (1,), 'join-before': (0, 1), 'join-after': (1, 2)}
+        edges = ('bottom',) if mode == 'bottom' else ('top', 'left', 'bottom', 'right', 'between')
+        borders = '<w:pBdr>' + ''.join(BORDER.format(edge) for edge in edges) + '</w:pBdr>'
+        for index in reversed(targets[mode]):
+            paragraph = paragraphs[index]
+            changed = paragraph[0].replace('<w:pPr>', '<w:pPr>' + borders, 1)
+            assert changed != paragraph[0], name
+            xml = xml[:paragraph.start()] + changed + xml[paragraph.end():]
+        xml, count = re.subn(
+            r'(<w:pgSz w:w="12240" w:h=")15840(")', lambda m: m[1] + str(height * 20) + m[2], xml
+        )
+        assert count == 1, name
+        parts['word/document.xml'] = xml.encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+
+
+def is_border_fit_regression(case):
+    _, seed, mode, height = case
+    return (
+        height == 153 and mode == 'bottom'
+        or height in (147, 153) and mode in ('box', 'join-after')
+        or height == 163 and mode == 'join-before'
+        or '-auto-480-' in seed and (
+            height == 163 and mode in ('bottom', 'box', 'join-after')
+            or height == 173 and mode == 'join-before'
+        )
+    )

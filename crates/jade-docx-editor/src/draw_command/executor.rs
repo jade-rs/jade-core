@@ -2575,27 +2575,52 @@ fn execute_control_mark_with_font_state<P: Painter>(
         return Ok(0.0);
     }
 
-    const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
-
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
 
-    let scaled_font_size_pt = (style.font_size_pt as f64 * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
-    let scaled_descriptor = control_mark_font(
-        &style.font_descriptor_latin_ascii,
-        scaled_font_size_pt,
-        symbol == super::PARAGRAPH_MARK_SYMBOL,
-    );
+    let scaled_descriptor = control_mark_descriptor_for(style, symbol);
     font_state.set_font_if_changed(context, &scaled_descriptor);
-
-    let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
-    let baseline_lift = points_to_px(reduction_points);
-    let text_y = baseline + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
 
     // Measure first (with caching), then draw
     let width = font_state.measure_text_cached(context, symbol, &scaled_descriptor)?;
-    context.fill_text(symbol, x, text_y)?;
+    context.fill_text(symbol, x, control_mark_baseline(baseline, style))?;
 
     Ok(width)
+}
+
+const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
+
+pub(crate) fn control_mark_descriptor(style: &TextStyle) -> Rc<str> {
+    control_mark_descriptor_for(style, "")
+}
+
+/// [`control_mark_descriptor`] for `symbol`: the paragraph mark names faces
+/// that carry it ahead of the run's own.
+fn control_mark_descriptor_for(style: &TextStyle, symbol: &str) -> Rc<str> {
+    let size = (f64::from(style.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
+    control_mark_font(
+        &style.font_descriptor_latin_ascii,
+        size,
+        symbol == super::PARAGRAPH_MARK_SYMBOL,
+    )
+}
+
+fn control_mark_baseline(baseline: f64, style: &TextStyle) -> f64 {
+    let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
+    baseline + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - points_to_px(reduction_points)
+}
+
+/// Paints a control mark whose advance was already measured to position it.
+pub(crate) fn paint_measured_control_mark<P: Painter>(
+    context: &P,
+    symbol: &str,
+    x: f64,
+    baseline: f64,
+    style: &TextStyle,
+    descriptor: &str,
+) -> Result<(), P::Error> {
+    context.set_fill_style_str(&style.fill_color);
+    context.set_font(descriptor);
+    context.fill_text(symbol, x, control_mark_baseline(baseline, style))
 }
 
 fn control_mark_font(source: &Rc<str>, scaled_size: f32, paragraph_mark: bool) -> Rc<str> {
