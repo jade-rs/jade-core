@@ -1,6 +1,30 @@
 use super::{word_monospace_advance_px, word_monospace_cell_em, word_monospace_em_px};
 use proptest::prelude::*;
 
+/// Decode the double-byte repertoire independently of the production ranges.
+pub(super) fn decoded_cp932_double_byte_scalars() -> std::collections::BTreeSet<u32> {
+    let mut decoded = std::collections::BTreeSet::new();
+    for lead in (0x81..=0x9F_u8).chain(0xE0..=0xFC) {
+        for trail in (0x40..=0x7E_u8).chain(0x80..=0xFC) {
+            let bytes = [lead, trail];
+            let Some(text) =
+                encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)
+            else {
+                continue;
+            };
+            let mut chars = text.chars();
+            let (Some(ch), None) = (chars.next(), chars.next()) else {
+                continue;
+            };
+            let scalar = ch as u32;
+            if !(0xE000..=0xF8FF).contains(&scalar) {
+                decoded.insert(scalar);
+            }
+        }
+    }
+    decoded
+}
+
 // Build the public fixed-pitch repertoire as a lookup table, independently of
 // the scalar decoding and range matching performed by the implementation.
 fn reference_cells() -> Vec<Option<f64>> {
@@ -20,6 +44,9 @@ fn reference_cells() -> Vec<Option<f64>> {
         (0x20000, 0x2fffd, 1.0),
     ] {
         cells[first..=last].fill(Some(width));
+    }
+    for scalar in decoded_cp932_double_byte_scalars() {
+        cells[scalar as usize] = Some(1.0);
     }
     cells
 }

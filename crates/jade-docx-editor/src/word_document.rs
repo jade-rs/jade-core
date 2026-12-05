@@ -39,7 +39,8 @@ use crate::document::{
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
     attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
-    DocxXmlDocument, DocxXmlError, XmlAttribute, XmlElement, XmlNode, XmlNodeId,
+    paragraph_run_alternates, selected_run_alternate, DocxXmlDocument, DocxXmlError, XmlAttribute,
+    XmlElement, XmlNode, XmlNodeId,
 };
 use crate::field_datetime::{format_word_date, parse_core_property_datetime};
 use crate::number_format::format_note_marker;
@@ -41919,6 +41920,7 @@ impl WordDocument {
         let path = raw.path(paragraph_id)?;
         let mut original = raw.element(paragraph_id).cloned()?;
         let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
+            raw,
             &original.children,
             offset,
             objects_before,
@@ -42006,6 +42008,9 @@ impl WordDocument {
                     .and_then(|id| tail.copies.get(&id).copied());
             }
             run.node_id = run.node_id.and_then(|id| tail.copies.get(&id).copied());
+            if let Some(branch) = run.source_alternate() {
+                run.set_source_alternate(tail.copies.get(&branch).copied());
+            }
             if let Some(text_box) = run.text_box.as_mut() {
                 if run.node_id.is_some() {
                     Self::bind_copied_blocks(&mut text_box.blocks, &tail.copies);
@@ -42024,6 +42029,9 @@ impl WordDocument {
                         run.node_id = copy_of(run.node_id);
                         run.text_node_id = copy_of(run.text_node_id);
                         run.revision_node_id = copy_of(run.revision_node_id);
+                        if let Some(branch) = run.source_alternate() {
+                            run.set_source_alternate(copy_of(Some(branch)));
+                        }
                         if let Some(text_box) = run.text_box.as_mut() {
                             Self::bind_copied_blocks(&mut text_box.blocks, copies);
                         }
@@ -42105,12 +42113,13 @@ impl WordDocument {
     /// given, places a simple field holding range markers on the side the
     /// model put its run (see the field arm below).
     fn split_paragraph_anchor_children(
+        doc: &DocxXmlDocument,
         children: &[XmlNode],
         offset: usize,
         mut objects_before: usize,
         head_runs: Option<&HashSet<XmlNodeId>>,
     ) -> (Vec<XmlNode>, Vec<XmlNode>) {
-        fn text_len(node: &XmlNode) -> usize {
+        fn text_len(doc: &DocxXmlDocument, node: &XmlNode) -> usize {
             match node {
                 XmlNode::Text(_) | XmlNode::CData(_) => 0,
                 XmlNode::Element(element) => match element.name.as_str() {
@@ -42128,7 +42137,13 @@ impl WordDocument {
                     // a text box's is its own story. Counted, a marker after a
                     // box went to the side of a split past its place.
                     "w:rt" | "w:txbxContent" => 0,
-                    _ => element.children.iter().map(text_len).sum(),
+                    "mc:AlternateContent" => selected_run_alternate(doc, element)
+                        .map_or(0, |index| text_len(doc, &element.children[index])),
+                    _ => element
+                        .children
+                        .iter()
+                        .map(|child| text_len(doc, child))
+                        .sum(),
                 },
                 XmlNode::Comment(_) => 0,
             }
@@ -42281,16 +42296,26 @@ impl WordDocument {
         /// insertion) splits too, so each range marker inside it lands on
         /// one side: copied whole into both halves, a comment range in a
         /// hyperlink was written twice with one `w:id`, which Word rejects.
+        struct Split<'a> {
+            doc: &'a DocxXmlDocument,
+            offset: usize,
+            head_runs: Option<&'a HashSet<XmlNodeId>>,
+        }
+
         fn split<'a>(
             children: &'a [XmlNode],
-            offset: usize,
-            head_runs: Option<&HashSet<XmlNodeId>>,
+            at: &Split<'_>,
             position: &mut usize,
             // Ranges whose start went to the tail, by kind and id.
             tail_starts: &mut Vec<(&'a str, Option<&'a str>)>,
             objects_kept: &mut usize,
             object_at_split: &mut bool,
         ) -> (Vec<XmlNode>, Vec<XmlNode>) {
+            let Split {
+                doc,
+                offset,
+                head_runs,
+            } = *at;
             let mut head = Vec::new();
             let mut tail = Vec::new();
             for child in children {
@@ -42382,6 +42407,48 @@ impl WordDocument {
                     } else {
                         head.push(child.clone());
                     }
+                } else if let Some(alternate) =
+                    element.filter(|element| element.name == "mc:AlternateContent")
+                {
+                    let length = text_len(doc, child);
+                    if *position >= offset {
+                        note_tail_starts(&alternate.children, tail_starts);
+                        tail.push(child.clone());
+                    } else if position.saturating_add(length) <= offset {
+                        head.push(child.clone());
+                    } else if let Some(index) = selected_run_alternate(doc, alternate) {
+                        let XmlNode::Element(branch) = &alternate.children[index] else {
+                            unreachable!("selected alternative is an element");
+                        };
+                        let (left, right) = split(
+                            &branch.children,
+                            at,
+                            position,
+                            tail_starts,
+                            objects_kept,
+                            object_at_split,
+                        );
+                        let mut left_children = alternate.children.clone();
+                        left_children[index] = shell(branch, left, true);
+                        let mut right = Some(right);
+                        let right_children = alternate
+                            .children
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(child_index, child)| match child {
+                                XmlNode::Element(element) if child_index == index => Some(shell(
+                                    element,
+                                    right.take().expect("one selected alternative"),
+                                    true,
+                                )),
+                                XmlNode::Element(element) => Some(shell(element, Vec::new(), true)),
+                                _ => None,
+                            })
+                            .collect();
+                        head.push(shell(alternate, left_children, true));
+                        tail.push(shell(alternate, right_children, true));
+                        continue;
+                    }
                 } else if let Some(container) = element.filter(|element| {
                     !matches!(element.name.as_str(), "w:r" | "w:pPr" | "w:fldSimple")
                         && !element.children.is_empty()
@@ -42389,8 +42456,7 @@ impl WordDocument {
                     let began_before_split = *position < offset;
                     let (head_children, tail_children) = split(
                         &container.children,
-                        offset,
-                        head_runs,
+                        at,
                         position,
                         tail_starts,
                         objects_kept,
@@ -42412,15 +42478,18 @@ impl WordDocument {
                     head.push(child.clone());
                     tail.push(child.clone());
                 }
-                *position = position.saturating_add(text_len(child));
+                *position = position.saturating_add(text_len(doc, child));
             }
             (head, tail)
         }
 
         split(
             children,
-            offset,
-            head_runs,
+            &Split {
+                doc,
+                offset,
+                head_runs,
+            },
             &mut 0,
             &mut Vec::new(),
             &mut objects_before,
@@ -43715,8 +43784,13 @@ impl WordDocument {
                 .element(id)
                 .cloned()
                 .ok_or("note paragraph is missing")?;
-            let (head_children, tail_children) =
-                Self::split_paragraph_anchor_children(&tail.children, offset, objects_before, None);
+            let (head_children, tail_children) = Self::split_paragraph_anchor_children(
+                &raw,
+                &tail.children,
+                offset,
+                objects_before,
+                None,
+            );
             raw.element_mut(id)
                 .ok_or("note paragraph is missing")?
                 .children = head_children;
@@ -48042,6 +48116,7 @@ impl WordDocument {
             false
         }
 
+        let run_alternates = paragraph_run_alternates(doc, &old_children);
         let in_instructions = Self::runs_in_field_instructions(&old_children);
         let in_field_instruction =
             |run: &Run| run.node_id.is_some_and(|id| in_instructions.contains(&id));
@@ -48097,6 +48172,7 @@ impl WordDocument {
                     // A run without a `w:r` of its own still reuses its source
                     // element (below), so it looks past stale runs for it.
                     if runs[run_index].node_id.is_none()
+                        && runs[run_index].source_alternate().is_none()
                         && !source_follows_stale_runs(doc, &tokens, runs, run_index)
                     {
                         break;
@@ -48182,12 +48258,11 @@ impl WordDocument {
                 if reclaimable_ruby_matches_front {
                     break;
                 }
-                let next_contains_run = match (tokens.front(), runs[run_index].node_id) {
-                    (Some(ChildToken::NonRun(XmlNode::Element(element))), Some(run_id)) => {
-                        Self::element_contains_run_id(element, run_id)
-                    }
-                    _ => false,
-                };
+                let next_contains_run = matches!(
+                    tokens.front(),
+                    Some(ChildToken::NonRun(XmlNode::Element(element)))
+                        if Self::run_belongs_to_container(element, &runs[run_index])
+                );
                 if next_contains_run {
                     break;
                 }
@@ -48225,8 +48300,12 @@ impl WordDocument {
                 if stale_or_future_run_container && runs[run_index].node_id.is_none() {
                     break;
                 }
-                if let Some(ChildToken::NonRun(node)) = tokens.pop_front() {
-                    match &node {
+                if let Some(ChildToken::NonRun(mut node)) = tokens.pop_front() {
+                    match &mut node {
+                        XmlNode::Element(element) if element.name == "mc:AlternateContent" => {
+                            Self::remove_deleted_runs_in_container(element, runs, &run_alternates);
+                            new_children.push(node);
+                        }
                         XmlNode::Element(element)
                             if Self::element_contains_any_run(element)
                                 && !Self::is_zero_width_field_container(element)
@@ -48340,13 +48419,14 @@ impl WordDocument {
                 }
             }
 
-            let wrapped_result = match (tokens.front(), runs[run_index].node_id) {
-                (Some(ChildToken::NonRun(XmlNode::Element(element))), Some(run_id))
-                    if Self::element_contains_run_id(element, run_id) =>
+            let wrapped_result = match tokens.front() {
+                Some(ChildToken::NonRun(XmlNode::Element(element)))
+                    if Self::run_belongs_to_container(element, &runs[run_index]) =>
                 {
                     match tokens.pop_front().expect("front token should exist") {
                         ChildToken::NonRun(XmlNode::Element(mut container)) => {
                             let insertion = (container.name == "w:ins").then_some(container.id);
+                            let is_alternate = container.name == "mc:AlternateContent";
                             let mut updated = 0usize;
                             // One pass in run order: a run already in the
                             // container is updated in place, and a new one (a
@@ -48403,6 +48483,11 @@ impl WordDocument {
                                     updated += 1;
                                     run_index += 1;
                                     continue;
+                                }
+                                if is_alternate
+                                    && !Self::run_belongs_to_container(&container, &runs[run_index])
+                                {
+                                    break;
                                 }
                                 // A run before one still in a simple field's
                                 // result sits inside that result (a shape put in
@@ -48513,13 +48598,27 @@ impl WordDocument {
                                 };
                                 runs[run_index].node_id = Some(run_node_id);
                                 runs[run_index].text_node_id = text_id;
-                                match previous_run_id {
-                                    Some(previous) => Self::insert_after_run_in_container(
+                                let branch = runs[run_index].source_alternate().and_then(|id| {
+                                    Self::descendant_element_mut(&mut container, id)
+                                });
+                                match (branch, previous_run_id) {
+                                    (Some(branch), previous) => {
+                                        if let Some(previous) = previous
+                                            .filter(|&id| Self::element_contains_run_id(branch, id))
+                                        {
+                                            Self::insert_after_run_in_container(
+                                                branch, previous, node,
+                                            );
+                                        } else {
+                                            branch.children.insert(0, node);
+                                        }
+                                    }
+                                    (None, Some(previous)) => Self::insert_after_run_in_container(
                                         &mut container,
                                         previous,
                                         node,
                                     ),
-                                    None => Self::insert_after_last_run_in_container(
+                                    (None, None) => Self::insert_after_last_run_in_container(
                                         &mut container,
                                         node,
                                     ),
@@ -48551,7 +48650,11 @@ impl WordDocument {
                             if updated > 0 {
                                 // The surviving runs were updated in place; the
                                 // ones the edit deleted are still children here.
-                                Self::remove_deleted_runs_in_container(&mut container, runs);
+                                Self::remove_deleted_runs_in_container(
+                                    &mut container,
+                                    runs,
+                                    &run_alternates,
+                                );
                                 Some(container)
                             } else {
                                 None
@@ -48935,8 +49038,12 @@ impl WordDocument {
         }
 
         while let Some(token) = tokens.pop_front() {
-            if let ChildToken::NonRun(node) = token {
-                match &node {
+            if let ChildToken::NonRun(mut node) = token {
+                match &mut node {
+                    XmlNode::Element(element) if element.name == "mc:AlternateContent" => {
+                        Self::remove_deleted_runs_in_container(element, runs, &run_alternates);
+                        new_children.push(node);
+                    }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
                             && !Self::is_zero_width_field_container(element) => {}
@@ -49144,6 +49251,7 @@ impl WordDocument {
                 object_offsets: Vec::new(),
                 trailing_floating_drawing: false,
                 symbols,
+                source_alternate: None,
             })
         });
         Some((combined, pieces.len()))
@@ -49854,6 +49962,27 @@ impl WordDocument {
         (ruby_run, written)
     }
 
+    fn run_belongs_to_container(container: &XmlElement, run: &Run) -> bool {
+        run.node_id
+            .is_some_and(|id| Self::element_contains_run_id(container, id))
+            || run.source_alternate().is_some_and(|id| {
+                container
+                    .children
+                    .iter()
+                    .any(|node| Self::find_element_node(node, id).is_some())
+            })
+    }
+
+    fn descendant_element_mut(element: &mut XmlElement, id: XmlNodeId) -> Option<&mut XmlElement> {
+        if element.id == id {
+            return Some(element);
+        }
+        element.children.iter_mut().find_map(|node| match node {
+            XmlNode::Element(child) => Self::descendant_element_mut(child, id),
+            _ => None,
+        })
+    }
+
     fn element_contains_run_id(element: &XmlElement, run_id: XmlNodeId) -> bool {
         element.children.iter().any(|child| match child {
             XmlNode::Element(child_element) if child_element.name == "w:r" => {
@@ -49991,12 +50120,14 @@ impl WordDocument {
             }) else {
                 break;
             };
+            let run_alternates =
+                paragraph_run_alternates(doc, std::slice::from_ref(&container.children[index]));
             let XmlNode::Element(mut wrapper) = container.children.remove(index) else {
                 unreachable!("the wrapper is an element");
             };
             // Runs already removed by this review cannot keep a piece of
             // the old revision behind or split a surviving control.
-            Self::remove_deleted_runs_in_container(&mut wrapper, runs);
+            Self::remove_deleted_runs_in_container(&mut wrapper, runs, &run_alternates);
             // Another run leaves this wrapper too when its mark no longer
             // calls for it; one no model run owns stays.
             let wrapper_name = wrapper.name.clone();
@@ -50247,7 +50378,19 @@ impl WordDocument {
         ))
     }
 
-    fn remove_deleted_runs_in_container(container: &mut XmlElement, runs: &[Run]) {
+    fn remove_deleted_runs_in_container(
+        container: &mut XmlElement,
+        runs: &[Run],
+        run_alternates: &HashMap<XmlNodeId, XmlNodeId>,
+    ) {
+        if container.name == "mc:AlternateContent" {
+            if let Some(id) = run_alternates.get(&container.id) {
+                if let Some(branch) = Self::descendant_element_mut(container, *id) {
+                    Self::remove_deleted_runs_in_container(branch, runs, run_alternates);
+                }
+            }
+            return;
+        }
         container.children.retain_mut(|child| {
             let XmlNode::Element(element) = child else {
                 return true;
@@ -50261,13 +50404,17 @@ impl WordDocument {
                 return element.children.is_empty()
                     || runs.iter().any(|run| run.node_id == Some(element.id));
             }
+            if element.name == "mc:AlternateContent" {
+                Self::remove_deleted_runs_in_container(element, runs, run_alternates);
+                return true;
+            }
             let maps_runs = element.name == "w:ins"
                 || element.name == "w:del"
                 || is_transparent_run_container(&element.name);
             if !maps_runs || !Self::element_contains_any_run(element) {
                 return true;
             }
-            Self::remove_deleted_runs_in_container(element, runs);
+            Self::remove_deleted_runs_in_container(element, runs, run_alternates);
             Self::element_contains_any_run(element)
         });
     }

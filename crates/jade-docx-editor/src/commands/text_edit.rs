@@ -868,6 +868,7 @@ pub fn apply_text_edit(
         }
         if let Some(template) = protected_template.as_ref() {
             let mut inserted = create_run_from_template(Some(template), insert);
+            inserted.set_source_alternate(template.source_alternate());
             inserted.revision = None;
             let mut tail = split_runs_at_preserving_source(runs, start, zero_width);
             // At a paragraph's start, typing goes after the text boxes and
@@ -913,7 +914,9 @@ pub fn apply_text_edit(
             (Some(selected), Some(InsertionPoint::Run { index, .. })) => {
                 ruby_of(selected).is_none()
                     && (selected.properties != runs[index].properties
-                        || selected.hyperlink != runs[index].hyperlink)
+                        || selected.hyperlink != runs[index].hyperlink
+                        || (selected.source_alternate().is_some()
+                            && selected.source_alternate() != runs[index].source_alternate()))
             }
             _ => false,
         };
@@ -927,6 +930,7 @@ pub fn apply_text_edit(
             runs.extend(tail.drain(..leading));
         }
         let mut replacement = create_run_from_template(template.as_ref(), insert);
+        replacement.set_source_alternate(template.as_ref().and_then(Run::source_alternate));
         replacement.revision = None;
         runs.push(replacement);
         runs.extend(tail);
@@ -940,10 +944,9 @@ pub fn apply_text_edit(
         || (start < end && only_zero_width(runs))
     {
         if let Some(template_run) = template.as_ref() {
-            runs.insert(
-                removed_at.min(runs.len()),
-                create_run_from_template(Some(template_run), insert),
-            );
+            let mut replacement = create_run_from_template(Some(template_run), insert);
+            replacement.set_source_alternate(template_run.source_alternate());
+            runs.insert(removed_at.min(runs.len()), replacement);
         } else {
             insert_into_runs(runs, start, insert, None, zero_width);
         }

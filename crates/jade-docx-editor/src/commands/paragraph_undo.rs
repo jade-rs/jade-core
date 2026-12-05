@@ -159,11 +159,12 @@ pub(super) fn has_ordered_run_controls(ctx: &CommandContext<'_>, index: usize) -
     };
     ctx.document.paragraph(index).is_some_and(|paragraph| {
         paragraph.runs.iter().any(|run| {
-            !run.object_offsets().is_empty()
-                && run
-                    .node_id
-                    .and_then(|id| raw.element(id))
-                    .is_some_and(|source| needs_full_run_xml(run, source))
+            run.source_alternate().is_some()
+                || (!run.object_offsets().is_empty()
+                    && run
+                        .node_id
+                        .and_then(|id| raw.element(id))
+                        .is_some_and(|source| needs_full_run_xml(run, source)))
         })
     })
 }
