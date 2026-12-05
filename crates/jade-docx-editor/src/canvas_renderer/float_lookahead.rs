@@ -148,6 +148,53 @@ pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     top_bottom_drawing(layout) && page_positioned(layout)
 }
 
+/// Advance within a section's columns and report whether the break ends a
+/// physical page. Non-break characters end the leading break sequence.
+pub(super) fn advance_leading_break(
+    ch: char,
+    column: &mut usize,
+    column_count: usize,
+) -> Option<bool> {
+    match ch {
+        jade_docx_reader::COLUMN_BREAK_CHAR if *column + 1 < column_count => {
+            *column += 1;
+            Some(false)
+        }
+        PAGE_BREAK_CHAR | jade_docx_reader::COLUMN_BREAK_CHAR => {
+            *column = 0;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn first_leading_page_end(
+    paragraph: &Paragraph,
+    mut column: usize,
+    column_count: usize,
+) -> Option<(usize, usize)> {
+    for (run_index, run) in paragraph.runs.iter().enumerate() {
+        if run.math.is_some()
+            || run
+                .image
+                .as_ref()
+                .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
+            || run
+                .text_box
+                .as_ref()
+                .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
+        {
+            return None;
+        }
+        for (offset, ch) in run.text.char_indices() {
+            if advance_leading_break(ch, &mut column, column_count)? {
+                return Some((run_index, offset));
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
     matches!(layout.wrap, WrapMode::Square | WrapMode::None) || line_top_bottom_drawing(layout)
 }
@@ -309,32 +356,27 @@ where
         {
             return None;
         }
-        let first_break = anchor
+        let preceding_column_breaks = paragraph
             .runs
             .iter()
-            .position(|run| run.text.contains(PAGE_BREAK_CHAR));
-        let anchor_runs = if let Some(first) = first_break {
-            let before = &anchor.runs[..first];
-            // A fixed drawing ahead of a leading hard break stays on the
-            // earlier page. Text and drawings beyond that break cannot wrap it.
-            if !windows
-                || !anchor.runs[first].text.starts_with(PAGE_BREAK_CHAR)
-                || before.iter().any(|run| {
-                    !run.text.is_empty()
-                        || run.math.is_some()
-                        || run
-                            .image
-                            .as_ref()
-                            .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
-                        || run
-                            .text_box
-                            .as_ref()
-                            .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
-                })
-            {
+            .flat_map(|run| run.text.chars())
+            .filter(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
+            .count();
+        let column_count = self.column_layout.count();
+        let anchor_column = self.column_index + preceding_column_breaks;
+        let first_break = windows
+            .then(|| first_leading_page_end(anchor, anchor_column % column_count, column_count))
+            .flatten();
+        // Compatibility with ordinary nonleading page breaks, which cannot
+        // offer the next paragraph's drawings to this paragraph.
+        if first_break.is_none() && page_break(anchor) {
+            return None;
+        }
+        let anchor_runs = if let Some((run_index, _)) = first_break {
+            if anchor_column >= column_count {
                 return None;
             }
-            &anchor.runs[..=first]
+            &anchor.runs[..=run_index]
         } else {
             &anchor.runs
         };
@@ -344,7 +386,13 @@ where
             .enumerate()
             .filter(|(run_index, run)| {
                 run.revision.is_none()
-                    && (first_break != Some(*run_index) || run.object_offsets().last() == Some(&0))
+                    && first_break.is_none_or(|(break_run, break_offset)| {
+                        *run_index < break_run
+                            || run
+                                .object_offsets()
+                                .last()
+                                .is_some_and(|&offset| offset <= break_offset)
+                    })
             })
             .filter_map(|(run_index, run)| {
                 let on_earlier_page = |layout: &RunImageLayout| {
@@ -410,10 +458,7 @@ where
             section_end,
             space_after: after,
             modern: self.document_east_asian_rules.compatibility_mode == Some(15),
-            preceding_column_break: paragraph
-                .runs
-                .iter()
-                .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)),
+            preceding_column_break: preceding_column_breaks != 0,
             anchor_starts_with_page_break: first_break.is_some(),
             objects,
         })
