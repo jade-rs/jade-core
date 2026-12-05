@@ -19,7 +19,8 @@ thread_local! {
 pub use alternate::{paragraph_run_alternates, selected_run_alternate};
 pub use mapping::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids, attach_table_xml_ids,
-    attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
+    attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
+    is_transparent_run_container,
     normalized_legacy_horizontal_merge_cell, DocxMappingError,
 };
 
