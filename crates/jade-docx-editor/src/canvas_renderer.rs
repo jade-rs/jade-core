@@ -26296,7 +26296,10 @@ where
             .map(|index| lookaheads.remove(index))
             .filter(|_| spacing_eligible)
             .and_then(|lookahead| {
-                let offset = layout_text.rfind(PAGE_BREAK_CHAR)? + PAGE_BREAK_CHAR.len_utf8();
+                let (offset, marker) = layout_text.char_indices().rfind(|(_, ch)| {
+                    matches!(*ch, PAGE_BREAK_CHAR | jade_docx_reader::COLUMN_BREAK_CHAR)
+                })?;
+                let offset = offset + marker.len_utf8();
                 (!layout_text[offset..].trim().is_empty()).then_some((offset, lookahead))
             });
         let float_word_compatibility = paragraph_style.east_asian_rules.compatibility_mode;
@@ -26695,6 +26698,8 @@ where
         let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
             .any(|bounds| bounds.fixed_wrap_span.is_some());
+        let split_widow_at_authored_breaks = destination_page_lookahead.is_some()
+            && layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
         let replan_fixed_breaks = owns_fixed_clearance
             || destination_page_lookahead.is_some()
             || !before_break_exclusions.is_empty()
@@ -26975,14 +26980,14 @@ where
                         float_line_bottom_leading,
                     );
                 }
-                // The next paragraph's fixed drawing can wrap the text after
-                // the last page break, once the destination page is open.
+                // The next paragraph's drawing wraps the suffix in the
+                // destination column, after its authored page and column breaks.
                 let destination_lookahead = destination_page_lookahead
                     .take_if(|(offset, _)| {
                         *offset == resume_from && self.current_page_number != lines_start.0
                     })
                     .and_then(|(_, mut lookahead)| {
-                        self.position_after_page_break_lookahead(&mut lookahead, text)
+                        self.position_after_page_break_lookahead(&mut lookahead)
                             .then_some(lookahead)
                     });
                 if let Some(lookahead) = destination_lookahead {
@@ -27065,7 +27070,6 @@ where
                         let bottom = self.effective_body_bottom();
                         let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
                         if next_column < self.column_layout.count()
-                            && !text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
                             && cleared.skipped_float_height_before(0, line_height) > 0.0
                             && lines.get(..1).is_some_and(|first| {
                                 self.current_y + height_of(first, &cleared) > bottom + epsilon
@@ -27104,19 +27108,16 @@ where
                             section_index,
                         )? {
                             if anchor_column != self.column_index {
-                                if !text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
-                                    fixed_anchor_next_column = Some((
-                                        self.current_page_number,
-                                        self.column_index,
-                                        lookahead.anchor_element(),
-                                    ));
-                                    *style = cleared;
-                                }
+                                fixed_anchor_next_column = Some((
+                                    self.current_page_number,
+                                    self.column_index,
+                                    lookahead.anchor_element(),
+                                ));
                             } else {
-                                *style = cleared;
                                 destination_page_exclusions =
                                     Some((self.current_page_number, bounds));
                             }
+                            *style = cleared;
                         }
                     }
                 }
@@ -27197,6 +27198,7 @@ where
                     first_line_positioned,
                     section_consumes_final_break,
                     replan_fixed_breaks,
+                    split_widow_at_authored_breaks,
                     owns_fixed_clearance,
                     if numbering_consumed || (resuming && !after_leading_breaks) {
                         None
@@ -30286,6 +30288,7 @@ where
         first_line_positioned: bool,
         section_consumes_final_break: bool,
         replan_fixed_breaks: bool,
+        split_widow_at_authored_breaks: bool,
         owns_fixed_clearance: bool,
         pending_numbering: Option<&PendingNumberingRender>,
         paragraph_shading: Option<ShadingPaint>,
@@ -30842,12 +30845,22 @@ where
                 }
             }
         }
+        // The restart handles each authored flow boundary independently.
+        // Widow control must count only the bands being placed before it.
+        let widow_band_count = if split_widow_at_authored_breaks {
+            lines
+                .iter()
+                .position(|line| matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
+                .map_or(band_count, |line| band_starts.partition_point(|&start| start <= line))
+        } else {
+            band_count
+        };
         if !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
             && widow_control_enabled
             && !self.pageless_mode
-            && band_count > 1
+            && widow_band_count > 1
         {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
@@ -30908,7 +30921,7 @@ where
             let (mut lines_fit, occupied) = if line_heights.is_some() {
                 let mut occupied = 0.0;
                 let mut fit = 0;
-                while fit < band_count && occupied + band_height(fit) <= remaining + 1e-6 {
+                while fit < widow_band_count && occupied + band_height(fit) <= remaining + 1e-6 {
                     occupied += band_height(fit);
                     fit += 1;
                 }
@@ -30919,10 +30932,10 @@ where
             };
             // A constant-height plan can also keep one more band if only
             // the leading below its text crosses the page foot.
-            if lines_fit < band_count && occupied + band_fit_height(lines_fit) <= remaining + 1e-6 {
+            if lines_fit < widow_band_count && occupied + band_fit_height(lines_fit) <= remaining + 1e-6 {
                 lines_fit += 1;
             }
-            match resolve_widow_orphan_decision(band_count, lines_fit) {
+            match resolve_widow_orphan_decision(widow_band_count, lines_fit) {
                 WidowOrphanDecision::MoveWholeParagraph => {
                     // If the next page cannot hold two lines, a move cannot
                     // prevent the orphan. Word starts on the current page.
@@ -30930,7 +30943,12 @@ where
                         || band_height(0) + band_fit_height(1)
                             <= bottom_limit - self.effective_body_top() + 1e-6;
                     if can_keep_two {
-                        self.ensure_space(paragraph_height)?;
+                        let height = if widow_band_count == band_count {
+                            paragraph_height
+                        } else {
+                            (0..widow_band_count).map(band_height).sum()
+                        };
+                        self.ensure_space(height)?;
                     }
                 }
                 WidowOrphanDecision::BreakBeforeLine(band_index) => {

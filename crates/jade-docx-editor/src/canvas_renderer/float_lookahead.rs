@@ -922,17 +922,9 @@ where
     pub(super) fn position_after_page_break_lookahead(
         &self,
         lookahead: &mut FloatLookahead,
-        suffix: &str,
     ) -> bool {
         let column_count = self.column_layout.count();
-        let column = self.column_index
-            + suffix
-                .chars()
-                .filter(|&ch| ch == jade_docx_reader::COLUMN_BREAK_CHAR)
-                .count();
-        if column >= column_count {
-            return false;
-        }
+        let column = self.column_index;
         let Some(anchor) = self
             .last_document
             .as_ref()
