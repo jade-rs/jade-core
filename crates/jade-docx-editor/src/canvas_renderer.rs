@@ -31396,7 +31396,7 @@ where
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
         let can_probe_unequal_columns = !same_column_width
-            && self.column_layout.count() == 2
+            && self.column_layout.count() > 1
             && rewrap_after_column_move
             && !keep_lines_enabled
             && !self.current_paragraph_keep_next
@@ -31450,34 +31450,57 @@ where
             let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
             let at_top = self.current_y <= self.current_column_top() + current_opening + epsilon;
             let will_move = !at_top && self.current_y + fit > self.effective_body_bottom() + epsilon;
-            let destination_fit = if will_move && can_probe_unequal_columns && self.column_index == 0 {
-                let next_width = self.column_layout.widths[1];
-                let wrapped = self.wrap_text_into_lines_cached(
-                    text, run_styles, base_x, paragraph_style, base_offset,
-                    column_right_edge + next_width - entry_column_width,
-                )?;
-                let measured: Vec<_> = wrapped.iter().map(|line| measure_flexible_word_line(self, line)).collect();
-                picture_bands_fit(&wrapped, &measured).map(|height| height + edge)
-            } else {
-                Some(fit)
+            let measure_destinations = || -> Result<Option<Vec<f64>>, JsValue> {
+                let mut fits = Vec::new();
+                if will_move && can_probe_unequal_columns {
+                    let room = self.effective_body_bottom() - self.current_column_top() + epsilon;
+                    for &width in self.column_layout.widths.iter().skip(self.column_index + 1) {
+                        let required = if (width - entry_column_width).abs() <= COLUMN_EPS {
+                            fit
+                        } else {
+                            let wrapped = self.wrap_text_into_lines_cached(
+                                text,
+                                run_styles,
+                                base_x,
+                                paragraph_style,
+                                base_offset,
+                                column_right_edge + width - entry_column_width,
+                            )?;
+                            let measured: Vec<_> = wrapped
+                                .iter()
+                                .map(|line| measure_flexible_word_line(self, line))
+                                .collect();
+                            let Some(height) = picture_bands_fit(&wrapped, &measured) else {
+                                return Ok(None);
+                            };
+                            height + edge
+                        };
+                        fits.push(required);
+                        if required + opening <= room {
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(fits))
             };
-            destination_fit.map(|next_fit| (will_move, fit, next_fit, opening, borders.incoming.is_none()))
+            measure_destinations()?
+                .map(|fits| (will_move, fit, fits, opening, borders.incoming.is_none()))
         } else {
             None
         };
-        if let Some((will_move, fit, next_fit, opening, opens_box)) = picture_widow_move {
+        if let Some((will_move, fit, destination_fits, opening, opens_box)) = picture_widow_move {
             if will_move {
                 // Try the remaining columns using their own wraps. An oversized
                 // pair can split once it reaches the first column of a new page.
                 let flow = (self.current_page_number, self.column_index);
                 let mut required = fit;
-                for _ in flow.1..self.column_layout.count() {
+                for probe in 0..self.column_layout.count() - flow.1 {
                     let column = self.column_index;
                     self.ensure_space(required)?;
                     if self.current_page_number != flow.0 || self.column_index == column {
                         break;
                     }
-                    required = next_fit + opening;
+                    required = destination_fits.get(probe).copied().unwrap_or(fit) + opening;
                 }
                 if opens_box && flow != (self.current_page_number, self.column_index) {
                     self.current_y += opening;
