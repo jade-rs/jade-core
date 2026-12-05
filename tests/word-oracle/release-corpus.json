@@ -64518,6 +64518,18 @@
     {
       "fixture": "word-windows-paired-fixed-anchor-height-page-204",
       "docx_sha256": "ee9168103622ef756670a716254d490d580993394641c91bdad959a3877f7c17"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-height-column-186",
+      "docx_sha256": "c35f74bf2ac8a996d44028d28debba8d07fca18750aebdf01a0b8f0ee272c1aa"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-height-column-column-186",
+      "docx_sha256": "bccea71cac997e7254051d72724f68fb8f3586e12d9b768a9bd4159651ad401b"
+    },
+    {
+      "fixture": "word-windows-paired-fixed-anchor-height-page-186",
+      "docx_sha256": "5bef720bd7e815028378a104fe9d4b776994759c0b5d3a55d955f1116b1738b8"
     }
   ]
 }

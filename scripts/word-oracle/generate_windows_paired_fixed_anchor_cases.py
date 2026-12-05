@@ -37,3 +37,11 @@ def height_control_variants():
 
 def generate_paired_fixed_anchor_height_controls(output, fixtures=FIXTURES):
     yield from generate(output, height_control_variants(), fixtures)
+
+
+def paper_edge_variants():
+    return (case for case in boundary_variants() if case[2] == 186)
+
+
+def generate_paired_fixed_anchor_paper_edge(output, fixtures=FIXTURES):
+    yield from generate(output, paper_edge_variants(), fixtures)
