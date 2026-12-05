@@ -721,6 +721,7 @@ def raster_picture_ink_bounds(pdf, page_number, image_index):
 def compare_facing_picture_bounds(
     word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False,
     pictures_per_page=1, allow_transparent_padding=False, grid_edge_tolerance=0.0,
+    total_pictures=None,
 ):
     import math
     import pymupdf
@@ -734,12 +735,15 @@ def compare_facing_picture_bounds(
     require(len(word_pages) == len(native_pages), f'{label}: picture page count changed')
     if single_picture:
         require(sum(map(len, word_pages)) == 1, f'{label}: expected one picture in the Word PDF')
+    if total_pictures is not None:
+        require(sum(map(len, word_pages)) == total_pictures, f'{label}: unexpected total picture count')
     for page, (word, native) in enumerate(zip(word_pages, native_pages), 1):
         require(len(word) == len(native), f'{label} page {page}: picture count differs from Word')
         if single_picture and not word:
             continue
-        require(len(word) == pictures_per_page,
-                f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
+        if pictures_per_page is not None:
+            require(len(word) == pictures_per_page,
+                    f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
         for index, (expected, actual) in enumerate(zip(word, native), 1):
             lower = upper = expected
             if raster_grid:
@@ -1571,6 +1575,31 @@ def check_continuous_separate_picture_anchors(output_dir, native_executable, sys
         )
 
 
+def check_continuous_picture_bridges(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import bridge_variants, short_bridge_variants
+
+    groups = (
+        ('continuous-picture-pair-bridge-column', 'cd9e18bad3bfffde68568d17c8a87209ee7dae1a55c3bbd86f1d18dc03562120',
+         bridge_variants('column'), 2),
+        ('continuous-picture-pair-bridge-page', 'ba74d52bd64c7a8ffc64b7a982da4bbab66aeb805cd73f98d5adb29efae2d6db',
+         bridge_variants('page'), 1),
+        ('continuous-pair-short-bridge', 'cd4d7bb272b77e56ac3a1c6fbf3e0fdfc8d2d8187b9dc431170ce704f0951955', short_bridge_variants(), None),
+    )
+    for group, digest, cases, pictures_per_page in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(
+                compare_facing_picture_bounds, raster_grid=True, pictures_per_page=pictures_per_page,
+                total_pictures=2, allow_transparent_padding=True, grid_edge_tolerance=.06,
+            ),
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2093,6 +2122,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts)
     check_continuous_picture_pairs(output_dir, native_executable, system_fonts)
     check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
+    check_continuous_picture_bridges(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)

@@ -74,3 +74,51 @@ def generate_chained_picture_band_cases(output, fixtures=FIXTURES):
         parts['word/document.xml'] = (text[:selected.start()] + changed + text[selected.end():]).encode()
         write(output / f'{name}.docx', parts)
         yield name
+
+
+def bridge_variants(kind):
+    for order, widths in product(('low-first', 'high-first'), ('equal', 'unequal')):
+        name = f'word-windows-continuous-picture-pair-between-{kind}-break-{order}-{widths}'
+        seed = f'word-windows-continuous-two-pictures-earlier-paragraph-{order}-anchor1-{widths}'
+        yield name, seed
+
+
+def generate_picture_pair_bridge_cases(output, kind, fixtures=FIXTURES):
+    for name, seed in bridge_variants(kind):
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        _, _, anchor, *_ = re.finditer(PARAGRAPH, text)
+        marker = '<w:r><w:br w:type="column"/></w:r>'
+        assert anchor[0].count(marker) == 1, name
+        boundary = (
+            '<w:p><w:pPr><w:spacing w:after="0" w:line="360" w:lineRule="exact"/></w:pPr>'
+            f'<w:r><w:br w:type="{kind}"/></w:r></w:p>'
+        )
+        text = text[:anchor.start()] + boundary + anchor[0].replace(marker, '') + text[anchor.end():]
+        parts['word/document.xml'] = text.encode()
+        write(output / f'{name}.docx', parts)
+        yield name
+
+
+def generate_picture_pair_column_bridge_cases(output, fixtures=FIXTURES):
+    yield from generate_picture_pair_bridge_cases(output, 'column', fixtures)
+
+
+def generate_picture_pair_page_bridge_cases(output, fixtures=FIXTURES):
+    yield from generate_picture_pair_bridge_cases(output, 'page', fixtures)
+
+
+def short_bridge_variants():
+    for height in (210, 216, 234, 250):
+        yield f'word-windows-continuous-picture-pair-short-bridge-{height}', height
+
+
+def generate_short_picture_pair_bridge_cases(output, fixtures=FIXTURES):
+    seed = 'word-windows-continuous-picture-pair-between-column-break-low-first-equal'
+    for name, height in short_bridge_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        assert xml.count('w:h="15840"') == 2, name
+        parts['word/document.xml'] = xml.replace('w:h="15840"', f'w:h="{height * 20}"').encode()
+        write(output / f'{name}.docx', parts)
+        yield name

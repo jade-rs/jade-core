@@ -63998,6 +63998,54 @@
     {
       "fixture": "word-windows-continuous-picture-bands-148-low-first-anchor1",
       "docx_sha256": "3e5f0287eac4f3cb15f669383fe53f076fb6b83d864aaeb581c5e2593a3de731"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-column-break-high-first-equal",
+      "docx_sha256": "f04a819411764d852db63bd08f5bfee76129e6a2fb732df0764e24b8e46e8c03"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-column-break-high-first-unequal",
+      "docx_sha256": "b9c279e91554c10345341717458a147ff3442825af908b5814e7b7053570d5dd"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-column-break-low-first-equal",
+      "docx_sha256": "3cdb50f54c46719970a5db8d5bac165b5cd8e5f48ef0a91f56848e07e07c5e9e"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-column-break-low-first-unequal",
+      "docx_sha256": "09e2ba89eaa971d2e16a20c894d9adc1749097c6c253ef376455a0b38ea2b52a"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-page-break-high-first-equal",
+      "docx_sha256": "debbe5048c14f59c0f75e635970854953adba6c3f807bff564d16fc7b4a02403"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-page-break-high-first-unequal",
+      "docx_sha256": "a5a9ce0bc82e7d0a1407163a938a6ec7f592bcf4907ea574ab9e17e993febe83"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-page-break-low-first-equal",
+      "docx_sha256": "446e28fd7db64d4e12b750e032adb62be9f9531ab6a9d3b35ba57e7180520f2c"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-between-page-break-low-first-unequal",
+      "docx_sha256": "9b6bb813bbf1396425f5e1e90aeb6cd03163b38c7da9a6795063c40fbc2ae0cf"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-short-bridge-210",
+      "docx_sha256": "f5728550aba962bc823a445cbe845210d020c7ca4efaaa288c107ce52560cdce"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-short-bridge-216",
+      "docx_sha256": "39a2f31aafb01154ab651ad41198e83bb575a58758f9188e48cdd424621e3353"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-short-bridge-234",
+      "docx_sha256": "57be270e8404b585aab3b6ba7d5a6818ad0b1b888147e127b4899b4a6eabdc67"
+    },
+    {
+      "fixture": "word-windows-continuous-picture-pair-short-bridge-250",
+      "docx_sha256": "ee2c2bd37e1251c6b394c98f02659597e3d20f26db01a6125b63761daff8adc7"
     }
   ]
 }
