@@ -1600,6 +1600,30 @@ def check_continuous_picture_bridges(output_dir, native_executable, system_fonts
         )
 
 
+def check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    check_capture(
+        CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+        digest, {name for name, *_ in cases},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(
+            compare_facing_picture_bounds, raster_grid=True, pictures_per_page=None, total_pictures=2,
+            allow_transparent_padding=True, grid_edge_tolerance=.06,
+        ),
+    )
+
+
+def check_continuous_text_page_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import page_control_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-controls', '32cc74552376b44da63c116e1ec8ef399c92131d4476fe3eb647d102b4c9b3f4',
+        page_control_variants(), output_dir, native_executable, system_fonts,
+    )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2123,6 +2147,7 @@ def check(output_dir, native_executable, system_fonts):
     check_continuous_picture_pairs(output_dir, native_executable, system_fonts)
     check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
     check_continuous_picture_bridges(output_dir, native_executable, system_fonts)
+    check_continuous_text_page_controls(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
