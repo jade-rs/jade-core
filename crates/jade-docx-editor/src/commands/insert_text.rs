@@ -1,7 +1,7 @@
 use super::delete_text::{
-    capture_paragraph_range, join_changes_following_section, paragraph_mark_is_removable,
-    range_tail_inline_xml, remove_whole_paragraphs, restore_multi_paragraph_edit, DeleteDirection,
-    DeleteTextCommand, FoldedSelection,
+    capture_paragraph_range, join_changes_following_section, join_tail_metadata,
+    paragraph_mark_is_removable, range_tail_inline_xml, remove_whole_paragraphs,
+    restore_multi_paragraph_edit, DeleteDirection, DeleteTextCommand, FoldedSelection,
 };
 use super::paragraph_undo::{commented_body_paragraph, needs_inline_xml_undo, ParagraphRangeUndo};
 use super::raw_xml_undo::RawXmlUndo;
@@ -939,10 +939,10 @@ impl InsertTextCommand {
                 );
             }
 
-            let tail_paragraph = ctx
+            let (tail_style, tail_anchors) = ctx
                 .document
                 .paragraph(end.paragraph)
-                .cloned()
+                .map(join_tail_metadata)
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let suffix_runs = {
                 let paragraph = ctx
@@ -982,11 +982,8 @@ impl InsertTextCommand {
                 // The raw tail nodes moved as well, so retain their source IDs.
                 let moved = paragraph.runs.len()..paragraph.runs.len() + suffix_runs.len();
                 paragraph.runs.extend(suffix_runs);
-                ctx.document.restyle_runs_from(
-                    start.paragraph,
-                    moved,
-                    crate::commands::delete_text::style_of(&tail_paragraph),
-                );
+                ctx.document
+                    .restyle_runs_from(start.paragraph, moved, tail_style.as_deref());
             }
 
             if !self.text.is_empty() {
@@ -1020,7 +1017,7 @@ impl InsertTextCommand {
                 normalize_break_runs(&mut paragraph.runs);
                 append_rebased_tail_comment_anchors(
                     paragraph,
-                    &tail_paragraph,
+                    tail_anchors,
                     end_offset,
                     insert_offset + self.text.len(),
                 );

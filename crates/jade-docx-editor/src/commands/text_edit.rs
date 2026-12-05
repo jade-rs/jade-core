@@ -1045,13 +1045,13 @@ pub fn rebase_comment_anchors_for_edit(
 /// produced by a cross-paragraph edit.
 pub fn append_rebased_tail_comment_anchors(
     target: &mut Paragraph,
-    tail: &Paragraph,
+    tail: CommentAnchors,
     tail_cut: usize,
     junction: usize,
 ) {
     let map = |position: usize| junction.saturating_add(position.saturating_sub(tail_cut));
 
-    for range in &tail.comment_ranges {
+    for range in tail.ranges {
         if range.end <= tail_cut {
             continue;
         }
@@ -1065,14 +1065,14 @@ pub fn append_rebased_tail_comment_anchors(
             existing.end = existing.end.max(mapped_end);
         } else {
             target.comment_ranges.push(crate::document::CommentRange {
-                id: range.id.clone(),
+                id: range.id,
                 start: mapped_start,
                 end: mapped_end,
             });
         }
     }
 
-    for marker in &tail.comment_markers {
+    for marker in tail.markers {
         if marker.position < tail_cut {
             continue;
         }
@@ -1085,7 +1085,7 @@ pub fn append_rebased_tail_comment_anchors(
             existing.position = existing.position.max(mapped_position);
         } else {
             target.comment_markers.push(crate::document::CommentMarker {
-                id: marker.id.clone(),
+                id: marker.id,
                 position: mapped_position,
             });
         }
