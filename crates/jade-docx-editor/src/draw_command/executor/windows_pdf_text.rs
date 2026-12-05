@@ -279,21 +279,6 @@ pub(super) fn try_draw<P: Painter>(
             && fonts.iter().any(|font| regular_calibri(font).is_some());
         if !tracked_calibri {
             if let Some(physical_fonts) = realized_print_fonts(fonts, dpi) {
-                // Regular Arial in the Windows PDF advances within a run at
-                // the realized em while the layout keeps its logical origins.
-                let arial_scale = (text.is_ascii()
-                    && fonts.len() == 1
-                    && style.letter_spacing_px == 0.0
-                    && regular_arial_print_realization(&fonts[0], dpi)
-                    && !jade_painter::font_features::has_features(&fonts[0]))
-                .then(|| {
-                    let (_, _, realized) = realized_print_parts(&fonts[0], dpi)?;
-                    let source = jade_docx_layout::line_metrics::font_em_px(&fonts[0])?;
-                    Some(realized / source)
-                })
-                .flatten()
-                .unwrap_or(1.0);
-                let first_x = glyphs[0].x_offset;
                 for glyph in glyphs {
                     font_state.set_font_rc_if_changed(
                         context,
@@ -301,7 +286,7 @@ pub(super) fn try_draw<P: Painter>(
                     );
                     context.fill_text(
                         glyph.text(text).unwrap_or_default(),
-                        x + first_x + (glyph.x_offset - first_x) * arial_scale,
+                        x + glyph.x_offset,
                         y,
                     )?;
                 }
