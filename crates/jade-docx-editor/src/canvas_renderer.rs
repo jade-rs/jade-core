@@ -25676,23 +25676,48 @@ where
                 }
             },
         )?;
-        let leading_fixed_page_breaks = layout_text
-            .chars()
-            .take_while(|&ch| ch == PAGE_BREAK_CHAR)
-            .count();
         let can_paint_at_leading_break = paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none();
-        // The hard page break is one byte in layout_text. A drawing anchored
-        // inside that leading prefix has one earlier page per preceding byte.
+        // A leading column break ends a page only in the final column.
+        // Record those boundaries in layout-text offsets to place both the
+        // drawing and its exclusion on the same physical page.
+        let mut leading_page_end_offsets = Vec::new();
+        if can_paint_at_leading_break && !floating_paint_objects.is_empty() {
+            let mut column = self.column_index;
+            for (offset, ch) in layout_text.char_indices() {
+                let Some(page_end) = float_lookahead::advance_leading_break(
+                    ch,
+                    &mut column,
+                    self.column_layout.count(),
+                ) else {
+                    break;
+                };
+                if page_end {
+                    leading_page_end_offsets.push(offset);
+                }
+            }
+        }
+        let leading_fixed_page_breaks = if can_paint_at_leading_break {
+            leading_page_end_offsets.len()
+        } else {
+            layout_text
+                .chars()
+                .take_while(|&ch| ch == PAGE_BREAK_CHAR)
+                .count()
+        };
         let earlier_page_offset = |anchor_offset, layout: &RunImageLayout| {
-            (anchor_offset < leading_fixed_page_breaks
-                && can_paint_at_leading_break
-                && float_lookahead::page_top_bottom_drawing(layout))
-            .then_some(anchor_offset)
+            leading_page_end_offsets
+                .last()
+                .filter(|&&boundary| {
+                    anchor_offset <= boundary && float_lookahead::page_top_bottom_drawing(layout)
+                })
+                .map(|_| {
+                    leading_page_end_offsets.partition_point(|&boundary| boundary < anchor_offset)
+                })
         };
         let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
@@ -25870,8 +25895,8 @@ where
         // and wraps only what follows it around the box.
         let mac = paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-        let starts_with_surface_break = leading_fixed_page_breaks != 0
-            || layout_text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let starts_with_surface_break =
+            layout_text.starts_with([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]);
         let mut current_float_exclusions = paragraph_float_exclusions
             .iter()
             .filter_map(|(bounds, line_anchored, grouped_square)| {
@@ -26626,7 +26651,8 @@ where
             earlier_page_offset(object.anchor_offset(), object.layout())
         };
         for (object, sequence) in immediate_objects.iter().filter(|(object, _)| {
-            earlier_object_page(object).map_or(object.layout().behind_doc, |offset| offset == 0)
+            earlier_object_page(object)
+                .map_or(object.layout().behind_doc, |_| object.anchor_offset() == 0)
         }) {
             self.paint_floating_object_on_current_page(
                 object,
@@ -26692,12 +26718,14 @@ where
                 // Paint drawings between consecutive breaks while that page
                 // is still open, even if it has no text lines.
                 if resume_from > painted_leading_break_offset
-                    && resume_from < leading_fixed_page_breaks
+                    && leading_page_end_offsets
+                        .last()
+                        .is_some_and(|&end| resume_from <= end)
                 {
-                    for (object, sequence) in immediate_objects
-                        .iter()
-                        .filter(|(object, _)| earlier_object_page(object) == Some(resume_from))
-                    {
+                    for (object, sequence) in immediate_objects.iter().filter(|(object, _)| {
+                        object.anchor_offset() == resume_from
+                            && earlier_object_page(object).is_some()
+                    }) {
                         self.paint_floating_object_on_current_page(
                             object,
                             *sequence,
