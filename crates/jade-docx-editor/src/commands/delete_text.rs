@@ -820,7 +820,18 @@ impl DeleteTextCommand {
             // position of a floating drawing inside a text run.
             // (Note paragraphs keep their XML in their own part.)
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
-            let mut anchored = if (recording
+            let tracked_note_field = recording
+                && ctx.document.is_note_paragraph_surface(start.paragraph)
+                && ctx
+                    .document
+                    .paragraph(start.paragraph)
+                    .is_some_and(|paragraph| paragraph.runs.iter().any(|run| run.field.is_some()));
+            let mut anchored = if tracked_note_field {
+                Some(ParagraphRangeUndo::begin_with_package(
+                    ctx,
+                    Some((start.paragraph, start.paragraph)),
+                )?)
+            } else if (recording
                 && ctx.document.has_mixed_floating_drawing_in_range(
                     start.paragraph,
                     delete_start,
@@ -838,7 +849,8 @@ impl DeleteTextCommand {
                             &zero_width,
                             recording && ctx.document.rewrites_simple_fields(start.paragraph),
                         )
-                    }) {
+                    })
+            {
                 Some(ParagraphRangeUndo::begin(
                     ctx,
                     Some((start.paragraph, start.paragraph)),
@@ -862,15 +874,28 @@ impl DeleteTextCommand {
                 if spans.is_empty() {
                     self.no_op = true;
                 } else if recording {
-                    for (from, to) in spans.iter().rev() {
-                        if !ctx
-                            .document
-                            .apply_deletion_revision(start.paragraph, *from, to - from)
-                        {
-                            return Err(CommandError::Custom(
-                                "could not record deletion outside an existing revision".into(),
-                            ));
+                    let note_runs = tracked_note_field
+                        .then(|| ctx.document.bind_note_field_runs(start.paragraph))
+                        .flatten();
+                    let recorded = spans.iter().rev().all(|&(from, to)| {
+                        ctx.document.apply_deletion_revision_with_note_runs(
+                            start.paragraph, from, to - from, note_runs.as_ref(),
+                        )
+                    });
+                    if recorded {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    }
+                    if note_runs.is_some() {
+                        ctx.document.clear_note_run_bindings(start.paragraph);
+                    }
+                    if !recorded {
+                        if let Some(undo) = anchored.take() {
+                            undo.abort(ctx);
                         }
+                        return Err(CommandError::Custom(
+                            "could not record deletion outside an existing revision".into(),
+                        ));
                     }
                 } else {
                     for (from, to) in spans.iter().rev() {
@@ -883,8 +908,10 @@ impl DeleteTextCommand {
                     }
                 }
                 if !spans.is_empty() {
-                    ctx.document
-                        .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    if !recording {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    }
                     self.previous_runs = Some(previous_runs);
                 }
                 self.keep_anchored_undo(ctx, anchored.take());
@@ -910,13 +937,21 @@ impl DeleteTextCommand {
 
             if recording {
                 let length = delete_end.saturating_sub(delete_start);
-                if length > 0
-                    && ctx
-                        .document
-                        .apply_deletion_revision(start.paragraph, delete_start, length)
-                {
+                let note_runs = (length > 0 && tracked_note_field)
+                    .then(|| ctx.document.bind_note_field_runs(start.paragraph))
+                    .flatten();
+                let recorded = length > 0
+                    && ctx.document.apply_deletion_revision_with_note_runs(
+                        start.paragraph, delete_start, length, note_runs.as_ref(),
+                    );
+                if recorded {
                     ctx.document
                         .sync_paragraph_text_preserving_drawings(start.paragraph);
+                }
+                if note_runs.is_some() {
+                    ctx.document.clear_note_run_bindings(start.paragraph);
+                }
+                if recorded {
                     self.previous_runs = recorded_runs;
                     self.keep_anchored_undo(ctx, anchored.take());
                     self.previous_selection = previous_selection;

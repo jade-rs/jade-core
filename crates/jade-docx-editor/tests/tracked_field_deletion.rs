@@ -429,6 +429,10 @@ fn a_whole_field_whose_result_is_another_authors_insertion() {
 
 /// A package whose footnote 1 is "Xa", `field`, "bY".
 fn footnote_package(field: &str) -> Vec<u8> {
+    note_package("footnote", field)
+}
+
+fn note_package(kind: &str, field: &str) -> Vec<u8> {
     let w = format!(r#"xmlns:w="{W}""#);
     let document = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {w}><w:body><w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:bookmarkStart w:id="0" w:name="Target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:sectPr/></w:body></w:document>"#
@@ -441,8 +445,12 @@ fn footnote_package(field: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default();
         let mut file = |name: &str, bytes: &[u8]| {
-            zip.start_file(name, options).unwrap();
-            zip.write_all(bytes).unwrap();
+            zip.start_file(name.replace("footnote", kind), options)
+                .unwrap();
+            let xml = std::str::from_utf8(bytes)
+                .unwrap()
+                .replace("footnote", kind);
+            zip.write_all(xml.as_bytes()).unwrap();
         };
         file(
             "[Content_Types].xml",
@@ -466,9 +474,109 @@ fn footnote_package(field: &str) -> Vec<u8> {
 /// The footnote's paragraph, from the saved package. An edit of a field's
 /// result marks the field to update (`w:dirty`), which undo leaves.
 fn footnote_paragraph(bytes: &[u8]) -> String {
-    let xml = common::part(bytes, "word/footnotes.xml");
-    let start = xml.find(r#"<w:footnote w:id="1">"#).unwrap();
+    note_paragraph(bytes, "footnote")
+}
+
+fn note_paragraph(bytes: &[u8], kind: &str) -> String {
+    let xml = common::part(bytes, &format!("word/{kind}s.xml"));
+    let start = xml.find(&format!(r#"<w:{kind} w:id="1">"#)).unwrap();
     first_paragraph(&xml[start..]).replace(r#" w:dirty="true""#, "")
+}
+
+#[test]
+fn tracked_deletion_inside_a_note_field_can_be_reviewed() {
+    for kind in ["footnote", "endnote"] {
+        check_note_field_deletion(kind, SIMPLE, "", 1);
+    }
+    // A neighboring field with identical code is still a separate field.
+    let neighbor = SIMPLE.replace("0123", "4567");
+    check_note_field_deletion("footnote", &format!("{SIMPLE}{neighbor}"), "4567", 2);
+    // Splitting the simple field's text must not discard the empty runs
+    // holding the code of a neighboring complex field.
+    let complex = COMPLEX.replace("0123", "7890");
+    check_note_field_deletion("footnote", &format!("{SIMPLE}{complex}"), "7890", 2);
+}
+
+fn check_note_field_deletion(kind: &str, fields: &str, following: &str, field_count: usize) {
+    let mut document = tracking(&note_package(kind, fields));
+    let index = (0..document.paragraph_count())
+        .find(|&index| document.is_note_paragraph_surface(index))
+        .unwrap();
+    let text: String = document
+        .paragraph(index)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let start = text.find("0123").unwrap() + 1;
+    let position =
+        |offset| document.model_to_rendered_text_position(TextPosition::new(index, offset));
+    let range = SelectionRange::new(position(start), position(start + 2));
+    let before = export(&document);
+    let mut session = common::Session::new(document);
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let tracked = export(&session.document);
+    let saved = note_paragraph(&tracked, kind);
+    let xml = parse(&saved);
+    let deleted: Vec<_> = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("delText"))
+        .collect();
+    assert_eq!(deleted.len(), 1, "{saved}");
+    assert_eq!(deleted[0].text(), Some("12"), "{saved}");
+    let id = deletion_id(deleted[0]).unwrap_or_else(|| panic!("untracked deleted text: {saved}"));
+    assert_eq!(shown_text(&xml), format!("Xa03{following}bY"), "{saved}");
+
+    for (accept, result) in [(true, "03"), (false, "0123")] {
+        document = common::load(&tracked);
+        let count = if accept {
+            document
+                .accept_revisions(None, None, None, Some(&id))
+                .unwrap()
+        } else {
+            document
+                .reject_revisions(None, None, None, Some(&id))
+                .unwrap()
+        };
+        assert!(count > 0);
+        let decided = note_paragraph(&export(&document), kind);
+        let xml = parse(&decided);
+        assert_eq!(
+            shown_text(&xml),
+            format!("Xa{result}{following}bY"),
+            "{decided}"
+        );
+        assert!(
+            !xml.descendants()
+                .any(|node| node.has_tag_name("del") || node.has_tag_name("delText")),
+            "{decided}"
+        );
+        let instructions: Vec<_> = xml
+            .descendants()
+            .filter_map(|node| {
+                if node.has_tag_name("fldSimple") {
+                    node.attribute((W, "instr"))
+                } else if node.has_tag_name("instrText") {
+                    node.text()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(instructions, vec![" REF Target "; field_count], "{decided}");
+    }
+
+    session.undo();
+    assert_eq!(
+        note_paragraph(&export(&session.document), kind),
+        note_paragraph(&before, kind)
+    );
+    session.redo();
+    assert_eq!(note_paragraph(&export(&session.document), kind), saved);
 }
 
 /// Undo of an edit in a footnote's field gives the footnote back byte for
