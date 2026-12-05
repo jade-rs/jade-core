@@ -1394,6 +1394,18 @@ def check_line_shape_top_bottom(output_dir, native_executable, system_fonts):
     )
 
 
+def check_line_top_bottom_offsets(output_dir, native_executable, system_fonts):
+    from generate_windows_line_shape_wrap_cases import vertical_wrap_offset_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'line-top-bottom-offsets' / f'word-{WORD_VERSION}.zip',
+        '97c8a33eb503fcdc00d14a7940855cb44fac42813cc7d5bed0d370175aa20b02',
+        {name for name, *_ in vertical_wrap_offset_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1561,6 +1573,7 @@ def check(output_dir, native_executable, system_fonts):
     check_single_shape_offsets(output_dir, native_executable, system_fonts)
     check_line_shape_controls(output_dir, native_executable, system_fonts)
     check_line_shape_top_bottom(output_dir, native_executable, system_fonts)
+    check_line_top_bottom_offsets(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
