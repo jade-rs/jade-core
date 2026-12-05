@@ -4091,7 +4091,7 @@ fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
             || run.text_box.as_ref().is_some_and(|text_box| {
                 drawing_wraps(&text_box.layout)
                     || (float_lookahead::line_top_bottom_shape(&text_box.layout)
-                        && float_lookahead::has_single_floating_drawing(paragraph))
+                        && float_lookahead::supports_grouped_line_wrap(paragraph))
             })
     })
 }
@@ -25549,16 +25549,36 @@ where
                 }
             }
         }
-        let single_vertical_wrap_shape = matches!(
-            floating_paint_objects.as_slice(),
-            [FloatingPaintObject::TextBox { text_box, .. }]
-                if float_lookahead::line_top_bottom_shape(&text_box.layout)
-        );
-        let pin_line_anchors = single_vertical_wrap_shape
-            || ((floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())
-                && floating_paint_objects.iter().all(|drawing| {
-                    matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None)
-                }));
+        let pin_line_anchors = (floating_paint_objects.len() > 1
+            || !floating_text_boxes.is_empty())
+            && floating_paint_objects.iter().all(|drawing| {
+                float_lookahead::supports_line_pin(
+                    drawing.layout(),
+                    matches!(drawing, FloatingPaintObject::TextBox { .. }),
+                )
+            });
+        let measure_vertical_clearance = pin_line_anchors
+            && floating_paint_objects.len() > 1
+            && floating_text_boxes
+                .iter()
+                .any(|(_, text_box, _)| float_lookahead::line_top_bottom_shape(&text_box.layout));
+        let vertical_wrap_leading = if measure_vertical_clearance
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && paragraph_style
+                .east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15)
+                >= 15
+            && spacing_ref
+                .and_then(|spacing| spacing.line_rule.as_deref())
+                .is_none_or(|rule| rule == "auto")
+        {
+            self.windows_float_line_bottom_leading(paragraph, line_height)?
+        } else {
+            0.0
+        };
         let collision_transforms = self.plan_windows_drawing_overlap(
             paragraph_index,
             &floating_paint_objects,
@@ -25571,9 +25591,7 @@ where
                 resolved: None,
             },
             pin_line_anchors,
-            |anchor_offset| {
-                // With no text exclusions, this line-relative position can
-                // be measured before the drawings are painted.
+            |anchor_offset, preceding_vertical_exclusions| {
                 if self.active_float_exclusions.is_empty()
                     && !wraps_future_table
                     && (pin_line_anchors
@@ -25581,11 +25599,28 @@ where
                             .iter()
                             .all(|drawing| drawing.layout().wrap == WrapMode::None))
                 {
+                    let mut wrapped_style;
+                    let style = if preceding_vertical_exclusions.is_empty() {
+                        &paragraph_style
+                    } else {
+                        wrapped_style = paragraph_style.clone();
+                        wrapped_style.float_line_segments = self.plan_float_segments(
+                            self.current_y,
+                            line_height,
+                            x,
+                            column_right - paragraph_style.right_indent,
+                            preceding_vertical_exclusions.to_vec(),
+                            None,
+                            true,
+                            vertical_wrap_leading,
+                        );
+                        &wrapped_style
+                    };
                     self.natural_drawing_anchor(
                         anchor_offset,
                         &layout_text,
                         &run_styles,
-                        &paragraph_style,
+                        style,
                         x,
                         column_right,
                         line_height,
@@ -25593,7 +25628,11 @@ where
                     )
                     .map(|anchor| {
                         anchor.map(|mut anchor| {
-                            anchor.position.1 -= paragraph_top_y - float_anchor_top;
+                            // The first full-width drawing retains its original
+                            // line. Following drawings use the advanced text.
+                            if preceding_vertical_exclusions.is_empty() {
+                                anchor.position.1 -= paragraph_top_y - float_anchor_top;
+                            }
                             anchor
                         })
                     })
@@ -25845,11 +25884,7 @@ where
                         && entry.bounds.left == f64::NEG_INFINITY
                         && entry.bounds.right == f64::INFINITY
                 })) {
-            self.paragraph_word_font_lines_pt(paragraph)?
-                .1
-                .map_or(0.0, |single_pt| {
-                    (line_height - points_to_px(single_pt)).max(0.0)
-                })
+            self.windows_float_line_bottom_leading(paragraph, line_height)?
         } else {
             0.0
         };
@@ -46995,13 +47030,14 @@ where
             .sum::<f64>();
         let left = style.line_base_x(x, index) + style.line_indent(index);
         let height_before_line = |end: usize| {
-            if style.exact_line_spacing {
+            if style.exact_line_spacing && style.float_line_segments.is_empty() {
                 line_height * end as f64
             } else {
                 WrappedLine::physical_height_px(&lines[..end], style, line_height, None, None, None)
             }
         };
-        let preceding_height = height_before_line(index);
+        let preceding_height =
+            height_before_line(index) + style.skipped_float_height_before(index, line_height);
         Ok(Some(NaturalDrawingAnchor {
             position: (left + advance, self.current_y + preceding_height),
             line_height: if style.exact_line_spacing {
@@ -47132,7 +47168,10 @@ where
         fitted_shape_heights: &HashMap<usize, f64>,
         anchors: FloatingImageAnchors,
         pin_line_anchors: bool,
-        natural_anchor: impl Fn(usize) -> Result<Option<NaturalDrawingAnchor>, JsValue>,
+        natural_anchor: impl Fn(
+            usize,
+            &[FloatExclusion],
+        ) -> Result<Option<NaturalDrawingAnchor>, JsValue>,
     ) -> Result<HashMap<usize, FloatingObjectTransform>, JsValue> {
         let mut result = HashMap::new();
         if drawings.is_empty() || self.object_transform_preview.is_some() {
@@ -47167,6 +47206,7 @@ where
             .document_east_asian_rules
             .compatibility_mode
             .is_some_and(|mode| mode < 15);
+        let mut vertical_exclusions = Vec::new();
         for drawing in drawings {
             let Some(allow_overlap) = self.windows_floating_overlap_option(drawing) else {
                 continue;
@@ -47174,7 +47214,7 @@ where
             let run_index = drawing.run_index();
             let (line_height, text_anchor) =
                 if let Some(offset) = Self::windows_drawing_anchor_offset(drawing) {
-                    let Some(anchor) = natural_anchor(offset)? else {
+                    let Some(anchor) = natural_anchor(offset, &vertical_exclusions)? else {
                         continue;
                     };
                     (anchor.line_height, Some(anchor.position))
@@ -47220,6 +47260,16 @@ where
             let effects = effect_extent(drawing.layout()).unwrap_or_default();
             let mut frame = DrawingOverlapFrame::new(transform, allow_overlap, effects);
             frame.place_after(&frames, self.page_width, legacy);
+            if pin_resolved_lines && drawing.layout().wrap == WrapMode::TopAndBottom {
+                if let Some(bounds) = self.floating_wrap_exclusion_for_transform(
+                    FloatingObjectKind::TextBox,
+                    drawing.layout(),
+                    frame.transform,
+                    anchors.column,
+                ) {
+                    vertical_exclusions.push(bounds);
+                }
+            }
             if (pin_resolved_lines && text_anchor.is_some())
                 || frame.transform.x != transform.x
                 || frame.transform.y != transform.y
@@ -47670,6 +47720,19 @@ where
         )
     }
 
+    fn windows_float_line_bottom_leading(
+        &self,
+        paragraph: &Paragraph,
+        line_height: f64,
+    ) -> Result<f64, JsValue> {
+        Ok(self
+            .paragraph_word_font_lines_pt(paragraph)?
+            .1
+            .map_or(0.0, |single_pt| {
+                (line_height - points_to_px(single_pt)).max(0.0)
+            }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_paragraph_float_segments(
         &mut self,
@@ -47707,6 +47770,30 @@ where
             .filter(|bounds| bounds.bottom > first_line_top)
             .collect::<Vec<_>>();
         exclusions.extend_from_slice(current);
+        self.plan_float_segments(
+            first_line_top,
+            line_height,
+            content_left,
+            content_right,
+            exclusions,
+            contour_font_box,
+            exact_clearance,
+            line_bottom_leading,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_float_segments(
+        &self,
+        first_line_top: f64,
+        line_height: f64,
+        content_left: f64,
+        content_right: f64,
+        mut exclusions: Vec<FloatExclusion>,
+        contour_font_box: Option<f64>,
+        exact_clearance: bool,
+        line_bottom_leading: f64,
+    ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         if line_bottom_leading.is_finite() && line_bottom_leading > 0.0 {
             for bounds in &mut exclusions {
                 if bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY {
