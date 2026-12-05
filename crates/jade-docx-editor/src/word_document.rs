@@ -42596,23 +42596,23 @@ impl WordDocument {
             _ => None,
         };
         let kind = note_kind(self, index);
-        let can_defer = kind.is_some()
+        let joins_batch = pending
+            .as_ref()
+            .is_some_and(|batch| Some(batch.kind) == kind);
+        let starts_batch =
+            kind.is_some_and(|kind| next.is_some_and(|next| note_kind(self, next) == Some(kind)));
+        let can_defer = (joins_batch || starts_batch)
             && restyled.is_empty()
             && self.paragraph(index).is_some_and(|paragraph| {
                 paragraph.node_id.is_none()
                     && paragraph.runs.iter().all(Self::can_defer_note_run_write)
             });
-        if pending
-            .as_ref()
-            .is_some_and(|batch| !can_defer || Some(batch.kind) != kind)
-        {
+        if !joins_batch || !can_defer {
             self.save_restored_note_runs(pending.take());
         }
         let continuing = pending.is_some();
         let batch = pending.take().or_else(|| {
-            let kind = kind.filter(|&kind| {
-                can_defer && next.is_some_and(|next| note_kind(self, next) == Some(kind))
-            })?;
+            let kind = kind.filter(|_| starts_batch && can_defer)?;
             let part = self.ensure_notes_part(kind).ok()?;
             #[cfg(test)]
             NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
@@ -42680,8 +42680,28 @@ impl WordDocument {
                 properties.change.is_none()
                     && properties.ruby.is_none()
                     && properties.text_effects.is_none()
-                    && properties.preserved_rpr.0.is_empty()
+                    && properties
+                        .preserved_rpr
+                        .0
+                        .iter()
+                        .all(Self::can_defer_preserved_note_run_property)
             })
+    }
+
+    fn can_defer_preserved_note_run_property(node: &XmlNode) -> bool {
+        let XmlNode::Element(element) = node else {
+            return true;
+        };
+        // Authored leaf properties such as w:lang and w:noProof survive a
+        // rebuild using the namespace already declared on the notes root.
+        element.name.starts_with("w:")
+            && element.children.is_empty()
+            && element.attributes.iter().all(|attribute| {
+                attribute.name.starts_with("w:")
+                    || attribute.name.starts_with("xml:")
+                    || !attribute.name.contains(':')
+            })
+            && !element.contains_revision_elements()
     }
 
     pub(crate) fn save_restored_note_runs(&mut self, pending: Option<RestoredNoteRuns>) {

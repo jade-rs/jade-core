@@ -368,7 +368,9 @@ fn undo_batches_note_paragraphs_around_a_revised_mark() {
             if revised && index == 2 {
                 extra.push_str(r#"<w:pPr><w:rPr><w:ins w:id="19" w:author="Previous author"/></w:rPr></w:pPr>"#);
             }
-            extra.push_str("<w:r><w:t>Another paragraph</w:t></w:r></w:p>");
+            extra.push_str(
+                r#"<w:r><w:rPr><w:noProof/><w:lang w:val="fr-FR"/></w:rPr><w:t>Another paragraph</w:t></w:r></w:p>"#,
+            );
         }
         xml.insert_str(xml.rfind("</w:footnote>").unwrap(), &extra);
         document.upsert_xml_part_content(part, xml);
@@ -399,6 +401,11 @@ fn undo_batches_note_paragraphs_around_a_revised_mark() {
         let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
         let xml = exported_part_xml(ctx.document, part);
         assert!(!xml.contains("<w:b/>"));
+        assert_eq!(
+            xml.matches(r#"<w:lang w:val="fr-FR"/>"#).count(),
+            paragraphs - 1
+        );
+        assert_eq!(xml.matches("<w:noProof/>").count(), paragraphs - 1);
         assert_eq!(
             xml.contains(r#"w:id="19" w:author="Previous author""#),
             revised
