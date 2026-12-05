@@ -572,6 +572,65 @@ fn size_steps_batch_note_marks_and_runs() {
 }
 
 #[test]
+fn plain_note_write_matches_the_general_writer() {
+    let document = executor::block_on(WordDocument::load(
+        &build_footnote_docx(),
+        &Default::default(),
+    ))
+    .unwrap();
+    let index = document.footnote_paragraph_index("2").unwrap();
+    let mut runs = document.paragraph(index).unwrap().runs.clone();
+    let run = runs.last_mut().unwrap();
+    run.text = " 甲\t乙\n丙 ".into();
+    run.properties
+        .get_or_insert_with(Default::default)
+        .font_size = Some(14.0);
+    assert!(runs.iter().all(WordDocument::can_defer_note_run_write));
+
+    let spacing = r#"<w:spacing w:after="40"/>"#;
+    for (properties, marker) in [
+        (spacing, ""),
+        (spacing, r#"<w:bookmarkStart w:id="8" w:name="Anchor"/>"#),
+        (
+            r#"<ext:opaque><w:r><w:t>Extension</w:t></w:r></ext:opaque>"#,
+            "",
+        ),
+    ] {
+        let source = format!(
+            concat!(
+                r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:ext="urn:test">"#,
+                "<w:pPr>{}</w:pPr><w:r><w:footnoteRef/></w:r>",
+                "{}<w:r><w:tab/><w:t>Original</w:t></w:r></w:p>"
+            ),
+            properties, marker
+        );
+        let mut expected = DocxXmlDocument::parse(&source).unwrap();
+        let root = expected.root().id;
+        let children = std::mem::take(&mut expected.element_mut(root).unwrap().children);
+        let rebuilt = WordDocument::build_paragraph_children_in(
+            &mut expected,
+            children,
+            &mut runs.clone(),
+            DrawingsToUpdate::None,
+            &[],
+        );
+        expected.element_mut(root).unwrap().children = rebuilt;
+
+        let mut actual = DocxXmlDocument::parse(&source).unwrap();
+        WordDocument::rebuild_note_paragraph_children(
+            &mut actual,
+            root,
+            &runs,
+            DrawingsToUpdate::None,
+        )
+        .unwrap();
+        let xml = actual.to_string().unwrap();
+        assert_eq!(xml, expected.to_string().unwrap());
+        assert_eq!(xml.contains("Anchor"), !marker.is_empty());
+    }
+}
+
+#[test]
 fn note_property_snapshot_gets_fresh_tree_ids() {
     use crate::commands::paragraph_property_sync::{
         paragraph_properties_xml_in, restore_note_paragraph_properties_in,
