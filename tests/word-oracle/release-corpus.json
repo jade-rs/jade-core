@@ -65154,6 +65154,78 @@
     {
       "fixture": "word-windows-inline-pair-exact-align-top-8",
       "docx_sha256": "4fba46919e07e9b67d2721381288668d044fb5bc5f8425d8182e19ccbb84539c"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-arial-16-18-bottom",
+      "docx_sha256": "b64105c54c0ae95399970ebefb1cfb1dcc4b9422b36bf14a4276c90e7631b26d"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-arial-16-18-center",
+      "docx_sha256": "381359406635b7a0dcc6c350673ab17c8654511ebd2ab50f9f9cf840f8b53f04"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-arial-16-18-top",
+      "docx_sha256": "313cf41bb1c2f1f5533e1b4f928f73a894f097c9a55c796f5cd031573f7feef7"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-calibri-9-32-bottom",
+      "docx_sha256": "e8b831e6a97fc8c7eafaa01e3fc5ae44e4a71970a8184577d6ed4513e9f6b8e4"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-calibri-9-32-center",
+      "docx_sha256": "180553786a930ebcc26dfa8059c9d97fe568067c0a685de089a65236178d9995"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-calibri-9-32-top",
+      "docx_sha256": "954734c679a87ae1b08025c0bded527c7656a291694d0b659099bff179780955"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-cambria-16-32-bottom",
+      "docx_sha256": "d9a5bc0f4c6d4bcf50b64eacab58a2c8da9d5802c36a204bf8ef999208ffc7c0"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-cambria-16-32-center",
+      "docx_sha256": "55f564071b82f31d0e72fbd2332b82eead24f73fdd6d9b54120e437032c5cba7"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-cambria-16-32-top",
+      "docx_sha256": "6340fc2ccd36fb3169ea12d5caddefa7777801794c6899d9908964ad61df590e"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-times-new-roman-9-18-bottom",
+      "docx_sha256": "98d5cd74d67c06384fdf251b1fceb49cc7082d25fe61ffe92397164a596247a0"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-times-new-roman-9-18-center",
+      "docx_sha256": "a90f97c2031f699057cd72ad204bd375acd6cc7d523bab31c52f212398826112"
+    },
+    {
+      "fixture": "word-windows-inline-pair-exact-font-times-new-roman-9-18-top",
+      "docx_sha256": "d20c21a1d213cf8a4ad4e7601d88e05bb4c011c339ee14fda8900fea8eb35b49"
+    },
+    {
+      "fixture": "word-windows-exact-text-arial-16-18-bottom",
+      "docx_sha256": "88bfb94f336358193cc263e25ffc922d038fcf02d27f64e7928fb86a83bca43b"
+    },
+    {
+      "fixture": "word-windows-exact-text-arial-16-18-center",
+      "docx_sha256": "ed33c8dec4903575bffee4d6d04cb48f370d8a08050a5edf423bfb2d71b100ea"
+    },
+    {
+      "fixture": "word-windows-exact-text-arial-16-18-top",
+      "docx_sha256": "6c72f9617ded81d1e23af881c8c6819b7aca54f6fcb945cd88f39e05f2204137"
+    },
+    {
+      "fixture": "word-windows-exact-text-calibri-9-32-bottom",
+      "docx_sha256": "ea72813e1565822271899c799218e5d8a92357f7ded61de8e77badb36218a58f"
+    },
+    {
+      "fixture": "word-windows-exact-text-calibri-9-32-center",
+      "docx_sha256": "dbd4378bf1c594c4f368a415468c220a2d426c8b122697e7086a531c372af2f0"
+    },
+    {
+      "fixture": "word-windows-exact-text-calibri-9-32-top",
+      "docx_sha256": "b9c327cc60540b612739c8464dab90535b80b4f5cc5953d340b7dca49abcc98e"
     }
   ]
 }

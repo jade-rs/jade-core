@@ -1921,6 +1921,23 @@ def check_inline_picture_pairs(output_dir, native_executable, system_fonts):
         )
 
 
+def check_exact_line_text_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_inline_picture_pair_cases import (
+        exact_text_alignment_variants, inline_alignment_font_variants,
+    )
+
+    for group, digest, cases, pictures in (
+        ('inline-pair-alignment-fonts', 'a0db04dca681ff12e5305de413ac42f815af1f91ea1786d822b0b3ef3bb32c45',
+         inline_alignment_font_variants(), 2),
+        ('exact-text-alignment', 'da92114dd54e41a367293c91a69a4ecfcf850c917adeafcfb1aca192d98562fe',
+         exact_text_alignment_variants(), 0),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=pictures,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2468,6 +2485,7 @@ def check(output_dir, native_executable, system_fonts):
     check_mixed_picture_run_vml(output_dir, native_executable, system_fonts)
     check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts)
     check_inline_picture_pairs(output_dir, native_executable, system_fonts)
+    check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
