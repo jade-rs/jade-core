@@ -1938,6 +1938,21 @@ def check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
         )
 
 
+def check_word_content_compatibility(output_dir, native_executable, system_fonts):
+    from generate_windows_word_content_compatibility_cases import alternate_variants, monospace_variants
+
+    for group, digest, cases in (
+        ('paragraph-alternates', 'cddaebb702003961a4260c088a5fa0e19c13b64bd61dc41e221474352801fedd',
+         alternate_variants()),
+        ('ms-fullwidth-symbols', 'af7e26837e4a1a079b7948c64093ab58f8839d3701dd38770c4130c1cb7cf34f',
+         monospace_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=0,
+        )
+
+
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_flexible_line_alignment_cases import (
         flexible_picture_font_variants, flexible_picture_variants, flexible_text_variants,
@@ -2522,6 +2537,7 @@ def check(output_dir, native_executable, system_fonts):
     check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts)
     check_inline_picture_pairs(output_dir, native_executable, system_fonts)
     check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
+    check_word_content_compatibility(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
