@@ -198,10 +198,10 @@ impl DeleteTextCommand {
             .map(paragraph_len)
             .ok_or(CommandError::ParagraphUnavailable)?;
 
-        let tail_paragraph = ctx
+        let (tail_style, tail_anchors) = ctx
             .document
             .paragraph(paragraph_index)
-            .cloned()
+            .map(join_tail_metadata)
             .ok_or(CommandError::ParagraphUnavailable)?;
         let tail_inline_xml =
             removes_immediately.then(|| ctx.document.paragraph_inline_xml_copies(paragraph_index));
@@ -244,9 +244,9 @@ impl DeleteTextCommand {
             // a field's code has nothing in the model to be written anew from.
             let moved = prev.runs.len()..prev.runs.len() + moved_runs.len();
             prev.runs.extend(moved_runs);
-            append_rebased_tail_comment_anchors(prev, &tail_paragraph, 0, prev_len);
+            append_rebased_tail_comment_anchors(prev, tail_anchors, 0, prev_len);
             ctx.document
-                .restyle_runs_from(prev_index, moved, style_of(&tail_paragraph));
+                .restyle_runs_from(prev_index, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
@@ -302,10 +302,10 @@ impl DeleteTextCommand {
             .map(paragraph_len)
             .ok_or(CommandError::ParagraphUnavailable)?;
 
-        let tail_paragraph = ctx
+        let (tail_style, tail_anchors) = ctx
             .document
             .paragraph(next_index)
-            .cloned()
+            .map(join_tail_metadata)
             .ok_or(CommandError::ParagraphUnavailable)?;
         let tail_inline_xml = ctx.document.paragraph_inline_xml_copies(next_index);
 
@@ -335,9 +335,9 @@ impl DeleteTextCommand {
             // As for Backspace: the runs stay bound to the XML that moved.
             let moved = current.runs.len()..current.runs.len() + moved_runs.len();
             current.runs.extend(moved_runs);
-            append_rebased_tail_comment_anchors(current, &tail_paragraph, 0, caret_offset);
+            append_rebased_tail_comment_anchors(current, tail_anchors, 0, caret_offset);
             ctx.document
-                .restyle_runs_from(paragraph_index, moved, style_of(&tail_paragraph));
+                .restyle_runs_from(paragraph_index, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(paragraph_index);
         }
@@ -1307,10 +1307,10 @@ impl DeleteTextCommand {
             recording,
         )?;
 
-        let tail_paragraph = ctx
+        let (tail_style, tail_anchors) = ctx
             .document
             .paragraph(end.paragraph)
-            .cloned()
+            .map(join_tail_metadata)
             .ok_or(CommandError::ParagraphUnavailable)?;
         // With adjacent body paragraphs and the tail cut at its start, all
         // inline XML moves as authored. The removal returns those same nodes.
@@ -1395,12 +1395,12 @@ impl DeleteTextCommand {
             rebase_comment_anchors_for_edit(paragraph, start_offset, start_len, retained_len);
             append_rebased_tail_comment_anchors(
                 paragraph,
-                &tail_paragraph,
+                tail_anchors,
                 end_offset,
                 start_offset + retained_len,
             );
             ctx.document
-                .restyle_runs_from(start.paragraph, moved, style_of(&tail_paragraph));
+                .restyle_runs_from(start.paragraph, moved, tail_style.as_deref());
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
         }
@@ -2428,6 +2428,14 @@ fn comment_reference_only_run(
     reference.revision_node_id = None;
     reference.comment_reference_ids = ids;
     Some(reference)
+}
+
+/// The style and comment anchors a joining paragraph leaves with its runs.
+pub(super) fn join_tail_metadata(paragraph: &Paragraph) -> (Option<String>, CommentAnchors) {
+    (
+        style_of(paragraph).map(str::to_owned),
+        CommentAnchors::of(paragraph),
+    )
 }
 
 /// The paragraph style of `paragraph`, the one runs moved out of it carry.
