@@ -422,6 +422,35 @@ fn enter_at_a_run_boundary_keeps_its_trailing_anchor() {
 }
 
 #[test]
+fn enter_at_coincident_floating_anchors_keeps_the_authored_side() {
+    for (seed, expected) in [
+        (
+            body(&[t("AB"), floating(1), floating(2), t("CD")]),
+            ["AB", "|1|2CDEF"],
+        ),
+        (body(&[t("AB"), floating(1), floating(2)]), ["AB|1|2", "EF"]),
+        (
+            body(&[t("AB"), floating(1), vml(), t("CD")]),
+            ["AB", "|1{V}CDEF"],
+        ),
+        (body(&[t("AB"), floating(1), vml()]), ["AB|1{V}", "EF"]),
+    ] {
+        check(
+            "coincident floating anchors",
+            &seed,
+            enter(2),
+            gives(&expected),
+        );
+        // Reopen before editing, so a saved normalized run must still have
+        // the same relationship to the preceding text as its authored run.
+        let source = export(&load(&seed));
+        let mut session = common::Session::new(common::load(&source));
+        apply(&mut session, enter(2));
+        assert_eq!(layout(&export(&session.document)), expected);
+    }
+}
+
+#[test]
 fn deleting_part_of_the_run_keeps_the_drawing_once() {
     for (from, to, expected) in [(0, 1, "B|1CDEF"), (3, 4, "AB|1CEF"), (0, 5, "|1F")] {
         check(
@@ -677,9 +706,9 @@ fn tracked_typing_next_to_a_drawing_at_an_end_of_its_run_leaves_it_to_the_run() 
 fn rejecting_tracked_deletion_restores_mixed_drawing_and_vml() {
     let seed = body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]);
     for (from, to, edited, accepted) in [
-        (1, 5, "A[B][|1][CD][{V}][G]HEF", "AHEF"),
+        (1, 5, "A[B][|1][CD][{V}G]HEF", "AHEF"),
         (1, 3, "A[B][|1][C]D{V}GHEF", "AD{V}GHEF"),
-        (4, 5, "AB|1CD[{V}][G]HEF", "AB|1CDHEF"),
+        (4, 5, "AB|1CD[{V}G]HEF", "AB|1CDHEF"),
     ] {
         check(
             &format!("tracked deletion of DrawingML and standalone VML [{from}, {to})"),
@@ -1048,8 +1077,8 @@ fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
     assert!(drawing_source(&after, 1).unwrap().contains(MOVED_EXTENT));
 }
 
-/// A run holding two pictures has the last of them in the model. Moving it
-/// patches that one; the other keeps its source and its place.
+/// Moving the second picture from a shared source run patches only that
+/// picture. The first keeps its source and its place.
 #[test]
 fn moving_a_picture_in_a_run_of_two_keeps_the_other() {
     let second = floating(2).replace(
@@ -1060,7 +1089,7 @@ fn moving_a_picture_in_a_run_of_two_keeps_the_other() {
         &body(&[t("AB"), floating(1), t("CD"), second, t("GH")]),
         &[("a.png", common::png())],
     );
-    let (mut session, before, after) = check_move(&seed, 0, &["AB|1CD|2GHEF"]);
+    let (mut session, before, after) = check_move(&seed, 1, &["AB|1CD|2GHEF"]);
     assert_eq!(drawing_source(&after, 1), drawing_source(&before, 1));
     let moved = drawing_source(&after, 2).unwrap();
     assert!(moved.contains(MOVED_EXTENT), "{moved}");
@@ -1081,7 +1110,7 @@ fn moving_another_picture_leaves_a_run_of_two_as_it_was() {
         ),
         &[("a.png", common::png())],
     );
-    let (_, before, after) = check_move(&seed, 1, &["AB|1CD|2GH|3"]);
+    let (_, before, after) = check_move(&seed, 2, &["AB|1CD|2GH|3"]);
     for id in [1, 2] {
         assert_eq!(
             drawing_source(&after, id),

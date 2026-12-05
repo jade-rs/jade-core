@@ -379,8 +379,8 @@ impl DocumentParser {
     /// [`Document`] this parser builds and the lossless [`DocxXmlDocument`]
     /// the editor patches on save. Every quick-xml event the semantic parser
     /// consumes is mirrored into a [`DocxXmlTreeBuilder`], so the raw tree has
-    /// the same element ids and node paths as parsing the namespace-normalized
-    /// XML separately, without tokenizing the part a second time. Drawing
+    /// the same element ids and node paths as parsing the prepared XML
+    /// separately, without tokenizing the part a second time. Drawing
     /// namespace aliases require separate events to preserve their spelling
     /// in the editable tree.
     ///
@@ -1231,7 +1231,15 @@ impl DocumentParser {
                                 hyperlink: hyperlink_stack.last().cloned(),
                                 node_id: None,
                                 text_node_id: None,
-                                text_controls: None,
+                                text_controls: crate::field_runs::keeps_trailing_floating_drawing(
+                                    e,
+                                )
+                                .then(|| {
+                                    Box::new(RunTextControls {
+                                        trailing_floating_drawing: true,
+                                        ..Default::default()
+                                    })
+                                }),
                                 revision_node_id: None,
                                 comment_reference_ids: Vec::new(),
                                 footnote_reference_ids: Vec::new(),
@@ -12288,7 +12296,9 @@ mod tests {
             let Some(xml) = read_document_xml(&path) else {
                 continue;
             };
-            let standalone = match DocxXmlDocument::parse(&xml) {
+            let editable = crate::word_namespaces::normalize_word_only(&xml).unwrap();
+            let editable = crate::field_runs::normalize(&editable).unwrap();
+            let standalone = match DocxXmlDocument::parse(&editable) {
                 Ok(tree) => tree,
                 Err(_) => continue,
             };

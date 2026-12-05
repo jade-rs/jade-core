@@ -44276,7 +44276,11 @@ impl WordDocument {
         mut element: XmlElement,
     ) -> XmlNode {
         if element.name == "w:drawing" {
-            return XmlNode::Element(Self::create_image_drawing_element(doc, image, Some(element)));
+            return XmlNode::Element(Self::create_image_drawing_element(
+                doc,
+                image,
+                Some(element),
+            ));
         }
         let Some((choice_index, drawing_index)) = Self::alternate_content_choice_drawing(&element)
         else {
@@ -44298,6 +44302,11 @@ impl WordDocument {
         drawing: XmlElement,
         alternate_content: Option<(XmlElement, usize, usize)>,
     ) -> XmlNode {
+        // Ink writes a complete compatibility block with its own fallback.
+        // Wrapping it again leaves an extra ink drawing on the next edit.
+        if drawing.name == "mc:AlternateContent" {
+            return XmlNode::Element(drawing);
+        }
         let Some((mut alternate, choice_index, drawing_index)) = alternate_content else {
             return XmlNode::Element(drawing);
         };
@@ -44474,7 +44483,10 @@ impl WordDocument {
             if let XmlNode::Element(element) = node {
                 match element.name.as_str() {
                     "a:graphic" => graphic = Some(element),
-                    "wp:wrapNone" | "wp:wrapSquare" | "wp:wrapTight" | "wp:wrapThrough"
+                    "wp:wrapNone"
+                    | "wp:wrapSquare"
+                    | "wp:wrapTight"
+                    | "wp:wrapThrough"
                     | "wp:wrapTopAndBottom" => old_wrap = Some(element),
                     "wp:simplePos" | "wp:positionH" | "wp:positionV" | "wp:extent" => {}
                     _ => kept.push(element),
@@ -45996,19 +46008,17 @@ impl WordDocument {
         old.name == new.name
             && !has_children(old)
             && !has_children(new)
-            && old
-                .attributes
-                .iter()
-                .all(|attribute| value(&new.attributes, &attribute.name) == Some(attribute.value.clone()))
+            && old.attributes.iter().all(|attribute| {
+                value(&new.attributes, &attribute.name) == Some(attribute.value.clone())
+            })
             && new.attributes.iter().all(|attribute| {
-                let written = value(&old.attributes, &attribute.name)
-                    .or_else(|| {
-                        attribute
-                            .name
-                            .starts_with("dist")
-                            .then(|| value(anchor, &attribute.name))
-                            .flatten()
-                    });
+                let written = value(&old.attributes, &attribute.name).or_else(|| {
+                    attribute
+                        .name
+                        .starts_with("dist")
+                        .then(|| value(anchor, &attribute.name))
+                        .flatten()
+                });
                 written.as_deref() == Some(attribute.value.as_str())
             })
     }
@@ -48982,6 +48992,7 @@ impl WordDocument {
                     literal_soft_hyphens: literal_offsets,
                     break_clears,
                     object_offsets: Vec::new(),
+                    trailing_floating_drawing: false,
                 })
             });
         Some((combined, pieces.len()))
