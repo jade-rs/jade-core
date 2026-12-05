@@ -142,6 +142,12 @@ impl FloatLookahead {
         self.after_page_break
     }
 
+    pub(super) fn has_page_horizontal_wrap(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|object| page_relative_top_bottom_drawing(&object.layout))
+    }
+
     pub(super) fn keep_anchor_leading_columns(&self) -> bool {
         self.keep_anchor_leading_columns
     }
@@ -270,6 +276,13 @@ pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
 
 pub(super) fn page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     top_bottom_drawing(layout) && page_positioned(layout)
+}
+
+pub(super) fn page_relative_top_bottom_drawing(layout: &RunImageLayout) -> bool {
+    page_top_bottom_drawing(layout)
+        && layout.position_h.as_ref().is_some_and(|position| {
+            matches!(position.relative_from.as_deref(), Some("page" | "margin"))
+        })
 }
 
 pub(super) fn column_relative_page_top_bottom_drawing(layout: &RunImageLayout) -> bool {
@@ -946,9 +959,9 @@ where
     pub(super) fn position_after_page_break_lookahead(
         &self,
         lookahead: &mut FloatLookahead,
+        column: usize,
     ) -> bool {
         let column_count = self.column_layout.count();
-        let column = self.column_index;
         let Some(anchor) = self
             .last_document
             .as_ref()
@@ -1074,7 +1087,7 @@ where
                 &object.layout,
                 anchors.paragraph_top,
                 line_height,
-                anchors.column,
+                object.anchor_column.or(anchors.column),
                 None,
             );
             let mut frame = DrawingOverlapFrame::new(

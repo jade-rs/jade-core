@@ -1814,6 +1814,22 @@ def check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_f
         )
 
 
+def check_paired_fixed_anchor_horizontal_references(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import (
+        horizontal_boundary_variants, horizontal_reference_variants, horizontal_span_variants,
+    )
+
+    for group, digest, cases in (
+        ('paired-fixed-anchor-horizontal-reference', '3c260a61827ce48937c8134f8cfeb4ed04afdf5fea609a0459d1c9641d391b4b', horizontal_reference_variants()),
+        ('paired-fixed-anchor-horizontal-boundaries', 'f308b3e0a012a30ee9cec526a794b707c97925b590829b79657bace7ce99f01e', horizontal_boundary_variants()),
+        ('paired-fixed-anchor-horizontal-spans', 'b7c811534aa992c48da7f343a4d42f767a365b1db5742a7e2bd909dc0d27faad', horizontal_span_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=None,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -2353,6 +2369,7 @@ def check(output_dir, native_executable, system_fonts):
     check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_paper_edge(output_dir, native_executable, system_fonts)
     check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_horizontal_references(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
