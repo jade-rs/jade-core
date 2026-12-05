@@ -191,6 +191,7 @@ fn clearance(
         left: f64::NEG_INFINITY,
         right: f64::INFINITY,
         wrap_text: Default::default(),
+        fixed_wrap_span: None,
         square_drawing: false,
         polygon: None,
     })
@@ -207,6 +208,7 @@ mod tests {
             left,
             right,
             wrap_text: Default::default(),
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         }

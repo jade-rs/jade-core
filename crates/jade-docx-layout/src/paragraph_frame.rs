@@ -238,6 +238,7 @@ pub fn paragraph_frame_wrap_exclusion(
         left,
         right,
         wrap_text: WrapTextSide::BothSides,
+        fixed_wrap_span: None,
         square_drawing: false,
         polygon: None,
     })
@@ -350,7 +351,7 @@ mod tests {
     }
 
     fn line_of(advances: &[f64]) -> WrappedLine {
-        use crate::line_wrap::{InlineCluster, InlineClusterKind, LineBreakKind};
+        use crate::line_wrap::{InlineCluster, LineBreakKind};
         WrappedLine {
             segments: Vec::new(),
             break_kind: LineBreakKind::Soft,
@@ -360,21 +361,7 @@ mod tests {
             tab_stops: Vec::new(),
             clusters: advances
                 .iter()
-                .map(|width| InlineCluster {
-                    start: 0,
-                    end: 1,
-                    width: *width,
-                    text: "a".into(),
-                    kind: InlineClusterKind::Grapheme,
-                    is_whitespace: false,
-                    forbid_line_start: false,
-                    forbid_line_end: false,
-                    can_hang_line_end: false,
-                    auto_space_leading: 0.0,
-                    auto_space_trailing: 0.0,
-                    layout: None,
-                    inline_object: None,
-                })
+                .map(|width| InlineCluster::grapheme(0, 1, *width, "a", false, false, false))
                 .collect(),
             hyphen: None,
         }

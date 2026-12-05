@@ -1,6 +1,8 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Run;
-use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, ShapeInsertSpec};
+use crate::word_document::{
+    FloatingObjectKind, FloatingObjectTarget, ShapeInsertSpec, WordDocumentSnapshot,
+};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 pub struct InsertShapeCommand {
@@ -8,6 +10,7 @@ pub struct InsertShapeCommand {
     offset: usize,
     spec: ShapeInsertSpec,
     previous_runs: Option<Vec<Run>>,
+    stack_undo: Option<WordDocumentSnapshot>,
     previous_selection: Option<SelectionRange>,
     inserted_run_index: Option<usize>,
 }
@@ -19,6 +22,7 @@ impl InsertShapeCommand {
             offset,
             spec,
             previous_runs: None,
+            stack_undo: None,
             previous_selection: None,
             inserted_run_index: None,
         }
@@ -49,7 +53,12 @@ impl Command for InsertShapeCommand {
         );
         self.inserted_run_index = Some(
             ctx.document
-                .insert_shape_at(self.paragraph_index, self.offset, self.spec.clone())
+                .insert_shape_with_stack_undo(
+                    self.paragraph_index,
+                    self.offset,
+                    self.spec.clone(),
+                    &mut self.stack_undo,
+                )
                 .map_err(CommandError::Custom)?,
         );
         *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
@@ -60,6 +69,11 @@ impl Command for InsertShapeCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        if let Some(snapshot) = self.stack_undo.take() {
+            ctx.document.restore_snapshot(snapshot);
+            *ctx.selection = self.previous_selection;
+            return Ok(());
+        }
         let previous_runs = self
             .previous_runs
             .as_ref()

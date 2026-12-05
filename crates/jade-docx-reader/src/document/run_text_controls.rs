@@ -19,6 +19,21 @@ pub struct RunTextControls {
     /// them to one piece (`Run::split_off_text`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_offsets: Vec<usize>,
+    /// A run created for a drawing that originally ended the preceding text
+    /// run. A paragraph break at this offset keeps that drawing with the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trailing_floating_drawing: bool,
+    /// Authored `w:sym` glyphs, ordered by their byte offsets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<RunSymbol>,
+}
+
+/// A glyph whose Word symbol font and code are part of the source markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSymbol {
+    pub offset: usize,
+    pub character: char,
+    pub attributes: Vec<(String, String)>,
 }
 
 /// Which piece of a split run takes a drawing sitting right at the split.
@@ -62,10 +77,60 @@ impl RunTextControls {
         self.literal_soft_hyphens.is_empty()
             && self.break_clears.is_empty()
             && self.object_offsets.is_empty()
+            && !self.trailing_floating_drawing
+            && self.symbols.is_empty()
     }
 }
 
 impl Run {
+    pub fn keeps_trailing_floating_drawing(&self) -> bool {
+        self.text.is_empty()
+            && self
+                .text_controls
+                .as_ref()
+                .is_some_and(|controls| controls.trailing_floating_drawing)
+            // A legacy shape can exist only in the source XML.
+            && self
+                .image
+                .as_ref()
+                .is_none_or(|image| image.layout.kind == super::RunImageKind::Floating)
+            && self
+                .text_box
+                .as_ref()
+                .is_none_or(|text_box| text_box.layout.kind == super::RunImageKind::Floating)
+    }
+
+    pub(crate) fn append_symbol(&mut self, character: char, attributes: Vec<(String, String)>) {
+        self.text_controls
+            .get_or_insert_with(Default::default)
+            .symbols
+            .push(RunSymbol {
+                offset: self.text.len(),
+                character,
+                attributes,
+            });
+        self.text.push(character);
+    }
+
+    pub fn symbols(&self) -> &[RunSymbol] {
+        self.text_controls
+            .as_ref()
+            .map_or(&[], |controls| controls.symbols.as_slice())
+    }
+
+    pub fn set_symbols(&mut self, symbols: Vec<RunSymbol>) {
+        self.text_controls
+            .get_or_insert_with(Default::default)
+            .symbols = symbols;
+        if self
+            .text_controls
+            .as_ref()
+            .is_some_and(|controls| controls.is_empty())
+        {
+            self.text_controls = None;
+        }
+    }
+
     /// Append authored XML character data. The parser appends explicit
     /// `w:softHyphen` controls separately, so they acquire no literal marker.
     pub(crate) fn append_source_text(&mut self, text: &str) {
@@ -244,10 +309,24 @@ impl Run {
                         .map_or(replacement.len(), |(offset, _)| offset)
                 })
                 .collect();
+            let symbols = controls
+                .symbols
+                .iter()
+                .filter_map(|symbol| {
+                    let chars = self.text.get(..symbol.offset)?.chars().count();
+                    let (offset, character) = replacement.char_indices().nth(chars)?;
+                    (character == symbol.character).then(|| RunSymbol {
+                        offset,
+                        ..symbol.clone()
+                    })
+                })
+                .collect();
             let controls = RunTextControls {
                 literal_soft_hyphens: literals,
                 break_clears,
                 object_offsets,
+                trailing_floating_drawing: controls.trailing_floating_drawing,
+                symbols,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -272,6 +351,9 @@ impl Run {
                 }
             };
             controls.literal_soft_hyphens.retain_mut(rebase);
+            controls
+                .symbols
+                .retain_mut(|symbol| rebase(&mut symbol.offset));
             controls
                 .break_clears
                 .retain_mut(|(offset, _)| rebase(offset));
@@ -332,6 +414,17 @@ impl Run {
                                 || (offset == range.end && range.end == self.text.len()))
                     })
                     .map(|offset| offset - range.start)
+                    .collect(),
+                trailing_floating_drawing: controls.trailing_floating_drawing
+                    && self.text.is_empty(),
+                symbols: controls
+                    .symbols
+                    .iter()
+                    .filter(|symbol| range.contains(&symbol.offset))
+                    .map(|symbol| RunSymbol {
+                        offset: symbol.offset - range.start,
+                        ..symbol.clone()
+                    })
                     .collect(),
             };
             (!controls.is_empty()).then(|| Box::new(controls))

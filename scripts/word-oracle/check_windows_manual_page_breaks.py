@@ -721,6 +721,7 @@ def raster_picture_ink_bounds(pdf, page_number, image_index):
 def compare_facing_picture_bounds(
     word_pdf, native_pdf, label, *, raster_grid=False, single_picture=False,
     pictures_per_page=1, allow_transparent_padding=False, grid_edge_tolerance=0.0,
+    total_pictures=None,
 ):
     import math
     import pymupdf
@@ -734,12 +735,15 @@ def compare_facing_picture_bounds(
     require(len(word_pages) == len(native_pages), f'{label}: picture page count changed')
     if single_picture:
         require(sum(map(len, word_pages)) == 1, f'{label}: expected one picture in the Word PDF')
+    if total_pictures is not None:
+        require(sum(map(len, word_pages)) == total_pictures, f'{label}: unexpected total picture count')
     for page, (word, native) in enumerate(zip(word_pages, native_pages), 1):
         require(len(word) == len(native), f'{label} page {page}: picture count differs from Word')
         if single_picture and not word:
             continue
-        require(len(word) == pictures_per_page,
-                f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
+        if pictures_per_page is not None:
+            require(len(word) == pictures_per_page,
+                    f'{label} page {page}: expected {pictures_per_page} pictures on both surfaces')
         for index, (expected, actual) in enumerate(zip(word, native), 1):
             lower = upper = expected
             if raster_grid:
@@ -1190,6 +1194,769 @@ def compare_mixed_drawing_bounds(word_pdf, native_pdf, name):
         )
 
 
+def check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_drawing_overlap_cases import cross_layer_picture_overlap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-overlap-layer-flags' / f'word-{WORD_VERSION}.zip',
+        '4315ffa61de846f7d7515f07e9d01f76a22b14235d29a4737e72b32b7fa7c32a',
+        {name for name, *_ in cross_layer_picture_overlap_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_three_picture_overlaps(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_mixed_drawing_overlap_cases import three_picture_overlap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'three-picture-overlap' / f'word-{WORD_VERSION}.zip',
+        'ff1f6a1ae29c5507d9faeb458554436d5f74962c04c778ec68cc1b15c984bb66',
+        {name for name, *_ in three_picture_overlap_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=3,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_overlap_boundaries(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_overlap_boundary_cases import (
+        three_picture_mixed_wrap_variants, vertical_drawing_contact_variants, wrapped_behind_text_variants,
+    )
+
+    three_pictures = partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=3,
+                             allow_transparent_padding=True, grid_edge_tolerance=.06)
+    for group, digest, variants, geometry in (
+        ('wrapped-behind-text', 'c0d9b268b9798242c44eede200f77eacdc894a052f0b57fc6accf224cd848fb8',
+         wrapped_behind_text_variants(), compare_mixed_drawing_bounds),
+        ('vertical-drawing-contact', '5cd57d0c999afccd145e776f4a86834571ea55df7c5fc57f3ec087d76ba48b65',
+         vertical_drawing_contact_variants(), compare_mixed_drawing_bounds),
+        ('three-picture-mixed-wrap-controls', '9ac74f6a84c474167c3a94645f367db1b3da2f4e65dfb204b2cbf04648f422ac',
+         three_picture_mixed_wrap_variants(), three_pictures),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=geometry,
+        )
+
+
+def check_fixed_top_bottom_lookahead(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_overlap_boundary_cases import (
+        fixed_top_bottom_pair_variants, fixed_top_bottom_single_variants, three_picture_fixed_top_bottom_variants,
+    )
+
+    pictures = partial(compare_facing_picture_bounds, raster_grid=True,
+                       allow_transparent_padding=True, grid_edge_tolerance=.06)
+    for group, digest, variants, geometry in (
+        ('fixed-top-bottom-lookahead-pairs', '6ca548a3f5692327cd1233f0301aeb6c10307300096ca5555d16e3bacf7e7e3d',
+         fixed_top_bottom_pair_variants(), compare_mixed_drawing_bounds),
+        ('fixed-top-bottom-lookahead-single', 'ad1644d9944de91829fa10eb84833d2447de9226a4adb0ebb5780c6a3cb84c26',
+         fixed_top_bottom_single_variants(), partial(pictures, pictures_per_page=1)),
+        ('three-picture-fixed-top-bottom', 'adf4b7a5ac63f54c33c63ad5edb4d9fe9bcab7b712225582c20275d599182954',
+         three_picture_fixed_top_bottom_variants(), partial(pictures, pictures_per_page=3)),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=geometry,
+        )
+
+
+def check_fixed_top_bottom_references(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_overlap_boundary_cases import (
+        fixed_top_bottom_legacy_auto_variants, fixed_top_bottom_reference_variants,
+    )
+
+    one_picture = partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=1,
+                          allow_transparent_padding=True, grid_edge_tolerance=.06)
+    for group, digest, variants, geometry in (
+        ('fixed-top-bottom-reference', '530be86830503c71bd0b7d2eaec5cc055333b20014a8382652ee5d401d5dd5b7',
+         fixed_top_bottom_reference_variants(), compare_mixed_drawing_bounds),
+        ('fixed-top-bottom-legacy-single', '2fdd211193b089057a1bf7e4dace92013fe24c3c0e1e96e11e4a571e1d5cf75f',
+         fixed_top_bottom_legacy_auto_variants(), one_picture),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable,
+            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=geometry,
+        )
+
+
+def check_fixed_picture_flow_controls(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_flow_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-flow-controls' / f'word-{WORD_VERSION}.zip',
+        '5fb35354633715790aa8c5b981f87c747eb2d27f0b3869905dc01723cc97f05b',
+        {name for name, *_ in fixed_picture_flow_control_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_explicit_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_column_span_variants, fixed_picture_explicit_flow_variants,
+    )
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-explicit-flow' / f'word-{WORD_VERSION}.zip',
+        '55693e5d0a46d0bbe356197a52bd7aefc9f7a11e7212e9dc95b4cf44dbc05cd3',
+        {name for name, *_ in (*fixed_picture_explicit_flow_variants(), *fixed_picture_column_span_variants())},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_page_fit_variants, fixed_picture_page_height_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-automatic-page-flow' / f'word-{WORD_VERSION}.zip',
+        '8257b5412e02588549fd11d64d4df60cbb56a953f8c75c11cb12b81e589b0328',
+        {name for name, *_ in (*fixed_picture_page_fit_variants(), *fixed_picture_page_height_variants())},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_break_anchor_order(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_break_anchor_order_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-break-anchor-order' / f'word-{WORD_VERSION}.zip',
+        'b6b70c4763324f0daa9ec5585df063085f937eec2b6d963c3d4109bb85712242',
+        {name for name, _ in fixed_picture_break_anchor_order_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_combined_break_run_variants, fixed_picture_consecutive_page_break_variants,
+    )
+
+    groups = (
+        ('fixed-top-bottom-combined-break-run',
+         '0078977af04c175c7d3022256936779883f0a4e5ec5974b3dbeb38859fa476b0',
+         fixed_picture_combined_break_run_variants()),
+        ('fixed-top-bottom-consecutive-page-breaks',
+         'd2b1c7545c1d30500e0f125216759d316ce4b494522dc76250b0ddfb1b94958f',
+         fixed_picture_consecutive_page_break_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_page_then_column(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_page_then_column_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-page-then-column' / f'word-{WORD_VERSION}.zip',
+        '27bf1252698aa7a5b984100e79723dfddf27ff779375a9235fdbb0914186c9f2',
+        {name for name, *_ in fixed_picture_page_then_column_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_column_page_flow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_column_page_flow_variants, fixed_picture_last_column_break_variants,
+    )
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-column-page-flow' / f'word-{WORD_VERSION}.zip',
+        'e097a80b74abe3de7fdbed61d200e2951ae1199d5a1cd512d19828521f685b2b',
+        {name for name, *_ in (*fixed_picture_column_page_flow_variants(), *fixed_picture_last_column_break_variants())},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_leading_column_positions(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_column_relative_flow_variants, fixed_picture_same_run_column_flow_variants,
+        fixed_picture_three_column_flow_variants,
+    )
+
+    groups = (
+        ('fixed-top-bottom-leading-column-controls', '4c93aba03815cd8c44eceb2f64dc7cc48df62585e00e2b28630b1d76e7053f47',
+         (*fixed_picture_same_run_column_flow_variants(), *fixed_picture_three_column_flow_variants())),
+        ('fixed-top-bottom-leading-column-relative', '1c055402fbbd2484bb56a7fb0ef8ed38982657ce8f51342480e022c62af441e9', fixed_picture_column_relative_flow_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in variants},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_legacy_column_positions(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import fixed_picture_legacy_column_relative_flow_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-top-bottom-leading-column-relative-legacy' / f'word-{WORD_VERSION}.zip',
+        'e6ef1e0f4cfa6b9280156dbd23a3eb8fdc99c73e29ae7cb653433a76097c95e3',
+        {name for name, *_ in fixed_picture_legacy_column_relative_flow_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_fixed_picture_column_section_controls(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import mirrored_variants, unequal_variants
+
+    groups = (
+        ('fixed-column-unequal-sections', '01bfb3857aa9b0b36026445f7d053f2a8c0238e880d267af5a6204f557a58133', unequal_variants()),
+        ('fixed-column-mirrored-sections', '29e3faa28c45168330e86acfddb60a092d73be218fd6305339c638c1d7ee77eb', mirrored_variants()),
+    )
+    for group, digest, cases in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {seed + '-' + kind for kind, _, seed in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_continuous_sections(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import continuous_variants, opening_variants
+
+    groups = (
+        ('fixed-column-continuous-sections', '1c0572109eed70db34bdb38e3fb0aaf5d2579e4f374de127a1520f9137ae92cd',
+         {seed + '-' + kind for kind, _, seed in continuous_variants()}),
+        ('fixed-column-section-opening', '6b314d3bc5e8bc2140390c9e9b3b90a2d97fa4cd485af312642a802e4efd2e54',
+         {'word-windows-continuous-drawing-' + ending for ending, *_ in opening_variants()}),
+    )
+    for group, digest, names in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, names,
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import fit_variants, overflow_variants
+
+    groups = (
+        ('fixed-column-section-fit', '41d4be066fa69b986368d433931556ad9bc5c2df19147d882613d4e9c97c1eca', fit_variants()),
+        ('fixed-column-section-overflow', 'ea31b240a739fbe1a6ba745d05df3e2561805106e0c9dd162a9ec37edeeb38ed', overflow_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {'word-windows-continuous-drawing-' + suffix for suffix, *_ in variants},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_column_section_cases import terminal_overflow_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'fixed-column-overflow-terminal' / f'word-{WORD_VERSION}.zip',
+        'a38d97bb959d7315381230afea7c11d67a41d10128280ad6f06e957c41ebb365',
+        {name for name, _ in terminal_overflow_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                      allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_continuous_picture_pairs(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import same_anchor_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'continuous-picture-pair-same-anchor' / f'word-{WORD_VERSION}.zip',
+        'e1814f24e4edfcdeb17340ead84a3f30b067b525656ffdfb82e5f83f282e7aa2',
+        {name for name, *_ in same_anchor_variants()},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True,
+                                      pictures_per_page=2, allow_transparent_padding=True, grid_edge_tolerance=.06),
+    )
+
+
+def check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import chained_band_variants, separate_anchors_variants
+
+    groups = (
+        ('continuous-picture-pair-separate-anchors', 'd4ea9e87888daedcf4255785367165f20fa5b1ff975d51608b254bfe1e108b0b',
+         separate_anchors_variants()),
+        ('continuous-picture-pair-chained-bands', '648ed7de02c13255c3e30995ae497d794f89de68d3238e753d725e4f4f8240f7', chained_band_variants()),
+    )
+    for group, digest, cases in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, pictures_per_page=2,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
+def check_continuous_picture_bridges(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_continuous_picture_pairs import bridge_variants, short_bridge_variants
+
+    groups = (
+        ('continuous-picture-pair-bridge-column', 'cd9e18bad3bfffde68568d17c8a87209ee7dae1a55c3bbd86f1d18dc03562120',
+         bridge_variants('column'), 2),
+        ('continuous-picture-pair-bridge-page', 'ba74d52bd64c7a8ffc64b7a982da4bbab66aeb805cd73f98d5adb29efae2d6db',
+         bridge_variants('page'), 1),
+        ('continuous-pair-short-bridge', 'cd4d7bb272b77e56ac3a1c6fbf3e0fdfc8d2d8187b9dc431170ce704f0951955', short_bridge_variants(), None),
+    )
+    for group, digest, cases, pictures_per_page in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+            digest, {name for name, *_ in cases},
+            output_dir, native_executable, system_fonts, ('--without-page-image',),
+            page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(
+                compare_facing_picture_bounds, raster_grid=True, pictures_per_page=pictures_per_page,
+                total_pictures=2, allow_transparent_padding=True, grid_edge_tolerance=.06,
+            ),
+        )
+
+
+def check_continuous_text_break_capture(
+    group, digest, cases, output_dir, native_executable, system_fonts, *, total_pictures=2,
+):
+    from functools import partial
+
+    check_capture(
+        CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+        digest, {name for name, *_ in cases},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=partial(
+            compare_facing_picture_bounds, raster_grid=True, pictures_per_page=None, total_pictures=total_pictures,
+            allow_transparent_padding=True, grid_edge_tolerance=.06,
+        ),
+    )
+
+
+def check_continuous_text_page_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import page_control_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-controls', '32cc74552376b44da63c116e1ec8ef399c92131d4476fe3eb647d102b4c9b3f4',
+        page_control_variants(), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_continuous_text_column_breaks(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_column_variants, variants
+
+    for group, digest, cases in (
+        ('continuous-text-column-breaks', '7a10ca6db37110116cf79d1c113ae066404a46df712ed396d14d362b7de528d2', variants('column')),
+        ('continuous-text-column-short', '7e1212a15cd156d96cc5c3a295d952cc0c8384c3b78fff4dfc30a88f594e446a', short_text_column_variants()),
+    ):
+        check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts)
+
+
+def check_continuous_text_page_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import (
+        page_then_column_variants, page_variant_cases, page_wrap_variants,
+    )
+
+    for group, digest, cases in (
+        ('continuous-text-page-wrap', '9984e08bb9f52b99ff9a9bf9a1843ac7cf6a9b24d4699e16cadd746c1d5a4313', page_wrap_variants()),
+        ('continuous-text-page-consecutive', '88a890e8e8c24440ca079dd9034b38ec0d7f7aa01127017b0afe870746ff891d', page_variant_cases('consecutive')),
+        ('continuous-text-page-legacy', '0712182861f08830dfe55b47720815f28e28d721b7ecd67d1b104dddf85471bc', page_variant_cases('legacy')),
+        ('continuous-text-page-then-column', '1b51b744ef0f991d100ec43aa9e8d30ff36c72221960dfb17074d31982bfc460', page_then_column_variants()),
+    ):
+        check_continuous_text_break_capture(group, digest, cases, output_dir, native_executable, system_fonts)
+
+
+def check_continuous_short_page_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-short-controls', 'ea96e2e3db772f0d4a091fa12b5e8bae09291a0b01b125f36534c095113aa936',
+        short_text_page_variants((216, 238)), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_continuous_short_page_column_flow(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-short-column-flow', '9af721ea1ea2db287a5602fa724a95c418aa7f92b19398b1609b476c8b812b7c',
+        short_text_page_variants((196, 204, 210)), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_continuous_short_page_column_overflow(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_variants
+
+    for group, digest, widths in (
+        ('continuous-text-page-short-column-overflow', '1c036fdb2b5864ce22ad06f37c9c2a2d0163b3e631fccac21049c3d873a7e131', 'equal'),
+        ('continuous-text-page-short-column-overflow-unequal', '2c669ecc4aba533b63e4a7299c5741df2d6aa44c69f8e8eb650d0939e0cb3a34', 'unequal'),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, short_text_page_variants((182,), widths),
+            output_dir, native_executable, system_fonts, total_pictures=1,
+        )
+
+
+def check_continuous_short_page_boundaries(output_dir, native_executable, system_fonts):
+    from generate_windows_continuous_text_break_cases import short_text_page_boundary_variants
+
+    check_continuous_text_break_capture(
+        'continuous-text-page-short-boundaries', '861f8ce983cfc104f3b1a12c244f271386aace649ac05e4e586725f1d8dfc6b6',
+        short_text_page_boundary_variants(), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_three_column_text_page_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_three_column_text_page_cases import control_variants
+
+    for group, digest, clipped in (
+        ('three-column-text-page-controls', '872431c1dbbffd2573048ebd9c17ca2a70649c5a8d0a27cc2ca0aa0ad0bd70e8', False),
+        ('three-column-text-page-clipped-controls', 'd4d28526757e6af25860ef9f47a3a0b1fc4daa1e4760afc72ec15fdd844b3888', True),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, control_variants(clipped), output_dir, native_executable, system_fonts,
+            total_pictures=1 if clipped else 2,
+        )
+
+
+def check_three_column_text_page_fit(output_dir, native_executable, system_fonts):
+    from generate_windows_three_column_text_page_cases import fit_variants
+
+    for group, digest, clipped in (
+        ('three-column-text-page-fit', 'a3b224a5871221cc3830e876544049ec409b47566dd4f5f7aa156f6ddac065e4', False),
+        ('three-column-text-page-clipped-fit', 'adbbbf04bd9562eb1c9f41dc689e4367e2ad85eb609f1378a64b089a04ab7530', True),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, fit_variants(clipped), output_dir, native_executable, system_fonts,
+            total_pictures=1 if clipped else 2,
+        )
+
+
+def check_three_column_text_page_final_column(output_dir, native_executable, system_fonts):
+    from generate_windows_three_column_text_page_cases import final_column_variants
+
+    check_continuous_text_break_capture(
+        'three-column-text-page-final-column', 'd300a031b8dcee631843546e54877edd9a52c2a179938578ca902c0cf0081a2f',
+        final_column_variants(), output_dir, native_executable, system_fonts,
+    )
+
+
+def check_page_break_drawing_pair_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_page_break_drawing_pairs import anchor_control_variants, pair_variants
+
+    for group, digest, cases in (
+        ('page-break-drawing-pairs', '934e64a9f24ea034b5f31872af34237828aa6286f6a25a9fad9a519b13fb8b58', pair_variants()),
+        ('page-break-drawing-anchor-controls', '1a883f5fe4c724e4cf57a0bdcc2acaa148bad59d5add04e6b05bb6d93f93a45b', anchor_control_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts, total_pictures=3,
+        )
+
+
+def check_page_break_drawing_anchor_columns(output_dir, native_executable, system_fonts):
+    from generate_windows_page_break_drawing_pairs import anchor_across_page_variants, anchor_column_fit_variants
+
+    for group, digest, cases in (
+        ('page-break-drawing-anchor-column-fit', 'cb9b70abfb210dfd859a5c07bad2e643072bd92cc055e3a1f85ccb9bb317904f', anchor_column_fit_variants()),
+        ('page-break-drawing-anchor-across-page', 'b26180282d54411e4e79c8e899bea86e2403d99cb3b5bb237a4ff05074665806', anchor_across_page_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts, total_pictures=3,
+        )
+
+
+def check_page_break_drawing_anchor_short_pages(output_dir, native_executable, system_fonts):
+    from generate_windows_page_break_drawing_pairs import anchor_variants
+
+    check_continuous_text_break_capture(
+        'page-break-drawing-anchor-short-pages', '9e6fe8b193b628eb34abb79995c9c9beebe10567ac957a43827356d7fd0f333f',
+        anchor_variants((182,)), output_dir, native_executable, system_fonts, total_pictures=2,
+    )
+
+
+def check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import height_control_variants
+
+    check_continuous_text_break_capture(
+        'paired-fixed-anchor-height-controls', '0a07fca3973d4f137ff757decedead8b40114f9e51b2e3f923c38933aaad90e2',
+        height_control_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=3,
+    )
+
+
+def check_paired_fixed_anchor_paper_edge(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import paper_edge_variants
+
+    check_continuous_text_break_capture(
+        'paired-fixed-anchor-paper-edge', 'f617cf3b4a99539789f4f4788ea39bb8e84b7f2f3504f6669c14a04ccb4533ed',
+        paper_edge_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
+
+
+def check_raster_paper_edge_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_raster_paper_edge_cases import paper_edge_controls
+
+    check_continuous_text_break_capture(
+        'raster-paper-edge-controls', '7047c23bd78c538d97170662f70e1424d1ffccd64f40f7506eeab9ed008a7146',
+        paper_edge_controls(), output_dir, native_executable, system_fonts,
+        total_pictures=None,
+    )
+
+
+def check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts):
+    from generate_windows_raster_paper_edge_cases import paper_edge_contacts
+
+    check_continuous_text_break_capture(
+        'raster-paper-edge-contact', '338a304ba36dbf418520aa67eb4d77ea5f7f84648c31d6207c52d9d2c149c58b',
+        paper_edge_contacts(), output_dir, native_executable, system_fonts,
+        total_pictures=1,
+    )
+
+
+def check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import (
+        no_overlap_variants, overlap_neighbor_variants, overlap_order_variants,
+    )
+
+    for group, digest, cases, pictures in (
+        ('paired-fixed-anchor-no-overlap', '948cecd3d5694063dfd2a1c70ba247b6b7176923d40e7da8895b9696dfe88529', no_overlap_variants(), 2),
+        ('paired-fixed-anchor-overlap-neighbors', '126b607b29a7b2645657eb1151ab553a876cd261719f9f83094ea44541595878', overlap_neighbor_variants(), 3),
+        ('paired-fixed-anchor-overlap-order', 'e2aa89dadb90faad37d86f2f8dd7b430e2db049fb0eb0fb96ff56c7814018ef3', overlap_order_variants(), 3),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=pictures,
+        )
+
+
+def check_paired_fixed_anchor_horizontal_references(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import (
+        horizontal_boundary_variants, horizontal_reference_variants, horizontal_span_variants,
+    )
+
+    for group, digest, cases in (
+        ('paired-fixed-anchor-horizontal-reference', '3c260a61827ce48937c8134f8cfeb4ed04afdf5fea609a0459d1c9641d391b4b', horizontal_reference_variants()),
+        ('paired-fixed-anchor-horizontal-boundaries', 'f308b3e0a012a30ee9cec526a794b707c97925b590829b79657bace7ce99f01e', horizontal_boundary_variants()),
+        ('paired-fixed-anchor-horizontal-spans', 'b7c811534aa992c48da7f343a4d42f767a365b1db5742a7e2bd909dc0d27faad', horizontal_span_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=None,
+        )
+
+
+def check_paired_fixed_anchor_column_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import horizontal_contact_variants, horizontal_unequal_variants
+
+    for group, digest, cases in (
+        ('paired-fixed-anchor-horizontal-unequal', '1ad0f82c755e205344dc89d790cd7e23f2e6a3acbfbcd4e5de7004d079ef247c', horizontal_unequal_variants()),
+        ('paired-fixed-anchor-horizontal-contact-controls', '3ff40ad205274fbef8079b1c9112c652a1f7f0cf44cfeac51444ff9b83edc7c3', horizontal_contact_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=None,
+        )
+
+
+def check_paired_fixed_anchor_column_contact(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import horizontal_contact_variants, horizontal_precision_variants
+
+    for group, digest, cases in (
+        ('paired-fixed-anchor-horizontal-contact', '0dc00334e0b3d576757049b8c602f2155c495f638fbfc687a7b9f5de783ab300', horizontal_contact_variants((220,))),
+        ('paired-fixed-anchor-horizontal-precision', '26c905da5e9b30441c92dc0aee18ba67970ad3e250bda7998a97ebb0774bdf4b', horizontal_precision_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=None,
+        )
+
+
+def check_paired_fixed_anchor_mixed_runs(output_dir, native_executable, system_fonts):
+    from generate_windows_paired_fixed_anchor_cases import horizontal_emu_variants, mixed_anchor_run_variants
+
+    for group, digest, cases in (
+        ('paired-fixed-anchor-mixed-runs', 'ace9e88f5311e4d8f96a99e423d5a932bf9c13f4a7bb6e49e9bd8520028f54ac', mixed_anchor_run_variants()),
+        ('paired-fixed-anchor-emu-boundaries', '2060720af7ea755c518fbd87f35eb8ded71d4a94d9dd4ddb53c4e804d0ee4f08', horizontal_emu_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=None,
+        )
+
+
+def check_mixed_picture_run_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_picture_run_cases import mixed_picture_run_controls
+
+    check_continuous_text_break_capture(
+        'mixed-picture-run-controls', '01dc68feb2cc70ff2072c24e92f5ac806f26107440a3af9f6c3b90252d59f483',
+        mixed_picture_run_controls(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
+
+
+def check_mixed_picture_run_vml(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_picture_run_cases import mixed_picture_run_vml_variants
+
+    check_continuous_text_break_capture(
+        'mixed-picture-run-vml', 'a4d2ca0ce06198707f0a56b66ee0c95339f7c3a1d853cf4882c67ff893d2c434',
+        mixed_picture_run_vml_variants(), output_dir, native_executable, system_fonts,
+        total_pictures=2,
+    )
+
+
+def check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_picture_run_cases import inline_choice_variants, inline_height_variants
+
+    for group, digest, cases in (
+        ('mixed-picture-inline-choice', '54ae47d601fd16bdea9bbb9921218769f8805f318790bc294fca587ebb455652', inline_choice_variants()),
+        ('mixed-picture-inline-exact-heights', '10bf9b65d799e6d45739e8b84de4a7a420d794d03d1b89f8c8ab40a0c6fc443a', inline_height_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=2,
+        )
+
+
+def check_inline_picture_pairs(output_dir, native_executable, system_fonts):
+    from generate_windows_inline_picture_pair_cases import (
+        aligned_inline_variants, shifted_inline_variants, two_inline_variants,
+    )
+
+    for group, digest, cases in (
+        ('inline-pair-exact', '5d8effe3e39656f17f82be21a8f3610599498b4d95387039ccbfc8b65accbcb4',
+         two_inline_variants()),
+        ('inline-pair-shifted', '2daa5f7b03feee206474cfe9d8eb0c2a946104a57520c5af3f466510296e564f',
+         shifted_inline_variants()),
+        ('inline-pair-alignment', 'f978b1fb350384ad02c0fc0756a9918bf67f0aeb0eb4c1a5d8bf340f3208f115',
+         aligned_inline_variants()),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=2,
+        )
+
+
+def check_exact_line_text_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_inline_picture_pair_cases import (
+        exact_text_alignment_variants, inline_alignment_font_variants,
+    )
+
+    for group, digest, cases, pictures in (
+        ('inline-pair-alignment-fonts', 'a0db04dca681ff12e5305de413ac42f815af1f91ea1786d822b0b3ef3bb32c45',
+         inline_alignment_font_variants(), 2),
+        ('exact-text-alignment', 'da92114dd54e41a367293c91a69a4ecfcf850c917adeafcfb1aca192d98562fe',
+         exact_text_alignment_variants(), 0),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=pictures,
+        )
+
+
+def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
+    from generate_windows_flexible_line_alignment_cases import (
+        flexible_picture_variants, flexible_text_variants,
+    )
+
+    for group, digest, cases, pictures in (
+        ('flexible-picture-baseline', 'f84e274f22aa9e73f69979fdd57abf7033c4b318f49eb645398aee1d5a1064dc',
+         (case for case in flexible_picture_variants() if case[3] == 'baseline'), 2),
+        ('flexible-text-controls', 'f026f8e2fb489294f90dc22a4cc698758ca00e805e0d94243bf3dee793da8c79',
+         (case for case in flexible_text_variants() if case[3] != 'bottom'), 0),
+        ('flexible-text-bottom', '7098960c6c70cfe5eae413aedf45cceace437614793825eb97bec2dd77318a68',
+         (case for case in flexible_text_variants() if case[3] == 'bottom'), 0),
+    ):
+        check_continuous_text_break_capture(
+            group, digest, cases, output_dir, native_executable, system_fonts,
+            total_pictures=pictures,
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1364,6 +2131,195 @@ def check_single_shape_offsets(output_dir, native_executable, system_fonts):
     )
 
 
+def check_line_shape_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_line_shape_wrap_cases import empty_line_shape_variants, top_bottom_line_shape_variants
+
+    for group, variants, digest in (
+        ('line-shape-wrap-controls', top_bottom_line_shape_variants('none'),
+         'b5bfd7d744953b267b88f5c429fd8ce3858ff5a053341dd6247929fcf645e6fd'),
+        ('empty-line-shapes', empty_line_shape_variants(),
+         '5981534aad21b5ca40a20722e26be24e10b0765b31580adbdc7e4e8f4561df1d'),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_wrapping_shape_bounds,
+        )
+
+
+def check_line_shape_top_bottom(output_dir, native_executable, system_fonts):
+    from generate_windows_line_shape_wrap_cases import top_bottom_line_shape_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'line-shape-top-bottom' / f'word-{WORD_VERSION}.zip',
+        'd87bd3a67cca4b656ac5b430af9654823749d2c25023371be88ad05d66d709a2',
+        {name for name, *_ in top_bottom_line_shape_variants('top-bottom')},
+        output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
+def check_line_top_bottom_offsets(output_dir, native_executable, system_fonts):
+    from generate_windows_line_shape_wrap_cases import vertical_wrap_offset_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'line-top-bottom-offsets' / f'word-{WORD_VERSION}.zip',
+        '97c8a33eb503fcdc00d14a7940855cb44fac42813cc7d5bed0d370175aa20b02',
+        {name for name, *_ in vertical_wrap_offset_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_wrapping_shape_bounds,
+    )
+
+
+def check_mixed_vertical_wrap_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import mixed_vertical_wrap_control_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'mixed-vertical-wrap-controls' / f'word-{WORD_VERSION}.zip',
+        '03f5d69aa2d047cbc2a2b88e4aa1cf29db0f4bde9f3b3c73c78a5f32c46567d7',
+        {name for name, *_ in mixed_vertical_wrap_control_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_mixed_vertical_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import mixed_vertical_wrap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'mixed-vertical-wrap' / f'word-{WORD_VERSION}.zip',
+        'd7c294255f9853a4f7f51273e4a7013ef5b990f3ac5ad4859fdae9555376184c',
+        {name for name, *_ in mixed_vertical_wrap_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import short_mixed_wrap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'short-mixed-vertical-wrap' / f'word-{WORD_VERSION}.zip',
+        'c79c9af6f3a1dbb4d5e710c2bfe527bc420fa4bc8fa9a1aafd3443f7fc1a2637',
+        {name for name, *_ in short_mixed_wrap_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_picture_first_square_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import picture_first_square_controls
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-first-square-controls' / f'word-{WORD_VERSION}.zip',
+        'bd666836904ca61add35cb07f8f20e03ec6e0821f450545283907c7e0190e0a1',
+        {name for name, *_ in picture_first_square_controls('same')}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_picture_first_square_lookahead(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import (
+        picture_first_square_controls, picture_first_square_offset_variants,
+    )
+
+    for group, digest, variants in (
+        ('picture-first-square-lookahead', '86f22116c0de4e676a219734c89834c2fe2ff39d1eb6f2cf149b51f82a64fb20',
+         picture_first_square_controls('split')),
+        ('picture-first-square-offsets', '5ad5d042bb88203498550d93ff7dec7dbacaffb83e07421d9cef3a07a3fd277d',
+         picture_first_square_offset_variants()),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
+def check_line_square_overlap_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import (
+        picture_first_square_overlap_variants, square_overlap_order_variants,
+    )
+
+    for group, digest, variants in (
+        ('picture-first-square-overlap-flags', 'e17ec7e7cebbc8b2bf449e7e711b47a29c13f186aee2bc97adaf9eee79d4cd4b',
+         picture_first_square_overlap_variants()),
+        ('line-overlap-order-picture', '0102743c9372b5af6ef12e99f24a87a62e0501940ddd7046fbf6ee4e1bf85e3a',
+         square_overlap_order_variants('picture')),
+        ('line-overlap-order-shape', '4f1e0f0770085e93df1db9a998228e2f97c6d6fc579333a9606bb732fbda7c0c',
+         square_overlap_order_variants('shape')),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
+def check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-first-vertical-wrap' / f'word-{WORD_VERSION}.zip',
+        '17d126991c9c7db84274d18733b9564289b9de23521847e65be01998c39a92e0',
+        {name for name, *_ in picture_first_vertical_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_mixed_wrap_overlap_references(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_wrap_overlap_cases import (
+        mixed_square_overlap_reference_variants, page_fixed_contour_overlap_variants,
+        page_fixed_mixed_wrap_variants,
+    )
+
+    for group, digest, variants in (
+        ('mixed-wrap-anchor-reference', 'f140b30a8e3b023359985dd434de593acb0e4f8468ce67d77d49733c5915819b',
+         mixed_square_overlap_reference_variants()),
+        ('fixed-picture-mixed-wrap-overlap', 'badafacc1b902b1d6f4760b8fb1e985e5cb731004def2e16a8b763258cb1d03e',
+         page_fixed_mixed_wrap_variants()),
+        ('fixed-picture-contour-overlap', '164405a9dd131a12ecd32de622dcd3a813c9814662f85f59ced78b58e3667d40',
+         page_fixed_contour_overlap_variants()),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
+def check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'picture-first-full-width-overlap-flags' / f'word-{WORD_VERSION}.zip',
+        '75f58af6323dae0437fd5152026c74b8a97bae59d4703e9802dddc781381bd00',
+        {name for name, *_ in picture_first_vertical_variants(('01', '10'))},
+        output_dir, native_executable, system_fonts, ('--without-page-image',),
+        page_size_tolerance=.05, independent_print_layout=True,
+        compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
+def check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import short_picture_first_wrap_variants
+
+    check_capture(
+        CAPTURE_ROOT / 'short-picture-first-vertical-wrap' / f'word-{WORD_VERSION}.zip',
+        '1a6976b1705dfb0fb6e4d7c7508a6bb9c3faaaf4ea69a2a1c48171ad49264b4f',
+        {name for name, *_ in short_picture_first_wrap_variants()}, output_dir, native_executable, system_fonts,
+        ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+    )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1503,6 +2459,55 @@ def check(output_dir, native_executable, system_fonts):
     check_picture_layers(output_dir, native_executable, system_fonts)
     check_picture_stacks(output_dir, native_executable, system_fonts)
     check_floating_picture_overlap(output_dir, native_executable, system_fonts)
+    check_picture_overlap_layer_flags(output_dir, native_executable, system_fonts)
+    check_three_picture_overlaps(output_dir, native_executable, system_fonts)
+    check_overlap_boundaries(output_dir, native_executable, system_fonts)
+    check_fixed_top_bottom_lookahead(output_dir, native_executable, system_fonts)
+    check_fixed_top_bottom_references(output_dir, native_executable, system_fonts)
+    check_fixed_picture_flow_controls(output_dir, native_executable, system_fonts)
+    check_fixed_picture_explicit_flow(output_dir, native_executable, system_fonts)
+    check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts)
+    check_fixed_picture_break_anchor_order(output_dir, native_executable, system_fonts)
+    check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts)
+    check_fixed_picture_page_then_column(output_dir, native_executable, system_fonts)
+    check_fixed_picture_column_page_flow(output_dir, native_executable, system_fonts)
+    check_fixed_picture_leading_column_positions(output_dir, native_executable, system_fonts)
+    check_fixed_picture_legacy_column_positions(output_dir, native_executable, system_fonts)
+    check_fixed_picture_column_section_controls(output_dir, native_executable, system_fonts)
+    check_fixed_picture_continuous_sections(output_dir, native_executable, system_fonts)
+    check_fixed_picture_continuous_page_fit(output_dir, native_executable, system_fonts)
+    check_fixed_picture_terminal_overflow(output_dir, native_executable, system_fonts)
+    check_continuous_picture_pairs(output_dir, native_executable, system_fonts)
+    check_continuous_separate_picture_anchors(output_dir, native_executable, system_fonts)
+    check_continuous_picture_bridges(output_dir, native_executable, system_fonts)
+    check_continuous_text_page_controls(output_dir, native_executable, system_fonts)
+    check_continuous_text_column_breaks(output_dir, native_executable, system_fonts)
+    check_continuous_text_page_wrap(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_controls(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_column_flow(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_column_overflow(output_dir, native_executable, system_fonts)
+    check_continuous_short_page_boundaries(output_dir, native_executable, system_fonts)
+    check_three_column_text_page_controls(output_dir, native_executable, system_fonts)
+    check_three_column_text_page_fit(output_dir, native_executable, system_fonts)
+    check_three_column_text_page_final_column(output_dir, native_executable, system_fonts)
+    check_page_break_drawing_pair_controls(output_dir, native_executable, system_fonts)
+    check_page_break_drawing_anchor_columns(output_dir, native_executable, system_fonts)
+    check_page_break_drawing_anchor_short_pages(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_height_controls(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_paper_edge(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_no_overlap(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_horizontal_references(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_column_controls(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_column_contact(output_dir, native_executable, system_fonts)
+    check_paired_fixed_anchor_mixed_runs(output_dir, native_executable, system_fonts)
+    check_mixed_picture_run_controls(output_dir, native_executable, system_fonts)
+    check_mixed_picture_run_vml(output_dir, native_executable, system_fonts)
+    check_mixed_picture_exact_lines(output_dir, native_executable, system_fonts)
+    check_inline_picture_pairs(output_dir, native_executable, system_fonts)
+    check_exact_line_text_alignment(output_dir, native_executable, system_fonts)
+    check_flexible_line_alignment(output_dir, native_executable, system_fonts)
+    check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
+    check_raster_paper_edge_contacts(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
@@ -1529,6 +2534,19 @@ def check(output_dir, native_executable, system_fonts):
     check_single_line_shapes(output_dir, native_executable, system_fonts)
     check_lookahead_auto_lines(output_dir, native_executable, system_fonts)
     check_single_shape_offsets(output_dir, native_executable, system_fonts)
+    check_line_shape_controls(output_dir, native_executable, system_fonts)
+    check_line_shape_top_bottom(output_dir, native_executable, system_fonts)
+    check_line_top_bottom_offsets(output_dir, native_executable, system_fonts)
+    check_mixed_vertical_wrap_controls(output_dir, native_executable, system_fonts)
+    check_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
+    check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
+    check_picture_first_square_controls(output_dir, native_executable, system_fonts)
+    check_picture_first_square_lookahead(output_dir, native_executable, system_fonts)
+    check_line_square_overlap_flags(output_dir, native_executable, system_fonts)
+    check_mixed_wrap_overlap_references(output_dir, native_executable, system_fonts)
+    check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
+    check_picture_first_full_width_overlap_flags(output_dir, native_executable, system_fonts)
+    check_short_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)

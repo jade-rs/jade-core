@@ -305,21 +305,48 @@ impl MathFontData {
     ) -> Result<super::StyledMathLayout<'m>, MathFontLayoutError<C::Error>> {
         let face = OpenTypeMathFont::parse(&self.bytes, self.face_index)
             .map_err(MathFontLayoutError::Font)?;
-        let context = OpenTypeMathMeasure {
+        let context = self.measure_context(&face, fallback, display_style);
+        self.layouts.set(self.layouts.get().saturating_add(1));
+        super::layout_styled_elements(&context, elements, style, options)
+    }
+
+    /// Uses the registered face's display variant for an individual fallback glyph.
+    pub fn prepare_display_glyph<C: StyledMathMeasure>(
+        &self,
+        fallback: C,
+        text: &str,
+        style: MathTextStyle<'_>,
+    ) -> Option<PreparedMathGlyph> {
+        let face = OpenTypeMathFont::parse(&self.bytes, self.face_index).ok()?;
+        let style = MathTextStyle {
+            family: &self.family,
+            ..style
+        };
+        self.measure_context(&face, fallback, true)
+            .prepare_glyph(text, style, true)
+            .ok()
+            .flatten()
+    }
+
+    fn measure_context<'a, C>(
+        &'a self,
+        face: &'a OpenTypeMathFont<'a>,
+        fallback: C,
+        display_style: bool,
+    ) -> OpenTypeMathMeasure<'a, C> {
+        OpenTypeMathMeasure {
             font_program: Some(FontProgram {
                 bytes: Arc::clone(&self.bytes),
                 face_index: self.face_index,
             }),
-            font: &face,
+            font: face,
             family: &self.family,
             fallback,
             cache: Rc::clone(&self.cache),
             max_cached_glyphs: self.max_cached_glyphs,
             max_outline_commands: self.max_outline_commands,
             display_style,
-        };
-        self.layouts.set(self.layouts.get().saturating_add(1));
-        super::layout_styled_elements(&context, elements, style, options)
+        }
     }
 }
 impl<C: StyledMathMeasure> OpenTypeMathMeasure<'_, C> {
@@ -504,6 +531,14 @@ impl<C: StyledMathMeasure> StyledMathMeasure for OpenTypeMathMeasure<'_, C> {
         (style.family == self.family)
             .then(|| MathFontParameters::from_font(self.font, style.size_px))
             .flatten()
+    }
+
+    fn fallback_display_integral(
+        &self,
+        text: &str,
+        style: MathTextStyle<'_>,
+    ) -> Option<PreparedMathGlyph> {
+        self.fallback.fallback_display_integral(text, style)
     }
 
     fn prepare_glyph(

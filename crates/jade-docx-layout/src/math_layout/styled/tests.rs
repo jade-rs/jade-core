@@ -521,6 +521,19 @@ fn n_ary_limits_go_over_sums_and_beside_integrals_and_inline() {
 }
 
 #[test]
+fn n_ary_control_size_applies_to_the_operator_only() {
+    let math = parse(
+        r#"<m:nary><m:naryPr><m:ctrlPr><w:rPr><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></m:ctrlPr></m:naryPr><m:sub><m:r><m:t>0</m:t></m:r></m:sub><m:sup><m:r><m:t>1</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>"#,
+    );
+    let inline = plan_with(&math, MathLayoutOptions::inline());
+    let display = plan_with(&math, display());
+    let operator_size = 8.0 * 96.0 / 72.0;
+    assert_eq!(glyph(&inline, "∫").style.size_px, operator_size);
+    assert_eq!(glyph(&display, "∫").style.size_px, operator_size * 1.6);
+    assert_eq!(glyph(&display, "𝑥").style.size_px, style().size_px);
+}
+
+#[test]
 fn matrices_align_columns_and_arrays_align_their_ampersands() {
     let p = plan_with(leak("<m:m><m:mr><m:e><m:r><m:t>1</m:t></m:r></m:e><m:e><m:r><m:t>0</m:t></m:r></m:e></m:mr><m:mr><m:e><m:r><m:t>22</m:t></m:r></m:e><m:e><m:r><m:t>3</m:t></m:r></m:e></m:mr></m:m>"),
             display(),

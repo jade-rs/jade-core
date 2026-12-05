@@ -392,6 +392,7 @@ impl WordDocument {
             .collect();
         let clip = ObjectClip {
             drawing: story.clone(),
+            floating_layer: None,
             styles: Vec::new(),
             numbering: definitions,
             numbering_relationships: rels,

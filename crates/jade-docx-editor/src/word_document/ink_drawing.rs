@@ -334,7 +334,13 @@ impl WordDocument {
         }
         self.drop_unused_ink_relationships(removed)?;
 
-        let mut next_relative_height = None;
+        let new_count = specs
+            .iter()
+            .filter(|spec| matches!(spec, InkDrawingSpec::New { .. }))
+            .count();
+        let mut heights = self
+            .reserve_floating_heights(false, new_count, &mut None)?
+            .into_iter();
         for spec in specs {
             let InkDrawingSpec::New {
                 paragraph_index,
@@ -350,11 +356,9 @@ impl WordDocument {
             let png = rasterize_ink(&local, width, height);
             let picture = self.add_image_media_part(&png, super::InlineImageMime::Png, "ink")?;
             let data_uri = format!("data:image/png;base64,{}", BASE64.encode(&png));
-            // Reuse the next height after the first drawing finds the front.
-            let relative_height =
-                next_relative_height.unwrap_or_else(|| self.front_relative_height(false));
-            next_relative_height =
-                Some(relative_height.saturating_add(super::objects::RELATIVE_HEIGHT_STEP));
+            let relative_height = heights
+                .next()
+                .expect("a height was reserved for each new drawing");
             let run = Run {
                 text: String::new(),
                 properties: None,

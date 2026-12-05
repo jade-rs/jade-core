@@ -4,6 +4,7 @@ use crate::document::{
     PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::XmlNodeId;
+use crate::word_document::WordDocument;
 use std::collections::{HashMap, HashSet};
 
 fn clamp_to_char_boundary(text: &str, idx: usize) -> usize {
@@ -31,23 +32,103 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
     false
 }
 
+/// The stretches of `start..end` outside text already deleted, each as
+/// long as it runs: runs next to each other with nothing deleted between
+/// them are one stretch. Deleted one run at a time, a field with no text
+/// between two runs (PAGE) sat at the edge of each piece and stayed out.
 pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
     let mut position = 0;
-    let mut spans = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut joins = false;
     for run in runs {
         let run_end = position + run.text.len();
         let from = start.max(position);
         let to = end.min(run_end);
-        if from < to
-            && !run.revision.as_ref().is_some_and(|mark| {
-                matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-            })
-        {
-            spans.push((from, to));
+        let deleted = run.revision.as_ref().is_some_and(|mark| {
+            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+        });
+        if deleted {
+            joins = false;
+        } else if from < to {
+            match spans.last_mut() {
+                Some(span) if joins && span.1 == from => span.1 = to,
+                _ => spans.push((from, to)),
+            }
+            joins = true;
         }
         position = run_end;
     }
     spans
+}
+
+/// The stretch from the first of `spans` to the last, for a tracked
+/// deletion, which leaves the deletions between them as they are. Deleted
+/// piece by piece, a field with no text next to one of them (PAGE) sat at
+/// the edge of a piece and stayed out.
+///
+/// The stretch also takes whole runs already deleted at either edge of
+/// `start..end`, as the selection does: a field selected exactly whose
+/// result begins or ends with deleted text was otherwise not inside it.
+pub(super) fn joined_spans(
+    runs: &[Run],
+    spans: &[(usize, usize)],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let (Some(&(mut from, _)), Some(&(_, mut to))) = (spans.first(), spans.last()) else {
+        return Vec::new();
+    };
+    let deleted = |run: &Run| {
+        run.revision.as_ref().is_some_and(|mark| {
+            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+        })
+    };
+    let mut position = 0;
+    let mut bounds = Vec::with_capacity(runs.len());
+    for run in runs {
+        bounds.push((position, position + run.text.len()));
+        position += run.text.len();
+    }
+    for (run, &(run_start, run_end)) in runs.iter().zip(&bounds).rev() {
+        if run_end == from && run_start >= start && run_start < run_end && deleted(run) {
+            from = run_start;
+        }
+    }
+    for (run, &(run_start, run_end)) in runs.iter().zip(&bounds) {
+        if run_start == to && run_end <= end && run_start < run_end && deleted(run) {
+            to = run_end;
+        }
+    }
+    vec![(from, to)]
+}
+
+pub(super) fn record_cross_paragraph_deletion(
+    document: &mut WordDocument,
+    index: usize,
+    from: usize,
+    to: usize,
+    field_code: &HashSet<XmlNodeId>,
+) -> Result<(), &'static str> {
+    let mut changed = false;
+    if from < to {
+        let paragraph = document
+            .paragraph(index)
+            .ok_or("selected paragraph is unavailable")?;
+        let spans = unprotected_spans(&paragraph.runs, from, to);
+        for (start, end) in joined_spans(&paragraph.runs, &spans, from, to) {
+            if !document.apply_deletion_revision(index, start, end - start) {
+                return Err("could not record cross-paragraph deletion");
+            }
+            changed = true;
+        }
+    } else {
+        changed = document.mark_covered_objects_deleted(index);
+    }
+    let fields = document.mark_cross_paragraph_field_code_deleted(index, field_code);
+    if changed || fields {
+        document.sync_paragraph_text_preserving_drawings(index);
+    }
+    Ok(())
 }
 
 fn append_text(run: &mut Run, insert: &str) {
@@ -1090,7 +1171,7 @@ impl ZeroWidthRuns {
     }
 
     /// The `w:fldChar`s of `run` when it is one of the zero-width runs kept.
-    fn field_chars(&self, run: &Run) -> Option<FieldChars> {
+    pub(crate) fn field_chars(&self, run: &Run) -> Option<FieldChars> {
         if !run.text.is_empty() {
             return None;
         }
@@ -1135,13 +1216,14 @@ impl ZeroWidthRuns {
     /// or text box is not: it is drawn after the caret Word shows behind a
     /// mark ("AB¹|🖼CD"), and Enter there moves it down (#1153).
     fn stays_before_split(&self, run: &Run) -> bool {
-        self.references_before_split
-            && run.text.is_empty()
-            && !crate::word_document::WordDocument::is_inline_object_run(run)
-            && (!run.footnote_reference_ids.is_empty()
-                || !run.endnote_reference_ids.is_empty()
-                || run.field.is_some()
-                || self.keeps(run))
+        run.keeps_trailing_floating_drawing()
+            || (self.references_before_split
+                && run.text.is_empty()
+                && !crate::word_document::WordDocument::is_inline_object_run(run)
+                && (!run.footnote_reference_ids.is_empty()
+                    || !run.endnote_reference_ids.is_empty()
+                    || run.field.is_some()
+                    || self.keeps(run)))
     }
 }
 
@@ -1240,6 +1322,22 @@ pub(crate) fn split_runs_at_preserving_source_with(
     zero_width: &ZeroWidthRuns,
     drawing_at_split: DrawingAtSplit,
 ) -> Vec<Run> {
+    split_runs_at_preserving_source_with_binding(
+        runs,
+        offset,
+        zero_width,
+        drawing_at_split,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn split_runs_at_preserving_source_with_binding(
+    runs: &mut Vec<Run>,
+    offset: usize,
+    zero_width: &ZeroWidthRuns,
+    drawing_at_split: DrawingAtSplit,
+    bind_split: impl FnOnce(&mut Run, &mut Run),
+) -> Vec<Run> {
     let mut cumulative = 0usize;
     let mut index = 0usize;
 
@@ -1286,6 +1384,7 @@ pub(crate) fn split_runs_at_preserving_source_with(
                 ruby.continuation = true;
             }
 
+            bind_split(&mut runs[index], &mut new_run);
             runs.insert(index + 1, new_run);
             index += 1;
             break;
@@ -1296,7 +1395,9 @@ pub(crate) fn split_runs_at_preserving_source_with(
     }
 
     let mut right = runs.split_off(index);
-    let keep = |run: &Run| run_carries_content(run) || zero_width.keeps(run);
+    let keep = |run: &Run| {
+        run_carries_content(run) || zero_width.keeps(run) || run.keeps_trailing_floating_drawing()
+    };
     runs.retain(keep);
     right.retain(keep);
     right

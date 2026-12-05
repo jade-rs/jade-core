@@ -379,8 +379,8 @@ impl DocumentParser {
     /// [`Document`] this parser builds and the lossless [`DocxXmlDocument`]
     /// the editor patches on save. Every quick-xml event the semantic parser
     /// consumes is mirrored into a [`DocxXmlTreeBuilder`], so the raw tree has
-    /// the same element ids and node paths as parsing the namespace-normalized
-    /// XML separately, without tokenizing the part a second time. Drawing
+    /// the same element ids and node paths as parsing the prepared XML
+    /// separately, without tokenizing the part a second time. Drawing
     /// namespace aliases require separate events to preserve their spelling
     /// in the editable tree.
     ///
@@ -431,6 +431,12 @@ impl DocumentParser {
         // Where each of the run's drawings came among its text, and
         // whether one of them floats.
         let mut current_run_object_offsets: Vec<usize> = Vec::new();
+        // For each open `mc:AlternateContent`, how many objects the run had
+        // before it; for each open `mc:Fallback`, whether its block's choice
+        // already gave one. A fallback object is that object again and takes
+        // no place of its own among the run's text.
+        let mut alternate_content_offsets: Vec<usize> = Vec::new();
+        let mut fallback_repeats_choice: Vec<bool> = Vec::new();
         let mut current_run_has_floating_object = false;
         let mut current_run_text_box: Option<RunTextBox> = None;
         let mut current_text = String::new();
@@ -1231,7 +1237,15 @@ impl DocumentParser {
                                 hyperlink: hyperlink_stack.last().cloned(),
                                 node_id: None,
                                 text_node_id: None,
-                                text_controls: None,
+                                text_controls: crate::field_runs::keeps_trailing_floating_drawing(
+                                    e,
+                                )
+                                .then(|| {
+                                    Box::new(RunTextControls {
+                                        trailing_floating_drawing: true,
+                                        ..Default::default()
+                                    })
+                                }),
                                 revision_node_id: None,
                                 comment_reference_ids: Vec::new(),
                                 footnote_reference_ids: Vec::new(),
@@ -1957,9 +1971,21 @@ impl DocumentParser {
                                         .unwrap_or(false)
                             });
                         }
+                        b"mc:AlternateContent" => {
+                            alternate_content_offsets.push(current_run_object_offsets.len());
+                        }
+                        b"mc:Fallback" => {
+                            fallback_repeats_choice.push(
+                                alternate_content_offsets.last().is_some_and(|&before| {
+                                    current_run_object_offsets.len() > before
+                                }),
+                            );
+                        }
                         b"w:drawing" => {
-                            current_run_object_offsets
-                                .extend(current_run.as_ref().map(|run| run.text.len()));
+                            if fallback_repeats_choice.last() != Some(&true) {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                            }
                             if let Some(drawing) = self.parse_drawing(reader)? {
                                 current_run_has_floating_object |= drawing.is_floating();
                                 match drawing {
@@ -2030,8 +2056,10 @@ impl DocumentParser {
                                     _ => {}
                                 }
                             }
-                            current_run_object_offsets
-                                .extend(current_run.as_ref().map(|run| run.text.len()));
+                            if fallback_repeats_choice.last() != Some(&true) {
+                                current_run_object_offsets
+                                    .extend(current_run.as_ref().map(|run| run.text.len()));
+                            }
                             if let Some(image) =
                                 self.parse_vml_ole_object(reader, width_hint_px, height_hint_px)?
                             {
@@ -2787,7 +2815,18 @@ impl DocumentParser {
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
-                                run.text.push(ch);
+                                let attributes = e
+                                    .attributes()
+                                    .flatten()
+                                    .filter_map(|attribute| {
+                                        let value = attribute
+                                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                            .ok()?;
+                                        let name = String::from_utf8_lossy(attribute.key.as_ref());
+                                        Some((name.into_owned(), value.into_owned()))
+                                    })
+                                    .collect();
+                                run.append_symbol(ch, attributes);
                                 paragraph_text_len += ch.len_utf8();
                             } else {
                                 current_run_field_text.push(ch);
@@ -3715,6 +3754,12 @@ impl DocumentParser {
                 },
                 Ok(Event::End(ref e)) => match e.name().as_ref() {
                     b"w:background" => in_page_background = false,
+                    b"mc:AlternateContent" => {
+                        alternate_content_offsets.pop();
+                    }
+                    b"mc:Fallback" => {
+                        fallback_repeats_choice.pop();
+                    }
                     b"w:t" | b"w:delText" => {
                         in_text = false;
                         let text_to_push = Self::line_feeds_as_spaces(if current_text_preserve {
@@ -12288,7 +12333,9 @@ mod tests {
             let Some(xml) = read_document_xml(&path) else {
                 continue;
             };
-            let standalone = match DocxXmlDocument::parse(&xml) {
+            let editable = crate::word_namespaces::normalize_word_only(&xml).unwrap();
+            let editable = crate::field_runs::normalize(&editable).unwrap();
+            let standalone = match DocxXmlDocument::parse(&editable) {
                 Ok(tree) => tree,
                 Err(_) => continue,
             };

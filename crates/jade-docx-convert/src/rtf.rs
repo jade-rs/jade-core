@@ -20,23 +20,23 @@ use crate::text::TextEncoding;
 // ---- reading ---------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum Token {
+enum Token<'a> {
     Open,
     Close,
-    Word(String, Option<i32>),
+    Word(&'a str, Option<i32>),
     /// `\'hh`
     Hex(u8),
     /// A control symbol: `\~`, `\-`, `\_`, `\*`, `\\`, `\{`, `\}`, `\|`, `\:`.
     Symbol(u8),
     Text(Vec<u8>),
-    Binary(Vec<u8>),
+    Binary(&'a [u8]),
 }
 
-fn tokenize(bytes: &[u8]) -> Vec<Token> {
+fn tokenize(bytes: &[u8]) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut at = 0;
     let mut text = Vec::new();
-    let flush = |text: &mut Vec<u8>, tokens: &mut Vec<Token>| {
+    let flush = |text: &mut Vec<u8>, tokens: &mut Vec<Token<'_>>| {
         if !text.is_empty() {
             tokens.push(Token::Text(std::mem::take(text)));
         }
@@ -66,7 +66,7 @@ fn tokenize(bytes: &[u8]) -> Vec<Token> {
                     while at < bytes.len() && bytes[at].is_ascii_alphabetic() && at - start < 32 {
                         at += 1;
                     }
-                    let word = String::from_utf8_lossy(&bytes[start..at]).into_owned();
+                    let word = std::str::from_utf8(&bytes[start..at]).expect("ASCII control word");
                     let mut parameter = None;
                     let negative = bytes.get(at) == Some(&b'-')
                         && bytes.get(at + 1).is_some_and(u8::is_ascii_digit);
@@ -90,8 +90,8 @@ fn tokenize(bytes: &[u8]) -> Vec<Token> {
                     }
                     if word == "bin" {
                         let length = parameter.unwrap_or(0).max(0) as usize;
-                        let end = (at + length).min(bytes.len());
-                        tokens.push(Token::Binary(bytes[at..end].to_vec()));
+                        let end = at.saturating_add(length).min(bytes.len());
+                        tokens.push(Token::Binary(&bytes[at..end]));
                         at = end;
                         continue;
                     }
@@ -109,7 +109,7 @@ fn tokenize(bytes: &[u8]) -> Vec<Token> {
                     }
                 } else if next == b'\r' || next == b'\n' {
                     // A backslash before a line end is a paragraph mark.
-                    tokens.push(Token::Word("par".into(), None));
+                    tokens.push(Token::Word("par", None));
                     at += 1;
                 } else {
                     tokens.push(Token::Symbol(next));
@@ -301,7 +301,7 @@ pub fn read_rtf(bytes: &[u8]) -> Result<FlowDocument, String> {
 }
 
 impl RtfReader {
-    fn run(&mut self, tokens: &[Token]) {
+    fn run(&mut self, tokens: &[Token<'_>]) {
         let mut stack: Vec<GroupState> = Vec::new();
         let mut state = GroupState {
             destination: Destination::Text,
@@ -1982,6 +1982,15 @@ fn escape_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtf_binary_payload_keeps_structural_bytes_and_stops_at_its_declared_end() {
+        assert_eq!(
+            tokenize(b"\\bin4 {}\\\0\\par"),
+            [Token::Binary(b"{}\\\0"), Token::Word("par", None)]
+        );
+        assert_eq!(tokenize(b"\\bin2147483647 {"), [Token::Binary(b"{")]);
+    }
 
     #[test]
     fn a_word_style_rtf_reads_with_its_formatting() {

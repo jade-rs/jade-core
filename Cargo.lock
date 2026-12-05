@@ -2018,6 +2018,7 @@ dependencies = [
  "png 0.17.16",
  "proptest",
  "quick-xml 0.41.0",
+ "roxmltree",
  "rustc-hash",
  "serde",
  "serde_json",

@@ -3,14 +3,17 @@ use super::delete_text::{
     range_tail_inline_xml, remove_whole_paragraphs, restore_multi_paragraph_edit, DeleteDirection,
     DeleteTextCommand, FoldedSelection,
 };
-use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
+use super::paragraph_undo::{
+    commented_body_paragraph, has_ordered_run_controls, ParagraphRangeUndo,
+};
 use super::raw_xml_undo::RawXmlUndo;
 use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
-    insert_after_inline_objects, insert_after_note_references, normalize_break_runs,
+    insert_after_inline_objects, insert_after_note_references, joined_spans, normalize_break_runs,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    split_runs_at_preserving_source, unprotected_spans, CommentAnchors,
+    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
+    CommentAnchors,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Paragraph, RevisionKind, Run, RunProperties};
@@ -186,6 +189,11 @@ impl InsertTextCommand {
                 };
             let result = (|| -> Result<usize, String> {
                 let mut insert_offset = start_len;
+                let field_code = ctx.document.cross_paragraph_field_code(
+                    story_paragraphs.iter().copied(),
+                    TextPosition::new(start.paragraph, start_offset),
+                    TextPosition::new(end.paragraph, end_offset),
+                );
                 for &index in &story_paragraphs {
                     let (from, to) = if index == start.paragraph {
                         (start_offset, start_len)
@@ -199,37 +207,13 @@ impl InsertTextCommand {
                             .ok_or("selected paragraph is unavailable")?;
                         (0, len)
                     };
-                    if from >= to {
-                        // Its pictures, shapes and text boxes in the range are
-                        // marked even when it has no text there.
-                        if ctx.document.mark_covered_objects_deleted(index) {
-                            ctx.document.sync_paragraph_text_preserving_drawings(index);
-                        }
-                        continue;
-                    }
-                    let spans = ctx
-                        .document
-                        .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
-                        .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in spans.iter().rev() {
-                        if !ctx.document.apply_deletion_revision(
-                            index,
-                            *span_start,
-                            span_end - span_start,
-                        ) {
-                            return Err("failed to mark selected text as deleted".into());
-                        }
-                    }
+                    record_cross_paragraph_deletion(ctx.document, index, from, to, &field_code)?;
                     if index == start.paragraph {
                         insert_offset = ctx
                             .document
                             .paragraph(index)
                             .map(paragraph_len)
                             .ok_or("first selected paragraph is unavailable")?;
-                    }
-                    if !spans.is_empty() {
-                        ctx.document.sync_paragraph_text_preserving_drawings(index);
                     }
                 }
                 for &index in joined.iter().rev() {
@@ -429,13 +413,17 @@ impl InsertTextCommand {
                     if from >= to && (index != start.paragraph || self.text.is_empty()) {
                         continue;
                     }
-                    let spans = ctx
+                    let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            (spans, stretch)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in spans.iter().rev() {
+                        for (span_start, span_end) in stretch.iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -609,6 +597,7 @@ impl InsertTextCommand {
             let needs_original_xml = !ctx.document.is_note_paragraph_surface(start.paragraph)
                 && (start_offset < end_offset
                     || objects_only
+                    || has_ordered_run_controls(ctx, start.paragraph)
                     || (start_offset == 0
                         && ctx
                             .document
@@ -660,7 +649,9 @@ impl InsertTextCommand {
                         .iter()
                         .map(|run| run.text.len())
                         .sum::<usize>();
-                    for (from, to) in unprotected_spans.iter().rev() {
+                    let stretch =
+                        joined_spans(&previous_runs, &unprotected_spans, start_offset, end_offset);
+                    for (from, to) in stretch.iter().rev() {
                         ctx.document
                             .apply_deletion_revision(start.paragraph, *from, to - from);
                     }
@@ -879,12 +870,15 @@ impl InsertTextCommand {
                         }
                         continue;
                     }
-                    let spans = ctx
+                    let stretch = ctx
                         .document
                         .paragraph(paragraph_index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            joined_spans(&paragraph.runs, &spans, from, to)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
-                    for (span_start, span_end) in spans.iter().rev() {
+                    for (span_start, span_end) in stretch.iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             paragraph_index,
                             *span_start,

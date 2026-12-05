@@ -1720,7 +1720,10 @@ impl Drop for RendererDocumentCacheGuard {
 }
 
 impl OffscreenDocumentView {
-    fn inline_image_delete_target(
+    /// The inline picture a collapsed caret's Backspace or Delete takes, and
+    /// the caret offset it leaves: public for the tests.
+    #[doc(hidden)]
+    pub fn inline_image_delete_target(
         word_doc: &WordDocument,
         selection: SelectionRange,
         direction: DeleteDirection,
@@ -1728,57 +1731,16 @@ impl OffscreenDocumentView {
         if !selection.is_collapsed() {
             return None;
         }
-
-        let paragraph = word_doc.paragraph(selection.focus.paragraph)?;
-        let mut offset = 0usize;
-        let mut preceding_whitespace_start: Option<usize> = None;
-        for (run_index, run) in paragraph.runs.iter().enumerate() {
-            if let Some(text_box) = run.text_box.as_ref() {
-                if matches!(text_box.layout.kind, RunImageKind::Inline) {
-                    offset = offset.saturating_add(text_box.text.len());
-                    preceding_whitespace_start = None;
-                }
-            }
-
-            if let Some(image) = run.image.as_ref() {
-                if matches!(image.layout.kind, RunImageKind::Inline) {
-                    let start = offset;
-                    let visual_start = preceding_whitespace_start.unwrap_or(start);
-                    let should_delete = match direction {
-                        DeleteDirection::Backward => selection.focus.offset == start,
-                        DeleteDirection::Forward => {
-                            selection.focus.offset == start
-                                || selection.focus.offset == visual_start
-                        }
-                    };
-                    if should_delete {
-                        return Some((
-                            FloatingObjectTarget {
-                                paragraph_index: selection.focus.paragraph,
-                                run_index,
-                                kind: FloatingObjectKind::Image,
-                            },
-                            visual_start,
-                        ));
-                    }
-                    preceding_whitespace_start = None;
-                    continue;
-                }
-            }
-
-            let run_start = offset;
-            offset = offset.saturating_add(run.text.len());
-            preceding_whitespace_start =
-                if !run.text.is_empty() && run.text.chars().all(char::is_whitespace) {
-                    Some(run_start)
-                } else if run.text.is_empty() {
-                    preceding_whitespace_start
-                } else {
-                    None
-                };
-        }
-
-        None
+        // The picture the headless path takes, so the canvas and it agree:
+        // tracked, past what is already deleted. An inline text box is left
+        // to the headless path.
+        crate::commands::inline_objects::inline_object_beside_caret(
+            word_doc,
+            selection.focus,
+            direction == DeleteDirection::Backward,
+        )
+        .filter(|(target, _)| target.kind == FloatingObjectKind::Image)
+        .map(|(target, caret)| (target, caret.offset))
     }
 
     fn clear_composition_preview_in_state(
@@ -16969,14 +16931,19 @@ impl OffscreenDocumentView {
                     .map(|_| state.selection)
                     .map_err(|err| err.to_string())
             } else if let Some((target, caret_offset)) = inline_delete_target {
+                // A tracked Delete marks the picture and steps over it.
+                let caret = match direction {
+                    DeleteDirection::Forward => {
+                        crate::commands::inline_objects::caret_after_marking(&word_doc, target)
+                    }
+                    DeleteDirection::Backward => None,
+                }
+                .unwrap_or(TextPosition::new(target.paragraph_index, caret_offset));
                 let mut ctx = CommandContext::new(&mut word_doc, &mut state.selection);
                 command_executor
                     .execute(Box::new(DeleteObjectCommand::new(target)), &mut ctx)
                     .map(|_| {
-                        let collapsed = SelectionRange::collapsed(TextPosition::new(
-                            target.paragraph_index,
-                            caret_offset,
-                        ));
+                        let collapsed = SelectionRange::collapsed(caret);
                         state.selection = Some(collapsed);
                         state.selection
                     })

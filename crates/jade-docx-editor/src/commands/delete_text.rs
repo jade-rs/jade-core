@@ -9,14 +9,16 @@ use crate::word_document::{
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
+use super::paragraph_undo::{
+    commented_body_paragraph, has_ordered_run_controls, ParagraphRangeUndo,
+};
 use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
-    append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result,
+    append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result, joined_spans,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    split_runs_at_preserving_source, unprotected_spans, CommentAnchors, DeletedFields,
-    ZeroWidthRuns,
+    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
+    CommentAnchors, DeletedFields, ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 
@@ -159,6 +161,7 @@ impl DeleteTextCommand {
         ctx: &mut CommandContext<'_>,
         paragraph_index: usize,
         prev_index: usize,
+        deferred: Option<&mut DeferredBodyParagraphRemovals>,
     ) -> CommandResult<TextPosition> {
         if ctx.document.revision_session().is_some() {
             let previous = prev_index;
@@ -176,11 +179,19 @@ impl DeleteTextCommand {
         // into an empty paragraph removes that paragraph, so a heading or
         // 「第N条」 below it keeps its style and numbering.
         if paragraph_is_removable_empty(ctx, prev_index) {
+            if deferred.is_some() {
+                return Err(CommandError::Custom(
+                    "expected a separator in the preceding body paragraph".into(),
+                ));
+            }
             self.remove_empty_paragraph(ctx, prev_index)?;
             return Ok(TextPosition::new(prev_index, 0));
         }
 
-        self.capture_join(ctx, prev_index, paragraph_index)?;
+        let removes_immediately = deferred.is_none();
+        if removes_immediately {
+            self.capture_join(ctx, prev_index, paragraph_index)?;
+        }
         self.previous_runs = None;
 
         let prev_len = ctx
@@ -215,7 +226,13 @@ impl DeleteTextCommand {
             std::mem::take(&mut paragraph.runs)
         };
 
-        remove_paragraph_at_checked(ctx, paragraph_index)?;
+        if let Some(deferred) = deferred {
+            ctx.document
+                .defer_body_paragraph_removal(paragraph_index, deferred)
+                .map_err(CommandError::Custom)?;
+        } else {
+            remove_paragraph_at_checked(ctx, paragraph_index)?;
+        }
         ctx.document
             .append_paragraph_inline_xml_copies(prev_index, tail_inline_xml)
             .map_err(CommandError::Custom)?;
@@ -231,7 +248,9 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
-        relist_moved_stories(ctx, prev_index, paragraph_index - prev_index > 1);
+        if removes_immediately {
+            relist_moved_stories(ctx, prev_index, paragraph_index - prev_index > 1);
+        }
 
         self.paragraph_index = prev_index;
         Ok(TextPosition::new(prev_index, prev_len))
@@ -763,7 +782,8 @@ impl DeleteTextCommand {
                 if let (DeleteDirection::Backward, 0, Some(previous)) =
                     (self.direction, start_offset, previous)
                 {
-                    let new_focus = self.merge_with_previous(ctx, start.paragraph, previous)?;
+                    let new_focus =
+                        self.merge_with_previous(ctx, start.paragraph, previous, deferred)?;
                     self.previous_selection = previous_selection;
                     *ctx.selection = Some(SelectionRange::collapsed(
                         ctx.document.model_to_rendered_text_position(new_focus),
@@ -820,19 +840,37 @@ impl DeleteTextCommand {
             // position of a floating drawing inside a text run.
             // (Note paragraphs keep their XML in their own part.)
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
-            let mut anchored = if (recording
+            let note_has_field = ctx.document.is_note_paragraph_surface(start.paragraph)
+                && ctx
+                    .document
+                    .paragraph(start.paragraph)
+                    .is_some_and(|paragraph| paragraph.runs.iter().any(|run| run.field.is_some()));
+            let mut anchored = if note_has_field {
+                Some(ParagraphRangeUndo::begin_with_package(
+                    ctx,
+                    Some((start.paragraph, start.paragraph)),
+                )?)
+            } else if (recording
                 && ctx.document.has_mixed_floating_drawing_in_range(
                     start.paragraph,
                     delete_start,
                     delete_end,
                 ))
                 || commented_body_paragraph(ctx, start.paragraph)
+                || has_ordered_run_controls(ctx, start.paragraph)
                 || ctx
                     .document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| {
-                        deletes_field_code(paragraph, delete_start, delete_end, &zero_width)
-                    }) {
+                        deletes_field_code(
+                            paragraph,
+                            delete_start,
+                            delete_end,
+                            &zero_width,
+                            recording && ctx.document.rewrites_simple_fields(start.paragraph),
+                        )
+                    })
+            {
                 Some(ParagraphRangeUndo::begin(
                     ctx,
                     Some((start.paragraph, start.paragraph)),
@@ -856,15 +894,35 @@ impl DeleteTextCommand {
                 if spans.is_empty() {
                     self.no_op = true;
                 } else if recording {
-                    for (from, to) in spans.iter().rev() {
-                        if !ctx
-                            .document
-                            .apply_deletion_revision(start.paragraph, *from, to - from)
-                        {
-                            return Err(CommandError::Custom(
-                                "could not record deletion outside an existing revision".into(),
-                            ));
+                    let mut note_xml = note_has_field
+                        .then(|| ctx.document.bind_note_field_runs(start.paragraph))
+                        .flatten();
+                    let recorded = joined_spans(&previous_runs, &spans, delete_start, delete_end)
+                        .iter()
+                        .rev()
+                        .all(|&(from, to)| {
+                            ctx.document.apply_deletion_revision_with_note_xml(
+                                start.paragraph,
+                                from,
+                                to - from,
+                                note_xml.as_mut(),
+                            )
+                        });
+                    if let Some(note) = note_xml {
+                        ctx.document
+                            .finish_note_field_edit(start.paragraph, note, recorded)
+                            .map_err(CommandError::Custom)?;
+                    } else if recorded {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    }
+                    if !recorded {
+                        if let Some(undo) = anchored.take() {
+                            undo.abort(ctx);
                         }
+                        return Err(CommandError::Custom(
+                            "could not record deletion outside an existing revision".into(),
+                        ));
                     }
                 } else {
                     for (from, to) in spans.iter().rev() {
@@ -877,8 +935,10 @@ impl DeleteTextCommand {
                     }
                 }
                 if !spans.is_empty() {
-                    ctx.document
-                        .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    if !recording {
+                        ctx.document
+                            .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    }
                     self.previous_runs = Some(previous_runs);
                 }
                 self.keep_anchored_undo(ctx, anchored.take());
@@ -904,13 +964,25 @@ impl DeleteTextCommand {
 
             if recording {
                 let length = delete_end.saturating_sub(delete_start);
-                if length > 0
-                    && ctx
-                        .document
-                        .apply_deletion_revision(start.paragraph, delete_start, length)
-                {
+                let mut note_xml = (length > 0 && note_has_field)
+                    .then(|| ctx.document.bind_note_field_runs(start.paragraph))
+                    .flatten();
+                let recorded = length > 0
+                    && ctx.document.apply_deletion_revision_with_note_xml(
+                        start.paragraph,
+                        delete_start,
+                        length,
+                        note_xml.as_mut(),
+                    );
+                if let Some(note) = note_xml {
+                    ctx.document
+                        .finish_note_field_edit(start.paragraph, note, recorded)
+                        .map_err(CommandError::Custom)?;
+                } else if recorded {
                     ctx.document
                         .sync_paragraph_text_preserving_drawings(start.paragraph);
+                }
+                if recorded {
                     self.previous_runs = recorded_runs;
                     self.keep_anchored_undo(ctx, anchored.take());
                     self.previous_selection = previous_selection;
@@ -1045,13 +1117,17 @@ impl DeleteTextCommand {
                         }
                         continue;
                     }
-                    let spans = ctx
+                    let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                        .map(|paragraph| {
+                            let spans = unprotected_spans(&paragraph.runs, from, to);
+                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            (spans, stretch)
+                        })
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in spans.iter().rev() {
+                        for (span_start, span_end) in stretch.iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -1125,6 +1201,11 @@ impl DeleteTextCommand {
                     (Some(ParagraphRangeUndo::begin(ctx, range)?), None)
                 };
             let result = (|| -> Result<(), String> {
+                let field_code = ctx.document.cross_paragraph_field_code(
+                    start.paragraph..=end.paragraph,
+                    TextPosition::new(start.paragraph, start_offset),
+                    TextPosition::new(end.paragraph, end_offset),
+                );
                 for index in start.paragraph..=end.paragraph {
                     let (from, to) = if index == start.paragraph {
                         (start_offset, start_len)
@@ -1138,31 +1219,7 @@ impl DeleteTextCommand {
                             .ok_or("selected paragraph is unavailable")?;
                         (0, len)
                     };
-                    if from >= to {
-                        // Its pictures, shapes and text boxes in the range are
-                        // marked even when it has no text there.
-                        if ctx.document.mark_covered_objects_deleted(index) {
-                            ctx.document.sync_paragraph_text_preserving_drawings(index);
-                        }
-                        continue;
-                    }
-                    let spans = ctx
-                        .document
-                        .paragraph(index)
-                        .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
-                        .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in spans.iter().rev() {
-                        if !ctx.document.apply_deletion_revision(
-                            index,
-                            *span_start,
-                            span_end - span_start,
-                        ) {
-                            return Err("could not record cross-paragraph deletion".into());
-                        }
-                    }
-                    if !spans.is_empty() {
-                        ctx.document.sync_paragraph_text_preserving_drawings(index);
-                    }
+                    record_cross_paragraph_deletion(ctx.document, index, from, to, &field_code)?;
                 }
                 for index in (start.paragraph..end.paragraph).rev() {
                     ctx.document.mark_deleted_paragraph_break(index)?;
@@ -1217,12 +1274,15 @@ impl DeleteTextCommand {
                     }
                     continue;
                 }
-                let spans = ctx
+                let stretch = ctx
                     .document
                     .paragraph(paragraph_index)
-                    .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
+                    .map(|paragraph| {
+                        let spans = unprotected_spans(&paragraph.runs, from, to);
+                        joined_spans(&paragraph.runs, &spans, from, to)
+                    })
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                for (span_start, span_end) in spans.iter().rev() {
+                for (span_start, span_end) in stretch.iter().rev() {
                     if !ctx.document.apply_deletion_revision(
                         paragraph_index,
                         *span_start,
@@ -1284,6 +1344,7 @@ impl DeleteTextCommand {
         ctx.document
             .move_section_break(end.paragraph, start.paragraph)
             .map_err(CommandError::Custom)?;
+        let removes_immediately = deferred.is_none();
         if let Some(deferred) = deferred {
             ctx.document
                 .defer_body_paragraph_removal(end.paragraph, deferred)
@@ -1328,7 +1389,9 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
         }
-        relist_moved_stories(ctx, start.paragraph, false);
+        if removes_immediately {
+            relist_moved_stories(ctx, start.paragraph, false);
+        }
 
         let new_focus = TextPosition::new(start.paragraph, start_offset);
         self.previous_selection = previous_selection;
@@ -1467,19 +1530,21 @@ impl DeleteTextCommand {
 }
 
 /// Whether deleting `start..end` can take a zero-width run of field code with
-/// it: one at either edge goes when its whole field does, and a simple field
+/// it: one at either edge goes when its whole field does. With
+/// `simple_fields`, a tracked deletion in the main document, a simple field
 /// whose result it covers becomes a complex field first.
 fn deletes_field_code(
     paragraph: &Paragraph,
     start: usize,
     end: usize,
     zero_width: &ZeroWidthRuns,
+    simple_fields: bool,
 ) -> bool {
     let mut position = 0;
     paragraph.runs.iter().any(|run| {
         let to = position + run.text.len();
         let deleted = (zero_width.keeps(run) && (start..=end).contains(&position))
-            || (run.field.is_some() && position < end && start < to);
+            || (simple_fields && run.field.is_some() && position <= end && start <= to);
         position = to;
         deleted
     })
@@ -1617,7 +1682,7 @@ fn step_over_struck_text(runs: &[Run], offset: usize, direction: DeleteDirection
 /// there, so a second Backspace after one that tracked a join reaches the
 /// text before that mark. It stops where an untracked one would: at the
 /// edge of a table cell, a note or a text box.
-fn past_struck_content(
+pub(super) fn past_struck_content(
     document: &WordDocument,
     mut at: TextPosition,
     direction: DeleteDirection,
@@ -2143,6 +2208,9 @@ fn paragraph_inline_xml_after_offset(
     first_inline_xml: &[XmlNode],
 ) -> (Vec<XmlNode>, std::collections::HashSet<String>) {
     deleted_range_markers.extend(before);
+    if deleted_range_markers.is_empty() {
+        return (after, std::collections::HashSet::new());
+    }
     // A range may cross the cut in either direction: its start can be deleted
     // while its end survives, or its start can survive while its end is deleted.
     // Move the missing marker to the cut, preserving deleted-marker order.

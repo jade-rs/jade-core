@@ -422,6 +422,35 @@ fn enter_at_a_run_boundary_keeps_its_trailing_anchor() {
 }
 
 #[test]
+fn enter_at_coincident_floating_anchors_keeps_the_authored_side() {
+    for (seed, expected) in [
+        (
+            body(&[t("AB"), floating(1), floating(2), t("CD")]),
+            ["AB", "|1|2CDEF"],
+        ),
+        (body(&[t("AB"), floating(1), floating(2)]), ["AB|1|2", "EF"]),
+        (
+            body(&[t("AB"), floating(1), vml(), t("CD")]),
+            ["AB", "|1{V}CDEF"],
+        ),
+        (body(&[t("AB"), floating(1), vml()]), ["AB|1{V}", "EF"]),
+    ] {
+        check(
+            "coincident floating anchors",
+            &seed,
+            enter(2),
+            gives(&expected),
+        );
+        // Reopen before editing, so a saved normalized run must still have
+        // the same relationship to the preceding text as its authored run.
+        let source = export(&load(&seed));
+        let mut session = common::Session::new(common::load(&source));
+        apply(&mut session, enter(2));
+        assert_eq!(layout(&export(&session.document)), expected);
+    }
+}
+
+#[test]
 fn deleting_part_of_the_run_keeps_the_drawing_once() {
     for (from, to, expected) in [(0, 1, "B|1CDEF"), (3, 4, "AB|1CEF"), (0, 5, "|1F")] {
         check(
@@ -557,10 +586,18 @@ fn text_of_several_bytes_a_character_keeps_the_drawing_in_place() {
 /// was put at the first's, and a tracked deletion over both kept one.
 #[test]
 fn two_drawings_in_one_run_keep_their_places() {
-    for (name, seed) in [
-        ("two floating", two()),
-        ("inline then floating", inline_then_floating()),
+    // An inline picture is a character of its own, after `AB`; a floating
+    // one takes no place among the characters.
+    for (name, seed, w) in [
+        ("two floating", two(), 0),
+        (
+            "inline then floating",
+            inline_then_floating(),
+            '\u{fffc}'.len_utf8(),
+        ),
     ] {
+        // `at(n)` is the offset after the `n`th letter.
+        let at = |n: usize| if n > 2 { n + w } else { n };
         for (offset, expected) in [
             (1, "AxB|1CD|2GHEF"),
             (3, "AB|1CxD|2GHEF"),
@@ -569,27 +606,29 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: typing at {offset}"),
                 &seed,
-                typing(offset),
+                typing(at(offset)),
                 gives(&[expected]),
             );
         }
         check(
             &format!("{name}: Backspace at 4"),
             &seed,
-            backspace(4),
+            backspace(at(4)),
             gives(&["AB|1C|2GHEF"]),
         );
+        // The selection holds the inline picture's character, not the
+        // floating anchors.
         check(
             &format!("{name}: deleting [1, 5)"),
             &seed,
-            replace(1, 5, ""),
-            gives(&["A|1|2HEF"]),
+            replace(1, at(5), ""),
+            gives(&[if w == 0 { "A|1|2HEF" } else { "A|2HEF" }]),
         );
         for (from, to) in [(0, 1), (1, 5), (0, 8)] {
             check(
                 &format!("{name}: bold [{from}, {to})"),
                 &seed,
-                bold(from, to),
+                bold(at(from), at(to)),
                 gives(&["AB|1CD|2GHEF"]),
             );
         }
@@ -597,7 +636,7 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: Enter at {offset}"),
                 &seed,
-                enter(offset),
+                enter(at(offset)),
                 gives(&expected),
             );
         }
@@ -605,26 +644,26 @@ fn two_drawings_in_one_run_keep_their_places() {
             check(
                 &format!("{name}: Enter at {offset}"),
                 &seed,
-                enter(offset),
+                enter(at(offset)),
                 gives(&expected),
             );
         }
         check(
             &format!("{name}: tracked typing at 5"),
             &seed,
-            typing(5),
+            typing(at(5)),
             tracked(&["AB|1CD|2G+(x)HEF"], &["AB|1CD|2GxHEF"], &["AB|1CD|2GHEF"]),
         );
         check(
             &format!("{name}: tracked deletion over both"),
             &seed,
-            replace(1, 5, ""),
+            replace(1, at(5), ""),
             tracked(&["A[B][|1][CD][|2][G]HEF"], &["AHEF"], &["AB|1CD|2GHEF"]),
         );
         check(
             &format!("{name}: tracked deletion of everything"),
             &seed,
-            replace(0, 8, ""),
+            replace(0, at(8), ""),
             tracked(&["[AB][|1][CD][|2][GH][EF]"], &[""], &["AB|1CD|2GHEF"]),
         );
     }
@@ -667,9 +706,9 @@ fn tracked_typing_next_to_a_drawing_at_an_end_of_its_run_leaves_it_to_the_run() 
 fn rejecting_tracked_deletion_restores_mixed_drawing_and_vml() {
     let seed = body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]);
     for (from, to, edited, accepted) in [
-        (1, 5, "A[B][|1][CD][{V}][G]HEF", "AHEF"),
+        (1, 5, "A[B][|1][CD][{V}G]HEF", "AHEF"),
         (1, 3, "A[B][|1][C]D{V}GHEF", "AD{V}GHEF"),
-        (4, 5, "AB|1CD[{V}][G]HEF", "AB|1CDHEF"),
+        (4, 5, "AB|1CD[{V}G]HEF", "AB|1CDHEF"),
     ] {
         check(
             &format!("tracked deletion of DrawingML and standalone VML [{from}, {to})"),
@@ -806,4 +845,649 @@ fn adjacent_inline_pictures_in_one_run_have_individual_edit_positions() {
     assert_eq!(export(&session.document), before);
     session.redo();
     assert_eq!(export(&session.document), after);
+}
+
+/// The source of each `w:pict`, `w:object` and `mc:AlternateContent` in
+/// `xml`, in document order, with whether it sits in a `w:del`.
+fn object_sources_marked(xml: &str) -> Vec<(String, bool)> {
+    let parsed = roxmltree::Document::parse(xml).unwrap();
+    let is_object = |node: &roxmltree::Node| {
+        node.has_tag_name((W, "pict"))
+            || node.has_tag_name((W, "object"))
+            || node.has_tag_name((MC, "AlternateContent"))
+    };
+    parsed
+        .descendants()
+        .filter(is_object)
+        .filter(|node| !node.ancestors().skip(1).any(|a| is_object(&a)))
+        .map(|node| {
+            let deleted = node.ancestors().any(|a| a.has_tag_name((W, "del")));
+            (xml[node.range()].to_string(), deleted)
+        })
+        .collect()
+}
+
+fn object_sources(xml: &str) -> Vec<String> {
+    object_sources_marked(xml)
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect()
+}
+
+/// `xml`'s object sources that sit in a `w:del`.
+fn deleted_object_sources(xml: &str) -> Vec<String> {
+    object_sources_marked(xml)
+        .into_iter()
+        .filter_map(|(source, deleted)| deleted.then_some(source))
+        .collect()
+}
+
+/// A tracked deletion over objects the model does not edit wraps their
+/// source in `w:del` unchanged: rejecting it gives each back byte for byte,
+/// accepting it removes them, and undo and redo give the package back.
+#[test]
+fn a_tracked_deletion_keeps_unmodelled_object_sources_byte_for_byte() {
+    let both_branches = format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(1),
+        floating(2),
+    );
+    // The range deleted: by default the whole first run.
+    type Range = Option<(usize, usize)>;
+    let cases: Vec<(&str, String, Range)> = vec![
+        ("VML in its own run", body(&[vml()]), Some((0, usize::MAX))),
+        ("VML in text", body(&[t("AB"), vml(), t("CD")]), None),
+        (
+            "VML beside a floating drawing, B..G",
+            body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]),
+            Some((1, 5)),
+        ),
+        (
+            "VML beside a floating drawing, whole run",
+            body(&[t("AB"), floating(1), t("CD"), vml(), t("GH")]),
+            None,
+        ),
+        ("object in its own run", body(&[object_preview()]), None),
+        (
+            "object in text",
+            body(&[t("AB"), object_preview(), t("CD")]),
+            None,
+        ),
+        (
+            "object beside a floating drawing",
+            body(&[t("AB"), floating(1), t("CD"), object_preview(), t("GH")]),
+            None,
+        ),
+        (
+            "alternate content with a drawing in both branches",
+            body(&[t("AB"), both_branches.clone(), t("CD")]),
+            None,
+        ),
+        (
+            "alternate content in its own run",
+            body(&[both_branches]),
+            Some((0, usize::MAX)),
+        ),
+    ];
+    for (name, seed, range) in cases {
+        let mut session = common::Session::new(load(&seed));
+        apply(
+            &mut session,
+            json!([{ "type": "start_change_tracking", "author": "Me" }]),
+        );
+        let before = export(&session.document);
+        let sources = object_sources(&common::part(&before, "word/document.xml"));
+        assert!(!sources.is_empty(), "{name}: seed has objects");
+        // The whole first run: everything before the run `EF`.
+        // The whole first run is everything before `EF`; `usize::MAX` is
+        // the paragraph's end.
+        let len = session.document.rendered_paragraph_len(0);
+        let (from, to) = range.unwrap_or((0, len - "EF".len()));
+        let to = to.min(len);
+        apply(&mut session, replace(from, to, ""));
+        let after = export(&session.document);
+        let xml = common::part(&after, "word/document.xml");
+        assert_eq!(object_sources(&xml), sources, "{name}: live");
+        assert_eq!(deleted_object_sources(&xml), sources, "{name}: in w:del");
+        let reopened = export(&common::load(&after));
+        assert_eq!(
+            object_sources(&common::part(&reopened, "word/document.xml")),
+            sources,
+            "{name}: reopened"
+        );
+        for accept in [false, true] {
+            let mut document = common::load(&after);
+            if accept {
+                document.accept_revisions(None, None, None, None).unwrap();
+            } else {
+                document.reject_revisions(None, None, None, None).unwrap();
+            }
+            let decided = common::part(&export(&document), "word/document.xml");
+            let expected = if accept { Vec::new() } else { sources.clone() };
+            let label = if accept { "accepted" } else { "rejected" };
+            assert_eq!(object_sources(&decided), expected, "{name}: {label}");
+            assert!(
+                deleted_object_sources(&decided).is_empty(),
+                "{name}: {label} leaves no deletion"
+            );
+        }
+        session.undo();
+        assert!(export(&session.document) == before, "{name}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{name}: redo");
+    }
+}
+
+/// A legacy object in a run with text and a floating drawing gets a run of
+/// its own; the run's text stays editable around it.
+#[test]
+fn an_object_beside_a_floating_drawing_leaves_the_text_to_the_run() {
+    let seed = body(&[t("AB"), floating(1), t("CD"), object_preview(), t("GH")]);
+    assert_eq!(layout(&export(&load(&seed))), ["AB|1CD{O}GHEF"]);
+    assert_eq!(load(&seed).rendered_paragraph_text(0), "ABCD\u{fffc}GHEF");
+    check(
+        "typing before the drawing",
+        &seed,
+        typing(1),
+        gives(&["AxB|1CD{O}GHEF"]),
+    );
+    check(
+        "typing after the object",
+        &seed,
+        typing(8),
+        gives(&["AB|1CD{O}GxHEF"]),
+    );
+    check(
+        "Enter between the drawing and the object",
+        &seed,
+        enter(3),
+        gives(&["AB|1C", "D{O}GHEF"]),
+    );
+    check(
+        "tracked deletion over both",
+        &seed,
+        replace(1, 8, ""),
+        tracked(&["A[B][|1][CD][{O}][G]HEF"], &["AHEF"], &["AB|1CD{O}GHEF"]),
+    );
+}
+
+/// The source of the `w:drawing` whose `wp:docPr` id is `id`, if any.
+fn drawing_source(bytes: &[u8], id: u32) -> Option<String> {
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let id = id.to_string();
+    let found = parsed.descendants().find(|node| {
+        node.has_tag_name((W, "drawing"))
+            && node
+                .descendants()
+                .any(|d| d.has_tag_name((WP, "docPr")) && d.attribute("id") == Some(&id))
+    });
+    found.map(|node| xml[node.range()].to_string())
+}
+
+/// Moves and resizes the picture of run `run` of the first paragraph of
+/// `seed`, checks the layout after it, live and reopened, and that undo and
+/// redo give the package back byte for byte. Returns the session after the
+/// move and the package before and after it.
+fn check_move(seed: &[u8], run: usize, expected: &[&str]) -> (common::Session, Vec<u8>, Vec<u8>) {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let mut session = common::Session::new(common::load(seed));
+    let before = export(&session.document);
+    session.run(Box::new(TransformObjectCommand::new(
+        FloatingObjectTarget {
+            paragraph_index: 0,
+            run_index: run,
+            kind: FloatingObjectKind::Image,
+        },
+        FloatingObjectTransform {
+            x: 40.0,
+            y: 30.0,
+            width: 200.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+        },
+    )));
+    let after = export(&session.document);
+    assert_eq!(layout(&after), expected, "moved");
+    assert_eq!(layout(&export(&common::load(&after))), expected, "reopened");
+    session.undo();
+    assert_eq!(
+        common::part(&export(&session.document), "word/document.xml"),
+        common::part(&before, "word/document.xml"),
+        "undo"
+    );
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+    (session, before, after)
+}
+
+const MOVED_EXTENT: &str = r#"<wp:extent cx="1905000" cy="952500"/>"#;
+
+/// Moving and resizing a floating picture anchored among its run's text
+/// patches its frame where it is; the run's text stays around it.
+#[test]
+fn moving_a_picture_anchored_in_text_keeps_it_in_place() {
+    let seed = common::package(&one(), &[("a.png", common::png())]);
+    let (_, _, after) = check_move(&seed, 0, &["AB|1CDEF"]);
+    assert!(drawing_source(&after, 1).unwrap().contains(MOVED_EXTENT));
+}
+
+/// Moving the second picture from a shared source run patches only that
+/// picture. The first keeps its source and its place.
+#[test]
+fn moving_a_picture_in_a_run_of_two_keeps_the_other() {
+    let second = floating(2).replace(
+        r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        "<wp:wrapTopAndBottom/>",
+    );
+    let seed = common::package(
+        &body(&[t("AB"), floating(1), t("CD"), second, t("GH")]),
+        &[("a.png", common::png())],
+    );
+    let (mut session, before, after) = check_move(&seed, 1, &["AB|1CD|2GHEF"]);
+    assert_eq!(drawing_source(&after, 1), drawing_source(&before, 1));
+    let moved = drawing_source(&after, 2).unwrap();
+    assert!(moved.contains(MOVED_EXTENT), "{moved}");
+    assert!(moved.contains("<wp:wrapTopAndBottom/>"), "{moved}");
+    apply(&mut session, typing(1));
+    assert_eq!(layout(&export(&session.document)), ["AxB|1CD|2GHEF"]);
+}
+
+/// Moving a picture writes its paragraph again; a run of two pictures
+/// elsewhere in it keeps both as they were.
+#[test]
+fn moving_another_picture_leaves_a_run_of_two_as_it_was() {
+    let seed = common::package(
+        &format!(
+            "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+            [t("AB"), floating(1), t("CD"), floating(2), t("GH")].concat(),
+            floating(3)
+        ),
+        &[("a.png", common::png())],
+    );
+    let (_, before, after) = check_move(&seed, 2, &["AB|1CD|2GH|3"]);
+    for id in [1, 2] {
+        assert_eq!(
+            drawing_source(&after, id),
+            drawing_source(&before, id),
+            "{id}"
+        );
+    }
+    assert!(drawing_source(&after, 3).unwrap().contains(MOVED_EXTENT));
+}
+
+/// Undoing the move of a picture Word wrote with a VML fallback brings the
+/// fallback back.
+#[test]
+fn undoing_a_move_restores_the_vml_fallback() {
+    for (name, children, expected) in [
+        (
+            "in text",
+            vec![t("AB"), alternate(), t("CD")],
+            "AB|7<F>{V}CDEF",
+        ),
+        ("own run", vec![alternate()], "|7<F>{V}EF"),
+    ] {
+        let seed = common::package(&body(&children), &[("a.png", common::png())]);
+        let moved = expected.replace("<F>{V}", "");
+        let (_, _, after) = check_move(&seed, 0, &[moved.as_str()]);
+        assert!(
+            drawing_source(&after, 7).unwrap().contains(MOVED_EXTENT),
+            "{name}"
+        );
+    }
+}
+
+/// A picture written again without a change to its frame keeps its source.
+#[test]
+fn an_unchanged_picture_written_again_keeps_its_source() {
+    let seed = body(&[t("AB"), floating(1), inline(2), t("CD")]);
+    let mut session = common::Session::new(load(&seed));
+    let before = export(&session.document);
+    apply(&mut session, replace(1, 6, ""));
+    let after = export(&session.document);
+    assert_eq!(layout(&after), ["A|1DEF"]);
+    assert_eq!(drawing_source(&after, 1), drawing_source(&before, 1));
+}
+
+/// Other children Word writes in a run (a rendered page break, a shape with
+/// a fallback) do not keep an inline object in a run with text.
+#[test]
+fn an_inline_picture_among_other_run_children_leaves_the_text_to_the_run() {
+    for (name, children) in [
+        (
+            "rendered page break",
+            vec![
+                t("AB"),
+                floating(1),
+                inline(2),
+                "<w:lastRenderedPageBreak/>".into(),
+                t("CD"),
+            ],
+        ),
+        (
+            "alternate content",
+            vec![t("AB"), alternate(), inline(2), t("CD")],
+        ),
+    ] {
+        let document = load(&body(&children));
+        assert_eq!(
+            document.rendered_paragraph_text(0),
+            "AB\u{fffc}CDEF",
+            "{name}"
+        );
+        check(
+            &format!("{name}: typing"),
+            &body(&children),
+            typing(1),
+            gives(&[layout(&export(&document))[0]
+                .replacen('A', "Ax", 1)
+                .as_str()]),
+        );
+    }
+}
+
+/// The source of the first `mc:AlternateContent` block, if any.
+fn alternate_source(bytes: &[u8]) -> Option<String> {
+    let xml = common::part(bytes, "word/document.xml");
+    let parsed = roxmltree::Document::parse(&xml).unwrap();
+    let found = parsed
+        .descendants()
+        .find(|node| node.has_tag_name((MC, "AlternateContent")));
+    found.map(|node| xml[node.range()].to_string())
+}
+
+/// Moving one picture writes its paragraph again; a picture Word wrote with
+/// a VML fallback elsewhere in it keeps the fallback, which still describes
+/// it.
+#[test]
+fn moving_another_picture_keeps_a_vml_fallback() {
+    for (name, children, expected) in [
+        (
+            "in text",
+            vec![t("AB"), alternate(), t("CD")],
+            "AB|7<F>{V}CD|3",
+        ),
+        ("own run", vec![alternate()], "|7<F>{V}|3"),
+    ] {
+        let seed = common::package(
+            &format!(
+                "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+                children.concat(),
+                floating(3)
+            ),
+            &[("a.png", common::png())],
+        );
+        let (_, before, after) = check_move(&seed, 1, &[expected]);
+        assert_eq!(
+            alternate_source(&after),
+            alternate_source(&before),
+            "{name}"
+        );
+        assert!(
+            drawing_source(&after, 3).unwrap().contains(MOVED_EXTENT),
+            "{name}"
+        );
+    }
+}
+
+/// A text box and a picture in one run with text: moving the picture
+/// patches it where it is and leaves the text box to the run.
+#[test]
+fn moving_a_picture_beside_a_text_box_keeps_both() {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let seed = body(&[t("AB"), text_box(&t("in")), t("CD"), floating(1), t("GH")]);
+    let mut session = common::Session::new(load(&seed));
+    let before = export(&session.document);
+    // The reader holds the picture and the text after it as a run of their
+    // own.
+    let run_index = session
+        .document
+        .paragraph(0)
+        .unwrap()
+        .runs
+        .iter()
+        .position(|run| run.image.is_some())
+        .unwrap();
+    session.run(Box::new(TransformObjectCommand::new(
+        FloatingObjectTarget {
+            paragraph_index: 0,
+            run_index,
+            kind: FloatingObjectKind::Image,
+        },
+        FloatingObjectTransform {
+            x: 40.0,
+            y: 30.0,
+            width: 200.0,
+            height: 100.0,
+            rotation_deg: 0.0,
+        },
+    )));
+    let after = export(&session.document);
+    for bytes in [after.clone(), export(&common::load(&after))] {
+        let body = &layout(&bytes)[0];
+        assert!(body.starts_with("AB|9in"), "{body}");
+        assert!(body.ends_with("CD|1GHEF"), "{body}");
+        assert_eq!(alternate_source(&bytes), alternate_source(&before));
+        assert!(drawing_source(&bytes, 1).unwrap().contains(MOVED_EXTENT));
+    }
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
+    apply(&mut session, typing(1));
+    let typed = &layout(&export(&session.document))[0];
+    assert!(typed.starts_with("AxB|9in"), "{typed}");
+    assert!(typed.ends_with("CD|1GHEF"), "{typed}");
+}
+
+#[test]
+fn reanchoring_a_picture_keeps_another_objects_fallback() {
+    use jade_docx_editor::commands::transform_object::TransformObjectCommand;
+    use jade_docx_editor::word_document::{
+        FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
+    };
+
+    let picture_paragraph = |bytes: &[u8]| {
+        let xml = common::part(bytes, "word/document.xml");
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        parsed
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name((W, "body")))
+            .unwrap()
+            .children()
+            .filter(|node| node.has_tag_name((W, "p")))
+            .position(|paragraph| {
+                paragraph.descendants().any(|node| {
+                    node.has_tag_name((
+                        "http://schemas.openxmlformats.org/drawingml/2006/picture",
+                        "pic",
+                    ))
+                })
+            })
+    };
+    let box_children = format!("<w:r>{}</w:r>", text_box(&t("box")));
+    for (source_children, destination_children) in
+        [(&box_children[..], ""), ("", &box_children[..])]
+    {
+        let seed = common::package(
+            &format!(
+                "<w:p><w:r>{}</w:r>{source_children}</w:p><w:p><w:r>{}</w:r>{destination_children}</w:p>",
+                floating(1),
+                t("destination"),
+            ),
+            &[("a.png", common::png())],
+        );
+        let mut session = common::Session::new(common::load(&seed));
+        let destination = (1..session.document.paragraph_count())
+            .find(|&index| session.document.is_body_paragraph_surface(index))
+            .unwrap();
+        let before = export(&session.document);
+        let original_box = alternate_source(&before).unwrap();
+
+        session.run(Box::new(
+            TransformObjectCommand::new(
+                FloatingObjectTarget {
+                    paragraph_index: 0,
+                    run_index: 0,
+                    kind: FloatingObjectKind::Image,
+                },
+                FloatingObjectTransform {
+                    x: 40.0,
+                    y: 30.0,
+                    width: 200.0,
+                    height: 100.0,
+                    rotation_deg: 0.0,
+                },
+            )
+            .with_anchor_paragraph(destination),
+        ));
+        let after = export(&session.document);
+        assert_eq!(
+            alternate_source(&after).as_deref(),
+            Some(original_box.as_str())
+        );
+        assert_eq!(picture_paragraph(&after), Some(1));
+
+        session.undo();
+        let restored = export(&session.document);
+        assert_eq!(
+            alternate_source(&restored).as_deref(),
+            Some(original_box.as_str())
+        );
+        assert_eq!(picture_paragraph(&restored), Some(0));
+        session.redo();
+        assert_eq!(
+            alternate_source(&export(&session.document)).as_deref(),
+            Some(original_box.as_str())
+        );
+    }
+}
+
+/// A picture in both branches of an `mc:AlternateContent` block, the fallback
+/// a DrawingML drawing too.
+fn alternate_both() -> String {
+    format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        floating(1),
+        floating(2)
+    )
+}
+
+/// A block holding a drawing in both branches is one object at one offset:
+/// after a move, typing before it leaves it after the text it followed.
+#[test]
+fn a_drawing_in_both_alternate_branches_keeps_its_offset() {
+    let seed = common::package(
+        &body(&[t("AB"), alternate_both(), t("CD")]),
+        &[("a.png", common::png())],
+    );
+    let document = common::load(&seed);
+    let run = &document.paragraph(0).unwrap().runs[0];
+    assert_eq!(run.object_offsets(), [2]);
+    let (mut session, _, _) = check_move(&seed, 0, &["AB|1CDEF"]);
+    apply(&mut session, typing(1));
+    assert_eq!(layout(&export(&session.document)), ["AxB|1CDEF"]);
+}
+
+/// Undoing a deletion before such a block in a run of its own text gives
+/// the package back byte for byte.
+#[test]
+fn undoing_backspace_before_a_drawing_in_both_alternate_branches() {
+    let seed = format!(
+        "<w:p><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+        [t("AB"), alternate_both()].concat(),
+        inline(3),
+        t("CD"),
+        t("EF")
+    );
+    check("backspace", &seed, backspace(1), gives(&["B|1<F>|2|3CDEF"]));
+}
+
+/// A floating wps text box (docPr 9) whose content is `inner`, with a VML
+/// fallback text box.
+fn text_box(inner: &str) -> String {
+    let choice = format!(
+        r#"<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251670000" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="9" name="Text Box 9"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r>{inner}</w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+    );
+    let fallback = format!(
+        r##"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="tb9" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:251670000"><v:textbox><w:txbxContent><w:p><w:r>{inner}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"##
+    );
+    format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
+    )
+}
+
+#[test]
+fn undo_restores_the_ordered_controls_of_a_mixed_drawing_run() {
+    let symbol = r#"<w:sym w:font="Symbol" w:char="F041"/>"#;
+    let rendered_break = "<w:lastRenderedPageBreak/>";
+    for (control, command) in [
+        (symbol, typing(1)),
+        (symbol, backspace(1)),
+        (rendered_break, backspace(1)),
+        (rendered_break, bold(1, 3)),
+    ] {
+        let seed = body(&[t("AB"), control.into(), floating(1), t("CD")]);
+        let mut session = common::Session::new(load(&seed));
+        let before = export(&session.document);
+        apply(&mut session, command.clone());
+        let after = export(&session.document);
+        session.undo();
+        let restored = export(&session.document);
+        assert_eq!(
+            common::part(&restored, "word/document.xml"),
+            common::part(&before, "word/document.xml"),
+            "{control} {command}",
+        );
+        assert!(restored == before, "{control} {command}: original package");
+        session.redo();
+        assert!(
+            export(&session.document) == after,
+            "{control} {command}: redo"
+        );
+    }
+}
+
+#[test]
+fn live_edits_keep_word_symbols_with_their_authored_font() {
+    let symbol = r#"<w:sym w:font="Symbol" w:char="F041"/>"#;
+    for (leading_text, command) in [
+        ("AB", typing(1)),
+        ("AB", backspace(1)),
+        ("AB", bold(2, 5)),
+        ("AB", enter(1)),
+        ("Aı", upper(0, 6)),
+    ] {
+        let seed = body(&[t(leading_text), symbol.into(), floating(1), t("CD")]);
+        let mut session = common::Session::new(load(&seed));
+        let before = export(&session.document);
+        apply(&mut session, command.clone());
+        let after = export(&session.document);
+        for bytes in [&after, &export(&common::load(&after))] {
+            let xml = common::part(bytes, "word/document.xml");
+            assert_eq!(xml.matches("<w:sym ").count(), 1, "{command}: {xml}");
+            assert!(xml.contains(symbol), "{command}: {xml}");
+        }
+        session.undo();
+        assert!(export(&session.document) == before, "{command}: undo");
+        session.redo();
+        assert!(export(&session.document) == after, "{command}: redo");
+    }
+
+    let seed = body(&[t("AB"), symbol.into(), floating(1), t("CD")]);
+    let mut session = common::Session::new(load(&seed));
+    apply(&mut session, replace(2, 5, "X"));
+    let xml = common::part(&export(&session.document), "word/document.xml");
+    assert!(!xml.contains("<w:sym "), "{xml}");
 }

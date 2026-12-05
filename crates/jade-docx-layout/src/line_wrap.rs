@@ -5257,7 +5257,9 @@ impl WrappedLine {
         let style = crate::font_resolver::resolve_run_style_for_wrap(Some(properties), None);
         let (ascent, descent) =
             crate::line_metrics::word_font_vertical_metrics_px(&style.font_descriptor_latin_ascii)?;
-        let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(properties)));
+        let border = points_to_px(crate::line_metrics::word_run_border_extent_pt(Some(
+            properties,
+        )));
         Some((ascent + border, descent + border))
     }
 
@@ -5365,10 +5367,14 @@ impl WrappedLine {
                     }
                 }
                 LineBreakKind::Hard(_) => {
-                    if let Some(height) = style.windows_empty_break_line_multiple.and_then(|multiple| {
-                        self.empty_break_font_box_px()
-                            .map(|(ascent, descent)| (ascent + descent) * multiple)
-                    }) {
+                    if let Some(height) =
+                        style
+                            .windows_empty_break_line_multiple
+                            .and_then(|multiple| {
+                                self.empty_break_font_box_px()
+                                    .map(|(ascent, descent)| (ascent + descent) * multiple)
+                            })
+                    {
                         return height.max(points_to_px(1.0));
                     }
                 }
@@ -5921,6 +5927,8 @@ pub struct FloatExclusion {
     pub wrap_text: WrapTextSide,
     /// This exclusion came from a drawing's `wp:wrapSquare`.
     pub square_drawing: bool,
+    /// Physical horizontal extent of a page-fixed full-width wrap.
+    pub fixed_wrap_span: Option<(f64, f64)>,
     /// Absolute contour for tight/through wrapping. Invalid contours fall back
     /// to the rectangular bounds above.
     pub polygon: Option<FloatWrapPolygon>,
@@ -7702,6 +7710,9 @@ pub struct InlineCluster {
     /// Whether Word permits this punctuation character to extend past the
     /// right text extent for the parent run's East-Asian editing language.
     pub can_hang_line_end: bool,
+    /// This grapheme begins a source text run in the Mac Word 2010 layout,
+    /// where the boundary can limit punctuation compression.
+    pub starts_text_run: bool,
     /// Auto spacing (autoSpaceDE/DN) set before and after this cluster's
     /// glyph, inside its width; Word for Mac narrows it to fit a line.
     pub auto_space_leading: f64,
@@ -8462,6 +8473,7 @@ impl InlineCluster {
             forbid_line_start,
             forbid_line_end,
             can_hang_line_end: false,
+            starts_text_run: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -8490,6 +8502,7 @@ impl InlineCluster {
             forbid_line_start,
             forbid_line_end,
             can_hang_line_end: false,
+            starts_text_run: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: Some(layout),
@@ -8508,6 +8521,7 @@ impl InlineCluster {
             forbid_line_start: false,
             forbid_line_end: false,
             can_hang_line_end: false,
+            starts_text_run: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -8526,6 +8540,7 @@ impl InlineCluster {
             forbid_line_start: false,
             forbid_line_end: false,
             can_hang_line_end: false,
+            starts_text_run: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -9792,6 +9807,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.bidi
         && !paragraph_style.float_line_segments.is_empty();
+    let preserve_punctuation_run_boundaries = mac_punctuation_compression_enabled(paragraph_style)
+        && paragraph_style.east_asian_rules.compatibility_mode == Some(14);
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
@@ -10541,6 +10558,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             let glyph_total_width;
             let fit_total_width;
             let is_whitespace = is_whitespace_text(grapheme);
+            let starts_text_run = preserve_punctuation_run_boundaries && rel_offset == 0;
             let auto_space;
             let cluster_layout = loop {
                 let (font_slot, font_desc, font_desc_hash, font_desc_id) =
@@ -10855,6 +10873,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         candidate_overflow,
                         effective_available - current_width,
                         mac_punctuation_compression_enabled(paragraph_style),
+                        starts_text_run,
                     );
                 // A character that may not start a line stays at this line's
                 // end when it can hang there (`w:overflowPunct`) or, in a
@@ -10901,6 +10920,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                 candidate_width,
                                 candidate_auto_space_leading,
                                 true,
+                                starts_text_run,
                             )
                             .shrink()
                         } else {
@@ -11179,6 +11199,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 cluster_layout,
             );
             (cluster.auto_space_leading, cluster.auto_space_trailing) = auto_space;
+            cluster.starts_text_run = starts_text_run;
             cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
                 single_char(grapheme).is_some_and(|character| char_set_contains(set, character))
             });
@@ -11523,6 +11544,7 @@ fn punctuation_pair_blank_width(left: &InlineCluster, right: &InlineCluster) -> 
             b.adjusted_glyph_width,
         ),
         right.width,
+        right.starts_text_run,
     )
     .0
 }
@@ -11558,10 +11580,17 @@ fn punctuation_pair_blank(
     left: (&str, ScriptCategory, u64, f64),
     right: (&str, ScriptCategory, u64, f64),
     right_width: f64,
+    starts_text_run: bool,
 ) -> (f64, f64) {
     let (left_text, left_script, left_font, left_glyph) = left;
     let (right_text, right_script, right_font, right_glyph) = right;
     if left_font != right_font {
+        return (0.0, 0.0);
+    }
+    // Word for Mac's math.docx keeps the gap after a period and before an
+    // opening bracket where the gap straddles two runs. The Word 2013 layout
+    // still narrows the gap before an opening bracket (scroll-offset-repro).
+    if starts_text_run && (left_text == "。" || punctuation_blank_before(right_text)) {
         return (0.0, 0.0);
     }
     // A character that contributes a punctuation blank cannot itself qualify
@@ -11657,10 +11686,12 @@ impl MacSqueezeBudget {
         right_width: f64,
         right_auto_space_leading: f64,
         punctuation: bool,
+        starts_text_run: bool,
     ) {
         if punctuation {
             if let Some(left_side) = punctuation_side(left) {
-                self.punctuation_shrink += punctuation_pair_blank(left_side, right, right_width).0;
+                self.punctuation_shrink +=
+                    punctuation_pair_blank(left_side, right, right_width, starts_text_run).0;
             }
         }
         if right.1 == ScriptCategory::EastAsia {
@@ -11697,6 +11728,7 @@ fn mac_squeeze_budget(clusters: &[InlineCluster], punctuation: bool) -> MacSquee
                 pair[1].width,
                 pair[1].auto_space_leading,
                 punctuation,
+                pair[1].starts_text_run,
             );
         } else {
             budget.add_auto_space(pair[0].auto_space_trailing + pair[1].auto_space_leading);
@@ -11728,6 +11760,7 @@ fn mac_squeeze_budget_with(
     candidate_width: f64,
     candidate_auto_space_leading: f64,
     punctuation: bool,
+    candidate_starts_run: bool,
 ) -> MacSqueezeBudget {
     let mut budget = mac_squeeze_budget(clusters, punctuation);
     if let Some(last) = clusters.last() {
@@ -11737,6 +11770,7 @@ fn mac_squeeze_budget_with(
             candidate_width,
             candidate_auto_space_leading,
             punctuation,
+            candidate_starts_run,
         );
     }
     budget
@@ -11764,6 +11798,7 @@ fn mac_squeeze_admits(
     overflow: f64,
     slack: f64,
     punctuation: bool,
+    candidate_starts_run: bool,
 ) -> bool {
     let trailing_whitespace = clusters
         .iter()
@@ -11783,8 +11818,17 @@ fn mac_squeeze_admits(
         candidate_width,
         candidate_auto_space_leading,
         punctuation,
+        candidate_starts_run,
     );
-    let shrink = budget.shrink();
+    // Word for Mac uses the blanks between characters to decide whether to
+    // keep the candidate. The blank before a centred mark at the start is
+    // still available when placing the characters of the completed line.
+    let leading_blank = if punctuation {
+        clusters.first().map_or(0.0, line_start_centred_blank)
+    } else {
+        0.0
+    };
+    let shrink = budget.shrink() - leading_blank;
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
     }
@@ -14773,6 +14817,7 @@ mod float_exclusion_tests {
             left,
             right,
             wrap_text: WrapTextSide::BothSides,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         }
@@ -14791,6 +14836,7 @@ mod float_exclusion_tests {
             left,
             right,
             wrap_text,
+            fixed_wrap_span: None,
             square_drawing: false,
             polygon: None,
         }
@@ -14813,6 +14859,7 @@ mod float_exclusion_tests {
         set_word_layout_platform(WordLayoutPlatform::Windows);
         let table = excl(0.0, 48.0, 36.0, 160.0);
         let drawing = FloatExclusion {
+            fixed_wrap_span: None,
             square_drawing: true,
             ..table.clone()
         };
@@ -19521,6 +19568,7 @@ mod tests {
                     left: 100.0,
                     right: 200.0,
                     wrap_text: WrapTextSide::BothSides,
+                    fixed_wrap_span: None,
                     square_drawing: false,
                     polygon: None,
                 }],
@@ -22035,6 +22083,61 @@ mod tests {
                 k - 1,
                 "k={k} commas={commas:?} refuses at {refused}"
             );
+        }
+    }
+
+    #[test]
+    fn mac_squeeze_keeps_math_textbox_paragraph_line_breaks() {
+        let style = mac_punctuation_test_style();
+        for (text, width, first_line_chars) in [
+            (
+                "・図と同じ扱いで、任意の位置に配置するときは、右クリック",
+                258.88,
+                25,
+            ),
+            (
+                "・任意の位置に配置するときは、あらかじめ数式を作成しておき",
+                255.20,
+                24,
+            ),
+        ] {
+            assert_eq!(
+                mac_squeeze_first_line(text, 25, 25.0 * 10.5 - width, &style),
+                first_line_chars,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_squeeze_respects_text_run_boundaries() {
+        let ctx = TestContext::new(10.5);
+        let mut style = mac_punctuation_test_style();
+        style.east_asian_rules.compatibility_mode = Some(14);
+        for (before, after, expected) in [
+            (
+                "開いて、そこにコピー＆ペーストする。",
+                "テキストボックスの囲み線は",
+                "開いて、そこにコピー＆ペーストする。テキストボ",
+            ),
+            (
+                "ックスの囲み線は、右クリック‐",
+                "「オブジェクトの書式設定」－「色と線」で",
+                "ックスの囲み線は、右クリック‐「オブジェクトの",
+            ),
+        ] {
+            let text = format!("{before}{after}");
+            let runs = [
+                make_run(before),
+                RunStyle {
+                    start: before.len(),
+                    end: text.len(),
+                    ..make_run(after)
+                },
+            ];
+            let lines = wrap_text_into_lines(&ctx, &text, &runs, 0.0, &style, 0, 244.70).unwrap();
+            let first_line: String = lines[0].clusters.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(first_line, expected);
         }
     }
 
