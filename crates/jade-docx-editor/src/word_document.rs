@@ -48707,6 +48707,7 @@ impl WordDocument {
         enclosing: EnclosingRevisions,
     ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
         let run_id = run.node_id?;
+        Self::lift_run_out_of_decided_revision(doc, &mut container, run);
         let enclosing = enclosing.within(&container.name);
         let deleted_mark = run.revision.as_ref().filter(|mark| mark.is_deletion());
         for child in container.children.iter_mut() {
@@ -48790,6 +48791,70 @@ impl WordDocument {
             }
         }
         None
+    }
+
+    /// Takes what holds `run` out of a revision wrapper among `container`'s
+    /// children that its mark no longer calls for, as a rejected deletion or
+    /// an accepted insertion leaves it. The wrapper keeps the runs before it,
+    /// and a copy of it the runs after it. A paragraph's own wrappers are
+    /// rebuilt from the marks on every sync; a container's are kept as
+    /// written, and a decided one stayed around its run.
+    fn lift_run_out_of_decided_revision(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run: &Run,
+    ) {
+        let Some(run_id) = run.node_id else {
+            return;
+        };
+        let holds = |node: &XmlNode| {
+            matches!(node, XmlNode::Element(element)
+                if element.id == run_id || Self::element_contains_run_id(element, run_id))
+        };
+        loop {
+            let Some(index) = container.children.iter().position(|child| {
+                let XmlNode::Element(element) = child else {
+                    return false;
+                };
+                let wanted = match element.name.as_str() {
+                    "w:del" | "w:moveFrom" => {
+                        run.revision.as_ref().is_some_and(|m| m.is_deletion())
+                    }
+                    "w:ins" | "w:moveTo" => run
+                        .revision
+                        .as_ref()
+                        .is_some_and(|mark| mark.insertion_layer().is_some()),
+                    _ => return false,
+                };
+                !wanted && Self::element_contains_run_id(element, run_id)
+            }) else {
+                return;
+            };
+            let XmlNode::Element(mut wrapper) = container.children.remove(index) else {
+                unreachable!("the wrapper is an element");
+            };
+            let Some(held) = wrapper.children.iter().position(holds) else {
+                unreachable!("the wrapper holds the run");
+            };
+            let after = wrapper.children.split_off(held + 1);
+            let held = wrapper.children.pop().expect("the run's holder");
+            let has_element =
+                |nodes: &[XmlNode]| nodes.iter().any(|node| matches!(node, XmlNode::Element(_)));
+            let mut replacement = Vec::new();
+            let after = has_element(&after).then(|| {
+                doc.create_element_preserving_child_ids(
+                    wrapper.name.clone(),
+                    wrapper.attributes.clone(),
+                    after,
+                )
+            });
+            if has_element(&wrapper.children) {
+                replacement.push(XmlNode::Element(wrapper));
+            }
+            replacement.push(held);
+            replacement.extend(after.map(XmlNode::Element));
+            container.children.splice(index..index, replacement);
+        }
     }
 
     /// Removes the `w:r` elements of a kept run container that an edit

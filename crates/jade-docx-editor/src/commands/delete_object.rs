@@ -7,6 +7,8 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 pub struct DeleteObjectCommand {
     target: FloatingObjectTarget,
+    /// Whether a recording revision session marks the object deleted.
+    tracked: bool,
     undo: Option<ParagraphRangeUndo>,
     previous_selection: Option<SelectionRange>,
 }
@@ -15,8 +17,20 @@ impl DeleteObjectCommand {
     pub fn new(target: FloatingObjectTarget) -> Self {
         Self {
             target,
+            tracked: true,
             undo: None,
             previous_selection: None,
+        }
+    }
+
+    /// Removes the object outright even while changes are tracked, for an
+    /// edit that only moves it elsewhere (grouping and ungrouping, which
+    /// Word does not record as revisions): marked deleted, it stayed beside
+    /// its new copy, and rejecting every change gave it back twice.
+    pub fn untracked(target: FloatingObjectTarget) -> Self {
+        Self {
+            tracked: false,
+            ..Self::new(target)
         }
     }
 
@@ -73,10 +87,13 @@ impl Command for DeleteObjectCommand {
         }
         // With changes tracked, Word marks the object deleted, and removes
         // outright only one the author inserted with changes tracked.
-        let tracked = ctx
-            .document
-            .tracked_object_deletion(self.target)
-            .map_err(CommandError::Custom)?;
+        let tracked = if self.tracked {
+            ctx.document
+                .tracked_object_deletion(self.target)
+                .map_err(CommandError::Custom)?
+        } else {
+            None
+        };
         if tracked == Some(TrackedObjectDeletion::AlreadyDeleted) {
             return Err(CommandError::Custom(
                 "the object is already marked deleted".into(),
