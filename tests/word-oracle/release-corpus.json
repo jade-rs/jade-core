@@ -62030,6 +62030,22 @@
     {
       "fixture": "word-windows-edge-mixed-line-short-vertical-vertical-split-exact-clear12",
       "docx_sha256": "d3bafc59dbc41ccf314d37d7fa0c7b35efc53c469c0782d5f7cfce269bd2e0c6"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-auto",
+      "docx_sha256": "74061b68e411bc90d7f479b849ec483133a5b2f6b2c1be5363c5b57728ead817"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-picture-same-exact",
+      "docx_sha256": "5bf37dd84c7aaeea23ed1415874f21c4b7b2886c6c42bf1980bd8a7e182e4c3e"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-auto",
+      "docx_sha256": "2455cffb48e1a89c811648656406ac46da9573645eed201ee2b336e4b0e43ca9"
+    },
+    {
+      "fixture": "word-windows-edge-picture-first-vertical-control-shape-same-exact",
+      "docx_sha256": "6fd1310ce3cc6b8d9b998a4ccf032d726a4f9875eac8252016eb32a4bbd7867e"
     }
   ]
 }

@@ -34,9 +34,27 @@ def mixed_vertical_wrap_control_variants():
         yield name, companion, 'square', 'none', timing, rule, '11'
 
 
-def generate_mixed_vertical_wrap_cases(output, variants, fixtures=FIXTURES):
+def picture_first_vertical_variants():
+    companions = (
+        ('shape', 'none'), ('shape', 'square'),
+        ('picture', 'none'), ('picture', 'vertical'),
+    )
+    for (companion, other_wrap), timing, rule, flags in product(
+        companions, ('same', 'split'), ('exact', 'auto'), ('00', '11'),
+    ):
+        name = f'word-windows-edge-picture-first-vertical-{companion}-{other_wrap}-{timing}-{rule}-flags{flags}'
+        yield name, companion, 'vertical', other_wrap, timing, rule, flags
+
+
+def picture_first_square_controls(timing):
+    for companion, rule in product(('shape', 'picture'), ('exact', 'auto')):
+        name = f'word-windows-edge-picture-first-vertical-control-{companion}-{timing}-{rule}'
+        yield name, companion, 'square', 'none', timing, rule, '11'
+
+
+def generate_mixed_vertical_wrap_cases(output, variants, fixtures=FIXTURES, *, primary='shape'):
     for name, companion, first_wrap, other_wrap, timing, rule, flags in variants():
-        variant = (name, f'shape-{companion}', 'none', 'same', flags, (117, 72, 134, 85), 15, (42, 42))
+        variant = (name, f'{primary}-{companion}', 'none', 'same', flags, (117, 72, 134, 85), 15, (42, 42))
         parts = mixed_drawing_document(fixtures, variant)
 
         def content(paragraph):
