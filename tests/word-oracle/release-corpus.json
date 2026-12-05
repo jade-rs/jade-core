@@ -64286,6 +64286,46 @@
     {
       "fixture": "word-windows-continuous-text-page-short-leading-equal-214",
       "docx_sha256": "293811ba88c1fb7052b24cb41da7b2b949f11c0821b5b928f9d74f17a4753568"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-after-column-equal-238",
+      "docx_sha256": "b6ebe0f153452e7cabf498038996a8c1108df87b5c165bdfb72f0d3730f37b62"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-after-column-unequal-238",
+      "docx_sha256": "67aace444d9c156badb3baef53a0ddfd60e3bb3116025884e57293287a2369fb"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-equal-196",
+      "docx_sha256": "5896fe61009af8232032e58e8f39d471d516a5a1a12d34529b62d86782ca41d4"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-equal-212",
+      "docx_sha256": "7a013856f93155b1b6261766d77a091785bdb57e310160108520cfbc0d125052"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-equal-238",
+      "docx_sha256": "774e8d55439b4ded691c8271520932de16b4b2df55542e76ae3c9740839b8ee6"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-unequal-196",
+      "docx_sha256": "2e66867d8b3c880d7dbeb1735aed7cb9ad42030417af0d986238a37f62472459"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-unequal-212",
+      "docx_sha256": "980cb044d857fd5f4e30a6d425d1e3ad5ddeb50b83a9b1c2f41f3dea6aa4e7c1"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-unequal-238",
+      "docx_sha256": "35dd7b28352b0ab17d0164a62d22917b803e9d2ccdd62b4f9119988d054ef8a8"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-equal-182",
+      "docx_sha256": "32d79c011b7ef6f08d9080e571e78f0fab3511302cca633516d999ad8b0edde6"
+    },
+    {
+      "fixture": "word-windows-text-page-three-columns-direct-unequal-182",
+      "docx_sha256": "129bbedbfcb8e84bae177b1f7c149882a276f7ae13647c3c9ca7ef1f2c5e56ea"
     }
   ]
 }
