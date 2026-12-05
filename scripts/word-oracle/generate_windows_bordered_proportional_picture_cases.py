@@ -81,8 +81,23 @@ def unequal_picture_column_variants(*, controls):
                 yield case, widths
 
 
+def unequal_picture_column_boundary_variants():
+    for layout, widths in UNEQUAL_PICTURE_COLUMN_WIDTHS.items():
+        for case in column_picture_border_variants(layout, (160, 166, 182)):
+            yield case, widths
+
+
+def unequal_picture_column_split_variants():
+    for layout in ('narrow-wide', 'narrow-medium'):
+        for name, seed, mode, height in column_picture_border_variants(layout, (147, 166)):
+            if mode != 'bottom':
+                name = name.replace(f'-{layout}-page-', f'-{layout}-split-page-')
+                yield (name, seed, mode, height), UNEQUAL_PICTURE_COLUMN_WIDTHS[layout]
+
+
 def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
+    disable_widow_control=False,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -128,10 +143,10 @@ def generate_bordered_pictures(
             page_width = {'wide-columns': 18400, 'three-columns': 17400}.get(column_layout)
             if page_width is not None:
                 xml = xml.replace('<w:pgSz w:w="12240"', f'<w:pgSz w:w="{page_width}"', 1)
-            if column_layout == 'split-columns':
-                picture_text = xml.index('Paint order sample line 2')
-                properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
-                xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
+        if column_layout == 'split-columns' or disable_widow_control:
+            picture_text = xml.index('Paint order sample line 2')
+            properties_end = xml.rindex('<w:pPr>', 0, picture_text) + len('<w:pPr>')
+            xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name

@@ -2019,7 +2019,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         aligned_picture_border_variants, bordered_picture_variants, column_picture_border_variants,
         is_border_fit_regression,
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
-        small_picture_border_variants, unequal_picture_column_variants,
+        small_picture_border_variants, unequal_picture_column_boundary_variants,
+        unequal_picture_column_split_variants, unequal_picture_column_variants,
     )
 
     for group, digest, cases in (
@@ -2044,6 +2045,10 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _ in unequal_picture_column_variants(controls=True))),
         ('proportional-picture-border-unequal-fit', '86604e52ea0b6596f24f8210629d4356543da31a7eebf7158c9a28094fa3fd04',
          (case for case, _ in unequal_picture_column_variants(controls=False))),
+        ('proportional-picture-border-unequal-boundaries', '0825eb27e270cdf5d28ba543009c489a6567fa4dd71164e386c3e1f705183a13',
+         (case for case, _ in unequal_picture_column_boundary_variants())),
+        ('proportional-picture-border-unequal-split', '154e7f8b5b851926520dc12d59eabe8c5a83741a7bcc0bf771a55fd5cf159c4e',
+         (case for case, _ in unequal_picture_column_split_variants())),
     ):
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
