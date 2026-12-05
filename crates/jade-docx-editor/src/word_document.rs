@@ -35825,22 +35825,15 @@ impl WordDocument {
         let mut before = Vec::new();
         let mut after = Vec::new();
         let mut seen = 0usize;
-        let mut index = 0usize;
+        let mut children = children.into_iter();
         let mut after_ppr: Option<XmlNode> = None;
 
-        while index < children.len() {
-            let child = children[index].clone();
-            if matches!(&child, XmlNode::Element(element) if element.name == "w:pPr") {
-                before.push(child.clone());
-                after_ppr = Some(child);
-                index += 1;
-                continue;
-            }
-
-            if let Some((field_nodes, field_len, consumed)) = group_fields
-                .then(|| Self::take_field_group(&children[index..]))
+        while !children.as_slice().is_empty() {
+            if let Some((field_len, consumed)) = group_fields
+                .then(|| Self::measure_field_group(children.as_slice()))
                 .flatten()
             {
+                let field_nodes = children.by_ref().take(consumed);
                 if display_offset <= seen {
                     if after.is_empty() {
                         if let Some(ppr) = after_ppr.take() {
@@ -35852,11 +35845,16 @@ impl WordDocument {
                     before.extend(field_nodes);
                 }
                 seen += field_len;
-                index += consumed;
                 continue;
             }
 
-            let child_len = display_len(&child);
+            let child = children.next().expect("a paragraph child remains");
+            if matches!(&child, XmlNode::Element(element) if element.name == "w:pPr") {
+                before.push(child.clone());
+                after_ppr = Some(child);
+                continue;
+            }
+
             if display_offset <= seen {
                 if after.is_empty() {
                     if let Some(ppr) = after_ppr.take() {
@@ -35864,7 +35862,11 @@ impl WordDocument {
                     }
                 }
                 after.push(child);
-            } else if display_offset >= seen + child_len {
+                continue;
+            }
+
+            let child_len = display_len(&child);
+            if display_offset >= seen + child_len {
                 before.push(child);
             } else {
                 let local_offset = display_offset - seen;
@@ -35882,7 +35884,6 @@ impl WordDocument {
                 }
             }
             seen += child_len;
-            index += 1;
         }
 
         if after.is_empty() {
@@ -35936,7 +35937,7 @@ impl WordDocument {
         let mut seen = 0;
         let mut index = 0;
         while index < nodes.len() {
-            if let Some((_, len, consumed)) = Self::take_field_group(&nodes[index..]) {
+            if let Some((len, consumed)) = Self::measure_field_group(&nodes[index..]) {
                 seen += len;
                 index += consumed;
             } else {
@@ -35947,7 +35948,7 @@ impl WordDocument {
         seen
     }
 
-    fn take_field_group(nodes: &[XmlNode]) -> Option<(Vec<XmlNode>, usize, usize)> {
+    fn measure_field_group(nodes: &[XmlNode]) -> Option<(usize, usize)> {
         let XmlNode::Element(first) = nodes.first()? else {
             return None;
         };
@@ -35973,7 +35974,7 @@ impl WordDocument {
                             result_start
                                 .map_or(0, |start| Self::grouped_display_len(&nodes[start..idx]))
                         });
-                    return Some((nodes[..=idx].to_vec(), len, idx + 1));
+                    return Some((len, idx + 1));
                 }
             } else if depth == 1 {
                 if Self::run_has_field_char(element, "separate") {
@@ -69257,11 +69258,11 @@ mod tests {
         ] {
             let raw = DocxXmlDocument::parse(&format!("<w:p>{xml}</w:p>")).unwrap();
             let children = &raw.root().children;
-            let (_, len, consumed) = WordDocument::take_field_group(children).unwrap();
+            let (len, consumed) = WordDocument::measure_field_group(children).unwrap();
             assert_eq!(len, expected);
             assert_eq!(consumed, children.len());
             assert_eq!(WordDocument::grouped_display_len(children), expected);
-            assert!(WordDocument::take_field_group(&children[..children.len() - 1]).is_none());
+            assert!(WordDocument::measure_field_group(&children[..children.len() - 1]).is_none());
             for offset in [0, expected] {
                 let (before, after) = WordDocument::split_paragraph_children_at_display_offset(
                     children.clone(),
@@ -69281,9 +69282,8 @@ mod tests {
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> DATE </w:instrText></w:r>{inner}<w:r><w:instrText> \@ yyyy </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2030</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
         );
         let raw = DocxXmlDocument::parse(&format!("<w:p>{field}</w:p>")).unwrap();
-        let (group, len, consumed) = WordDocument::take_field_group(&raw.root().children).unwrap();
+        let (len, consumed) = WordDocument::measure_field_group(&raw.root().children).unwrap();
         assert_eq!(consumed, raw.root().children.len());
-        assert_eq!(group.len(), raw.root().children.len());
         assert_eq!(len, 4);
         for role in [HeaderFooterRole::Header, HeaderFooterRole::Footer] {
             for variant in [
