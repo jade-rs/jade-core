@@ -1993,6 +1993,18 @@ def check_proportional_page_fit(output_dir, native_executable, system_fonts):
     )
 
 
+def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
+    from generate_windows_kept_proportional_picture_cases import (
+        is_keep_lines_regression, kept_picture_line_variants,
+    )
+
+    check_continuous_text_break_capture(
+        'proportional-picture-keep-controls', 'a7aba80535b63ed17373ec86b8b83b2a33a32040f7233969886d25a913fd0419',
+        (case for case in kept_picture_line_variants() if not is_keep_lines_regression(case)),
+        output_dir, native_executable, system_fonts, total_pictures=2,
+    )
+
+
 def check_flexible_line_alignment(output_dir, native_executable, system_fonts):
     from generate_windows_flexible_line_alignment_cases import (
         flexible_picture_font_variants, flexible_picture_variants, flexible_text_variants,
@@ -2581,6 +2593,7 @@ def check(output_dir, native_executable, system_fonts):
     check_proportional_line_alignment(output_dir, native_executable, system_fonts)
     check_proportional_picture_only(output_dir, native_executable, system_fonts)
     check_proportional_page_fit(output_dir, native_executable, system_fonts)
+    check_kept_proportional_lines(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
     check_raster_paper_edge_controls(output_dir, native_executable, system_fonts)
