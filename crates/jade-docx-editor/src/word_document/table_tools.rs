@@ -1143,10 +1143,6 @@ impl WordDocument {
         } else {
             HashSet::new()
         };
-        let length = self
-            .paragraph(surface)
-            .map(paragraph_plain_text)
-            .map_or(0, |text| text.len());
         // A hosted story, such as a footnote, can sit between the two
         // surface indices. A selection spanning those indices would edit
         // that story too. Join from the next paragraph's start instead.
@@ -1154,12 +1150,16 @@ impl WordDocument {
         let end = if across_hosted_story {
             TextPosition::new(surface, self.rendered_paragraph_len(surface))
         } else {
+            let length = self.paragraph(surface).map_or(0, |paragraph| {
+                paragraph.runs.iter().map(|run| run.text.len()).sum()
+            });
             self.model_to_rendered_text_position(TextPosition::new(surface, length))
         };
-        let mut selection = Some(SelectionRange::collapsed(end));
-        {
+        if !batch || !self.append_bound_table_separator(surface, text) {
+            let caret = SelectionRange::collapsed(end);
+            let mut selection = Some(caret);
             let mut ctx = CommandContext::new(self, &mut selection);
-            InsertTextCommand::new(SelectionRange::collapsed(end), text.to_string(), None)
+            InsertTextCommand::new(caret, text.to_string(), None)
                 .apply(&mut ctx)
                 .map_err(|error| format!("{error:?}"))?;
         }
@@ -1185,6 +1185,48 @@ impl WordDocument {
             self.move_joined_table_stories(surface, next, &moved_footnotes);
         }
         Ok(())
+    }
+
+    /// The join already writes the destination runs. A separator that extends
+    /// a bound text run can stay in the model until that write. Rich inline
+    /// content at the caret uses the editor's full insertion path.
+    fn append_bound_table_separator(&mut self, surface: usize, separator: &str) -> bool {
+        let Some(paragraph) = self.paragraph(surface) else {
+            return false;
+        };
+        let Some(run) = paragraph.runs.last() else {
+            return false;
+        };
+        if run.text.is_empty()
+            || run.revision.is_some()
+            || run.field.is_some()
+            || run.properties.as_ref().is_some_and(|props| props.ruby.is_some())
+            || !paragraph.comment_ranges.is_empty()
+            || !paragraph.comment_markers.is_empty()
+            || separator.contains(['\r', '\n', PAGE_BREAK_CHAR, crate::document::COLUMN_BREAK_CHAR])
+        {
+            return false;
+        }
+        let Some((raw, id)) = self.raw_document.as_ref().zip(run.node_id) else {
+            return false;
+        };
+        if raw.parent_id(id) != paragraph.node_id
+            || !raw.element(id).is_some_and(|source| {
+                source.name == "w:r"
+                    && source.children.iter().all(|child| {
+                        !matches!(child, XmlNode::Element(element)
+                            if !matches!(element.name.as_str(), "w:rPr" | "w:t"))
+                    })
+            })
+        {
+            return false;
+        }
+        let Some(run) = self.paragraph_mut(surface).and_then(|para| para.runs.last_mut()) else {
+            return false;
+        };
+        let end = run.text.len();
+        run.replace_text_range(end..end, separator);
+        true
     }
 
     /// Deletes model text in one paragraph, through the editor's own delete.
