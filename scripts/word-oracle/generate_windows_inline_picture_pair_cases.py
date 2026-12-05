@@ -103,3 +103,63 @@ def generate_aligned_inline(output, fixtures=FIXTURES):
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
+
+
+def inline_alignment_font_variants():
+    sizes = (('Arial', 16, 18), ('Calibri', 9, 32), ('Cambria', 16, 32), ('Times New Roman', 9, 18))
+    for (font, size, pitch), alignment in product(sizes, ('top', 'center', 'bottom')):
+        family = font.lower().replace(' ', '-')
+        yield (f'word-windows-inline-pair-exact-font-{family}-{size}-{pitch}-{alignment}',
+               font, size, pitch, alignment)
+
+
+def exact_text_alignment_variants():
+    sizes = (('Arial', 16, 18), ('Calibri', 9, 32))
+    for (font, size, pitch), alignment in product(sizes, ('top', 'center', 'bottom')):
+        yield (f'word-windows-exact-text-{font.lower()}-{size}-{pitch}-{alignment}',
+               font, size, pitch, alignment)
+
+
+def exact_alignment_run_properties(font, size):
+    return (f'<w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+            f'<w:sz w:val="{size * 2}"/></w:rPr>')
+
+
+def generate_inline_alignment_fonts(output, fixtures=FIXTURES):
+    seed = 'word-windows-mixed-picture-inline-inline-alternate-separate'
+    for name, font, size, pitch, alignment in inline_alignment_font_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        first, alternate, first_inline, second_inline = paragraph_content(xml)
+        first_picture = '<w:r>' + resize(first_inline, 14) + '</w:r>'
+        second_picture = '<w:r>' + resize(second_inline, 28) + '</w:r>'
+        xml = (xml[:first.start()] + first_picture + xml[first.end():alternate.start()]
+               + second_picture + xml[alternate.end():])
+        start = xml.rindex('<w:p>', 0, first.start())
+        end = xml.index('</w:p>', start)
+        paragraph = xml[start:end]
+        paragraph = paragraph.replace('w:line="360"', f'w:line="{pitch * 20}"')
+        paragraph = paragraph.replace('</w:pPr>', f'<w:textAlignment w:val="{alignment}"/></w:pPr>')
+        style = exact_alignment_run_properties(font, size)
+        paragraph = re.sub(r'<w:r>(?:<w:rPr>.*?</w:rPr>)?(<w:t(?:\s|>)[^<]*</w:t>)',
+                           lambda match: '<w:r>' + style + match[1], paragraph)
+        parts['word/document.xml'] = (xml[:start] + paragraph + xml[end:]).encode()
+        write(output / (name + '.docx'), parts)
+        yield name
+
+
+def generate_exact_text_alignment(output, fixtures=FIXTURES):
+    seed = 'word-windows-mixed-picture-inline-inline-alternate-separate'
+    for name, font, size, pitch, alignment in exact_text_alignment_variants():
+        parts = read_seed(fixtures, seed)
+        xml = parts['word/document.xml'].decode()
+        start = xml.rindex('<w:p>', 0, xml.index('Paint order sample line 2'))
+        end = xml.index('</w:p>', start)
+        text = ('Portrait text above exact line after wrap with a complete lowercase '
+                'descender and picture-free leading text')
+        style = exact_alignment_run_properties(font, size)
+        paragraph = (f'<w:p><w:pPr><w:spacing w:after="0" w:line="{pitch * 20}" w:lineRule="exact"/>'
+                     f'<w:textAlignment w:val="{alignment}"/></w:pPr><w:r>{style}<w:t>{text}</w:t></w:r>')
+        parts['word/document.xml'] = (xml[:start] + paragraph + xml[end:]).encode()
+        write(output / (name + '.docx'), parts)
+        yield name
