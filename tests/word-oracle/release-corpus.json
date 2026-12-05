@@ -66102,6 +66102,30 @@
     {
       "fixture": "word-windows-raised-latin-single-align-top",
       "docx_sha256": "dacd98c488dbbd0b8b28d00a320de5708c9621ec42b3935d2b7c0efbf1255470"
+    },
+    {
+      "fixture": "word-windows-run-alternate-empty",
+      "docx_sha256": "816949b581a33272d64da82aa21a479524a450d7807516afa58badacd938c47d"
+    },
+    {
+      "fixture": "word-windows-run-alternate-fallback",
+      "docx_sha256": "1d834ec9c3d643dd2d4f164e583bb198d0e59be52d5231adcd00135b18db10ba"
+    },
+    {
+      "fixture": "word-windows-run-alternate-namespace",
+      "docx_sha256": "e3cc0eeb7d9e3f8c5d46e93e4a004fbf162e86cb7e9d311c81520fb8448a72e2"
+    },
+    {
+      "fixture": "word-windows-run-alternate-nested",
+      "docx_sha256": "34a819d31d988bb7c19738e66f8b515b61f6d3d4d6671bf8c25b58724db97550"
+    },
+    {
+      "fixture": "word-windows-run-alternate-ordered",
+      "docx_sha256": "4d02272e9ead69be6fe39f3c80e8fd4c772250660785c8d64d01bd60d8e90881"
+    },
+    {
+      "fixture": "word-windows-run-alternate-supported",
+      "docx_sha256": "b090e0135ff87f2f7f81d04cf38db9021e9ca71a8dc85a0ac1ae5e27e780af65"
     }
   ]
 }
