@@ -33450,8 +33450,8 @@ where
             // every line and stack into a continuous edge; the top rule is
             // drawn above the first line and the bottom rule below the last.
             let bare_raster_column_break = raster_leading_column_break && column_break_marker;
-            let border_spans_empty_column =
-                bare_raster_column_break && after_leading_picture_column_break;
+            let border_spans_empty_column = bare_raster_column_break
+                && (after_leading_picture_column_break || first_border_flow.is_some());
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
                 !bare_raster_column_break
                     || border_spans_empty_column
@@ -33728,11 +33728,11 @@ where
                     self.advance_after_empty_prepared_line(break_kind)?;
                 }
                 if bare_raster_column_break {
-                    // The break has a caret in the old column. Reserve the
-                    // opening border before wrapping text in the new column.
+                    // The break has a caret in the old column. Carry the
+                    // opening border only until the first visible band paints it.
                     if let Some(borders) = paragraph_borders
                         .as_ref()
-                        .filter(|borders| borders.incoming.is_none())
+                        .filter(|borders| first_border_flow.is_none() && borders.incoming.is_none())
                     {
                         self.current_y += borders.incoming_divider_extent();
                     }

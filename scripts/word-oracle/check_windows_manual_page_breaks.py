@@ -2023,6 +2023,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         keep_next_picture_border_variants, kept_picture_border_variants, picture_border_padding_variants,
         last_wide_picture_column_variants, picture_column_break_across_page_variants,
         consecutive_leading_picture_column_border_variants,
+        consecutive_inline_picture_column_border_variants,
         small_picture_border_variants,
         three_unequal_picture_column_boundary_variants, three_unequal_picture_column_variants,
         unequal_picture_column_boundary_variants,
@@ -2073,6 +2074,8 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _ in consecutive_picture_column_break_variants())),
         ('proportional-picture-border-next-page', '585cfc5d49864c6ad6730fca0475f4bf2d2c16292e26a9d2547868f436b5132e',
          (case for case, _, _ in picture_column_break_across_page_variants())),
+        ('proportional-picture-border-chain-tail', 'b129e9f5f5cca097d3f2593ca22efa48bc65984f2a97f0ccefbc662028554f8d',
+         (case for case, _, _ in consecutive_inline_picture_column_border_variants())),
         ('proportional-picture-border-chain-lead', '219ddb43ef37919133f60f4fefcda3eb1828dde338a9156d6bb81e9b50499b63',
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     ):

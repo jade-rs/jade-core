@@ -68166,6 +68166,70 @@
     {
       "fixture": "word-windows-picture-join-after-leading-4-columns-page-188",
       "docx_sha256": "eb8f93b0353d27600598a9901e4a86ae05318fd2aaabe06891c6fd058cf8d02f"
+    },
+    {
+      "fixture": "word-windows-picture-box-between-2-columns-page-168",
+      "docx_sha256": "c8dbc51b9c1c7ae110c6bb4c8369668734466c7d2e9626a9adef576a97855ca2"
+    },
+    {
+      "fixture": "word-windows-picture-box-between-2-columns-page-205",
+      "docx_sha256": "21fb421601fec30a9075adb64a842acebb890e222874e5c9adc4b01354904a78"
+    },
+    {
+      "fixture": "word-windows-picture-box-between-3-columns-page-168",
+      "docx_sha256": "a8eb6014b10408f57955137129204cb1c43ee5439a48f631ba4756c7cc766a27"
+    },
+    {
+      "fixture": "word-windows-picture-box-between-3-columns-page-205",
+      "docx_sha256": "6b094660efd8f03e7481afc0a56753e7a1cd9c538937aec5485f7f2dd58a01cd"
+    },
+    {
+      "fixture": "word-windows-picture-box-closing-2-columns-page-168",
+      "docx_sha256": "6f7dfbfd9a99f5f0d1166cf3fafd1616f4681c88cd4bf4ee60aa5c825dac33c3"
+    },
+    {
+      "fixture": "word-windows-picture-box-closing-2-columns-page-205",
+      "docx_sha256": "8f0b592343f55fb112c54f9baa6bb1e9bf8807f5613e19dae27b409899f91aba"
+    },
+    {
+      "fixture": "word-windows-picture-box-closing-3-columns-page-168",
+      "docx_sha256": "a4faa6012fafcda8f2f9b262bd8f7c3cf0eb90ed9e6bb935b8ad62f25a3ceb68"
+    },
+    {
+      "fixture": "word-windows-picture-box-closing-3-columns-page-205",
+      "docx_sha256": "2e7a38c6584907aac5ee3ca694473a2666c198b98e7171c3b97d26669768f2c6"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-between-2-columns-page-168",
+      "docx_sha256": "1eb759b02717539698d2d8efd512449ff1b4e23a2a1a255e9b1278c5245a1e95"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-between-2-columns-page-205",
+      "docx_sha256": "16bbe5a87c762219c4f8569111fa689312913ba126e6ca33adc9f7f20285aad9"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-between-3-columns-page-168",
+      "docx_sha256": "db86b7338a4cb41fa72f4f2907a6b45327e8d46f54c993ef106a150c16232893"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-between-3-columns-page-205",
+      "docx_sha256": "49c411fea5a87ff5a28f3f224413553fa136dad854d350b7f1126dd07e420f93"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-closing-2-columns-page-168",
+      "docx_sha256": "56fd0337356aeb456aa3d368b5fc449f313cf59848400304faa531cb4b3c636c"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-closing-2-columns-page-205",
+      "docx_sha256": "32b049e1192a809fe4a28b607f59d4353d9bf665738e1fc345274e9b62168d33"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-closing-3-columns-page-168",
+      "docx_sha256": "b0c9db57349169132985903429d4cbf90b6654becbddd9b15375cd9f9d620183"
+    },
+    {
+      "fixture": "word-windows-picture-join-after-closing-3-columns-page-205",
+      "docx_sha256": "9b8acc4877e755b24e1ebf4eb594483b3efb3a5b5bfab9fc0f5bd927b745841f"
     }
   ]
 }
