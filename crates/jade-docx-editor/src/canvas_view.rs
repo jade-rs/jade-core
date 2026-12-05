@@ -1720,13 +1720,26 @@ impl Drop for RendererDocumentCacheGuard {
 }
 
 impl OffscreenDocumentView {
-    fn inline_image_delete_target(
+    /// The inline picture a collapsed caret's Backspace or Delete takes, and
+    /// the caret offset it leaves: public for the tests.
+    #[doc(hidden)]
+    pub fn inline_image_delete_target(
         word_doc: &WordDocument,
         selection: SelectionRange,
         direction: DeleteDirection,
     ) -> Option<(FloatingObjectTarget, usize)> {
         if !selection.is_collapsed() {
             return None;
+        }
+        // Tracked, the caret steps over what is already deleted first, as
+        // the headless path does.
+        if word_doc.revision_session().is_some() {
+            return crate::commands::inline_objects::inline_object_beside_caret(
+                word_doc,
+                selection.focus,
+                direction == DeleteDirection::Backward,
+            )
+            .map(|(target, caret)| (target, caret.offset));
         }
 
         let paragraph = word_doc.paragraph(selection.focus.paragraph)?;
@@ -1741,10 +1754,7 @@ impl OffscreenDocumentView {
             }
 
             if let Some(image) = run.image.as_ref() {
-                // One already marked deleted is stepped over, as deleted
-                // text is.
-                let deleted = run.revision.as_ref().is_some_and(|mark| mark.is_deletion());
-                if matches!(image.layout.kind, RunImageKind::Inline) && !deleted {
+                if matches!(image.layout.kind, RunImageKind::Inline) {
                     let start = offset;
                     let visual_start = preceding_whitespace_start.unwrap_or(start);
                     let should_delete = match direction {
