@@ -2001,6 +2001,8 @@ pub struct ExpandedTableRowSelection {
 
 /// Consecutive rows from a table entered or left by a selection.
 pub struct SelectedTableRows {
+    /// The table's XML identity, once the round-trip tree has been loaded.
+    pub table_node_id: Option<XmlNodeId>,
     /// The table's depth-first order in the document.
     pub table_order: usize,
     /// The selected physical rows, excluding the end bound.

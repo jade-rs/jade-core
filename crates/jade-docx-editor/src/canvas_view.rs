@@ -22834,7 +22834,11 @@ impl OffscreenDocumentView {
                 .unwrap_or_else(|_| Array::new().into());
         }
         let renderer = self.renderer.borrow();
-        let rects = renderer.get_selection_rects();
+        let state = self.state.borrow();
+        let rects = state.word_doc.as_ref().map_or_else(
+            || renderer.get_selection_rects(),
+            |doc| renderer.get_word_selection_rects(doc),
+        );
         let result = Array::new();
 
         for rect in rects {

@@ -76,11 +76,43 @@ fn cutting_from_body_text_into_a_table_copies_the_rows_it_removes() {
             false,
         )
         .unwrap();
+    let bytes = document.export_docx().unwrap();
+    let mut document = common::open_bytes(&bytes);
+    assert!(document.word_document().raw_document.is_none());
+    // Sample blank paper inside the last cell of each row. The glyphs can be
+    // selected as text without covering the rest of the cell.
+    let mut samples = Vec::new();
+    for paragraph in [first + 5, first + 8] {
+        let caret = document.position_rect(paragraph, 0).expect("cell caret");
+        let x = caret.x + 32.0;
+        let y = caret.document_y + caret.height / 2.0;
+        assert_eq!(document.position_at(x, y).unwrap().0, paragraph);
+        let (page, y) = document.page_and_offset(y);
+        assert_eq!(page, 0);
+        samples.push((x as usize, y as usize));
+    }
+    let (before, width, _) = document.page_pixels(0).unwrap();
+    let paper = |pixels: &[u8]| {
+        samples
+            .iter()
+            .map(|(x, y)| {
+                let index = (y * width as usize + x) * 4;
+                pixels[index..index + 4].try_into().unwrap()
+            })
+            .collect::<Vec<[u8; 4]>>()
+    };
+    let unselected = paper(&before);
+    document.select((0, 2), (first + 3, 0), 1).unwrap();
+    assert_eq!(paper(&document.page_pixels(0).unwrap().0), unselected);
     document.select((first + 4, 1), (0, 2), 1).unwrap();
+    let selected = paper(&document.page_pixels(0).unwrap().0);
+    assert_ne!(selected[0], unselected[0], "the rest of row two is cut");
+    assert_eq!(selected[1], unselected[1], "row three is kept");
     assert_eq!(
         document.selected_text().as_deref(),
         Some("fore\na1\nb1\nc1\na2\nb2\nc2")
     );
+    assert!(document.word_document().raw_document.is_none());
     document.replace_selection("", 1).unwrap();
     let remaining: Vec<_> = (0..document.paragraph_count())
         .filter_map(|paragraph| document.paragraph_text(paragraph))
@@ -144,6 +176,121 @@ fn cutting_across_a_merged_cell_copies_the_selected_rectangle() {
         .filter(|text| !text.is_empty())
         .collect();
     assert_eq!(remaining, ["c1", "c2", "c3"]);
+}
+
+#[test]
+fn crossed_table_row_highlights_continue_on_a_later_page() {
+    use jade_docx_headless_api::HeadlessCommand;
+
+    let mut document = open_fixture("public/fixtures/blank.docx");
+    document.place_caret(0, 0);
+    document.insert_text(0, 0, "before", 1).unwrap();
+    document.insert_table(2, 2).unwrap();
+    let first = paragraph_in_a_table(&mut document);
+    let long_text = "The page continues in this cell. ".repeat(180);
+    let end = long_text.len();
+    document
+        .apply_commands(
+            vec![
+                HeadlessCommand::InsertText {
+                    paragraph: first,
+                    offset: 0,
+                    text: "anchor cell".into(),
+                },
+                HeadlessCommand::InsertText {
+                    paragraph: first + 1,
+                    offset: 0,
+                    text: long_text,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+    let focus = document.position_rect(first, 1).unwrap();
+    assert_eq!(document.page_and_offset(focus.document_y).0, 0);
+    let continuation = document.position_rect(first + 1, end).unwrap();
+    let (page, _) = document.page_and_offset(continuation.document_y);
+    assert!(page > 0, "the selected row must cross a page break");
+    let unselected = document.page_pixels(page).unwrap().0;
+
+    document.select((0, 2), (first, 1), 1).unwrap();
+    assert!(document.paint_stale_pages(page..page + 1).unwrap());
+    assert_ne!(document.page_pixels(page).unwrap().0, unselected);
+
+    document.select((0, 2), (0, 2), 1).unwrap();
+    assert!(document.paint_stale_pages(page..page + 1).unwrap());
+    assert_eq!(document.page_pixels(page).unwrap().0, unselected);
+}
+
+#[test]
+fn crossed_table_row_highlights_stop_inside_a_vertical_merge() {
+    use jade_docx_headless_api::{HeadlessCommand, HeadlessTableCellSelection};
+
+    let mut document = open_fixture("public/fixtures/blank.docx");
+    document.place_caret(0, 0);
+    document.insert_text(0, 0, "before", 1).unwrap();
+    document.insert_table(3, 2).unwrap();
+    let first = paragraph_in_a_table(&mut document);
+    document
+        .apply_commands(
+            ["merged", "top", "", "middle", "last", "kept"]
+                .into_iter()
+                .enumerate()
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(index, text)| HeadlessCommand::InsertText {
+                    paragraph: first + index,
+                    offset: 0,
+                    text: text.to_string(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    document
+        .apply_command(
+            HeadlessCommand::MergeTableCells {
+                table_order_index: 0,
+                selected_cells: [0, 1]
+                    .map(|row| HeadlessTableCellSelection {
+                        row,
+                        column: 0,
+                        column_span: 1,
+                    })
+                    .to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+    let paragraph = |doc: &Doc, text| {
+        (0..doc.paragraph_count())
+            .find(|&index| doc.paragraph_text(index).as_deref() == Some(text))
+            .unwrap()
+    };
+    let (owner, first_right, second_right) = (
+        paragraph(&document, "merged"),
+        paragraph(&document, "top"),
+        paragraph(&document, "middle"),
+    );
+    let x = document.position_rect(owner, 0).unwrap().x + 32.0;
+    let ys = [first_right, second_right].map(|index| {
+        let caret = document.position_rect(index, 0).unwrap();
+        caret.document_y + caret.height / 2.0
+    });
+    let (before, width, _) = document.page_pixels(0).unwrap();
+    let paper = |pixels: &[u8]| {
+        ys.map(|y| {
+            let index = (y as usize * width as usize + x as usize) * 4;
+            <[u8; 4]>::try_from(&pixels[index..index + 4]).unwrap()
+        })
+    };
+    let unselected = paper(&before);
+    document.select((0, 2), (first_right, 1), 1).unwrap();
+    let selected = paper(&document.page_pixels(0).unwrap().0);
+    assert_ne!(selected[0], unselected[0]);
+    assert_eq!(selected[1], unselected[1], "Cut keeps the second row");
+    document.replace_selection("", 1).unwrap();
+    assert_eq!(document.paragraph_text(0).as_deref(), Some("be"));
+    let _ = paragraph(&document, "middle");
 }
 
 #[test]
