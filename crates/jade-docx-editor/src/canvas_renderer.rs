@@ -25547,10 +25547,16 @@ where
                 }
             }
         }
-        let pin_line_anchors = (floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())
-            && floating_paint_objects
-                .iter()
-                .all(|drawing| matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None));
+        let single_vertical_wrap_shape = matches!(
+            floating_paint_objects.as_slice(),
+            [FloatingPaintObject::TextBox { text_box, .. }]
+                if text_box.layout.wrap == WrapMode::TopAndBottom && !text_box.layout.behind_doc
+        );
+        let pin_line_anchors = single_vertical_wrap_shape
+            || ((floating_paint_objects.len() > 1 || !floating_text_boxes.is_empty())
+                && floating_paint_objects.iter().all(|drawing| {
+                    matches!(drawing.layout().wrap, WrapMode::Square | WrapMode::None)
+                }));
         let collision_transforms = self.plan_windows_drawing_overlap(
             paragraph_index,
             &floating_paint_objects,
@@ -47171,7 +47177,7 @@ where
                 } else {
                     (anchors.line_height, None)
                 };
-            let transform = match drawing {
+            let mut transform = match drawing {
                 FloatingPaintObject::Image { image, .. } => self.resolve_floating_object_transform(
                     FloatingObjectTarget {
                         paragraph_index,
@@ -47200,6 +47206,13 @@ where
                     text_anchor,
                 ),
             };
+            if pin_resolved_lines
+                && text_anchor.is_some()
+                && drawing.layout().wrap == WrapMode::TopAndBottom
+            {
+                // Windows Word keeps this full-width obstacle within the body area.
+                transform.y = transform.y.max(self.effective_body_top());
+            }
             let effects = effect_extent(drawing.layout()).unwrap_or_default();
             let mut frame = DrawingOverlapFrame::new(transform, allow_overlap, effects);
             frame.place_after(&frames, self.page_width, legacy);

@@ -55,10 +55,7 @@ impl FloatLookahead {
                 object.allow_overlap.is_some()
                     && ((multiple && object.allow_overlap == Some(false))
                         || ((multiple || object.kind == FloatingObjectKind::TextBox)
-                            && object.layout.simple_position.is_none()
-                            && object.layout.position_v.as_ref().is_some_and(|position| {
-                                position.relative_from.as_deref() == Some("line")
-                            })))
+                            && line_positioned(&object.layout)))
             })
     }
 }
@@ -80,11 +77,28 @@ pub(super) struct FloatLookaheadApplied {
     pub(super) natural_height: f64,
 }
 
-/// Square-wrapped floating objects only: the probes show nothing else.
+/// Square-wrapped floating objects.
 fn lookahead_layout(layout: &RunImageLayout) -> bool {
     matches!(layout.kind, RunImageKind::Floating)
         && matches!(layout.wrap, WrapMode::Square)
         && !layout.behind_doc
+}
+
+fn line_positioned(layout: &RunImageLayout) -> bool {
+    layout.simple_position.is_none()
+        && layout.position_v.as_ref().is_some_and(|position| {
+            position.relative_from.as_deref() == Some("line")
+        })
+}
+
+fn lookahead_shape_layout(layout: &RunImageLayout) -> bool {
+    lookahead_layout(layout)
+        || (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && matches!(layout.kind, RunImageKind::Floating)
+            && layout.wrap == WrapMode::TopAndBottom
+            && !layout.behind_doc
+            && line_positioned(layout))
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -161,7 +175,7 @@ where
                 || run
                     .text_box
                     .as_ref()
-                    .is_some_and(|text_box| lookahead_layout(&text_box.layout))
+                    .is_some_and(|text_box| lookahead_shape_layout(&text_box.layout))
         }) {
             return None;
         }
@@ -191,7 +205,7 @@ where
             .filter(|(_, run)| run.revision.is_none())
             .filter_map(|(run_index, run)| {
                 if let Some(text_box) = run.text_box.as_ref() {
-                    return lookahead_layout(&text_box.layout).then(|| LookaheadObject {
+                    return lookahead_shape_layout(&text_box.layout).then(|| LookaheadObject {
                         run_index,
                         kind: FloatingObjectKind::TextBox,
                         width: text_box.width_px,
@@ -452,9 +466,7 @@ where
                 // reach its line box, excluding extra automatic leading below it.
                 let wrap_end = if lookahead.modern
                     && object.kind == FloatingObjectKind::TextBox
-                    && object.layout.position_v.as_ref().is_some_and(|position| {
-                        position.relative_from.as_deref() == Some("line")
-                    })
+                    && line_positioned(&object.layout)
                 {
                     natural_end - trailing_auto_leading
                 } else {

@@ -61694,6 +61694,54 @@
     {
       "fixture": "word-windows-edge-empty-line-shape-exact-default-top",
       "docx_sha256": "cb575142729db40b87432d860b4568c0ae680708b17eb82eb7293848acb529b9"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-first-top-bottom-bottom",
+      "docx_sha256": "692de89b51be4516a20c119a6db0f53d3c869bc63c72542dd120f1cba6731d8d"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-first-top-bottom-center",
+      "docx_sha256": "0b3b11072e279a84ac90a9bac70717696790b8debecddc46a65cf9809163e3c9"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-first-top-bottom-top",
+      "docx_sha256": "d1ba833420c784dca18dcb964d59b330917f135303026bc7a2c4cb412bc0ff9e"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-second-top-bottom-bottom",
+      "docx_sha256": "da3edc4a57b8027fe6d587c074fe071bb7274750366ecae02b34fc99419b9129"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-second-top-bottom-center",
+      "docx_sha256": "5859ce0721071ad112c68b665163bf43e027ad7bd0af7f3ad4939d0a66b4e694"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-auto-second-top-bottom-top",
+      "docx_sha256": "cad5966b7ef35e4d327cbd25c765bb7319cc01d6d6dd7e3c858a50f100bd9193"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-first-top-bottom-bottom",
+      "docx_sha256": "206e41057a769d00a66e4f10384a2bbc94c50a7676eff1943df62f56fc4a089e"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-first-top-bottom-center",
+      "docx_sha256": "789a43bec194320f5c7a4a3681d260cfc041d562380a8536c15415f9d40d55ff"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-first-top-bottom-top",
+      "docx_sha256": "6e94cebd3031d63262c0ffbfb83dcf28c91b19f222e1614117f79fd4ca0de174"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-second-top-bottom-bottom",
+      "docx_sha256": "ae9fcc2c6b7cfb3b93ffb4726440ddec91be221455ccc326b5535f2c31a4b7e0"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-second-top-bottom-center",
+      "docx_sha256": "f9d827287b2e333be27da903026880d0e8a8e52d998f59fa852ad174246629bc"
+    },
+    {
+      "fixture": "word-windows-edge-single-line-top-bottom-exact-second-top-bottom-top",
+      "docx_sha256": "f71692f754b0ec295438bde5f0ae4c1e211d00517e5c6baa131160ab7b63421c"
     }
   ]
 }
