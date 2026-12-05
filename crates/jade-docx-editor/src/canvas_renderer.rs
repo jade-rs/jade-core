@@ -1897,6 +1897,13 @@ impl FloatingPaintObject<'_> {
         }
     }
 
+    fn kind(&self) -> FloatingObjectKind {
+        match self {
+            Self::Image { .. } => FloatingObjectKind::Image,
+            Self::TextBox { .. } => FloatingObjectKind::TextBox,
+        }
+    }
+
     fn paint_order_key(&self) -> ((u32, u32), usize) {
         (floating_stacking_key(self.layout()), self.run_index())
     }
@@ -4085,14 +4092,14 @@ fn paragraph_has_horizontal_float_wrap(paragraph: &Paragraph) -> bool {
             )
     };
     paragraph.runs.iter().any(|run| {
-        run.image
-            .as_ref()
-            .is_some_and(|image| drawing_wraps(&image.layout))
-            || run.text_box.as_ref().is_some_and(|text_box| {
-                drawing_wraps(&text_box.layout)
-                    || (float_lookahead::line_top_bottom_shape(&text_box.layout)
-                        && float_lookahead::supports_grouped_line_wrap(paragraph))
-            })
+        run.image.as_ref().is_some_and(|image| {
+            drawing_wraps(&image.layout)
+                || float_lookahead::grouped_line_top_bottom_picture(image, paragraph)
+        }) || run.text_box.as_ref().is_some_and(|text_box| {
+            drawing_wraps(&text_box.layout)
+                || (float_lookahead::line_top_bottom_drawing(&text_box.layout)
+                    && float_lookahead::supports_grouped_line_wrap(paragraph))
+        })
     })
 }
 
@@ -25551,17 +25558,14 @@ where
         }
         let pin_line_anchors = (floating_paint_objects.len() > 1
             || !floating_text_boxes.is_empty())
-            && floating_paint_objects.iter().all(|drawing| {
-                float_lookahead::supports_line_pin(
-                    drawing.layout(),
-                    matches!(drawing, FloatingPaintObject::TextBox { .. }),
-                )
-            });
+            && floating_paint_objects
+                .iter()
+                .all(|drawing| float_lookahead::supports_line_pin(drawing.layout()));
         let measure_vertical_clearance = pin_line_anchors
             && floating_paint_objects.len() > 1
-            && floating_text_boxes
+            && floating_paint_objects
                 .iter()
-                .any(|(_, text_box, _)| float_lookahead::line_top_bottom_shape(&text_box.layout));
+                .any(|drawing| float_lookahead::line_top_bottom_drawing(drawing.layout()));
         let vertical_wrap_leading = if measure_vertical_clearance
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -47190,7 +47194,8 @@ where
         let pin_resolved_lines = pin_line_anchors
             && drawings.iter().any(|drawing| {
                 (drawing.layout().wrap == WrapMode::Square
-                    || matches!(drawing, FloatingPaintObject::TextBox { .. }))
+                    || drawing.kind() == FloatingObjectKind::TextBox
+                    || float_lookahead::line_top_bottom_drawing(drawing.layout()))
                     && Self::windows_drawing_anchor_offset(drawing).is_some()
             });
         if !current_forbids_overlap
@@ -47252,9 +47257,10 @@ where
             };
             if pin_resolved_lines
                 && text_anchor.is_some()
+                && drawing.kind() == FloatingObjectKind::TextBox
                 && drawing.layout().wrap == WrapMode::TopAndBottom
             {
-                // Windows Word keeps this full-width obstacle within the body area.
+                // Windows Word keeps this full-width shape within the body area.
                 transform.y = transform.y.max(self.effective_body_top());
             }
             let effects = effect_extent(drawing.layout()).unwrap_or_default();
@@ -47262,7 +47268,7 @@ where
             frame.place_after(&frames, self.page_width, legacy);
             if pin_resolved_lines && drawing.layout().wrap == WrapMode::TopAndBottom {
                 if let Some(bounds) = self.floating_wrap_exclusion_for_transform(
-                    FloatingObjectKind::TextBox,
+                    drawing.kind(),
                     drawing.layout(),
                     frame.transform,
                     anchors.column,

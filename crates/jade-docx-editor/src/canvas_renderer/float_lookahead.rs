@@ -54,7 +54,9 @@ impl FloatLookahead {
             && self.objects.iter().any(|object| {
                 object.allow_overlap.is_some()
                     && ((multiple && object.allow_overlap == Some(false))
-                        || ((multiple || object.kind == FloatingObjectKind::TextBox)
+                        || ((multiple
+                            || object.kind == FloatingObjectKind::TextBox
+                            || object.layout.wrap == WrapMode::TopAndBottom)
                             && line_positioned(&object.layout)))
             })
     }
@@ -92,7 +94,7 @@ fn line_positioned(layout: &RunImageLayout) -> bool {
             .is_some_and(|position| position.relative_from.as_deref() == Some("line"))
 }
 
-pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {
+pub(super) fn line_top_bottom_drawing(layout: &RunImageLayout) -> bool {
     layout.kind == RunImageKind::Floating
         && layout.wrap == WrapMode::TopAndBottom
         && !layout.behind_doc
@@ -100,23 +102,33 @@ pub(super) fn line_top_bottom_shape(layout: &RunImageLayout) -> bool {
         && line_positioned(layout)
 }
 
-pub(super) fn supports_line_pin(layout: &RunImageLayout, is_shape: bool) -> bool {
-    matches!(layout.wrap, WrapMode::Square | WrapMode::None)
-        || (is_shape && line_top_bottom_shape(layout))
+pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
+    matches!(layout.wrap, WrapMode::Square | WrapMode::None) || line_top_bottom_drawing(layout)
 }
 
-pub(super) fn supports_grouped_line_wrap(paragraph: &Paragraph) -> bool {
+fn visible_floating_layouts(paragraph: &Paragraph) -> impl Iterator<Item = &RunImageLayout> {
     paragraph
         .runs
         .iter()
         .flat_map(|run| {
             run.image
                 .iter()
-                .map(|image| (&image.layout, false))
-                .chain(run.text_box.iter().map(|text_box| (&text_box.layout, true)))
+                .map(|image| &image.layout)
+                .chain(run.text_box.iter().map(|text_box| &text_box.layout))
         })
-        .filter(|(layout, _)| layout.kind == RunImageKind::Floating && !layout.hidden())
-        .all(|(layout, is_shape)| supports_line_pin(layout, is_shape))
+        .filter(|layout| layout.kind == RunImageKind::Floating && !layout.hidden())
+}
+
+pub(super) fn supports_grouped_line_wrap(paragraph: &Paragraph) -> bool {
+    visible_floating_layouts(paragraph).all(supports_line_pin)
+}
+
+pub(super) fn grouped_line_top_bottom_picture(image: &RunImage, paragraph: &Paragraph) -> bool {
+    image.data_uri.is_some()
+        && image.chart.is_none()
+        && line_top_bottom_drawing(&image.layout)
+        && visible_floating_layouts(paragraph).nth(1).is_some()
+        && supports_grouped_line_wrap(paragraph)
 }
 
 /// Positioned on the page rather than from the anchor paragraph.
@@ -192,13 +204,15 @@ where
         let shape_wraps = |layout: &RunImageLayout| {
             lookahead_layout(layout)
                 || (windows_modern
-                    && line_top_bottom_shape(layout)
+                    && line_top_bottom_drawing(layout)
                     && supports_grouped_line_wrap(anchor))
         };
+        let picture_wraps = |image: &RunImage| {
+            lookahead_layout(&image.layout)
+                || (windows_modern && grouped_line_top_bottom_picture(image, anchor))
+        };
         if !anchor.runs.iter().any(|run| {
-            run.image
-                .as_ref()
-                .is_some_and(|image| lookahead_layout(&image.layout))
+            run.image.as_ref().is_some_and(picture_wraps)
                 || run
                     .text_box
                     .as_ref()
@@ -242,7 +256,7 @@ where
                     });
                 }
                 let image = run.image.as_ref()?;
-                lookahead_layout(&image.layout).then(|| LookaheadObject {
+                picture_wraps(image).then(|| LookaheadObject {
                     run_index,
                     kind: FloatingObjectKind::Image,
                     width: image.width_px,
@@ -492,7 +506,8 @@ where
                 // Line-relative shapes wrap the preceding paragraph when they
                 // reach its line box, excluding extra automatic leading below it.
                 let wrap_end = if lookahead.modern
-                    && object.kind == FloatingObjectKind::TextBox
+                    && (object.kind == FloatingObjectKind::TextBox
+                        || object.layout.wrap == WrapMode::TopAndBottom)
                     && line_positioned(&object.layout)
                 {
                     natural_end - trailing_auto_leading
