@@ -300,44 +300,25 @@ fn record_paragraph_changes(
             mark_parent,
             "w:rPr",
             "w:rPrChange",
-            mark_parent
-                .and_then(|id| run_changes.get(&id))
-                .map(|(model, _)| model.clone())
-                .or_else(|| {
-                    current
-                        .properties
-                        .as_ref()
-                        .and_then(|p| p.mark_run_properties.as_ref())
-                        .and_then(|p| p.change.clone())
-                }),
+            current
+                .properties
+                .as_ref()
+                .and_then(|p| p.mark_run_properties.as_ref())
+                .and_then(|p| p.change.as_ref()),
         )))
         .chain(current.runs.iter().map(|run| {
-            let model = run
-                .node_id
-                .and_then(|id| run_changes.get(&id))
-                .map(|(model, _)| model.clone())
-                .or_else(|| run.properties.as_ref().and_then(|p| p.change.clone()));
+            let model = run.properties.as_ref().and_then(|p| p.change.as_ref());
             (run.node_id, "w:rPr", "w:rPrChange", model)
-        }))
-        .collect::<Vec<_>>();
+        }));
     for (parent_id, property_name, change_name, model) in targets {
         let Some(parent_id) = parent_id else {
             continue;
         };
-        let Some(mut properties) = raw
-            .element(parent_id)
-            .and_then(|p| child(p, property_name))
-            .cloned()
+        let Some(properties) = raw.element(parent_id).and_then(|p| child(p, property_name)) else {
+            continue;
+        };
+        let Some(id) = child(properties, change_name).and_then(|change| attr(change, "w:id"))
         else {
-            continue;
-        };
-        let Some(change) = properties.children.iter_mut().find_map(|node| match node {
-            XmlNode::Element(e) if e.name == change_name => Some(e),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let Some(id) = attr(change, "w:id") else {
             continue;
         };
         // Serializing a note part may already have assigned fresh IDs to
@@ -353,10 +334,24 @@ fn record_paragraph_changes(
         let id = next_revision_id.to_string();
         *next_revision_id = next_revision_id.saturating_add(1);
         seen_ids.insert(id.clone());
+        let mut properties = properties.clone();
+        let change = properties
+            .children
+            .iter_mut()
+            .find_map(|node| match node {
+                XmlNode::Element(e) if e.name == change_name => Some(e),
+                _ => None,
+            })
+            .expect("properties contain the duplicate change");
         if let Some(attribute) = change.attributes.iter_mut().find(|a| a.name == "w:id") {
             attribute.value = id.clone();
         }
-        if let Some(mut model) = model {
+        if let Some(mut model) = run_changes
+            .get(&parent_id)
+            .map(|(model, _)| model)
+            .or(model)
+            .cloned()
+        {
             model.id = Some(id);
             run_changes.insert(parent_id, (model, change.clone()));
         }
@@ -413,10 +408,12 @@ impl WordDocument {
                 }
                 OriginalParagraph::Note(kind, bound) => (bound.as_ref(), Some(kind)),
             };
-            let Some(mut current) = self.paragraph(*index).cloned() else {
+            let Some(current) = self.document.as_deref().and_then(|doc| {
+                Self::paragraph_on_surface(doc, self.paragraph_surfaces.get(*index)?)
+            }) else {
                 continue;
             };
-            let (old_raw, raw) = if let Some(kind) = kind {
+            let (old_raw, raw, bound_note) = if let Some(kind) = kind {
                 let old_part = match kind {
                     NoteKind::Footnote => &before.notes.footnotes,
                     NoteKind::Endnote => &before.notes.endnotes,
@@ -428,17 +425,18 @@ impl WordDocument {
                 let (raw, id) = self
                     .note_paragraph_xml_mut_in(*index, &mut notes)
                     .ok_or("note paragraph XML is missing")?;
-                current = bind_note_paragraph(&current, raw, id);
-                (old_raw, raw)
+                let bound = bind_note_paragraph(current, raw, id);
+                (old_raw, raw, Some(bound))
             } else {
                 let Some(raw) = self.raw_document.as_mut() else {
                     continue;
                 };
-                (old_raw, raw)
+                (old_raw, raw, None)
             };
+            let current = bound_note.as_ref().unwrap_or(current);
             let mut changes = record_paragraph_changes(
                 old,
-                &current,
+                current,
                 old_raw,
                 raw,
                 &session,
@@ -459,6 +457,9 @@ impl WordDocument {
             });
             // Preserve the stamp in the semantic model too: the next run
             // serialization must not erase a direct OOXML property revision.
+            if changes.is_empty() && note_change.is_none() {
+                continue;
+            }
             if let Some(paragraph) = self.paragraph_mut(*index) {
                 if let Some((change, raw_change)) = mark_parent.and_then(|id| changes.remove(&id)) {
                     let properties = paragraph
@@ -475,10 +476,16 @@ impl WordDocument {
                         .0
                         .push(XmlNode::Element(raw_change));
                 }
-                for (run, bound) in paragraph.runs.iter_mut().zip(&current.runs) {
-                    if let Some((change, raw_change)) =
-                        bound.node_id.and_then(|id| changes.remove(&id))
-                    {
+                for (ordinal, run) in paragraph.runs.iter_mut().enumerate() {
+                    if changes.is_empty() {
+                        break;
+                    }
+                    let id = if let Some(bound) = &bound_note {
+                        bound.runs.get(ordinal).and_then(|run| run.node_id)
+                    } else {
+                        run.node_id
+                    };
+                    if let Some((change, raw_change)) = id.and_then(|id| changes.remove(&id)) {
                         let properties = run.properties.get_or_insert_with(Default::default);
                         properties.change = Some(change);
                         properties.preserved_rpr.0.retain(
@@ -490,9 +497,7 @@ impl WordDocument {
                             .push(XmlNode::Element(raw_change));
                     }
                 }
-            }
-            if let Some((has_change, author)) = note_change {
-                if let Some(paragraph) = self.paragraph_mut(*index) {
+                if let Some((has_change, author)) = note_change {
                     let props = paragraph.properties.get_or_insert_with(Default::default);
                     props.has_format_change = has_change;
                     props.format_change_author = author.map(Into::into);
