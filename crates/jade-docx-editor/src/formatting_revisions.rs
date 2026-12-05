@@ -245,8 +245,8 @@ fn record_paragraph_changes(
                 .children
                 .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == property_name));
             parent.children.insert(0, XmlNode::Element(properties));
+            raw.rebuild_index_for_subtree(parent_id);
         }
-        raw.rebuild_index();
     }
     // Splitting a previously formatted run copies its review stamp. Keep the
     // first identity stable and allocate a distinct identity for each fragment
@@ -321,8 +321,8 @@ fn record_paragraph_changes(
                 .children
                 .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == property_name));
             parent.children.insert(0, XmlNode::Element(properties));
+            raw.rebuild_index_for_subtree(parent_id);
         }
-        raw.rebuild_index();
     }
     run_changes
 }
@@ -813,5 +813,81 @@ mod signature_tests {
         let before = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
         let after = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
         assert_ne!(from_xml(before), from_xml(after));
+    }
+
+    #[test]
+    fn recording_format_changes_keeps_revision_paths_without_full_index_rebuilds() {
+        let paragraph = |changed| {
+            let (alignment, mark_size, run_properties) = if changed {
+                ("right", 28, "<w:rPr><w:b/></w:rPr>")
+            } else {
+                ("left", 20, "")
+            };
+            let runs = format!("<w:r>{run_properties}<w:t>日本語</w:t></w:r>").repeat(30);
+            let existing = r#"<w:r><w:rPr><w:i/><w:rPrChange w:id="7"><w:rPr/></w:rPrChange></w:rPr><w:t>copied</w:t></w:r>"#;
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:jc w:val="{alignment}"/><w:rPr><w:sz w:val="{mark_size}"/></w:rPr></w:pPr><w:hyperlink w:anchor="target">{existing}{existing}{runs}</w:hyperlink></w:p><w:p><w:r><w:t>untouched</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            let raw = DocxXmlDocument::parse(&xml).unwrap();
+            let mut document = DocumentParser::new().parse_document_xml(&xml).unwrap();
+            attach_document_xml_ids(&mut document, &raw).unwrap();
+            let BodyElement::Paragraph(paragraph) = document.body.unwrap().elements.remove(0)
+            else {
+                panic!("missing test paragraph");
+            };
+            (raw, paragraph)
+        };
+        let (old_raw, old) = paragraph(false);
+        let (mut raw, current) = paragraph(true);
+        let before_xml = raw.to_string().unwrap();
+        raw.begin_edit_journal();
+        let walks_before = DocxXmlDocument::full_index_rebuilds();
+        let mut next_id = 100;
+        let mut seen = std::collections::HashSet::new();
+        let changes = record_paragraph_changes(
+            &old,
+            &current,
+            &old_raw,
+            &mut raw,
+            &RevisionSession::default(),
+            &mut next_id,
+            &mut seen,
+        );
+
+        let current_xml = raw.element(current.node_id.unwrap()).unwrap();
+        let properties = child(current_xml, "w:pPr").unwrap();
+        let paragraph_change = child(properties, "w:pPrChange").unwrap();
+        let mark_properties = child(properties, "w:rPr").unwrap();
+        let mark_change = child(mark_properties, "w:rPrChange").unwrap();
+        assert_eq!(raw.parent_id(paragraph_change.id), Some(properties.id));
+        assert_eq!(raw.parent_id(mark_change.id), Some(mark_properties.id));
+        let link = child(current_xml, "w:hyperlink").unwrap();
+        let run_changes: Vec<_> = link
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(run) => child(child(run, "w:rPr")?, "w:rPrChange"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(run_changes.len(), 32);
+        assert_eq!(attr(run_changes[0], "w:id").as_deref(), Some("7"));
+        assert_ne!(attr(run_changes[1], "w:id").as_deref(), Some("7"));
+        for change in run_changes
+            .into_iter()
+            .chain([paragraph_change, mark_change])
+        {
+            assert_eq!(raw.element(change.id).unwrap().name, change.name);
+        }
+        assert_eq!(seen.len(), 34);
+        assert_eq!(changes.len(), 32);
+        assert_eq!(DocxXmlDocument::full_index_rebuilds(), walks_before);
+
+        let journal = raw.finish_edit_journal().unwrap();
+        raw.roll_back(journal).unwrap();
+        assert_eq!(raw.to_string().unwrap(), before_xml);
+        for run in current.runs {
+            assert_eq!(raw.element(run.node_id.unwrap()).unwrap().name, "w:r");
+        }
     }
 }
