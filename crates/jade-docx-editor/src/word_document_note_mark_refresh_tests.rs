@@ -273,5 +273,8 @@ fn character_style_apply_uses_one_note_tree_for_properties_and_xml() {
     command.apply(&mut ctx).unwrap();
     let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
     assert!(exported_part_xml(ctx.document, "word/footnotes.xml").contains("w:val=\"Accent\""));
-    assert_eq!(parses, 1, "character style apply should parse the note once");
+    assert_eq!(
+        parses, 1,
+        "character style apply should parse the note once"
+    );
 }
