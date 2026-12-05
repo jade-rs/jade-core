@@ -46,3 +46,31 @@ def same_anchor_variants():
 
 def generate_same_anchor_picture_pair_cases(output, fixtures=FIXTURES):
     yield from generate(output, same_anchor_variants, fixtures)
+
+
+def separate_anchors_variants():
+    yield from (case for case in variants() if case[2] == 'earlier-paragraph')
+
+
+def generate_separate_anchors_picture_pair_cases(output, fixtures=FIXTURES):
+    yield from generate(output, separate_anchors_variants, fixtures)
+
+
+def chained_band_variants():
+    for offset, high_first, position in product((132, 148), (True, False), (0, 1)):
+        order = 'high-first' if high_first else 'low-first'
+        seed = f'word-windows-continuous-two-pictures-earlier-paragraph-{order}-anchor{position}-equal'
+        name = f'word-windows-continuous-picture-bands-{offset}-{order}-anchor{position}'
+        yield name, seed, offset, high_first
+
+
+def generate_chained_picture_band_cases(output, fixtures=FIXTURES):
+    for name, seed, offset, high_first in chained_band_variants():
+        parts = read_seed(fixtures, seed)
+        text = parts['word/document.xml'].decode()
+        first, second = re.finditer(DRAWING_RUN, text)
+        selected = second if high_first else first
+        changed = set_offset('V', 'page', offset, selected[0])
+        parts['word/document.xml'] = (text[:selected.start()] + changed + text[selected.end():]).encode()
+        write(output / f'{name}.docx', parts)
+        yield name

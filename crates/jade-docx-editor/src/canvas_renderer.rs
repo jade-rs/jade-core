@@ -5961,9 +5961,8 @@ where
     /// not recorded above it: they do not carry float exclusions.
     paragraph_frame_wrap_guard: Option<(usize, f64)>,
     paragraph_frame_debug_regions: Vec<ParagraphFrameDebugInfo>,
-    /// The next body paragraph's floating objects, offered to the body
-    /// paragraph being rendered (Word for Mac, compatibility mode 14).
-    float_lookahead: Option<float_lookahead::FloatLookahead>,
+    /// Floating anchors that can wrap the body paragraph being rendered.
+    float_lookahead: Vec<float_lookahead::FloatLookahead>,
     /// Keeps the next paragraph's objects where the first pass put them
     /// after the paragraph above grew around them.
     float_lookahead_pin: Option<float_lookahead::FloatLookaheadPin>,
@@ -12007,7 +12006,7 @@ where
             paragraph_frame_column: None,
             paragraph_frame_wrap_guard: None,
             paragraph_frame_debug_regions: Vec::new(),
-            float_lookahead: None,
+            float_lookahead: Vec::new(),
             float_lookahead_pin: None,
             continuous_anchor_advance: None,
             paragraph_join: None,
@@ -19110,7 +19109,7 @@ where
         self.table_counter = 0;
         self.floating_table_frames.clear();
         self.active_float_exclusions.clear();
-        self.float_lookahead = None;
+        self.float_lookahead.clear();
         self.float_lookahead_pin = None;
         self.paragraph_join = None;
         self.paragraph_join_last = None;
@@ -19854,26 +19853,30 @@ where
                     self.float_lookahead = if horizontal_float_wrap {
                         self.float_lookahead_for(&body.elements, body_element_index, end)
                             .filter(|lookahead| {
-                                incoming_continuous_floats.as_ref().is_none_or(|floats| {
-                                    !floats.moves_anchor(
+                                !incoming_continuous_floats.iter().flatten().any(|floats| {
+                                    floats.moves_anchor(
                                         lookahead.anchor_element(),
                                         self.current_page_number,
                                     )
                                 })
                             })
-                            .or_else(|| {
+                            .into_iter()
+                            .chain(continuous_floats.iter().flatten().filter_map(|floats| {
                                 self.float_lookahead_into_continuous_section(
                                     &body.elements,
                                     body_element_index,
-                                    continuous_floats.as_ref()?,
+                                    floats,
                                 )
-                            })
+                            }))
+                            .collect::<Vec<_>>()
+                            .into_iter()
                             .map(|mut lookahead| {
                                 self.fit_lookahead_text_boxes(&mut lookahead, &body.elements);
                                 lookahead
                             })
+                            .collect()
                     } else {
-                        None
+                        Vec::new()
                     };
                     self.prepare_paragraph_join(
                         &body.elements,
@@ -19932,11 +19935,13 @@ where
                             self.section_mark_flow_page = Some(self.current_page_number);
                         }
                     }
-                    let deferred_anchor = incoming_continuous_floats.as_ref().and_then(
-                        |floats: &Rc<float_lookahead::ContinuousSectionFloats>| {
-                            floats.advance_for(body_element_index, self.current_page_number)
-                        },
-                    );
+                    let deferred_anchor =
+                        incoming_continuous_floats
+                            .iter()
+                            .flatten()
+                            .find_map(|floats| {
+                                floats.advance_for(body_element_index, self.current_page_number)
+                            });
                     if deferred_anchor
                         == Some(float_lookahead::ContinuousAnchorAdvance::BeforeParagraph)
                     {
@@ -19967,7 +19972,7 @@ where
                             self.last_body_line_px = body_line_before;
                         }
                     }
-                    self.float_lookahead = None;
+                    self.float_lookahead.clear();
                     if self
                         .float_lookahead_pin
                         .is_some_and(|pin| pin.element <= body_element_index)
@@ -20829,7 +20834,7 @@ where
         }
         // The look-ahead wrap reads the next paragraph, which the cache does
         // not key.
-        if self.float_lookahead.is_some() || self.float_lookahead_pin.is_some() {
+        if !self.float_lookahead.is_empty() || self.float_lookahead_pin.is_some() {
             return false;
         }
         if !self.incremental_layout_enabled || self.skip_layout_cache_update {
@@ -22985,7 +22990,7 @@ where
             && !windows_open_bottom
             && self.active_float_exclusions.is_empty()
             && !wraps_future_table
-            && self.float_lookahead.is_none()
+            && self.float_lookahead.is_empty()
             && self.float_lookahead_pin.is_none()
             && self.paragraph_frame_column.is_none()
             && self.joined_render.is_none()
@@ -23355,7 +23360,7 @@ where
             && !continuing_note_paragraph
             && self.active_float_exclusions.is_empty()
             && !wraps_future_table
-            && self.float_lookahead.is_none()
+            && self.float_lookahead.is_empty()
             && self.float_lookahead_pin.is_none()
             && self.paragraph_frame_column.is_none()
             // A joined paragraph is laid out from several model paragraphs;
@@ -26084,8 +26089,8 @@ where
                         && entry.bounds.right == f64::INFINITY
                 }) || self
                     .float_lookahead
-                    .as_ref()
-                    .is_some_and(|lookahead| lookahead.has_page_top_bottom()))
+                    .iter()
+                    .any(|lookahead| lookahead.has_page_top_bottom()))
             {
                 self.windows_float_line_bottom_leading(paragraph, line_height)?
             } else {
@@ -26246,7 +26251,7 @@ where
                         | TextDirection::TbLrV
                 )
             });
-        let lookahead = self.float_lookahead.take().filter(|_| spacing_eligible);
+        let mut lookaheads = std::mem::take(&mut self.float_lookahead);
         let float_word_compatibility = paragraph_style.east_asian_rules.compatibility_mode;
         if spacing_eligible
             && (!future_table_exclusions.is_empty()
@@ -26431,7 +26436,7 @@ where
                 );
             }
         }
-        if spacing_eligible && (lookahead.is_some() || table_space_after > 0.0) {
+        if spacing_eligible && (!lookaheads.is_empty() || table_space_after > 0.0) {
             let natural_lines = self.wrap_text_into_lines_cached(
                 &layout_text,
                 &run_styles,
@@ -26475,7 +26480,14 @@ where
                 space_after: table_space_after,
             });
             let mut exclusions = current_float_exclusions.clone();
-            if let Some(lookahead) = lookahead {
+            let mut cleared_height = natural_height;
+            // Fixed drawings clear the preceding text from top to bottom.
+            // The band after one drawing may already overlap the next.
+            lookaheads.sort_by(|left, right| {
+                self.float_lookahead_wrap_top(left, paragraph_index)
+                    .total_cmp(&self.float_lookahead_wrap_top(right, paragraph_index))
+            });
+            for lookahead in lookaheads {
                 let lookahead_exclusions = if lookahead.needs_windows_drawing_measurement() {
                     let trailing_auto_leading =
                         jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
@@ -26527,7 +26539,11 @@ where
                         &paragraph_style,
                         paragraph_top_y,
                         self.current_y,
-                        natural_height,
+                        if lookahead.crosses_section() {
+                            cleared_height
+                        } else {
+                            natural_height
+                        },
                         bottom_border,
                         line_height,
                         float_line_bottom_leading,
@@ -26603,11 +26619,14 @@ where
                         );
                     }
                     exclusions.extend(lookahead_exclusions);
-                    float_lookahead_applied = Some(float_lookahead::FloatLookaheadApplied {
-                        anchor_element: lookahead.anchor_element(),
-                        natural_height,
-                        pin_anchor: !lookahead.crosses_section(),
-                    });
+                    cleared_height = cleared_height.max(preceding_height);
+                    if float_lookahead_applied.is_none() || !lookahead.crosses_section() {
+                        float_lookahead_applied = Some(float_lookahead::FloatLookaheadApplied {
+                            anchor_element: lookahead.anchor_element(),
+                            natural_height,
+                            pin_anchor: !lookahead.crosses_section(),
+                        });
+                    }
                 }
             }
             if table_spacing.is_some() || float_lookahead_applied.is_some() {
