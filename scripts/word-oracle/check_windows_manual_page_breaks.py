@@ -1364,6 +1364,23 @@ def check_single_shape_offsets(output_dir, native_executable, system_fonts):
     )
 
 
+def check_line_shape_controls(output_dir, native_executable, system_fonts):
+    from generate_windows_line_shape_wrap_cases import empty_line_shape_variants, top_bottom_line_shape_variants
+
+    for group, variants, digest in (
+        ('line-shape-wrap-controls', top_bottom_line_shape_variants('none'),
+         'b5bfd7d744953b267b88f5c429fd8ce3858ff5a053341dd6247929fcf645e6fd'),
+        ('empty-line-shapes', empty_line_shape_variants(),
+         '5981534aad21b5ca40a20722e26be24e10b0765b31580adbdc7e4e8f4561df1d'),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_wrapping_shape_bounds,
+        )
+
+
 def check_page_split_pictures(output_dir, native_executable, system_fonts):
     from functools import partial
 
@@ -1529,6 +1546,7 @@ def check(output_dir, native_executable, system_fonts):
     check_single_line_shapes(output_dir, native_executable, system_fonts)
     check_lookahead_auto_lines(output_dir, native_executable, system_fonts)
     check_single_shape_offsets(output_dir, native_executable, system_fonts)
+    check_line_shape_controls(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
     check_inline_picture_rotation(output_dir, native_executable, system_fonts)
