@@ -1014,7 +1014,15 @@ impl WordDocument {
             .paragraph(surface)
             .map(paragraph_plain_text)
             .map_or(0, |text| text.len());
-        let end = self.model_to_rendered_text_position(TextPosition::new(surface, length));
+        // A hosted story, such as a footnote, can sit between the two
+        // surface indices. A selection spanning those indices would edit
+        // that story too. Join from the next paragraph's start instead.
+        let across_hosted_story = next != surface + 1;
+        let end = if across_hosted_story {
+            TextPosition::new(surface, self.rendered_paragraph_len(surface))
+        } else {
+            self.model_to_rendered_text_position(TextPosition::new(surface, length))
+        };
         let mut selection = Some(SelectionRange::collapsed(end));
         {
             let mut ctx = CommandContext::new(self, &mut selection);
@@ -1022,11 +1030,22 @@ impl WordDocument {
                 .apply(&mut ctx)
                 .map_err(|error| format!("{error:?}"))?;
         }
-        let joined_end = TextPosition::new(end.paragraph, end.offset + text.len());
-        let range = SelectionRange::new(joined_end, TextPosition::new(next, 0));
+        let next_start = TextPosition::new(next, 0);
+        let (range, direction) = if across_hosted_story {
+            (
+                SelectionRange::collapsed(next_start),
+                DeleteDirection::Backward,
+            )
+        } else {
+            let joined_end = TextPosition::new(end.paragraph, end.offset + text.len());
+            (
+                SelectionRange::new(joined_end, next_start),
+                DeleteDirection::Forward,
+            )
+        };
         let mut selection = Some(range);
         let mut ctx = CommandContext::new(self, &mut selection);
-        DeleteTextCommand::new(range, DeleteDirection::Forward)
+        DeleteTextCommand::new(range, direction)
             .apply_with_body_removals(&mut ctx, deferred)
             .map_err(|error| format!("{error:?}"))
     }
@@ -2838,6 +2857,77 @@ mod tests {
         HeadlessCommand::ConvertTableToText {
             table_order_index: 0,
             separator: "tab".to_string(),
+        }
+    }
+
+    #[test]
+    fn converting_a_table_to_text_keeps_the_note_and_joins_its_row() {
+        let cells = long_table_cells(3);
+        let source = long_table_package(&cells, &["tail".to_string()]);
+        for column in [0, 1] {
+            let mut document = load(&source);
+            let paragraph = 1 + 3 + column;
+            let offset = cells[1][column].len();
+            let id = document
+                .insert_footnote_at(paragraph, offset, "Keep this note")
+                .unwrap();
+            let before = document.export_docx().unwrap();
+            let mut executor = CommandExecutor::new();
+            apply_headless_commands_with_executor_to_document(
+                &mut document,
+                &mut executor,
+                None,
+                &HeadlessEditRequest {
+                    commands: vec![convert_first_table_with_tabs()],
+                },
+            )
+            .unwrap();
+            let saved = document.export_docx().unwrap();
+            let reopened = load(&saved);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(note.contains("Keep this note"), "column {column}: {note}");
+            let row = reopened
+                .surface_of_top_level_element(2)
+                .and_then(|surface| reopened.paragraph(surface))
+                .unwrap();
+            assert_eq!(paragraph_plain_text(row), cells[1].join("\t"));
+            let xml = part(&saved, "word/document.xml");
+            let parsed = roxmltree::Document::parse(&xml).unwrap();
+            let reference = parsed
+                .descendants()
+                .find(|node| node.has_tag_name((W, "footnoteReference")))
+                .unwrap();
+            let following = reference
+                .ancestors()
+                .find(|node| node.has_tag_name((W, "p")))
+                .unwrap()
+                .descendants()
+                .find(|node| {
+                    node.range().start > reference.range().end && node.has_tag_name((W, "tab"))
+                });
+            assert!(following.is_some(), "column {column}: {xml}");
+            let mut selection = None;
+            let mut context = CommandContext::new(&mut document, &mut selection);
+            assert!(executor.undo(&mut context).unwrap());
+            assert!(context.document.export_docx().unwrap() == before);
+            assert!(executor.redo(&mut context).unwrap());
+            assert!(context.document.export_docx().unwrap() == saved);
+
+            let mut tracked = load(&before);
+            track_changes(&mut tracked);
+            apply(&mut tracked, convert_first_table_with_tabs());
+            let mut reopened = load(&tracked.export_docx().unwrap());
+            assert!(reopened.accept_revisions(None, None, None, None).unwrap() > 0);
+            let note = reopened
+                .footnote_paragraph_index(&id)
+                .and_then(|surface| reopened.paragraph(surface))
+                .map(paragraph_plain_text)
+                .unwrap();
+            assert!(note.contains("Keep this note"), "tracked column {column}: {note}");
         }
     }
 
