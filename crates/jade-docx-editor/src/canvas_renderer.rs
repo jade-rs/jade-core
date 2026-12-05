@@ -30538,6 +30538,7 @@ where
                 below = below.max(descent + offset);
                 has_text = true;
             }
+            previous_font_slot?;
         }
         let content_height = above + below;
         let leading = if has_text {
@@ -31022,32 +31023,41 @@ where
             _ => None,
         };
         let minimum_spacing = paragraph_style.word_proportional_line_sizing;
-        let flexible_raster_lines = alignment_share
-            .filter(|_| {
-                !inline_images.is_empty()
-                    && !paragraph_style.exact_line_spacing
-                    && paragraph_style.word_platform
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                    && paragraph_style.word_grid_line_sizing.is_none()
-                    && line_height_neutral_ranges.is_empty()
-                    && pending_numbering.is_none()
-                    && (auto_line_multiple == Some(1.0) || minimum_spacing.is_some())
-            })
-            .map(|alignment| {
-                lines
-                    .iter()
-                    .map(|line| {
-                        self.windows_flexible_raster_line(
-                            line,
-                            alignment,
-                            inline_images,
-                            line_height,
-                            minimum_spacing,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-        let line_heights = if let Some(aligned) = &flexible_raster_lines {
+        let single_spacing = auto_line_multiple == Some(1.0);
+        let flexible_raster_lines = (!inline_images.is_empty()
+            && !paragraph_style.exact_line_spacing
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && line_height_neutral_ranges.is_empty()
+            && pending_numbering.is_none()
+            && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
+        .then(|| {
+            lines
+                .iter()
+                .map(|line| {
+                    let alignment = alignment_share.or_else(|| {
+                        // A picture-only single line uses the bottom of the
+                        // paragraph mark's line box as its default baseline.
+                        line.segments
+                            .iter()
+                            .all(|segment| segment_text_is_whitespace(&segment.text))
+                            .then_some(1.0)
+                    })?;
+                    self.windows_flexible_raster_line(
+                        line,
+                        alignment,
+                        inline_images,
+                        line_height,
+                        minimum_spacing,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let line_heights = if let Some(aligned) = flexible_raster_lines
+            .as_ref()
+            .filter(|lines| lines.iter().any(Option::is_some))
+        {
             Some(line_height_cache::LineHeights::Fresh(
                 aligned
                     .iter()
