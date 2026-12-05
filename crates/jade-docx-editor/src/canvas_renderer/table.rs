@@ -9353,12 +9353,8 @@ where
         };
 
         let style = self.apply_run_style(line.break_properties.as_deref())?;
-        let painter = self.host.painter();
-        let context = &painter;
-        context.save();
-        context.set_text_baseline("alphabetic");
-        let width = self.draw_control_mark(context, symbol, x, line_top + line_height, &style)?;
-        context.restore();
+        let width = self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+        self.draw_control_mark(&self.host.painter(), symbol, x, line_top + line_height, &style)?;
         Ok(width)
     }
 
