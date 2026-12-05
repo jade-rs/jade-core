@@ -334,7 +334,7 @@ where
             {
                 return None;
             }
-            before
+            &anchor.runs[..=first]
         } else {
             &anchor.runs
         };
@@ -342,7 +342,10 @@ where
         let objects = anchor_runs
             .iter()
             .enumerate()
-            .filter(|(_, run)| run.revision.is_none())
+            .filter(|(run_index, run)| {
+                run.revision.is_none()
+                    && (first_break != Some(*run_index) || run.object_offsets().last() == Some(&0))
+            })
             .filter_map(|(run_index, run)| {
                 let on_earlier_page = |layout: &RunImageLayout| {
                     first_break.is_none() || page_top_bottom_drawing(layout)

@@ -1357,6 +1357,31 @@ def check_fixed_picture_break_anchor_order(output_dir, native_executable, system
     )
 
 
+def check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts):
+    from functools import partial
+
+    from generate_windows_fixed_float_flow_cases import (
+        fixed_picture_combined_break_run_variants, fixed_picture_consecutive_page_break_variants,
+    )
+
+    groups = (
+        ('fixed-top-bottom-combined-break-run',
+         '0078977af04c175c7d3022256936779883f0a4e5ec5974b3dbeb38859fa476b0',
+         fixed_picture_combined_break_run_variants()),
+        ('fixed-top-bottom-consecutive-page-breaks',
+         'd2b1c7545c1d30500e0f125216759d316ce4b494522dc76250b0ddfb1b94958f',
+         fixed_picture_consecutive_page_break_variants()),
+    )
+    for group, digest, variants in groups:
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05, independent_print_layout=True,
+            compare_vector_shapes=partial(compare_facing_picture_bounds, raster_grid=True, single_picture=True,
+                                          allow_transparent_padding=True, grid_edge_tolerance=.06),
+        )
+
+
 def check_mixed_drawing_overlaps(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_drawing_overlap_cases import (
         mixed_overlap_collision_variants, mixed_overlap_control_variants, overlap_page_edge_variants,
@@ -1868,6 +1893,7 @@ def check(output_dir, native_executable, system_fonts):
     check_fixed_picture_explicit_flow(output_dir, native_executable, system_fonts)
     check_fixed_picture_automatic_flow(output_dir, native_executable, system_fonts)
     check_fixed_picture_break_anchor_order(output_dir, native_executable, system_fonts)
+    check_fixed_picture_break_sequences(output_dir, native_executable, system_fonts)
     check_behind_text_anchor_pictures(output_dir, native_executable, system_fonts)
     check_text_anchored_picture_flow(output_dir, native_executable, system_fonts)
     check_square_picture_wrap_sides(output_dir, native_executable, system_fonts)
