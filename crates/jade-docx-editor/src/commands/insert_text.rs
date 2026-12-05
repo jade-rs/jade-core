@@ -8,7 +8,7 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
-    insert_after_inline_objects, insert_after_note_references, normalize_break_runs,
+    insert_after_inline_objects, insert_after_note_references, joined_spans, normalize_break_runs,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
     split_runs_at_preserving_source, unprotected_spans, CommentAnchors,
 };
@@ -212,7 +212,7 @@ impl InsertTextCommand {
                         .paragraph(index)
                         .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                         .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in spans.iter().rev() {
+                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             index,
                             *span_start,
@@ -435,7 +435,7 @@ impl InsertTextCommand {
                         .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in spans.iter().rev() {
+                        for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -660,7 +660,7 @@ impl InsertTextCommand {
                         .iter()
                         .map(|run| run.text.len())
                         .sum::<usize>();
-                    for (from, to) in unprotected_spans.iter().rev() {
+                    for (from, to) in joined_spans(&unprotected_spans).iter().rev() {
                         ctx.document
                             .apply_deletion_revision(start.paragraph, *from, to - from);
                     }
@@ -884,7 +884,7 @@ impl InsertTextCommand {
                         .paragraph(paragraph_index)
                         .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                         .ok_or(CommandError::ParagraphUnavailable)?;
-                    for (span_start, span_end) in spans.iter().rev() {
+                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             paragraph_index,
                             *span_start,

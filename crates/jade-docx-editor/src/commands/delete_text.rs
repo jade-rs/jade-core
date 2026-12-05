@@ -13,7 +13,7 @@ use super::paragraph_undo::{commented_body_paragraph, ParagraphRangeUndo};
 use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
-    append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result,
+    append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result, joined_spans,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
     split_runs_at_preserving_source, unprotected_spans, CommentAnchors, DeletedFields,
     ZeroWidthRuns,
@@ -876,7 +876,7 @@ impl DeleteTextCommand {
                     let mut note_xml = note_has_field
                         .then(|| ctx.document.bind_note_field_runs(start.paragraph))
                         .flatten();
-                    let recorded = spans.iter().rev().all(|&(from, to)| {
+                    let recorded = joined_spans(&spans).iter().rev().all(|&(from, to)| {
                         ctx.document.apply_deletion_revision_with_note_xml(
                             start.paragraph,
                             from,
@@ -1099,7 +1099,7 @@ impl DeleteTextCommand {
                         .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     if recording {
-                        for (span_start, span_end) in spans.iter().rev() {
+                        for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                             if !ctx.document.apply_deletion_revision(
                                 index,
                                 *span_start,
@@ -1199,7 +1199,7 @@ impl DeleteTextCommand {
                         .paragraph(index)
                         .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                         .ok_or("selected paragraph is unavailable")?;
-                    for (span_start, span_end) in spans.iter().rev() {
+                    for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                         if !ctx.document.apply_deletion_revision(
                             index,
                             *span_start,
@@ -1270,7 +1270,7 @@ impl DeleteTextCommand {
                     .paragraph(paragraph_index)
                     .map(|paragraph| unprotected_spans(&paragraph.runs, from, to))
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                for (span_start, span_end) in spans.iter().rev() {
+                for (span_start, span_end) in joined_spans(&spans).iter().rev() {
                     if !ctx.document.apply_deletion_revision(
                         paragraph_index,
                         *span_start,

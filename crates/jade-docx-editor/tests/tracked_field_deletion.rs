@@ -1085,12 +1085,33 @@ const COMPUTED_COMPLEX: &str = concat!(
     r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
 );
 
+/// Each field inserted by `author` in one insertion, and each complex
+/// field in one insertion per run, as jade saves an inserted complex field
+/// once its paragraph is edited.
+fn inserted_fields(author: &str) -> Vec<String> {
+    let mut fields: Vec<_> = [SIMPLE, PAGE, COMPLEX, COMPUTED_COMPLEX]
+        .into_iter()
+        .map(|field| ins(50, author, field))
+        .collect();
+    for field in [COMPLEX, COMPUTED_COMPLEX] {
+        fields.push(
+            field
+                .split_inclusive("</w:r>")
+                .zip(50..)
+                .map(|(run, id)| ins(id, author, run))
+                .collect(),
+        );
+    }
+    fields
+}
+
 /// A whole field that is still my own tracked insertion goes outright, as
 /// my own inserted text does: nothing of it is left to review.
 #[test]
 fn a_whole_field_i_inserted_goes_outright() {
-    for field in [SIMPLE, PAGE, COMPLEX, COMPUTED_COMPLEX] {
-        let after = delete_whole_field(&ins(50, "Me", field));
+    for field in inserted_fields("Me") {
+        let field = field.as_str();
+        let after = delete_whole_field(field);
         let saved = first_paragraph(&common::part(&after, "word/document.xml"));
         let parsed = parse(&saved);
         assert!(
@@ -1122,8 +1143,9 @@ fn a_whole_field_inside_a_container_i_inserted_goes_outright() {
 /// neither accepting nor rejecting every change leaves the field.
 #[test]
 fn a_whole_field_another_author_inserted_is_deleted_inside_the_insertion() {
-    for field in [SIMPLE, PAGE, COMPLEX, COMPUTED_COMPLEX] {
-        let after = delete_whole_field(&ins(50, "Other", field));
+    for field in inserted_fields("Other") {
+        let field = field.as_str();
+        let after = delete_whole_field(field);
         let saved = first_paragraph(&common::part(&after, "word/document.xml"));
         assert!(!saved.contains("<w:instrText"), "{field}: {saved}");
         let parsed = parse(&saved);
@@ -1210,4 +1232,117 @@ fn a_deletion_across_paragraphs_takes_a_computed_field() {
 
     session.undo();
     assert!(export(&session.document) == before, "undo");
+}
+
+/// A tracked deletion takes a field Word computes (PAGE) that sits next to
+/// another author's deletion inside the range, and leaves that deletion as
+/// it was.
+#[test]
+fn a_deletion_takes_a_computed_field_next_to_an_existing_deletion() {
+    let other = del(70, "Other", &deleted_text("zz"));
+    for field in [format!("{other}{PAGE}"), format!("{PAGE}{other}")] {
+        let after = delete_whole_field(&field);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        assert!(!saved.contains("<w:fldSimple"), "{field}: {saved}");
+        assert!(!saved.contains("<w:instrText"), "{field}: {saved}");
+        let parsed = parse(&saved);
+        let authors: Vec<_> = parsed
+            .descendants()
+            .filter(|node| {
+                node.has_tag_name("fldChar")
+                    || node.has_tag_name("delInstrText")
+                    || node.has_tag_name("delText")
+            })
+            .map(|node| {
+                let deletion = node.ancestors().find(|parent| parent.has_tag_name("del"));
+                (
+                    node.text().unwrap_or_default().to_owned(),
+                    deletion.and_then(|deletion| deletion.attribute((W, "author"))),
+                )
+            })
+            .collect();
+        for (text, author) in &authors {
+            let expected = if text == "zz" { "Other" } else { "Me" };
+            assert_eq!(*author, Some(expected), "{field}: {text:?} in {saved}");
+        }
+        assert_eq!(
+            authors.iter().filter(|(text, _)| text == "zz").count(),
+            1,
+            "{field}: {saved}"
+        );
+        check_page_deletion_decisions(&after, &field);
+    }
+}
+
+/// Accepting every change leaves "XY" and no field; rejecting every change
+/// gives back "XazzbY" and the PAGE field.
+fn check_page_deletion_decisions(bytes: &[u8], context: &str) {
+    let accepted = first_paragraph(&decided(bytes, true, None));
+    let parsed = parse(&accepted);
+    assert!(
+        !parsed.descendants().any(|node| is_field_part(&node)),
+        "{context}: accept leaves a field: {accepted}"
+    );
+    assert_eq!(shown_text(&parsed), "XY", "{context}: {accepted}");
+    let rejected = first_paragraph(&decided(bytes, false, None));
+    assert_eq!(
+        rejected.matches(" PAGE ").count(),
+        1,
+        "{context}: {rejected}"
+    );
+    assert!(!rejected.contains("delInstrText"), "{context}: {rejected}");
+    assert!(!rejected.contains("<w:del "), "{context}: {rejected}");
+}
+
+/// Deleting part of the result of a simple field I inserted takes that
+/// text outright and leaves the rest of the field my insertion, so
+/// rejecting every change leaves no field.
+#[test]
+fn a_partial_deletion_inside_my_inserted_simple_field_keeps_the_insertion() {
+    let source = common::package(&body(&ins(50, "Me", SIMPLE), Wrap::None), &[]);
+    let mut session = common::Session::new(tracking(&source));
+    let before = export(&session.document);
+    // "Xa0123bY": delete "12".
+    let range = SelectionRange::new(
+        session
+            .document
+            .model_to_rendered_text_position(TextPosition::new(0, 3)),
+        session
+            .document
+            .model_to_rendered_text_position(TextPosition::new(0, 5)),
+    );
+    session.run(Box::new(DeleteTextCommand::new(
+        range,
+        DeleteDirection::Backward,
+    )));
+    let after = export(&session.document);
+    let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+    let parsed = parse(&saved);
+    for node in parsed.descendants().filter(|node| {
+        is_field_part(node) || (node.has_tag_name("t") && matches!(node.text(), Some("0" | "3")))
+    }) {
+        assert!(
+            node.ancestors().any(|parent| parent.has_tag_name("ins")),
+            "{:?} outside my insertion: {saved}",
+            node.tag_name().name()
+        );
+    }
+    assert!(!saved.contains("<w:del "), "{saved}");
+    assert_eq!(shown_text(&parsed), "Xa03bY", "{saved}");
+
+    let rejected = first_paragraph(&decided(&after, false, None));
+    let parsed = parse(&rejected);
+    assert!(
+        !parsed.descendants().any(|node| is_field_part(&node)),
+        "reject leaves a field: {rejected}"
+    );
+    assert_eq!(shown_text(&parsed), "XabY", "{rejected}");
+    let accepted = first_paragraph(&decided(&after, true, None));
+    assert!(!accepted.contains("<w:ins "), "{accepted}");
+    assert_eq!(shown_text(&parse(&accepted)), "Xa03bY", "{accepted}");
+
+    session.undo();
+    assert!(export(&session.document) == before, "undo");
+    session.redo();
+    assert!(export(&session.document) == after, "redo");
 }
