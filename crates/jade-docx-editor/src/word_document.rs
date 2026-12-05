@@ -36511,7 +36511,7 @@ impl WordDocument {
         length: usize,
         note_xml: Option<&mut NoteFieldEdit>,
     ) -> bool {
-        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_xml);
+        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_xml, None);
         let objects = self.mark_covered_objects_deleted(paragraph_index);
         text || objects
     }
@@ -36929,6 +36929,15 @@ impl WordDocument {
         let Some(ordinals) = self.objects_in_tracked_deletion.remove(&paragraph_index) else {
             return false;
         };
+        self.mark_objects_deleted(paragraph_index, Some(&ordinals), None)
+    }
+
+    fn mark_objects_deleted(
+        &mut self,
+        paragraph_index: usize,
+        ordinals: Option<&BTreeSet<usize>>,
+        row_mark: Option<&RevisionMark>,
+    ) -> bool {
         let Some(session) = self.recording_revision_session() else {
             return false;
         };
@@ -36954,7 +36963,7 @@ impl WordDocument {
                 })
             })
             .enumerate()
-            .filter(|(ordinal, _)| ordinals.contains(ordinal))
+            .filter(|(ordinal, _)| ordinals.is_none_or(|ordinals| ordinals.contains(ordinal)))
             .map(|(_, target)| target)
             .collect();
         let matches_session = |mark: &RevisionMark| {
@@ -36993,15 +37002,17 @@ impl WordDocument {
                     && run.image.is_none()
                     && run.text_box.is_none()
             };
-            let neighbor = runs[..target.run_index]
-                .iter()
-                .rev()
-                .find(|run| !passed(run))
-                .into_iter()
-                .chain(runs[target.run_index + 1..].iter().find(|run| !passed(run)))
-                .filter_map(|run| run.revision.as_ref())
-                .find(|mark| matches_session(mark))
-                .cloned();
+            let neighbor = row_mark.cloned().or_else(|| {
+                runs[..target.run_index]
+                    .iter()
+                    .rev()
+                    .find(|run| !passed(run))
+                    .into_iter()
+                    .chain(runs[target.run_index + 1..].iter().find(|run| !passed(run)))
+                    .filter_map(|run| run.revision.as_ref())
+                    .find(|mark| matches_session(mark))
+                    .cloned()
+            });
             let mut mark = match neighbor {
                 Some(mark) => mark,
                 None => RevisionMark {
@@ -37338,6 +37349,7 @@ impl WordDocument {
         start: usize,
         length: usize,
         mut note_xml: Option<&mut NoteFieldEdit>,
+        row_content_mark: Option<&RevisionMark>,
     ) -> bool {
         if length == 0 {
             return false;
@@ -37447,7 +37459,8 @@ impl WordDocument {
         }
 
         let matches_session = |mark: &RevisionMark| {
-            mark.kind == RevisionKind::Deleted
+            row_content_mark.is_none()
+                && mark.kind == RevisionKind::Deleted
                 && mark.id.is_some()
                 && mark.author == session.author
                 && mark.date == session.date
@@ -37472,7 +37485,11 @@ impl WordDocument {
                 .find(|mark| matches_session(mark))
                 .cloned()
         };
-        let joined = left_mark.or(right_mark).or_else(inner_mark);
+        let joined = row_content_mark
+            .cloned()
+            .or(left_mark)
+            .or(right_mark)
+            .or_else(inner_mark);
         let mut revision_mark = joined.unwrap_or_else(|| RevisionMark {
             kind: RevisionKind::Deleted,
             id: Some(self.allocate_revision_id().to_string()),
