@@ -1454,6 +1454,25 @@ def check_picture_first_square_controls(output_dir, native_executable, system_fo
     )
 
 
+def check_picture_first_square_lookahead(output_dir, native_executable, system_fonts):
+    from generate_windows_mixed_vertical_wrap_cases import (
+        picture_first_square_controls, picture_first_square_offset_variants,
+    )
+
+    for group, digest, variants in (
+        ('picture-first-square-lookahead', '86f22116c0de4e676a219734c89834c2fe2ff39d1eb6f2cf149b51f82a64fb20',
+         picture_first_square_controls('split')),
+        ('picture-first-square-offsets', '5ad5d042bb88203498550d93ff7dec7dbacaffb83e07421d9cef3a07a3fd277d',
+         picture_first_square_offset_variants()),
+    ):
+        check_capture(
+            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip', digest,
+            {name for name, *_ in variants}, output_dir, native_executable, system_fonts,
+            ('--without-page-image',), page_size_tolerance=.05,
+            independent_print_layout=True, compare_vector_shapes=compare_mixed_drawing_bounds,
+        )
+
+
 def check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts):
     from generate_windows_mixed_vertical_wrap_cases import picture_first_vertical_variants
 
@@ -1638,6 +1657,7 @@ def check(output_dir, native_executable, system_fonts):
     check_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
     check_short_mixed_vertical_wrap(output_dir, native_executable, system_fonts)
     check_picture_first_square_controls(output_dir, native_executable, system_fonts)
+    check_picture_first_square_lookahead(output_dir, native_executable, system_fonts)
     check_picture_first_vertical_wrap(output_dir, native_executable, system_fonts)
     check_page_split_pictures(output_dir, native_executable, system_fonts)
     check_in_paragraph_picture_wrap(output_dir, native_executable, system_fonts)
