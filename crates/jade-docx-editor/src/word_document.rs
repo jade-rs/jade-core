@@ -30043,7 +30043,7 @@ impl WordDocument {
         table_order_index: usize,
         row_index: usize,
     ) -> Result<(), String> {
-        {
+        let removed_row_id = {
             let table = self
                 .table_mut_by_order(table_order_index)
                 .ok_or_else(|| format!("table {table_order_index} was not found"))?;
@@ -30118,13 +30118,96 @@ impl WordDocument {
                 }
             }
 
-            table.rows.remove(row_index);
+            let removed = table.rows.remove(row_index);
             Self::normalize_vertical_merges(table);
-        }
+            removed.node_id
+        };
 
+        let mut removed_comment_starts = Vec::new();
+        if let Some(row) = removed_row_id.and_then(|id| self.raw_document.as_ref()?.element(id)) {
+            Self::collect_row_comment_starts(row, &mut removed_comment_starts);
+        }
         self.rewrite_table_xml_from_model(table_order_index)?;
         self.rebuild_paragraph_surfaces();
+        self.restore_row_comment_starts(&removed_comment_starts)?;
         self.refresh_table_paragraph_properties(table_order_index);
+        Ok(())
+    }
+
+    fn collect_row_comment_starts(element: &XmlElement, starts: &mut Vec<String>) {
+        for node in &element.children {
+            let XmlNode::Element(child) = node else {
+                continue;
+            };
+            match child.name.as_str() {
+                "w:commentRangeStart" => {
+                    if let Some(id) = child.attributes.iter().find(|attr| attr.name == "w:id") {
+                        starts.push(id.value.clone());
+                    }
+                }
+                // Text in a box hosted in the row belongs to a separate story
+                // and is removed along with its whole box.
+                "w:txbxContent" => {}
+                _ => Self::collect_row_comment_starts(child, starts),
+            }
+        }
+    }
+
+    fn restore_row_comment_starts(&mut self, starts: &[String]) -> Result<(), String> {
+        if starts.is_empty() {
+            return Ok(());
+        }
+        let mut surviving: HashMap<&str, (Option<XmlNodeId>, bool)> =
+            starts.iter().map(|id| (id.as_str(), (None, false))).collect();
+        for paragraph in (0..self.paragraph_count()).filter_map(|index| self.paragraph(index)) {
+            if let Some(paragraph_id) = paragraph.node_id {
+                for range in &paragraph.comment_ranges {
+                    if let Some((target, _)) = surviving.get_mut(range.id.as_str()) {
+                        if range.start == 0 {
+                            target.get_or_insert(paragraph_id);
+                        }
+                    }
+                }
+            }
+            for id in paragraph
+                .runs
+                .iter()
+                .flat_map(|run| &run.comment_reference_ids)
+            {
+                if let Some((_, referenced)) = surviving.get_mut(id.as_str()) {
+                    *referenced = true;
+                }
+            }
+        }
+        let Some(raw) = self.raw_document.as_mut() else {
+            return Ok(());
+        };
+        // Surviving paragraphs still carry the shortened range in the
+        // model. Reinsert its start before the first surviving paragraph's
+        // content so that the same range is recovered on reopening.
+        for id in starts.iter().rev() {
+            let Some((Some(target), true)) = surviving.remove(id.as_str()) else {
+                continue;
+            };
+            let Some(paragraph) = raw.element(target) else {
+                continue;
+            };
+            let index = paragraph
+                .children
+                .iter()
+                .position(|node| matches!(node, XmlNode::Element(child) if child.name == "w:pPr"))
+                .map_or(0, |index| index + 1);
+            let marker = raw.create_element(
+                "w:commentRangeStart",
+                vec![XmlAttribute {
+                    name: "w:id".to_string(),
+                    value: id.clone(),
+                }],
+                Vec::new(),
+            );
+            raw.insert_node(target, index, XmlNode::Element(marker))
+                .map_err(|err| err.to_string())?;
+        }
         Ok(())
     }
 
