@@ -1266,6 +1266,92 @@ fn a_decided_wrapper_keeps_no_markers_alone() {
     assert!(xml.contains(r#"<w:bookmarkEnd w:id="0"/>"#), "{xml}");
 }
 
+#[test]
+fn deciding_one_run_preserves_the_properties_of_both_smart_tag_fragments() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:smartTag w:uri="u" w:element="e"><w:smartTagPr><w:attr w:name="role" w:val="definition"/></w:smartTagPr><w:r><w:delText>b</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a</w:delText></w:r></w:smartTag></w:del></w:hyperlink></w:p>"#;
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&common::package(body, &[]));
+        decide_span(
+            &mut document,
+            false,
+            RevisionKind::Deleted,
+            "2",
+            (start, end),
+        );
+        let xml = common::document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let tags: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "smartTag")))
+            .collect();
+        assert_eq!(tags.len(), 2, "{xml}");
+        for tag in tags {
+            let properties = tag.first_element_child().unwrap();
+            assert!(properties.has_tag_name((W, "smartTagPr")), "{xml}");
+            let attr = properties.first_element_child().unwrap();
+            assert!(attr.has_tag_name((W, "attr")), "{xml}");
+            assert_eq!(attr.attribute((W, "val")), Some("definition"), "{xml}");
+        }
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, "smartTagPr")))
+                .count(),
+            2,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn deciding_one_run_preserves_inline_content_control_properties() {
+    let body = r#"<w:p><w:hyperlink w:anchor="x"><w:del w:id="2" w:author="O" w:date="2026-01-01T00:00:00Z"><w:sdt><w:sdtPr><w:id w:val="17"/><w:alias w:val="Legend"/></w:sdtPr><w:sdtContent><w:r><w:delText>b</w:delText></w:r><w:r><w:rPr><w:b/></w:rPr><w:delText>a</w:delText></w:r></w:sdtContent></w:sdt></w:del></w:hyperlink></w:p>"#;
+    for (start, end) in [(0, 1), (1, 2)] {
+        let mut document = common::load(&common::package(body, &[]));
+        decide_span(
+            &mut document,
+            false,
+            RevisionKind::Deleted,
+            "2",
+            (start, end),
+        );
+        let xml = common::document_xml(&document);
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let tags: Vec<_> = parsed
+            .descendants()
+            .filter(|node| node.has_tag_name((W, "sdt")))
+            .collect();
+        assert_eq!(tags.len(), 2, "{xml}");
+        for tag in tags {
+            let properties = tag.first_element_child().unwrap();
+            assert!(properties.has_tag_name((W, "sdtPr")), "{xml}");
+            let alias = properties
+                .children()
+                .find(|node| node.has_tag_name((W, "alias")))
+                .unwrap();
+            assert_eq!(alias.attribute((W, "val")), Some("Legend"), "{xml}");
+        }
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, "sdtPr")))
+                .count(),
+            2,
+            "{xml}"
+        );
+        assert_eq!(
+            parsed
+                .descendants()
+                .filter(
+                    |node| node.has_tag_name((W, "id")) && node.attribute((W, "val")) == Some("17")
+                )
+                .count(),
+            1,
+            "{xml}"
+        );
+    }
+}
+
 mod grouping_revisions {
     use super::*;
     use jade_docx_editor::word::group::WordGroups;

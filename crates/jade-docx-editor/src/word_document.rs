@@ -48819,20 +48819,35 @@ impl WordDocument {
         let Some(XmlNode::Element(holder)) = element.children.pop() else {
             unreachable!("the run's holder is an element");
         };
+        let mut after_children = Self::copy_run_container_properties(doc, &element);
+        after_children.extend(after);
         let mut after = doc.create_element_preserving_child_ids(
             element.name.clone(),
             element.attributes.clone(),
-            after,
+            after_children,
         );
         let middle = if holder.id == run_id {
             holder
         } else {
-            let (inner_before, inner_middle, inner_after) =
+            let (mut inner_before, inner_middle, inner_after) =
                 Self::split_around_run(doc, holder, run_id);
+            let mut middle_children = if Self::element_contains_any_run(&inner_before) {
+                Self::copy_run_container_properties(doc, &inner_before)
+            } else {
+                // Keep the original control ID on the first surviving
+                // fragment, which is the middle when the head has no runs.
+                let name = &inner_before.name;
+                let (properties, children) = std::mem::take(&mut inner_before.children)
+                    .into_iter()
+                    .partition(|node| Self::run_container_property(name, node).is_some());
+                inner_before.children = children;
+                properties
+            };
+            middle_children.push(inner_middle);
             let middle = doc.create_element_preserving_child_ids(
                 inner_before.name.clone(),
                 inner_before.attributes.clone(),
-                vec![inner_middle],
+                middle_children,
             );
             element.children.extend(Self::unless_runless(inner_before));
             after
@@ -48843,17 +48858,49 @@ impl WordDocument {
         (element, XmlNode::Element(middle), after)
     }
 
-    /// `element`, or only its children (markers such as bookmarks) when it
-    /// holds no run, so a split leaves no wrapper around nothing.
-    fn unless_runless(element: XmlElement) -> Vec<XmlNode> {
-        fn has_run(element: &XmlElement) -> bool {
-            element.children.iter().any(|node| {
-                matches!(node, XmlNode::Element(child) if child.name == "w:r" || has_run(child))
+    fn run_container_property<'a>(name: &str, node: &'a XmlNode) -> Option<&'a XmlElement> {
+        let XmlNode::Element(element) = node else {
+            return None;
+        };
+        matches!(
+            (name, element.name.as_str()),
+            ("w:smartTag", "w:smartTagPr")
+                | ("w:customXml", "w:customXmlPr")
+                | ("w:sdt", "w:sdtPr" | "w:sdtEndPr")
+        )
+        .then_some(element)
+    }
+
+    fn copy_run_container_properties(
+        doc: &mut DocxXmlDocument,
+        container: &XmlElement,
+    ) -> Vec<XmlNode> {
+        container
+            .children
+            .iter()
+            .filter_map(|child| Self::run_container_property(&container.name, child))
+            .map(|properties| {
+                let mut copy = Self::clone_element_fresh(doc, properties);
+                if copy.name == "w:sdtPr" {
+                    copy.children.retain(
+                        |child| !matches!(child, XmlNode::Element(id) if id.name == "w:id"),
+                    );
+                }
+                XmlNode::Element(copy)
             })
-        }
-        if has_run(&element) {
+            .collect()
+    }
+
+    /// `element`, or its content (such as bookmark markers) when it
+    /// holds no run, so a split leaves no wrapper around nothing.
+    fn unless_runless(mut element: XmlElement) -> Vec<XmlNode> {
+        if Self::element_contains_any_run(&element) {
             vec![XmlNode::Element(element)]
         } else {
+            let name = &element.name;
+            element
+                .children
+                .retain(|node| Self::run_container_property(name, node).is_none());
             element.children
         }
     }
