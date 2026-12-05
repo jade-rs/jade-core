@@ -68342,6 +68342,54 @@
     {
       "fixture": "word-windows-picture-box-equal-3-closing-triple",
       "docx_sha256": "1ed14b491995453524b37d3525b18329ccd904995e84894106b92443757737ee"
+    },
+    {
+      "fixture": "word-windows-picture-body-box-between-page-column-205",
+      "docx_sha256": "d9757652aa0a0190747a7eb2985d544a0b716fca5e94d977eba3b23fce48908e"
+    },
+    {
+      "fixture": "word-windows-picture-body-box-closing-page-column-205",
+      "docx_sha256": "5da7ded9347c486c2cf4f657634972e6dfdc64cc921232493e28319487853424"
+    },
+    {
+      "fixture": "word-windows-picture-body-join-after-between-page-column-205",
+      "docx_sha256": "41cb12926f3251f7e46fd76f74dc86a6c61d56802e2a342fc09eaad6388bf5c3"
+    },
+    {
+      "fixture": "word-windows-picture-body-join-after-closing-page-column-205",
+      "docx_sha256": "e7ae474c6df9866094d180b0ad42409fd9bd8a5bfcda2f6986013e363a0d08fc"
+    },
+    {
+      "fixture": "word-windows-picture-lead-bottom-leading-column-page-188",
+      "docx_sha256": "f1c643f5b81cbc16e9d3fd63638762d6fb6f56e31aa3200d0b432e1c947625ab"
+    },
+    {
+      "fixture": "word-windows-picture-lead-bottom-leading-page-column-188",
+      "docx_sha256": "b3abc9f8e7558684e70e1a7e0cd5c5f47cf0fea83ea59360f969af7bcb235d17"
+    },
+    {
+      "fixture": "word-windows-picture-wide-bottom-between-column-page-188",
+      "docx_sha256": "39434b17d4e08855e51087a31fc556a34b08c87e2765b38716b3cc7f32d9d515"
+    },
+    {
+      "fixture": "word-windows-picture-wide-bottom-between-page-column-188",
+      "docx_sha256": "a741d4acce83dbd374dad0c048aa62e09b932b4d0cf8712e9376f2b9af5f60a0"
+    },
+    {
+      "fixture": "word-windows-picture-wide-bottom-closing-column-page-188",
+      "docx_sha256": "8ecbee38421d4dcb5ea8c6f888241e374294d57fcf8eb839be02f904b899df82"
+    },
+    {
+      "fixture": "word-windows-picture-wide-bottom-closing-page-column-188",
+      "docx_sha256": "0bd1c5d0f688b8e2043874ace1c90059b23182b42843e6c20288f73634d179fd"
+    },
+    {
+      "fixture": "word-windows-picture-wide-join-before-between-page-column-188",
+      "docx_sha256": "524d1a279d848d779341c2f2d5dc3860477d825080f158e9eceb2347f37a4fc0"
+    },
+    {
+      "fixture": "word-windows-picture-wide-join-before-closing-page-column-188",
+      "docx_sha256": "fa7de01728b82e9b5c3a566f74b6204d3aab1675e82559124de3d7dba9fc17da"
     }
   ]
 }
