@@ -1,4 +1,5 @@
 import re
+from fractions import Fraction
 from itertools import product
 
 from generate_windows_fixed_float_flow_cases import DRAWING_RUN
@@ -121,6 +122,15 @@ def horizontal_contact_variants(offsets=(171, 172, 173, 219, 221)):
     for offset in offsets:
         name = f'word-windows-paired-fixed-anchor-page-horizontal-contact-{offset}'
         yield name, seed, 'page', offset, 182
+
+
+def horizontal_precision_variants():
+    seed = 'word-windows-paired-fixed-anchor-no-overlap-page-equal'
+    for reference, delta in product(('page', 'margin'), (-635, -318, -127, 127, 318, 635)):
+        direction = 'left' if delta < 0 else 'right'
+        name = f'word-windows-paired-fixed-anchor-horizontal-{reference}-contact-{direction}-{abs(delta)}emu'
+        base = 220 if reference == 'page' else 160
+        yield name, seed, reference, base + Fraction(delta, 12700), 182
 
 
 def generate_paired_fixed_anchor_horizontal_references(output, cases, fixtures=FIXTURES):
