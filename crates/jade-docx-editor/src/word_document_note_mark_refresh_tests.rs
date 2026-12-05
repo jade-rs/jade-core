@@ -346,3 +346,69 @@ fn run_format_writes_a_selected_note_mark_with_its_text() {
         assert_eq!(xml.contains("Previous author"), revised_mark);
     }
 }
+
+#[test]
+fn undo_batches_note_marks_around_a_revised_mark() {
+    use crate::commands::set_run_format::SetRunFormatCommand;
+    use crate::commands::Command;
+    use jade_docx_headless_api::HeadlessRunFormat;
+
+    for (paragraphs, revised, mark_parses) in [(4, false, 1), (7, true, 3)] {
+        let options = Options {
+            render_footnotes: true,
+            ..Options::default()
+        };
+        let mut document =
+            executor::block_on(WordDocument::load(&build_footnote_docx(), &options)).unwrap();
+        let part = "word/footnotes.xml";
+        let mut xml = exported_part_xml(&document, part);
+        let mut extra = String::new();
+        for index in 1..paragraphs {
+            extra.push_str("<w:p>");
+            if revised && index == 2 {
+                extra.push_str(r#"<w:pPr><w:rPr><w:ins w:id="19" w:author="Previous author"/></w:rPr></w:pPr>"#);
+            }
+            extra.push_str("<w:r><w:t>Another paragraph</w:t></w:r></w:p>");
+        }
+        xml.insert_str(xml.rfind("</w:footnote>").unwrap(), &extra);
+        document.upsert_xml_part_content(part, xml);
+        let mut document = executor::block_on(WordDocument::load(
+            &document.export_docx().unwrap(),
+            &options,
+        ))
+        .unwrap();
+        let first = document.footnote_paragraph_index("2").unwrap();
+        let last = first + paragraphs - 1;
+        assert!(document.is_note_paragraph_surface(last));
+        let range = SelectionRange::new(TextPosition::new(first, 2), TextPosition::new(last, 3));
+        let mut command = SetRunFormatCommand::new(
+            range,
+            HeadlessRunFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut selection = Some(range);
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        command.apply(&mut ctx).unwrap();
+        let applied = exported_part_xml(ctx.document, part);
+        assert!(applied.contains("<w:b/>"));
+
+        let before = NOTE_PART_PARSES.with(std::cell::Cell::get);
+        command.undo(&mut ctx).unwrap();
+        let parses = NOTE_PART_PARSES.with(std::cell::Cell::get) - before;
+        let xml = exported_part_xml(ctx.document, part);
+        assert!(!xml.contains("<w:b/>"));
+        assert_eq!(
+            xml.contains(r#"w:id="19" w:author="Previous author""#),
+            revised
+        );
+        assert_eq!(
+            parses,
+            paragraphs + mark_parses,
+            "note mark restoration should batch ordinary marks between revision writes"
+        );
+        command.apply(&mut ctx).unwrap();
+        assert_eq!(exported_part_xml(ctx.document, part), applied);
+    }
+}

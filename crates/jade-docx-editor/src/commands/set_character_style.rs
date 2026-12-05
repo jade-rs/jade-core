@@ -195,16 +195,8 @@ impl Command for SetCharacterStyleCommand {
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
         restore_paragraph_runs(ctx, backups)?;
-        for (index, properties) in self.previous_mark_properties.drain(..) {
-            ctx.document
-                .paragraph_mut(index)
-                .ok_or(CommandError::ParagraphUnavailable)?
-                .properties = properties;
-            super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                ctx.document,
-                index,
-            );
-        }
+        ctx.document
+            .restore_paragraph_marks(self.previous_mark_properties.drain(..))?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

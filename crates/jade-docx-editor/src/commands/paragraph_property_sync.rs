@@ -1264,11 +1264,28 @@ pub(crate) fn sync_paragraph_mark_run_properties_xml(
         .and_then(|p| p.properties.as_ref())
         .and_then(|p| p.mark_run_properties.clone());
     sync_paragraph_properties_xml(word_doc, paragraph_index, |raw, paragraph_properties| {
-        let existing = paragraph_mark_revision_properties(paragraph_properties);
-        let replacement =
-            WordDocument::sync_run_properties_element(raw, properties.as_ref(), existing);
-        replace_paragraph_mark_properties(paragraph_properties, replacement);
+        set_paragraph_mark_properties(raw, paragraph_properties, properties.as_ref());
     });
+}
+
+pub(crate) fn sync_paragraph_mark_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    properties: Option<&RunProperties>,
+) {
+    sync_paragraph_properties_element_xml(raw, paragraph_id, &mut |raw, paragraph_properties| {
+        set_paragraph_mark_properties(raw, paragraph_properties, properties);
+    });
+}
+
+fn set_paragraph_mark_properties(
+    raw: &mut DocxXmlDocument,
+    paragraph_properties: &mut XmlElement,
+    properties: Option<&RunProperties>,
+) {
+    let existing = paragraph_mark_revision_properties(paragraph_properties);
+    let replacement = WordDocument::sync_run_properties_element(raw, properties, existing);
+    replace_paragraph_mark_properties(paragraph_properties, replacement);
 }
 
 /// Updates the note mark in the same write as its runs when that leaves the

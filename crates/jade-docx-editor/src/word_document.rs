@@ -38189,6 +38189,89 @@ impl WordDocument {
         Ok(())
     }
 
+    /// Restores the paragraph marks after all run snapshots have been written.
+    /// Consecutive marks in the same notes part can share a write while they
+    /// leave its revision IDs and namespace declarations alone.
+    pub(crate) fn restore_paragraph_marks(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>)>,
+    ) -> crate::commands::CommandResult<()> {
+        use crate::commands::paragraph_property_sync::{
+            sync_paragraph_mark_properties_in, sync_paragraph_mark_run_properties_xml,
+            try_sync_note_paragraph_mark,
+        };
+        use crate::commands::CommandError;
+
+        let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+        let mut marks = marks.into_iter().peekable();
+        let mut pending: Option<(NoteKind, String, DocxXmlDocument)> = None;
+        while let Some((index, properties)) = marks.next() {
+            let kind = note_kind(self, index);
+            if pending
+                .as_ref()
+                .is_some_and(|(pending_kind, _, _)| Some(*pending_kind) != kind)
+            {
+                self.save_restored_note_marks(pending.take());
+            }
+
+            let Some(paragraph) = self.paragraph_mut(index) else {
+                self.save_restored_note_marks(pending);
+                return Err(CommandError::ParagraphUnavailable);
+            };
+            paragraph.properties = properties;
+
+            let continuing = pending.is_some();
+            let source = pending.take().or_else(|| {
+                let kind = kind.filter(|&kind| {
+                    marks
+                        .peek()
+                        .is_some_and(|(next, _)| note_kind(self, *next) == Some(kind))
+                })?;
+                let (part, raw) = self.parse_notes_part(kind)?;
+                Some((kind, part, raw))
+            });
+
+            if let Some((kind, part, mut raw)) = source {
+                let id = self.note_paragraph_xml_id(index, &raw);
+                let properties = self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_run_properties.as_ref());
+                if id.is_some_and(|id| {
+                    (continuing || raw.follows_schema_rules())
+                        && try_sync_note_paragraph_mark(&mut raw, id, properties)
+                }) {
+                    pending = Some((kind, part, raw));
+                    continue;
+                }
+                if !continuing {
+                    if let Some(id) = id {
+                        sync_paragraph_mark_properties_in(&mut raw, id, properties);
+                        self.save_restored_note_marks(Some((kind, part, raw)));
+                    }
+                    continue;
+                }
+                // A change outside the batch must see the serialized result
+                // of the earlier marks, including any rebuilt paragraph XML.
+                self.save_restored_note_marks(Some((kind, part, raw)));
+            }
+            sync_paragraph_mark_run_properties_xml(self, index);
+        }
+        self.save_restored_note_marks(pending);
+        Ok(())
+    }
+
+    fn save_restored_note_marks(&mut self, pending: Option<(NoteKind, String, DocxXmlDocument)>) {
+        if let Some((_, part, raw)) = pending {
+            if let Ok(xml) = raw.to_string() {
+                self.upsert_xml_part_content(&part, xml);
+            }
+        }
+    }
+
     /// Keep runs and split field results attached to their original note
     /// XML until the revision edit is written to the notes part.
     pub(crate) fn bind_note_field_runs(&mut self, index: usize) -> Option<NoteFieldEdit> {
