@@ -2379,8 +2379,9 @@ fn splitting_an_inserted_field_keeps_a_marker_before_a_skipped_empty_run() {
 
 /// #1422: zero-width fields with an empty result: a TC or XE entry, or an
 /// empty REF, with no runs, an empty `w:r`, or an empty `w:t`.
-const EMPTY_RESULT_FIELDS: [&str; 7] = [
+const EMPTY_RESULT_FIELDS: [&str; 8] = [
     r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#,
+    r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:rPr><w:b/></w:rPr><w:t/></w:r></w:fldSimple>"#,
     r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r/></w:fldSimple>"#,
     r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "></w:fldSimple>"#,
     r#"<w:fldSimple w:instr=" XE &quot;Heading&quot; "/>"#,
@@ -2497,7 +2498,7 @@ fn tracked_deletions_beside_an_empty_result_field_keep_it() {
 fn a_tracked_deletion_over_an_empty_result_field_takes_it_whole() {
     let text = "<w:r><w:t>Heading</w:t></w:r>";
     let tail = "<w:r><w:t>Tail</w:t></w:r>";
-    for field in &EMPTY_RESULT_FIELDS[3..] {
+    for field in &EMPTY_RESULT_FIELDS[4..] {
         let instruction = instruction_of(field);
         let content = format!("{text}{field}{tail}");
         let context = format!("{content} [6, 8)");
@@ -2527,5 +2528,85 @@ fn a_tracked_deletion_over_an_empty_result_field_takes_it_whole() {
                 "{context} {label}: reject: {rejected}"
             );
         }
+    }
+}
+
+/// An empty TC result run in another author's revision: deciding that
+/// revision after a tracked deletion beside the field takes its wrapper.
+#[test]
+fn deciding_a_revision_in_an_empty_tc_result_takes_its_wrapper() {
+    let tc = r#" TC &quot;Heading&quot; \l 1 "#;
+    let date = r#"w:id="77" w:author="A" w:date="2020-01-01T00:00:00Z""#;
+    for (inner, accept, gone) in [
+        (
+            format!("<w:del {date}><w:r><w:delText/></w:r></w:del>"),
+            false,
+            "<w:del ",
+        ),
+        (
+            format!("<w:ins {date}><w:r><w:t/></w:r></w:ins>"),
+            true,
+            "<w:ins ",
+        ),
+    ] {
+        let content = format!(
+            r#"<w:r><w:t>Heading</w:t></w:r><w:fldSimple w:instr="{tc}">{inner}</w:fldSimple><w:r><w:t>Tail</w:t></w:r>"#
+        );
+        let after = track_deletion(&empty_field_package(&content), 6, 7, &content);
+        for (label, bytes) in [
+            ("saved", after.clone()),
+            ("reopened", export(&common::load(&after))),
+        ] {
+            let decided = first_paragraph(&decided(&bytes, accept, None));
+            assert!(!decided.contains(gone), "{content} {label}: {decided}");
+            assert!(
+                !decided.contains("<w:delText"),
+                "{content} {label}: {decided}"
+            );
+            assert!(
+                has_live_field(&decided, r#" TC "Heading" \l 1 "#),
+                "{content} {label}: {decided}"
+            );
+        }
+    }
+}
+
+/// An empty TC inside a link, a content control or a smart tag keeps its
+/// container through a tracked deletion beside it, reject and undo.
+#[test]
+fn a_nested_empty_tc_keeps_its_container() {
+    let tc =
+        r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; \l 1 "><w:r><w:t/></w:r></w:fldSimple>"#;
+    for (wrapper, nested) in [
+        (
+            "w:hyperlink",
+            format!(r#"<w:hyperlink w:anchor="Target">{tc}</w:hyperlink>"#),
+        ),
+        (
+            "w:sdt",
+            format!(
+                r#"<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>{tc}</w:sdtContent></w:sdt>"#
+            ),
+        ),
+        (
+            "w:smartTag",
+            format!(r#"<w:smartTag w:uri="u" w:element="e">{tc}</w:smartTag>"#),
+        ),
+    ] {
+        let content = format!("<w:r><w:t>Heading</w:t></w:r>{nested}<w:r><w:t>Tail</w:t></w:r>");
+        let after = track_deletion(&empty_field_package(&content), 6, 7, &content);
+        let saved = first_paragraph(&common::part(&after, "word/document.xml"));
+        let instruction = r#" TC "Heading" \l 1 "#;
+        assert!(saved.contains(&format!("<{wrapper}")), "{content}: {saved}");
+        assert!(has_live_field(&saved, instruction), "{content}: {saved}");
+        let rejected = first_paragraph(&decided(&after, false, None));
+        assert!(
+            rejected.contains(&format!("<{wrapper}")),
+            "{content}: {rejected}"
+        );
+        assert!(
+            has_live_field(&rejected, instruction),
+            "{content}: {rejected}"
+        );
     }
 }
