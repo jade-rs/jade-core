@@ -43,6 +43,7 @@ pub(super) struct FloatLookahead {
     space_after: f64,
     modern: bool,
     preceding_column_break: bool,
+    anchor_starts_with_page_break: bool,
     objects: Vec<LookaheadObject>,
 }
 
@@ -298,7 +299,6 @@ where
                 .any(|run| run.text.contains(PAGE_BREAK_CHAR))
         };
         if page_break(paragraph)
-            || page_break(anchor)
             || paragraph
                 .properties
                 .as_ref()
@@ -309,14 +309,48 @@ where
         {
             return None;
         }
-        let line_wrap_companion = windows_modern && has_line_wrap_companion(anchor);
-        let objects = anchor
+        let first_break = anchor
             .runs
+            .iter()
+            .position(|run| run.text.contains(PAGE_BREAK_CHAR));
+        let anchor_runs = if let Some(first) = first_break {
+            let before = &anchor.runs[..first];
+            // A fixed drawing ahead of a leading hard break stays on the
+            // earlier page. Text and drawings beyond that break cannot wrap it.
+            if !windows
+                || !anchor.runs[first].text.starts_with(PAGE_BREAK_CHAR)
+                || before.iter().any(|run| {
+                    !run.text.is_empty()
+                        || run.math.is_some()
+                        || run
+                            .image
+                            .as_ref()
+                            .is_some_and(|image| image.layout.kind != RunImageKind::Floating)
+                        || run
+                            .text_box
+                            .as_ref()
+                            .is_some_and(|text_box| text_box.layout.kind != RunImageKind::Floating)
+                })
+            {
+                return None;
+            }
+            before
+        } else {
+            &anchor.runs
+        };
+        let line_wrap_companion = windows_modern && has_line_wrap_companion(anchor);
+        let objects = anchor_runs
             .iter()
             .enumerate()
             .filter(|(_, run)| run.revision.is_none())
             .filter_map(|(run_index, run)| {
+                let on_earlier_page = |layout: &RunImageLayout| {
+                    first_break.is_none() || page_top_bottom_drawing(layout)
+                };
                 if let Some(text_box) = run.text_box.as_ref() {
+                    if !on_earlier_page(&text_box.layout) {
+                        return None;
+                    }
                     return shape_wraps(&text_box.layout).then(|| LookaheadObject {
                         run_index,
                         kind: FloatingObjectKind::TextBox,
@@ -328,7 +362,7 @@ where
                     });
                 }
                 let image = run.image.as_ref()?;
-                picture_wraps(image).then(|| LookaheadObject {
+                (on_earlier_page(&image.layout) && picture_wraps(image)).then(|| LookaheadObject {
                     run_index,
                     kind: FloatingObjectKind::Image,
                     width: image.width_px,
@@ -377,6 +411,7 @@ where
                 .runs
                 .iter()
                 .any(|run| run.text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)),
+            anchor_starts_with_page_break: first_break.is_some(),
             objects,
         })
     }
@@ -646,6 +681,11 @@ where
             // The earlier paragraph itself continues onto a different flow
             // surface; these exclusions describe only its current surface.
             return Ok(false);
+        }
+        if lookahead.anchor_starts_with_page_break {
+            // The anchor's text starts on the next page; only the preceding
+            // paragraph and the fixed wrap band have to fit on this one.
+            return Ok(true);
         }
         // The body loop sets last_document before constructing lookahead.
         // Borrow its existing elements only after geometry overlaps, avoiding
@@ -927,6 +967,7 @@ mod tests {
             space_after: 0.0,
             modern: true,
             preceding_column_break: false,
+            anchor_starts_with_page_break: false,
             objects: vec![LookaheadObject {
                 run_index: 0,
                 kind: FloatingObjectKind::TextBox,
