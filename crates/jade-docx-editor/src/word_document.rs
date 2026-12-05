@@ -42653,7 +42653,29 @@ impl WordDocument {
             index,
             next,
             restyled,
-            selects_mark,
+            RunFormattingMark::after_runs(selects_mark),
+            pending,
+            RunFormattingSource::None,
+        );
+    }
+
+    /// The font-size command updates its mark before saving the text runs.
+    pub(crate) fn sync_font_size_runs(
+        &mut self,
+        index: usize,
+        restyled: &[XmlNodeId],
+        selects_note_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) {
+        self.sync_formatted_runs(
+            index,
+            selects_note_mark.then(|| index + 1),
+            restyled,
+            if selects_note_mark {
+                RunFormattingMark::BeforeRuns
+            } else {
+                RunFormattingMark::None
+            },
             pending,
             RunFormattingSource::None,
         );
@@ -42673,7 +42695,7 @@ impl WordDocument {
             index,
             selects_mark.then(|| index + 1),
             restyled,
-            selects_mark,
+            RunFormattingMark::after_runs(selects_mark),
             pending,
             if selects_mark {
                 RunFormattingSource::CaptureMark(&mut snapshot)
@@ -42689,7 +42711,7 @@ impl WordDocument {
         index: usize,
         next: Option<usize>,
         restyled: &[XmlNodeId],
-        selects_mark: bool,
+        mark: RunFormattingMark,
         pending: &mut Option<NoteRunBatch>,
         mut formatting_source: RunFormattingSource<'_>,
     ) {
@@ -42721,9 +42743,11 @@ impl WordDocument {
             let raw = DocxXmlDocument::parse(&self.parts.get(&part)?.content).ok()?;
             Some(NoteRunBatch { kind, part, raw })
         });
+        let mark_after_runs = mark == RunFormattingMark::AfterRuns;
+        let mark_before_runs = mark == RunFormattingMark::BeforeRuns;
         let mut sync = NoteParagraphSync {
             source: None,
-            mark: selects_mark.then_some(index),
+            mark: mark_after_runs.then_some(index),
         };
         if let Some(mut batch) = batch {
             let id = self.note_paragraph_xml_id(index, &batch.raw);
@@ -42741,6 +42765,7 @@ impl WordDocument {
                         .raw
                         .element(id)
                         .is_some_and(|paragraph| !paragraph.contains_revision_elements())
+                    && (!mark_before_runs || self.try_sync_note_mark_in(&mut batch.raw, id, index))
             }) {
                 self.read_run_formatting_source(
                     index,
@@ -42757,11 +42782,11 @@ impl WordDocument {
                 .is_ok()
                 {
                     let mark_written =
-                        selects_mark && self.try_sync_note_mark_in(&mut batch.raw, id, index);
+                        mark_after_runs && self.try_sync_note_mark_in(&mut batch.raw, id, index);
                     if !mark_written {
                         batch.raw.rebuild_index_for_subtree(id);
                     }
-                    if selects_mark && !mark_written {
+                    if mark_after_runs && !mark_written {
                         // The normal writer saves these runs first, then
                         // reopens the part for a mark with special metadata.
                         self.flush_note_run_batch(Some(batch));
@@ -42779,6 +42804,24 @@ impl WordDocument {
                 self.flush_note_run_batch(Some(batch));
             } else if let Some(id) = id {
                 sync.source = Some((batch.part, batch.raw, id));
+            }
+        }
+        if mark_before_runs {
+            // A mark with source metadata keeps the two normal writes. The
+            // run writer must see the mark after the first serialization.
+            if let Some((part, mut raw, id)) = sync.source.take() {
+                crate::commands::paragraph_property_sync::sync_paragraph_mark_properties_in(
+                    &mut raw,
+                    id,
+                    self.paragraph_mark_run_properties(index),
+                );
+                if let Ok(xml) = raw.to_string() {
+                    self.upsert_xml_part_content(&part, xml);
+                }
+            } else {
+                crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                    self, index,
+                );
             }
         }
         let needs_note_source = match &formatting_source {
@@ -43507,7 +43550,7 @@ impl WordDocument {
             paragraph_index,
             selects_mark.then(|| paragraph_index + 1),
             restyled_runs,
-            selects_mark,
+            RunFormattingMark::after_runs(selects_mark),
             pending,
             RunFormattingSource::CharacterStyles(changes),
         );
@@ -44375,13 +44418,17 @@ impl WordDocument {
         paragraph: XmlNodeId,
         index: usize,
     ) -> bool {
-        let properties = self
-            .paragraph(index)
-            .and_then(|paragraph| paragraph.properties.as_ref())
-            .and_then(|properties| properties.mark_run_properties.as_ref());
         crate::commands::paragraph_property_sync::try_sync_note_paragraph_mark(
-            raw, paragraph, properties,
+            raw,
+            paragraph,
+            self.paragraph_mark_run_properties(index),
         )
+    }
+
+    fn paragraph_mark_run_properties(&self, index: usize) -> Option<&RunProperties> {
+        self.paragraph(index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|properties| properties.mark_run_properties.as_ref())
     }
 
     fn rebuild_note_paragraph_children(
@@ -53278,6 +53325,24 @@ pub(crate) type CharacterStyleChange = (usize, Option<Rc<str>>);
 enum RestoredMarkXml {
     CharacterProperties,
     Snapshot(Option<XmlElement>),
+}
+
+/// The selected paragraph mark's source write relative to the text runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunFormattingMark {
+    None,
+    BeforeRuns,
+    AfterRuns,
+}
+
+impl RunFormattingMark {
+    fn after_runs(selected: bool) -> Self {
+        if selected {
+            Self::AfterRuns
+        } else {
+            Self::None
+        }
+    }
 }
 
 /// Additional source information read before replacing the runs.

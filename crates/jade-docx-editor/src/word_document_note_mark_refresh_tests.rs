@@ -505,6 +505,73 @@ fn font_family_batches_note_runs_and_restores_authored_mark_xml() {
 }
 
 #[test]
+fn size_steps_batch_note_marks_and_runs() {
+    use crate::commands::adjust_font_size::{AdjustFontSizeCommand, FontSizeDirection};
+    use crate::commands::Command;
+
+    for revised in [false, true] {
+        let options = Options {
+            render_footnotes: true,
+            ..Options::default()
+        };
+        let mut document =
+            executor::block_on(WordDocument::load(&build_footnote_docx(), &options)).unwrap();
+        let part = "word/footnotes.xml";
+        let mut xml = exported_part_xml(&document, part);
+        let extra = (1..4)
+            .map(|index| {
+                let revision = if revised && index == 2 {
+                    r#"<w:ins w:id="19" w:author="Previous author"/>"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"<w:p><w:pPr><w:rPr>{revision}<w:sz w:val="40"/><w:szCs w:val="40"/><w:lang w:val="fr-FR"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Another paragraph</w:t></w:r></w:p>"#
+                )
+            })
+            .collect::<String>();
+        xml.insert_str(xml.rfind("</w:footnote>").unwrap(), &extra);
+        document.upsert_xml_part_content(part, xml);
+        let mut document = executor::block_on(WordDocument::load(
+            &document.export_docx().unwrap(),
+            &options,
+        ))
+        .unwrap();
+        let first = document.footnote_paragraph_index("2").unwrap();
+        let range =
+            SelectionRange::new(TextPosition::new(first, 2), TextPosition::new(first + 3, 3));
+        let mut command = AdjustFontSizeCommand::new(range, FontSizeDirection::Grow);
+        let mut selection = Some(range);
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        let parses = || NOTE_PART_PARSES.with(std::cell::Cell::get);
+        let before = parses();
+        command.apply(&mut ctx).unwrap();
+        let apply_parses = parses() - before;
+        let applied = exported_part_xml(ctx.document, part);
+        assert_eq!(applied.matches(r#"<w:sz w:val="44"/>"#).count(), 2);
+        assert_eq!(applied.matches(r#"<w:szCs w:val="44"/>"#).count(), 2);
+        assert_eq!(applied.matches(r#"<w:sz w:val="28"/>"#).count(), 3);
+        assert_eq!(applied.matches(r#"<w:lang w:val="fr-FR"/>"#).count(), 3);
+        assert_eq!(
+            applied.contains(r#"w:id="19" w:author="Previous author""#),
+            revised
+        );
+
+        command.undo(&mut ctx).unwrap();
+        let undone = exported_part_xml(ctx.document, part);
+        assert_eq!(undone.matches(r#"<w:sz w:val="40"/>"#).count(), 3);
+        assert_eq!(undone.matches(r#"<w:szCs w:val="40"/>"#).count(), 3);
+        assert_eq!(
+            undone.contains(r#"w:id="19" w:author="Previous author""#),
+            revised
+        );
+        command.apply(&mut ctx).unwrap();
+        assert_eq!(exported_part_xml(ctx.document, part), applied);
+        assert_eq!(apply_parses, if revised { 4 } else { 1 });
+    }
+}
+
+#[test]
 fn note_property_snapshot_gets_fresh_tree_ids() {
     use crate::commands::paragraph_property_sync::{
         paragraph_properties_xml_in, restore_note_paragraph_properties_in,
