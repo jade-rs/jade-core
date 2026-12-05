@@ -180,16 +180,28 @@ def fixed_picture_page_then_column_variants():
         yield f'{seed}-page-column-anchor{position}', seed, ('page', 'column'), position
 
 
-def generate_fixed_picture_leading_flow_cases(output, variants, fixtures, *, start_in_last_column=False):
+def generate_fixed_picture_leading_flow_cases(
+    output, variants, fixtures, *, start_in_last_column=False, combine_run=False,
+    columns=2, horizontal_column_offset=None,
+):
     for name, seed, sequence, position in variants():
         parts = read_seed(fixtures, seed)
         text = parts['word/document.xml'].decode()
         drawing = re.search(DRAWING_RUN, text)
         hard_break = re.search(r'<w:r><w:br w:type="column"/></w:r>', text)
         assert hard_break is not None and drawing is not None and hard_break.end() < drawing.start(), name
+        drawing_run = drawing[0]
+        if horizontal_column_offset is not None:
+            drawing_run = set_offset('H', 'column', horizontal_column_offset, drawing_run)
         runs = [f'<w:r><w:br w:type="{kind}"/></w:r>' for kind in sequence]
-        runs.insert(position, drawing[0])
-        text = text[:hard_break.start()] + ''.join(runs) + text[hard_break.end():drawing.start()] + text[drawing.end():]
+        runs.insert(position, drawing_run)
+        run_xml = ''.join(runs)
+        if combine_run:
+            run_xml = '<w:r>' + ''.join(run.removeprefix('<w:r>').removesuffix('</w:r>') for run in runs) + '</w:r>'
+        text = text[:hard_break.start()] + run_xml + text[hard_break.end():drawing.start()] + text[drawing.end():]
+        if columns != 2:
+            assert 'w:num="2"' in text, name
+            text = text.replace('w:num="2"', f'w:num="{columns}"', 1)
         if start_in_last_column:
             first = re.search(PARAGRAPH, text)
             assert first is not None, name
@@ -222,4 +234,61 @@ def generate_fixed_picture_column_page_flow_cases(output, fixtures=FIXTURES):
     yield from generate_fixed_picture_leading_flow_cases(output, fixed_picture_column_page_flow_variants, fixtures)
     yield from generate_fixed_picture_leading_flow_cases(
         output, fixed_picture_last_column_break_variants, fixtures, start_in_last_column=True,
+    )
+
+
+def fixed_picture_same_run_column_flow_variants():
+    seed = 'word-windows-edge-fixed-top-bottom-flow-column-leading-compat15'
+    for kind, position in product(('page', 'column'), range(3)):
+        yield f'{seed}-{kind}-same-run-anchor{position}', seed, ('column', kind), position
+
+
+def fixed_picture_three_column_flow_variants():
+    seed = 'word-windows-edge-fixed-top-bottom-flow-column-leading-compat15'
+    for position in range(4):
+        yield f'{seed}-three-column-anchor{position}', seed, ('column',) * 3, position
+
+
+def fixed_picture_column_relative_flow_variants(mode=15):
+    seed = f'word-windows-edge-fixed-top-bottom-flow-column-leading-compat{mode}'
+    for suffix, sequence in (
+        ('page-column-relative', ('column', 'page')),
+        ('column-column-relative', ('column', 'column')),
+        ('page-then-column-relative', ('page', 'column')),
+        ('single-column-relative', ('column',)),
+    ):
+        for position in range(len(sequence) + 1):
+            yield f'{seed}-{suffix}-anchor{position}', seed, sequence, position
+
+
+def generate_fixed_picture_leading_column_control_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_same_run_column_flow_variants, fixtures, combine_run=True,
+    )
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_three_column_flow_variants, fixtures, columns=3,
+    )
+
+
+def generate_fixed_picture_column_relative_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_column_relative_flow_variants, fixtures, horizontal_column_offset=20,
+    )
+
+
+def fixed_picture_legacy_column_relative_flow_variants():
+    positions = (
+        '-page-column-relative-anchor1',
+        '-column-column-relative-anchor1',
+        '-page-then-column-relative-anchor2',
+        '-single-column-relative-anchor1',
+    )
+    for case in fixed_picture_column_relative_flow_variants(mode=14):
+        if case[0].endswith(positions):
+            yield case
+
+
+def generate_fixed_picture_legacy_column_relative_flow_cases(output, fixtures=FIXTURES):
+    yield from generate_fixed_picture_leading_flow_cases(
+        output, fixed_picture_legacy_column_relative_flow_variants, fixtures, horizontal_column_offset=20,
     )

@@ -25686,6 +25686,7 @@ where
         // Record those boundaries in layout-text offsets to place both the
         // drawing and its exclusion on the same physical page.
         let mut leading_page_end_offsets = Vec::new();
+        let mut leading_columns = Vec::new();
         if can_paint_at_leading_break && !floating_paint_objects.is_empty() {
             let mut column = self.column_index;
             for (offset, ch) in layout_text.char_indices() {
@@ -25696,6 +25697,7 @@ where
                 ) else {
                     break;
                 };
+                leading_columns.push(column);
                 if page_end {
                     leading_page_end_offsets.push(offset);
                 }
@@ -25718,6 +25720,17 @@ where
                 .map(|_| {
                     leading_page_end_offsets.partition_point(|&boundary| boundary < anchor_offset)
                 })
+        };
+        let column_for_anchor = |offset: usize, layout: &RunImageLayout, columns: &ColumnLayout| {
+            if float_lookahead::column_relative_page_top_bottom_drawing(layout) {
+                if let Some(&column) = offset
+                    .checked_sub(1)
+                    .and_then(|index| leading_columns.get(index))
+                {
+                    return Some((columns.start_x(column), columns.width(column)));
+                }
+            }
+            float_anchor_column
         };
         let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
@@ -25779,13 +25792,15 @@ where
             let uses_text_anchor = !image.layout.behind_doc
                 && (rectangular_wrap || contour_wrap)
                 && Self::windows_picture_uses_text_anchor(&image.layout);
+            let drawing_column =
+                column_for_anchor(*anchor_offset, &image.layout, &self.column_layout);
             let exclusion = |text_anchor| {
                 if let Some(&transform) = collision_transforms.get(run_index) {
                     return self.floating_wrap_exclusion_for_transform(
                         target.kind,
                         &image.layout,
                         transform,
-                        float_anchor_column,
+                        drawing_column,
                     );
                 }
                 self.floating_object_wrap_exclusion_in_column(
@@ -25795,7 +25810,7 @@ where
                     &image.layout,
                     float_anchor_top,
                     line_height,
-                    float_anchor_column,
+                    drawing_column,
                     text_anchor,
                 )
             };
@@ -25850,6 +25865,8 @@ where
             }
         }
         for (run_index, text_box, anchor_offset) in &floating_text_boxes {
+            let drawing_column =
+                column_for_anchor(*anchor_offset, &text_box.layout, &self.column_layout);
             let target = FloatingObjectTarget {
                 paragraph_index,
                 run_index: *run_index,
@@ -25860,7 +25877,7 @@ where
                     target.kind,
                     &text_box.layout,
                     transform,
-                    float_anchor_column,
+                    drawing_column,
                 ) {
                     add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
                 }
@@ -25884,7 +25901,7 @@ where
                 &text_box.layout,
                 float_anchor_top,
                 line_height,
-                float_anchor_column,
+                drawing_column,
                 None,
             ) {
                 add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
@@ -27287,6 +27304,8 @@ where
         for (object, sequence) in immediate_objects.into_iter().filter(|(object, _)| {
             !object.layout().behind_doc && earlier_object_page(object).is_none()
         }) {
+            let drawing_column =
+                column_for_anchor(object.anchor_offset(), object.layout(), &self.column_layout);
             let layer = self.begin_float_layer_in_order(object.layout(), sequence);
             match object {
                 FloatingPaintObject::Image {
@@ -27311,7 +27330,7 @@ where
                                 image,
                                 float_anchor_top,
                                 line_height,
-                                float_anchor_column,
+                                drawing_column,
                                 provisional,
                             );
                         }
@@ -27323,7 +27342,7 @@ where
                         FloatingImageAnchors {
                             paragraph_top: float_anchor_top,
                             line_height,
-                            column: float_anchor_column,
+                            column: drawing_column,
                             text: text_anchor,
                             resolved: (self.current_page_number == float_anchor_page)
                                 .then(|| collision_transforms.get(&run_index).copied())
@@ -27344,7 +27363,7 @@ where
                         float_anchor_top,
                         line_height,
                         render_changes,
-                        float_anchor_column,
+                        drawing_column,
                         (self.current_page_number == float_anchor_page)
                             .then(|| collision_transforms.get(&run_index).copied())
                             .flatten(),
@@ -47742,6 +47761,7 @@ where
     /// wrapping. Top-and-bottom uses an infinite horizontal interval so the
     /// shared line planner can retain lines above the resolved object and skip
     /// only the physical bands that overlap its rotated bounds.
+    #[cfg(test)]
     fn floating_object_wrap_exclusion(
         &self,
         target: FloatingObjectTarget,
@@ -47763,8 +47783,8 @@ where
         )
     }
 
-    /// [`Self::floating_object_wrap_exclusion`] with the anchor paragraph's
-    /// column `(x, width)`; `None` is the current column.
+    /// Resolve a floating wrap region using the anchor's column coordinates
+    /// when it differs from the current column.
     #[allow(clippy::too_many_arguments)]
     fn floating_object_wrap_exclusion_in_column(
         &self,
