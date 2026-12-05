@@ -64270,6 +64270,22 @@
     {
       "fixture": "word-windows-continuous-text-page-short-leading-unequal-182",
       "docx_sha256": "310cce841d4b4999bb835ae54e5ceb44e44a99161ecbe53b242e710bfbb51746"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-embedded-unequal-204",
+      "docx_sha256": "d39cb4fc172faccae125521a8f6624f830fe4c0c646fc63651213b9c6e849c47"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-embedded-unequal-216",
+      "docx_sha256": "eb1f7410d858665ab51e2ff20ac280e0ec58c9b8e4809ac5ec0ce73e12241581"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-leading-equal-212",
+      "docx_sha256": "7acc1953c3470c8c88ab0ecc5670551dcd82f85dcab049066800d02f90362a06"
+    },
+    {
+      "fixture": "word-windows-continuous-text-page-short-leading-equal-214",
+      "docx_sha256": "293811ba88c1fb7052b24cb41da7b2b949f11c0821b5b928f9d74f17a4753568"
     }
   ]
 }

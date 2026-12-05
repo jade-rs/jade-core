@@ -131,7 +131,13 @@ def short_text_page_variants(heights, widths='equal'):
 
 
 def generate_short_text_page(output, heights, fixtures, widths='equal'):
-    for name, source, height in short_text_page_variants(heights, widths):
+    yield from generate_short_text_page_variants(
+        output, short_text_page_variants(heights, widths), fixtures,
+    )
+
+
+def generate_short_text_page_variants(output, cases, fixtures):
+    for name, source, height in cases:
         parts = read_seed(fixtures, source)
         xml = parts['word/document.xml']
         assert xml.count(b'w:h="15840"') == 2, name
@@ -154,3 +160,18 @@ def generate_short_text_page_overflow(output, fixtures=FIXTURES):
 
 def generate_short_text_page_overflow_unequal(output, fixtures=FIXTURES):
     yield from generate_short_text_page(output, (182,), fixtures, widths='unequal')
+
+
+def short_text_page_boundary_variants():
+    for edge, widths, height in (
+        ('leading', 'equal', 212),
+        ('leading', 'equal', 214),
+        ('embedded', 'unequal', 204),
+        ('embedded', 'unequal', 216),
+    ):
+        source = f'word-windows-continuous-text-page-{edge}-low-first-{widths}'
+        yield f'word-windows-continuous-text-page-short-{edge}-{widths}-{height}', source, height
+
+
+def generate_short_text_page_boundaries(output, fixtures=FIXTURES):
+    yield from generate_short_text_page_variants(output, short_text_page_boundary_variants(), fixtures)
