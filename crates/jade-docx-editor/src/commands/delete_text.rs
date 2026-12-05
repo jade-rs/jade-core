@@ -159,6 +159,7 @@ impl DeleteTextCommand {
         ctx: &mut CommandContext<'_>,
         paragraph_index: usize,
         prev_index: usize,
+        deferred: Option<&mut DeferredBodyParagraphRemovals>,
     ) -> CommandResult<TextPosition> {
         if ctx.document.revision_session().is_some() {
             let previous = prev_index;
@@ -176,11 +177,19 @@ impl DeleteTextCommand {
         // into an empty paragraph removes that paragraph, so a heading or
         // 「第N条」 below it keeps its style and numbering.
         if paragraph_is_removable_empty(ctx, prev_index) {
+            if deferred.is_some() {
+                return Err(CommandError::Custom(
+                    "expected a separator in the preceding body paragraph".into(),
+                ));
+            }
             self.remove_empty_paragraph(ctx, prev_index)?;
             return Ok(TextPosition::new(prev_index, 0));
         }
 
-        self.capture_join(ctx, prev_index, paragraph_index)?;
+        let removes_immediately = deferred.is_none();
+        if removes_immediately {
+            self.capture_join(ctx, prev_index, paragraph_index)?;
+        }
         self.previous_runs = None;
 
         let prev_len = ctx
@@ -215,7 +224,13 @@ impl DeleteTextCommand {
             std::mem::take(&mut paragraph.runs)
         };
 
-        remove_paragraph_at_checked(ctx, paragraph_index)?;
+        if let Some(deferred) = deferred {
+            ctx.document
+                .defer_body_paragraph_removal(paragraph_index, deferred)
+                .map_err(CommandError::Custom)?;
+        } else {
+            remove_paragraph_at_checked(ctx, paragraph_index)?;
+        }
         ctx.document
             .append_paragraph_inline_xml_copies(prev_index, tail_inline_xml)
             .map_err(CommandError::Custom)?;
@@ -231,7 +246,9 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
-        relist_moved_stories(ctx, prev_index, paragraph_index - prev_index > 1);
+        if removes_immediately {
+            relist_moved_stories(ctx, prev_index, paragraph_index - prev_index > 1);
+        }
 
         self.paragraph_index = prev_index;
         Ok(TextPosition::new(prev_index, prev_len))
@@ -763,7 +780,8 @@ impl DeleteTextCommand {
                 if let (DeleteDirection::Backward, 0, Some(previous)) =
                     (self.direction, start_offset, previous)
                 {
-                    let new_focus = self.merge_with_previous(ctx, start.paragraph, previous)?;
+                    let new_focus =
+                        self.merge_with_previous(ctx, start.paragraph, previous, deferred)?;
                     self.previous_selection = previous_selection;
                     *ctx.selection = Some(SelectionRange::collapsed(
                         ctx.document.model_to_rendered_text_position(new_focus),
@@ -1332,6 +1350,7 @@ impl DeleteTextCommand {
         ctx.document
             .move_section_break(end.paragraph, start.paragraph)
             .map_err(CommandError::Custom)?;
+        let removes_immediately = deferred.is_none();
         if let Some(deferred) = deferred {
             ctx.document
                 .defer_body_paragraph_removal(end.paragraph, deferred)
@@ -1376,7 +1395,9 @@ impl DeleteTextCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
         }
-        relist_moved_stories(ctx, start.paragraph, false);
+        if removes_immediately {
+            relist_moved_stories(ctx, start.paragraph, false);
+        }
 
         let new_focus = TextPosition::new(start.paragraph, start_offset);
         self.previous_selection = previous_selection;
