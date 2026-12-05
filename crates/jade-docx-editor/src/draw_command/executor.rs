@@ -46,6 +46,7 @@ struct ReplayGlyphBatchStats {
 struct ControlMarkFont {
     source: Rc<str>,
     size_bits: u32,
+    keep_style: bool,
     scaled: Rc<str>,
 }
 
@@ -2576,11 +2577,21 @@ fn execute_control_mark_with_font_state<P: Painter>(
 
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
 
-    let scaled_descriptor = control_mark_descriptor(style);
+    // Line-end marks use the same authored font style as the direct painter.
+    let line_end = matches!(symbol, "\u{21B5}" | "\u{2193}" | "\u{21D3}");
+    if line_end {
+        font_state.ensure_text_baseline_alphabetic(context);
+    }
+    let scaled_descriptor = control_mark_descriptor(style, line_end);
     font_state.set_font_if_changed(context, &scaled_descriptor);
 
-    // Measure first (with caching), then draw
-    let width = font_state.measure_text_cached(context, symbol, &scaled_descriptor)?;
+    // Line-end commands already have their positions. Their width, when
+    // needed for an empty line, was measured while laying out that line.
+    let width = if line_end {
+        0.0
+    } else {
+        font_state.measure_text_cached(context, symbol, &scaled_descriptor)?
+    };
     context.fill_text(symbol, x, control_mark_baseline(baseline, style))?;
 
     Ok(width)
@@ -2588,9 +2599,9 @@ fn execute_control_mark_with_font_state<P: Painter>(
 
 const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
 
-pub(crate) fn control_mark_descriptor(style: &TextStyle) -> Rc<str> {
+pub(crate) fn control_mark_descriptor(style: &TextStyle, keep_style: bool) -> Rc<str> {
     let size = (f64::from(style.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
-    control_mark_font(&style.font_descriptor_latin_ascii, size)
+    control_mark_font(&style.font_descriptor_latin_ascii, size, keep_style)
 }
 
 fn control_mark_baseline(baseline: f64, style: &TextStyle) -> f64 {
@@ -2612,31 +2623,43 @@ pub(crate) fn paint_measured_control_mark<P: Painter>(
     context.fill_text(symbol, x, control_mark_baseline(baseline, style))
 }
 
-fn control_mark_font(source: &Rc<str>, scaled_size: f32) -> Rc<str> {
+fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc<str> {
     // Release the cache borrow before calling any Painter methods, which may
     // themselves replay commands. This cache contains no painter state.
     CONTROL_MARK_FONTS.with_borrow_mut(|cache| {
         let size_bits = scaled_size.to_bits();
         if let Some(entry) = &cache.recent {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 return Rc::clone(&entry.scaled);
             }
         }
         if let Some(entry) = &cache.previous {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 let scaled = Rc::clone(&entry.scaled);
                 std::mem::swap(&mut cache.recent, &mut cache.previous);
                 return scaled;
             }
         }
-        let scaled: Rc<str> = Rc::from(format!(
-            "{:0.2}pt {}",
-            scaled_size,
-            extract_font_family(source)
-        ));
+        let prefix = if keep_style {
+            source
+                .split_once("pt ")
+                .and_then(|(before_size, _)| before_size.rfind(' '))
+                .map_or("", |end| &source[..=end])
+        } else {
+            ""
+        };
+        let family = extract_font_family(source);
+        let scaled: Rc<str> = Rc::from(format!("{prefix}{scaled_size:0.2}pt {family}"));
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,
+            keep_style,
             scaled: Rc::clone(&scaled),
         });
         scaled
