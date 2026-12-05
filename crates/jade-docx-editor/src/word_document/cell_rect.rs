@@ -74,3 +74,135 @@ impl WordDocument {
             .collect()
     }
 }
+
+impl WordDocument {
+    /// The editable table's order in the body, including nested tables.
+    pub(crate) fn table_order_for_node(&self, id: XmlNodeId) -> Option<usize> {
+        let mut order = 0;
+        self.visit_body_tables(|table| {
+            if table.node_id == Some(id) {
+                return ControlFlow::Break(order);
+            }
+            order += 1;
+            ControlFlow::Continue(())
+        })
+        .break_value()
+    }
+
+    /// Checks the edge of a row in accepted-view model coordinates. Leading
+    /// or trailing deleted runs do not make an otherwise empty edge partial.
+    pub(crate) fn has_only_deleted_text(&self, paragraph: usize, from: usize, to: usize) -> bool {
+        let Some(paragraph) = self.paragraph(paragraph) else {
+            return false;
+        };
+        let mut offset = 0;
+        for run in &paragraph.runs {
+            let end = offset + run.text.len();
+            if offset < to
+                && end > from
+                && !run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
+            {
+                return false;
+            }
+            offset = end;
+        }
+        to <= offset
+    }
+
+    /// Rows reached by a selection with one endpoint outside the table. An
+    /// endpoint on the outer edge of a row does not select that row.
+    pub(crate) fn rows_in_crossing_range(
+        &self,
+        rows: &[Vec<usize>],
+        start: TextPosition,
+        end: TextPosition,
+    ) -> Option<std::ops::Range<usize>> {
+        let start_row = rows.iter().position(|row| row.contains(&start.paragraph));
+        let end_row = rows.iter().position(|row| row.contains(&end.paragraph));
+        match (start_row, end_row) {
+            (None, Some(row)) => {
+                let at_row_start = rows[row].first() == Some(&end.paragraph)
+                    && self.has_only_deleted_text(end.paragraph, 0, end.offset);
+                Some(0..row + usize::from(!at_row_start))
+            }
+            (Some(row), None) => {
+                let last = rows[row]
+                    .iter()
+                    .rev()
+                    .find(|&&paragraph| self.is_body_paragraph_surface(paragraph));
+                let at_row_end = last == Some(&start.paragraph)
+                    && self
+                        .paragraph_text_len_at(start.paragraph)
+                        .is_some_and(|len| {
+                            self.has_only_deleted_text(start.paragraph, start.offset, len)
+                        });
+                Some(row + usize::from(at_row_end)..rows.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// For a selection crossing a table edge, returns the selected paragraph
+    /// indices in document order. A true value selects the whole paragraph,
+    /// including text beyond an original selection endpoint inside the row.
+    pub fn expanded_table_row_selection(
+        &self,
+        selection: SelectionRange,
+    ) -> Option<BTreeMap<usize, bool>> {
+        let (start, end) = selection.normalized();
+        if start.paragraph == end.paragraph
+            || (self.is_top_level_body_paragraph_surface(start.paragraph)
+                && self.is_top_level_body_paragraph_surface(end.paragraph))
+        {
+            return None;
+        }
+
+        let mut crossed = HashSet::new();
+        let mut included = BTreeMap::new();
+        self.visit_table_paragraphs(|id, paragraphs| {
+            if paragraphs.contains(&start.paragraph) == paragraphs.contains(&end.paragraph)
+                || paragraphs
+                    .iter()
+                    .any(|paragraph| crossed.contains(paragraph))
+            {
+                return;
+            }
+            let Some(order) = self.table_order_for_node(id) else {
+                return;
+            };
+            let rows = self.table_row_paragraphs(order);
+            let Some(selected) = self.rows_in_crossing_range(&rows, start, end) else {
+                return;
+            };
+            crossed.extend(paragraphs.iter().copied());
+            included.extend(
+                rows[selected]
+                    .iter()
+                    .flatten()
+                    .map(|&paragraph| (paragraph, true)),
+            );
+        });
+        if crossed.is_empty() {
+            return None;
+        }
+        included.extend(
+            (start.paragraph..=end.paragraph)
+                .filter(|paragraph| !crossed.contains(paragraph))
+                .map(|paragraph| (paragraph, false)),
+        );
+        let story = |index| {
+            self.paragraph_story(index).map(|mut story| {
+                match &mut story {
+                    ParagraphStory::Body { index } => *index = 0,
+                    ParagraphStory::TextBox { paragraph, .. }
+                    | ParagraphStory::Footnote { paragraph, .. }
+                    | ParagraphStory::Endnote { paragraph, .. } => *paragraph = 0,
+                }
+                story
+            })
+        };
+        let selected_story = story(start.paragraph)?;
+        included.retain(|&paragraph, _| story(paragraph).as_ref() == Some(&selected_story));
+        Some(included)
+    }
+}

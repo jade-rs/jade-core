@@ -3092,6 +3092,28 @@ impl NativeDocument {
             let text = self.paragraph_text(start.paragraph)?;
             return Some(text.get(start.offset..end.offset)?.to_string());
         }
+        let model_range = SelectionRange::new(
+            self.word_document.rendered_to_model_text_position(start),
+            self.word_document.rendered_to_model_text_position(end),
+        );
+        if let Some(crossing) = self.word_document.expanded_table_row_selection(model_range) {
+            let mut parts = Vec::with_capacity(crossing.len());
+            for (paragraph, whole) in crossing {
+                let text = self.paragraph_text(paragraph)?;
+                let from = if !whole && paragraph == start.paragraph {
+                    start.offset
+                } else {
+                    0
+                };
+                let to = if !whole && paragraph == end.paragraph {
+                    end.offset
+                } else {
+                    text.len()
+                };
+                parts.push(text.get(from..to)?.to_string());
+            }
+            return Some(parts.join("\n"));
+        }
         let mut parts = Vec::new();
         parts.push(
             self.paragraph_text(start.paragraph)?

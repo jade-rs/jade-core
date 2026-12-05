@@ -333,21 +333,29 @@ pub trait WordClipboard: WordSession {
         let (start, end) = range.normalized();
         let document = self.word_document();
         let rectangle = document.table_cell_rectangle(range);
-        let selected = match &rectangle {
-            Some(rectangle) => rectangle.paragraphs(document).collect(),
-            None => (start.paragraph..=end.paragraph).collect::<Vec<_>>(),
+        let selected: Vec<_> = if let Some(rectangle) = &rectangle {
+            rectangle
+                .paragraphs(document)
+                .map(|index| (index, true))
+                .collect()
+        } else if let Some(crossing) = document.expanded_table_row_selection(range) {
+            crossing.into_iter().collect()
+        } else {
+            (start.paragraph..=end.paragraph)
+                .map(|index| (index, false))
+                .collect()
         };
         let mut paragraphs = Vec::new();
-        for index in selected {
+        for (index, whole) in selected {
             let Some(snapshot) = paragraph_content_snapshot(document, index) else {
                 continue;
             };
-            let from = if rectangle.is_none() && index == start.paragraph {
+            let from = if !whole && index == start.paragraph {
                 start.offset
             } else {
                 0
             };
-            let to = if rectangle.is_none() && index == end.paragraph {
+            let to = if !whole && index == end.paragraph {
                 end.offset
             } else {
                 snapshot.text.len()
