@@ -705,13 +705,18 @@ fn rejecting_a_multi_run_deletion_keeps_the_word_hyperlink() {
         .collect();
     assert_eq!(text, "01", "{xml}");
     assert!(
-        !parsed.descendants().any(|node| node.has_tag_name((W, "del"))),
+        !parsed
+            .descendants()
+            .any(|node| node.has_tag_name((W, "del"))),
         "{xml}"
     );
     let read_back = reopened_marks(&saved);
     assert!(read_back.iter().all(|(_, mark, _)| mark.is_none()));
     assert_eq!(
-        read_back.iter().map(|(text, _, _)| text.as_str()).collect::<String>(),
+        read_back
+            .iter()
+            .map(|(text, _, _)| text.as_str())
+            .collect::<String>(),
         "X01Y"
     );
 }
@@ -1276,7 +1281,10 @@ fn accepting_part_of_an_inserted_control_is_preserved_on_reopen() {
         let source = common::package(&body, &[]);
         for (span, expected) in [
             ((0, 2), [("ab", false), ("cdef", true)].as_slice()),
-            ((2, 4), [("ab", true), ("cd", false), ("ef", true)].as_slice()),
+            (
+                (2, 4),
+                [("ab", true), ("cd", false), ("ef", true)].as_slice(),
+            ),
             ((4, 6), [("abcd", true), ("ef", false)].as_slice()),
         ] {
             let mut document = common::load(&source);
@@ -1295,7 +1303,10 @@ fn accepting_part_of_an_inserted_control_is_preserved_on_reopen() {
                 .collect();
             assert_eq!(reopened_marks(&saved), expected, "{span:?}: {xml}");
             let parsed = roxmltree::Document::parse(&xml).unwrap();
-            for node in parsed.descendants().filter(|node| node.has_tag_name((W, "t"))) {
+            for node in parsed
+                .descendants()
+                .filter(|node| node.has_tag_name((W, "t")))
+            {
                 let control = node
                     .ancestors()
                     .find(|parent| parent.has_tag_name((W, "sdt")))
@@ -1304,14 +1315,17 @@ fn accepting_part_of_an_inserted_control_is_preserved_on_reopen() {
                     .children()
                     .find(|child| child.has_tag_name((W, "sdtPr")))
                     .and_then(|properties| {
-                        properties.children().find(|child| child.has_tag_name((W, "alias")))
+                        properties
+                            .children()
+                            .find(|child| child.has_tag_name((W, "alias")))
                     })
                     .and_then(|alias| alias.attribute((W, "val")));
                 assert_eq!(label, Some("Inner"), "{span:?}: {xml}");
                 assert!(
                     node.ancestors()
                         .filter(|parent| parent.has_tag_name((W, "ins")))
-                        .count() <= 1,
+                        .count()
+                        <= 1,
                     "{span:?}: {xml}"
                 );
             }
@@ -1698,11 +1712,21 @@ fn accepting_all_revisions_keeps_nested_controls_whole() {
             .filter(|node| node.has_tag_name((W, "sdt")))
             .collect();
         assert_eq!(controls.len(), 2, "{xml}");
-        assert!(controls[1].ancestors().any(|node| node == controls[0]), "{xml}");
-        assert_eq!(xml.contains("<w:rt><w:r><w:t>bee</w:t>"), annotated, "{xml}");
+        assert!(
+            controls[1].ancestors().any(|node| node == controls[0]),
+            "{xml}"
+        );
+        assert_eq!(
+            xml.contains("<w:rt><w:r><w:t>bee</w:t>"),
+            annotated,
+            "{xml}"
+        );
         assert_eq!(
             reopened_marks(&saved),
-            vec![("a".to_string(), None, false), ("b".to_string(), None, false)],
+            vec![
+                ("a".to_string(), None, false),
+                ("b".to_string(), None, false)
+            ],
             "{xml}"
         );
     }

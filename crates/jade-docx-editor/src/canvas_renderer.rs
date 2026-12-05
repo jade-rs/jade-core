@@ -25690,14 +25690,15 @@ where
         // flow on into the next column before the objects are painted.
         let float_anchor_column = Some((self.current_column_x(), self.current_column_width()));
         let keep_fixed_leading_columns = lookahead_pin.is_some_and(|pin| pin.keep_leading_columns);
-        let fixed_drawing_column = lookahead_pin
-            .and_then(|pin| pin.fixed_drawing_column)
-            .map(|column| {
-                (
-                    self.column_layout.start_x(column),
-                    self.column_layout.width(column),
-                )
-            });
+        let fixed_drawing_column =
+            lookahead_pin
+                .and_then(|pin| pin.fixed_drawing_column)
+                .map(|column| {
+                    (
+                        self.column_layout.start_x(column),
+                        self.column_layout.width(column),
+                    )
+                });
         let float_anchor_page = self.current_page_number;
         let mut floating_paint_objects = floating_images
             .iter()
@@ -27086,19 +27087,20 @@ where
                     // A page-relative drawing remains where it was placed
                     // when its anchor text can flow into a free column.
                     let top = self.current_column_top();
-                    let free_column = (self.column_index + 1..self.column_layout.count()).find(|&column| {
-                        let left = self.column_layout.start_x(column);
-                        let right = left + self.column_layout.width(column);
-                        self.active_float_exclusions.iter().all(|entry| {
-                            let bounds = &entry.bounds;
-                            entry.page_number != self.current_page_number
-                                || bounds.top >= top + line_height
-                                || bounds.bottom <= top
-                                || bounds.fixed_wrap_span.is_some_and(|(start, end)| {
-                                    left >= end || right <= start
-                                })
-                        })
-                    });
+                    let free_column =
+                        (self.column_index + 1..self.column_layout.count()).find(|&column| {
+                            let left = self.column_layout.start_x(column);
+                            let right = left + self.column_layout.width(column);
+                            self.active_float_exclusions.iter().all(|entry| {
+                                let bounds = &entry.bounds;
+                                entry.page_number != self.current_page_number
+                                    || bounds.top >= top + line_height
+                                    || bounds.bottom <= top
+                                    || bounds
+                                        .fixed_wrap_span
+                                        .is_some_and(|(start, end)| left >= end || right <= start)
+                            })
+                        });
                     if let Some(column) = free_column {
                         while self.column_index < column {
                             self.advance_to_next_column()?;
@@ -27114,26 +27116,29 @@ where
                 }
                 // A horizontally page-relative drawing can also wrap the
                 // text before the last column break on the destination page.
-                let earlier_column = destination_page_lookahead.as_ref().and_then(|(end, lookahead)| {
-                    if resume_from >= *end
-                        || self.current_page_number == lines_start.0
-                        || !lookahead.has_page_horizontal_wrap()
-                    {
-                        return None;
-                    }
-                    let mut column = self.column_index;
-                    for ch in layout_text[resume_from..*end].chars() {
-                        if float_lookahead::advance_leading_break(
-                            ch,
-                            &mut column,
-                            self.column_layout.count(),
-                        ) == Some(true)
-                        {
-                            return None;
-                        }
-                    }
-                    (column > self.column_index).then_some(column)
-                });
+                let earlier_column =
+                    destination_page_lookahead
+                        .as_ref()
+                        .and_then(|(end, lookahead)| {
+                            if resume_from >= *end
+                                || self.current_page_number == lines_start.0
+                                || !lookahead.has_page_horizontal_wrap()
+                            {
+                                return None;
+                            }
+                            let mut column = self.column_index;
+                            for ch in layout_text[resume_from..*end].chars() {
+                                if float_lookahead::advance_leading_break(
+                                    ch,
+                                    &mut column,
+                                    self.column_layout.count(),
+                                ) == Some(true)
+                                {
+                                    return None;
+                                }
+                            }
+                            (column > self.column_index).then_some(column)
+                        });
                 let mut last_fragment = destination_page_lookahead.take_if(|(offset, _)| {
                     *offset == resume_from && self.current_page_number != lines_start.0
                 });
@@ -27178,7 +27183,7 @@ where
                     };
                     let natural_height = height_of(&natural, style);
                     let transforms = self.windows_lookahead_collision_transforms(
-                        &lookahead,
+                        lookahead,
                         paragraph_index,
                         &[],
                         &HashMap::new(),
@@ -27192,7 +27197,7 @@ where
                         },
                     );
                     if let Some(bounds) = self.float_lookahead_exclusions(
-                        &lookahead,
+                        lookahead,
                         paragraph_index,
                         &natural,
                         wrap_x,
@@ -27261,16 +27266,18 @@ where
                                     self.current_column_x(),
                                     self.current_column_width(),
                                 )) || bounds.iter().all(|exclusion| {
-                                        let x = self.column_layout.start_x(next_column);
-                                        let width = self.column_layout.width(next_column);
-                                        exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
-                                            x >= right || x + width <= left
-                                        })
-                                    }))
+                                    let x = self.column_layout.start_x(next_column);
+                                    let width = self.column_layout.width(next_column);
+                                    exclusion.fixed_wrap_span.is_some_and(|(left, right)| {
+                                        x >= right || x + width <= left
+                                    })
+                                }))
                             {
                                 // The suffix can use the free column while the
                                 // following drawing retains its original column.
-                                self.advance_preserving_fixed_drawing_column(lookahead.anchor_element())?;
+                                self.advance_preserving_fixed_drawing_column(
+                                    lookahead.anchor_element(),
+                                )?;
                                 self.sync_column_state(
                                     &mut x,
                                     &mut column_x,
@@ -27281,7 +27288,7 @@ where
                             }
                             let cleared_height = height_of(&lines, &cleared);
                             if let Some(anchor_column) = self.lookahead_anchor_flow_column(
-                                &lookahead,
+                                lookahead,
                                 cleared_height,
                                 bottom_border,
                                 options,
@@ -27314,7 +27321,8 @@ where
                                 *style = cleared;
                             } else if self.column_index > 0
                                 && next_column == self.column_layout.count()
-                                && self.current_y + natural_height + bottom_border <= bottom + epsilon
+                                && self.current_y + natural_height + bottom_border
+                                    <= bottom + epsilon
                                 && cleared_height > natural_height + epsilon
                             {
                                 // There is no further column on this page. Keep
@@ -30867,9 +30875,8 @@ where
             Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak) => true,
             _ => false,
         };
-        let placed_leading_column_break =
-            (keeps_column || keep_fixed_leading_columns)
-                && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let placed_leading_column_break = (keeps_column || keep_fixed_leading_columns)
+            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let opening_split = self.continuous_anchor_advance
             == Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak)
             && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
@@ -31074,8 +31081,12 @@ where
         let widow_band_count = if split_widow_at_authored_breaks {
             lines
                 .iter()
-                .position(|line| matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
-                .map_or(band_count, |line| band_starts.partition_point(|&start| start <= line))
+                .position(|line| {
+                    matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column)
+                })
+                .map_or(band_count, |line| {
+                    band_starts.partition_point(|&start| start <= line)
+                })
         } else {
             band_count
         };
@@ -31156,7 +31167,9 @@ where
             };
             // A constant-height plan can also keep one more band if only
             // the leading below its text crosses the page foot.
-            if lines_fit < widow_band_count && occupied + band_fit_height(lines_fit) <= remaining + 1e-6 {
+            if lines_fit < widow_band_count
+                && occupied + band_fit_height(lines_fit) <= remaining + 1e-6
+            {
                 lines_fit += 1;
             }
             match resolve_widow_orphan_decision(widow_band_count, lines_fit) {
@@ -48127,6 +48140,10 @@ where
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "page and column flow and natural text anchoring are resolved independently"
+    )]
     fn plan_windows_drawing_overlap(
         &self,
         paragraph_index: usize,

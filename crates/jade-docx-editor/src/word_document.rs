@@ -15113,7 +15113,9 @@ impl WordDocument {
             let zero_width = (!cuts.is_empty()).then(|| match &note_xml {
                 Some(note) => self.paragraph(paragraph_index).map_or_else(
                     ZeroWidthRuns::default,
-                    |paragraph| Self::zero_width_runs_in(&note.raw, paragraph, Some(note.paragraph)),
+                    |paragraph| {
+                        Self::zero_width_runs_in(&note.raw, paragraph, Some(note.paragraph))
+                    },
                 ),
                 None => self.zero_width_runs(paragraph_index),
             });
@@ -15524,7 +15526,8 @@ impl WordDocument {
         if !in_container || !in_revision {
             return;
         }
-        let Some((element, text_id)) = Self::create_paragraph_run_element(raw, fragment, false) else {
+        let Some((element, text_id)) = Self::create_paragraph_run_element(raw, fragment, false)
+        else {
             return;
         };
         let id = element.id;
@@ -30278,8 +30281,10 @@ impl WordDocument {
         if starts.is_empty() {
             return Ok(());
         }
-        let mut surviving: HashMap<&str, (Option<XmlNodeId>, bool)> =
-            starts.iter().map(|id| (id.as_str(), (None, false))).collect();
+        let mut surviving: HashMap<&str, (Option<XmlNodeId>, bool)> = starts
+            .iter()
+            .map(|id| (id.as_str(), (None, false)))
+            .collect();
         for paragraph in (0..self.paragraph_count()).filter_map(|index| self.paragraph(index)) {
             if let Some(paragraph_id) = paragraph.node_id {
                 for range in &paragraph.comment_ranges {
@@ -36511,7 +36516,8 @@ impl WordDocument {
         length: usize,
         note_xml: Option<&mut NoteFieldEdit>,
     ) -> bool {
-        let text = self.apply_text_deletion_revision(paragraph_index, start, length, note_xml, None);
+        let text =
+            self.apply_text_deletion_revision(paragraph_index, start, length, note_xml, None);
         let objects = self.mark_covered_objects_deleted(paragraph_index);
         text || objects
     }
@@ -37368,7 +37374,8 @@ impl WordDocument {
                 while let Some((source, first, last)) =
                     Self::simple_field_within(&note.raw, paragraph, start, end)
                 {
-                    let Some((ids, insertion)) = Self::expand_simple_field_xml(&mut note.raw, source)
+                    let Some((ids, insertion)) =
+                        Self::expand_simple_field_xml(&mut note.raw, source)
                     else {
                         break;
                     };
@@ -37391,7 +37398,8 @@ impl WordDocument {
         // Some runs have no editable text but should still be marked
         // deleted with their drawing or field.
         let deletes_zero_width_source = |run: &Run| {
-            run.node_id.is_some_and(|id| covered_field_runs.contains(&id))
+            run.node_id
+                .is_some_and(|id| covered_field_runs.contains(&id))
                 || zero_width.holds_opaque_drawing(run)
                 || (run.text.is_empty() && run.field.is_some() && run.node_id.is_some())
         };
@@ -37442,13 +37450,9 @@ impl WordDocument {
                 rebase_comment_anchors_for_edit(paragraph, from, to, 0);
             }
         }
-        if middle
-            .iter()
-            .all(|run| {
-                (zero_width.keeps(run) && !deletes_zero_width_source(run))
-                    || is_note_own_number(run)
-            })
-        {
+        if middle.iter().all(|run| {
+            (zero_width.keeps(run) && !deletes_zero_width_source(run)) || is_note_own_number(run)
+        }) {
             left.extend(middle);
             left.extend(tail);
             normalize_break_runs(&mut left);
@@ -40342,12 +40346,15 @@ impl WordDocument {
                 } else {
                     start <= from && to <= end
                 };
-                deletable && inside && raw.element(source).is_some_and(|element| {
-                    element.name == "w:fldSimple" && element.children.iter().all(|child| {
-                        matches!(child, XmlNode::Element(data) if data.name == "w:fldData")
-                            || goes_with_field_deletion(child)
+                deletable
+                    && inside
+                    && raw.element(source).is_some_and(|element| {
+                        element.name == "w:fldSimple"
+                            && element.children.iter().all(|child| {
+                                matches!(child, XmlNode::Element(data) if data.name == "w:fldData")
+                                    || goes_with_field_deletion(child)
+                            })
                     })
-                })
             })
             .map(|(source, first, last, ..)| (source, first, last))
     }
@@ -41070,10 +41077,11 @@ impl WordDocument {
         // Kept where it was, a footnote the first half references went after
         // the second half, and every note paragraph's index differed from a
         // reload.
-        if [original_paragraph, new_paragraph]
-            .iter()
-            .any(|paragraph| Self::paragraph_footnote_reference_ids(paragraph).next().is_some())
-        {
+        if [original_paragraph, new_paragraph].iter().any(|paragraph| {
+            Self::paragraph_footnote_reference_ids(paragraph)
+                .next()
+                .is_some()
+        }) {
             return false;
         }
 
@@ -43687,12 +43695,8 @@ impl WordDocument {
             std::mem::take(&mut paragraph_element.children)
         };
         let mut runs = paragraph.runs.clone();
-        let mut new_children = Self::build_paragraph_children(
-            notes_doc,
-            old_children,
-            &mut runs,
-            preserve_drawings,
-        );
+        let mut new_children =
+            Self::build_paragraph_children(notes_doc, old_children, &mut runs, preserve_drawings);
         // The generic writer prunes contentless runs. An empty text run in
         // a styled note still carries the paragraph's inherited font metrics;
         // retain it so saving/reopening agrees with the in-memory paragraph.
@@ -48747,7 +48751,8 @@ impl WordDocument {
                     .zip(revision(right))
                     .is_some_and(|(left, right)| {
                         left.name == right.name
-                            && left.attributes
+                            && left
+                                .attributes
                                 .iter()
                                 .map(|attribute| (&attribute.name, &attribute.value))
                                 .eq(right
@@ -49684,7 +49689,9 @@ impl WordDocument {
                             .as_ref()
                             .and_then(RevisionMark::insertion_layer)
                         {
-                            Some(mark) => Self::revision_wrapper(doc, mark, XmlNode::Element(updated)),
+                            Some(mark) => {
+                                Self::revision_wrapper(doc, mark, XmlNode::Element(updated))
+                            }
                             None => updated,
                         },
                         None => updated,

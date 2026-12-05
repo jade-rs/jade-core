@@ -494,8 +494,13 @@ where
         let mut exact_opening_height = 0.0;
         let opening_limit =
             (self.effective_body_bottom() - self.effective_body_top()).max(0.0) * count as f64;
-        for anchor in incoming.start..incoming.end.min(elements.len()) {
-            let Some(paragraph) = elements[anchor].as_paragraph() else {
+        for (anchor, element) in elements
+            .iter()
+            .enumerate()
+            .take(incoming.end)
+            .skip(incoming.start)
+        {
+            let Some(paragraph) = element.as_paragraph() else {
                 break;
             };
             if paragraph.properties.as_ref().is_some_and(|props| {
@@ -810,15 +815,16 @@ where
         {
             return None;
         }
-        let preceding_column_breaks = paragraph
-            .runs
-            .iter()
-            .flat_map(|run| run.text.chars())
-            .fold(0, |count, ch| match ch {
-                PAGE_BREAK_CHAR => 0,
-                jade_docx_reader::COLUMN_BREAK_CHAR => count + 1,
-                _ => count,
-            });
+        let preceding_column_breaks =
+            paragraph
+                .runs
+                .iter()
+                .flat_map(|run| run.text.chars())
+                .fold(0, |count, ch| match ch {
+                    PAGE_BREAK_CHAR => 0,
+                    jade_docx_reader::COLUMN_BREAK_CHAR => count + 1,
+                    _ => count,
+                });
         let column_count = self.column_layout.count();
         let starting_column = if after_page_break {
             0
