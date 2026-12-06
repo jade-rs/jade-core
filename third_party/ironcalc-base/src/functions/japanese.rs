@@ -8,6 +8,14 @@
 //! - DATESTRING writes a date in its era (令和06年01月15日); NUMBERSTRING
 //!   writes a number in kanji (百二十三, 壱百弐拾参, 一二三).
 
+use std::borrow::Cow;
+use unicode_normalization::{
+    UnicodeNormalization,
+    char::{canonical_combining_class, decompose_canonical},
+    is_nfc,
+};
+use unicode_script::{Script, UnicodeScript};
+
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
@@ -132,12 +140,53 @@ pub(crate) fn to_halfwidth(text: &str) -> String {
     out
 }
 
-/// Excel’s UNIQUE treats Japanese width variants alike when forming groups.
+// These starter scripts have equivalent composed and decomposed spellings in Excel.
+fn normalizes_unique_starter(c: char) -> bool {
+    let mut starter = None;
+    decompose_canonical(c, |part| {
+        starter.get_or_insert(part);
+    });
+    starter.is_some_and(|part| {
+        matches!(
+            part.script(),
+            Script::Latin | Script::Greek | Script::Cyrillic | Script::Hiragana | Script::Katakana
+        )
+    })
+}
+
+fn normalize_unique_text(text: &str) -> Cow<'_, str> {
+    if is_nfc(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
+    let append = |result: &mut String, segment: &str, normalize: bool| {
+        if normalize {
+            result.extend(segment.nfc());
+        } else {
+            result.push_str(segment);
+        }
+    };
+
+    let mut start = 0;
+    let mut normalize = false;
+    for (offset, c) in text.char_indices() {
+        if canonical_combining_class(c) == 0 {
+            append(&mut result, &text[start..offset], normalize);
+            start = offset;
+            normalize = normalizes_unique_starter(c);
+        }
+    }
+    append(&mut result, &text[start..], normalize);
+    Cow::Owned(result)
+}
+
+/// Excel’s UNIQUE compares width variants and certain composed accents as equal.
 pub(super) fn unique_text_key(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_uppercase();
     }
 
+    let text = normalize_unique_text(text);
     let mut key = String::with_capacity(text.len());
     for c in text.chars().flat_map(char::to_uppercase) {
         match c {
@@ -150,7 +199,11 @@ pub(super) fn unique_text_key(text: &str) -> String {
             _ => push_halfwidth(&mut key, c),
         }
     }
-    key
+    // Width folding can bring a Latin letter next to a combining mark.
+    match normalize_unique_text(&key) {
+        Cow::Borrowed(_) => key,
+        Cow::Owned(normalized) => normalized,
+    }
 }
 
 /// JIS: the reverse, a half-width kana and its sound mark becoming one
