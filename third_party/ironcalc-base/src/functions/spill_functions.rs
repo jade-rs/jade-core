@@ -1229,7 +1229,7 @@ impl<'a> Model<'a> {
     /// row and column and in all.
     ///   * function             – a LAMBDA, or a function by name, as `SUM`
     ///   * field_headers        – inferred from the first value column;
-    ///     0 none, 1 headers not shown, 3 shown
+    ///     0 none, 1 headers not shown, 2 generated, 3 shown
     ///   * row/col_total_depth  – 0 none, 1 totals only (default), 2 or more
     ///     for subtotals. Positive puts totals after, negative before.
     ///   * row/col_sort_order   – 1 ascending (default), -1 descending
@@ -1274,7 +1274,14 @@ impl<'a> Model<'a> {
                 i64::from(inferred)
             }
             Some(value) => match self.cast_to_number(value, cell) {
-                Ok(value) => value.trunc() as i64,
+                Ok(value) if value.fract() == 0.0 && (0.0..=3.0).contains(&value) => value as i64,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "field_headers must be an integer between 0 and 3".to_string(),
+                    );
+                }
                 Err(error) => return error,
             },
         };
@@ -1296,6 +1303,8 @@ impl<'a> Model<'a> {
                 | (_, _, _, Err(error)) => return error,
             };
         let has_headers = headers == 1 || headers == 3;
+        let generate_headers = headers == 2;
+        let show_headers = generate_headers || headers == 3;
         let first = usize::from(has_headers);
         let filter = match self.report_filter(args.get(9), fields.len(), first, cell) {
             Ok(mask) => mask,
@@ -1448,7 +1457,7 @@ impl<'a> Model<'a> {
         let sort_by_col_value = col_sort_field == depth as u64 + 1;
         // A value sort moves the column legend with the first field-sorted
         // leaf. A field sort draws it above the first leaf in that order.
-        let legend_row = if headers == 3 && sort_by_col_value {
+        let legend_row = if show_headers && sort_by_col_value {
             col_keys
                 .iter()
                 .min_by(|a, b| pivot_key_cmp(&a.0, &b.0, 1, cell))
@@ -1474,14 +1483,19 @@ impl<'a> Model<'a> {
         let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
         let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
 
-        let show_headers = headers == 3;
+        let generate_names = |prefix: &str, width: usize| {
+            (1..=width)
+                .map(|index| format!("{prefix} {index}"))
+                .collect::<Vec<_>>()
+        };
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
         if show_headers {
-            let title = match columns[0]
-                .iter()
-                .map(array_node_to_string)
-                .collect::<Result<Vec<_>, _>>()
-            {
+            let title_names = if generate_headers {
+                Ok(generate_names("Column Field", depth))
+            } else {
+                columns[0].iter().map(array_node_to_string).collect()
+            };
+            let title = match title_names {
                 Ok(names) => ArrayNode::String(names.join(", ")),
                 Err(error) => ArrayNode::Error(error),
             };
@@ -1511,9 +1525,21 @@ impl<'a> Model<'a> {
             out.push(row);
         }
         if show_headers {
-            let mut row = fields[0].clone();
+            let (mut row, measures) = if generate_headers {
+                let row = generate_names("Row Field", key_width)
+                    .into_iter()
+                    .map(ArrayNode::String)
+                    .collect();
+                let measures = generate_names("Value", value_width)
+                    .into_iter()
+                    .map(ArrayNode::String)
+                    .collect();
+                (row, measures)
+            } else {
+                (fields[0].clone(), values[0].clone())
+            };
             for _ in &across {
-                row.extend(values[0].iter().cloned());
+                row.extend(measures.iter().cloned());
             }
             out.push(row);
         }

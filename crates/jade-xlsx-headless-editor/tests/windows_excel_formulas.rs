@@ -528,6 +528,13 @@ fn windows_excel_pivotby_sorted_title() {
     ));
 }
 
+#[test]
+fn windows_excel_pivotby_generated_headings() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-generated-headings.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
