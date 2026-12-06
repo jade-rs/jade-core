@@ -97,6 +97,8 @@ class PictureTabSelectionTests(unittest.TestCase):
             'kept-flow-right-margin-first-line', 'kept-flow-right-indent-first-line',
             'kept-flow-right-margin-cross-indent', 'kept-flow-right-indent-cross-indent',
             'kept-flow-right-margin-hang-depth',
+            'kept-flow-right-hang-wide-mid', 'kept-room-right-hang-margin', 'kept-room-right-hang-indent',
+            'kept-room-right-signed',
             'kept-flow-right-hang-tight-mid',
             'kept-flow-right-hang-tight-first',
             'loose-line-right-hang',

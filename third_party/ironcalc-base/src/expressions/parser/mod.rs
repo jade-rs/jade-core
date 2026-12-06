@@ -206,6 +206,7 @@ pub enum Node {
         kind: token::OpSum,
         left: Box<Node>,
         right: Box<Node>,
+        parenthesized: bool,
     },
     OpProductKind {
         kind: token::OpProduct,
@@ -516,6 +517,7 @@ impl<'a> Parser<'a> {
                 kind: op,
                 left: Box::new(t),
                 right: Box::new(p),
+                parenthesized: false,
             };
 
             next_token = self.lexer.peek_token();
@@ -567,7 +569,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_power(&mut self) -> Node {
+        let at_formula_start = self.lexer.get_position() == 0;
         let mut next_token = self.lexer.peek_token();
+        let starts_with_plus = next_token == TokenType::Addition(token::OpSum::Add);
         let mut minus_count = 0;
         while let TokenType::Addition(op) = next_token {
             self.lexer.advance_token();
@@ -590,6 +594,11 @@ impl<'a> Parser<'a> {
             }
         }
         next_token = self.lexer.peek_token();
+        if at_formula_start && starts_with_plus && next_token == TokenType::EOF {
+            if let Node::OpSumKind { parenthesized, .. } = &mut t {
+                *parenthesized = true;
+            }
+        }
         while next_token == TokenType::Percent {
             self.lexer.advance_token();
             t = Node::UnaryKind {
@@ -724,10 +733,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Node {
+        let at_formula_start = self.lexer.get_position() == 0;
         let next_token = self.lexer.next_token();
         match next_token {
             TokenType::LeftParenthesis => {
-                let t = self.parse_expr();
+                let mut t = self.parse_expr();
                 if let Node::ParseErrorKind { .. } = t {
                     return t;
                 }
@@ -739,6 +749,13 @@ impl<'a> Parser<'a> {
                         position: err.position,
                         message: err.message,
                     };
+                }
+                // A pair surrounding the entire formula disables root
+                // cancellation correction for an addition or subtraction.
+                if at_formula_start && self.lexer.peek_token() == TokenType::EOF {
+                    if let Node::OpSumKind { parenthesized, .. } = &mut t {
+                        *parenthesized = true;
+                    }
                 }
                 t
             }

@@ -406,12 +406,24 @@ fn to_string_moved(
             to_string_moved(left, move_context, locale, language),
             to_string_moved(right, move_context, locale, language),
         ),
-        OpSumKind { kind, left, right } => format!(
-            "{}{}{}",
-            to_string_moved(left, move_context, locale, language),
+        OpSumKind {
             kind,
-            to_string_moved(right, move_context, locale, language),
-        ),
+            left,
+            right,
+            parenthesized,
+        } => {
+            let text = format!(
+                "{}{}{}",
+                to_string_moved(left, move_context, locale, language),
+                kind,
+                to_string_moved(right, move_context, locale, language),
+            );
+            if *parenthesized {
+                format!("({text})")
+            } else {
+                text
+            }
+        }
         OpProductKind { kind, left, right } => {
             let x = match **left {
                 OpSumKind { .. } => format!(

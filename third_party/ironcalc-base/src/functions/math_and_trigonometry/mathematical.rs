@@ -199,6 +199,11 @@ impl<'a> Model<'a> {
         }
 
         let mut result = 0.0;
+        let mut last_addends = (0.0, 0.0);
+        let mut add = |value| {
+            last_addends = (result, value);
+            result += value;
+        };
         for arg in args {
             // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
             let arg = match arg {
@@ -272,7 +277,7 @@ impl<'a> Model<'a> {
                                 column,
                             }) {
                                 CalcResult::Number(value) => {
-                                    result += value;
+                                    add(value);
                                 }
                                 error @ CalcResult::Error { .. } => return error,
                                 _ => {
@@ -287,7 +292,7 @@ impl<'a> Model<'a> {
                         for value in row {
                             match value {
                                 ArrayNode::Number(value) => {
-                                    result += value;
+                                    add(value);
                                 }
                                 ArrayNode::Error(error) => {
                                     return CalcResult::Error {
@@ -307,13 +312,16 @@ impl<'a> Model<'a> {
                 calc_result => {
                     let cast_result = self.cast_to_number(calc_result, cell);
                     match cast_result {
-                        Ok(f) => result += f,
+                        Ok(f) => add(f),
                         Err(s) => return s,
                     }
                 }
             };
         }
-        CalcResult::from_number(result, cell)
+        CalcResult::from_number(
+            crate::arithmetic::correct_cancellation(last_addends.0, last_addends.1, result),
+            cell,
+        )
     }
 
     pub(crate) fn fn_sumsq(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -910,7 +918,7 @@ impl<'a> Model<'a> {
     }
 
     single_number_fn!(fn_sign, |f| {
-        if f == 0.0 {
+        if crate::arithmetic::is_zero_for_sign(f) {
             Ok(0.0)
         } else {
             Ok(f64::signum(f))
