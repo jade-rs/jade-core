@@ -304,6 +304,13 @@ fn wrap_arrays_match_windows_excel() {
     ));
 }
 
+#[test]
+fn sortby_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sortby.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
