@@ -1023,6 +1023,33 @@ def fixed_picture_positional_tab_variants(reference):
         yield (name, seed, mode, 178), widths, (640, rule), tab
 
 
+def picture_position_tab_break_variants(kind):
+    profiles = (
+        ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
+        ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
+    )
+    for (rule, align, mode, column, widths), reference, tab in product(
+            profiles, ('margin', 'indent'), ('center', 'right')):
+        name = f'word-windows-pic-ptab-{kind}-{column}-{reference}-{tab}'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        yield (name, seed, mode, 178), widths, (640, rule), reference, tab
+
+
+def generate_picture_position_tab_breaks(output, kind):
+    break_type, keep_next = {
+        'column-spaces': ('column', True),
+        'column-unkept': ('column', False),
+    }[kind]
+    for case, widths, spacing, reference, tab in picture_position_tab_break_variants(kind):
+        yield from generate_bordered_pictures(
+            output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
+            column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
+            opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
+            picture_side_indents=(240, 360) if reference == 'indent' else None,
+            opening_tab_field_text='With pictures ',
+        )
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
