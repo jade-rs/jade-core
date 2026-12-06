@@ -500,6 +500,13 @@ fn windows_excel_pivotby_subtotals() {
     ));
 }
 
+#[test]
+fn windows_excel_if_references() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-if-references.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

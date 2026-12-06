@@ -190,8 +190,6 @@ impl<'a> Model<'a> {
     /// cases:
     /// - **Args evaluating to CalcResult::Range**: The sum of all the numbers in the range is calculated. No
     ///   conversions are performed, non-numeric values are ignored and errors are propagated.
-    /// - **Node::ReferenceKind args**: Similar to ranges, conversions are not performed on the evaulated value of the
-    ///   referenced cell and errors are propagated.
     /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
     pub(crate) fn fn_sum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
@@ -205,31 +203,17 @@ impl<'a> Model<'a> {
             result += value;
         };
         for arg in args {
-            // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
-            let arg = match arg {
-                Node::ReferenceKind {
-                    column,
-                    absolute_column,
-                    row,
-                    absolute_row,
-                    sheet_index,
-                    sheet_name,
-                } => &Node::RangeKind {
-                    sheet_name: sheet_name.clone(),
-                    sheet_index: *sheet_index,
-                    absolute_row1: *absolute_row,
-                    absolute_column1: *absolute_column,
-                    row1: *row,
-                    column1: *column,
-                    absolute_row2: *absolute_row,
-                    absolute_column2: *absolute_column,
-                    row2: *row,
-                    column2: *column,
-                },
-                _ => arg,
+            // A single-cell reference uses the same conversion rules as any range.
+            let value = match arg {
+                Node::ReferenceKind { .. }
+                | Node::FunctionKind {
+                    kind: crate::functions::Function::If,
+                    ..
+                } => self.evaluate_node_with_reference(arg, cell),
+                _ => self.evaluate_node_in_context(arg, cell),
             };
 
-            match self.evaluate_node_in_context(arg, cell) {
+            match value {
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return CalcResult::new_error(

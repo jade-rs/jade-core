@@ -100,7 +100,10 @@ impl<'a> Model<'a> {
             | Node::OpRangeKind { .. }
             | Node::Range3DKind { .. } => CalcResult::Boolean(true),
             node @ Node::FunctionKind {
-                kind: crate::functions::Function::Index | crate::functions::Function::Xlookup,
+                kind:
+                    crate::functions::Function::If
+                    | crate::functions::Function::Index
+                    | crate::functions::Function::Xlookup,
                 ..
             } => CalcResult::Boolean(matches!(
                 self.evaluate_node_with_reference(node, cell),

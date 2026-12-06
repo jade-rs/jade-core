@@ -549,6 +549,15 @@ impl<'a> Model<'a> {
                 child,
             } => self.evaluate_intersection(child, cell),
             Node::FunctionKind {
+                kind: crate::functions::Function::If,
+                args,
+            } if !args
+                .iter()
+                .any(|arg| matches!(arg, Node::Range3DKind { .. })) =>
+            {
+                self.evaluate_if(args, cell, true)
+            }
+            Node::FunctionKind {
                 kind: crate::functions::Function::Index,
                 args,
             } => self.index(args, cell, true),
