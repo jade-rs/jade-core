@@ -894,6 +894,14 @@ impl ParagraphStyle {
             .flatten()
     }
 
+    fn has_aligned_tab_fields(&self) -> bool {
+        self.positional_tabs.as_deref().is_some_and(|stops| {
+            stops.iter().any(|stop| matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right))
+        }) || self.tab_stops.iter().any(|stop| {
+            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
+        })
+    }
+
     /// Absolute field positions, tabs, and forced breaks use their own
     /// placement rules. The width plan models advances after full lines.
     pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
@@ -9787,16 +9795,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let has_aligned_windows_tabs = windows_tabs
         && paragraph_style.float_line_segments.is_empty()
         && text.contains('\t')
-        && (positional_tab_stops.is_some_and(|(stops, _)| {
-            stops
-                .iter()
-                .any(|stop| matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center))
-        }) || paragraph_style.tab_stops.iter().any(|stop| {
-            matches!(
-                stop.alignment,
-                TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
-            )
-        }));
+        && paragraph_style.has_aligned_tab_fields();
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -10178,7 +10177,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         with_space: 0.0,
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
-                        trims_space_at_flow_break: authored_stop && alignment == TabAlignment::Center,
+                        trims_space_at_flow_break: (authored_stop
+                            && alignment == TabAlignment::Center)
+                            || (windows_position_tab && alignment == TabAlignment::Right),
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -12797,9 +12798,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut width = 0.0;
     let measures_objects = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
-        && paragraph_style.tab_stops.iter().any(|stop| {
-            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
-        });
+        && paragraph_style.has_aligned_tab_fields();
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
     // scanning in those common paths (including implicit default tabs).
     let has_decimal_stop = paragraph_style
@@ -12950,8 +12949,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             {
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
-                    // Word centers the visible field when an authored flow
-                    // break follows the picture and its trailing blank.
+                    // A flow break after a picture field can leave its final
+                    // blanks outside the width used for tab alignment.
                     if grapheme == "\t"
                         || measured_object && prefix.trims_space_at_flow_break
                             && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)

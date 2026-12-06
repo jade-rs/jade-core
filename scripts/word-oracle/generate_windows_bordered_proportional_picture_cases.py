@@ -1012,6 +1012,17 @@ def fixed_picture_spaced_tab_variants():
         yield (name, seed, mode, 188), widths, (640, rule), tab, stop, field
 
 
+def fixed_picture_positional_tab_variants(reference):
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    layouts = (('wide-start', (7440, 4440, 4560)), ('wide-middle', (4440, 7440, 4560)))
+    label_ref = '-indent' if reference == 'indent' else ''
+    for (rule, align, mode), (layout, widths), tab in product(profiles, layouts, ('center', 'right')):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = f'word-windows-pic-{label}-{align}-{mode}-{layout}-ptab{label_ref}-{tab}-178'
+        yield (name, seed, mode, 178), widths, (640, rule), tab
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -1041,6 +1052,7 @@ def generate_bordered_pictures(
     picture_side_indents=None,
     opening_tab_alignment="left",
     opening_tab_field_text=None,
+    opening_position_tab=None, opening_position_tab_reference="margin",
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1132,7 +1144,13 @@ def generate_bordered_pictures(
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
         if opening_tab:
-            xml, count = re.subn(r'( Opening </w:t>)', r'\1<w:tab/>', xml, count=1)
+            control = '<w:tab/>'
+            if opening_position_tab is not None:
+                control = (
+                    f'<w:ptab w:alignment="{opening_position_tab}" '
+                    f'w:relativeTo="{opening_position_tab_reference}" w:leader="none"/>'
+                )
+            xml, count = re.subn(r'( Opening </w:t>)', lambda match: match[1] + control, xml, count=1)
             assert count == 1, name
             if opening_tab_stop is not None:
                 text = xml.index('Paint order sample line 2')
