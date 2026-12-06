@@ -1,12 +1,40 @@
 use crate::constants::{EXCEL_PRECISION, LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
-use crate::number_format::to_excel_precision;
+use crate::number_format::{round_decimal, to_excel_precision, DecimalRounding};
 use crate::single_number_fn;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 use std::f64::consts::PI;
+
+fn round_formula_number(
+    value: f64,
+    decimals: f64,
+    mode: DecimalRounding,
+    cell: CellReferenceIndex,
+) -> CalcResult {
+    const DIGIT_COUNT_STEP: f64 = 2_147_483_648.0;
+    let mut decimals = decimals.trunc();
+    if value.is_finite() && decimals.is_finite() {
+        match mode {
+            DecimalRounding::Nearest if decimals >= DIGIT_COUNT_STEP - 1.0 => {
+                return CalcResult::Number(0.0);
+            }
+            // The directed functions wrap once at the signed 32-bit boundary.
+            DecimalRounding::AwayFromZero | DecimalRounding::TowardZero
+                if decimals.abs() >= DIGIT_COUNT_STEP =>
+            {
+                decimals -= DIGIT_COUNT_STEP.copysign(decimals);
+            }
+            _ => {}
+        }
+    }
+    match round_decimal(value, decimals, mode) {
+        Some(number) => CalcResult::Number(number),
+        None => CalcResult::new_error(Error::NUM, cell, "Rounding result out of range".into()),
+    }
+}
 
 // Parse up to 255 base-36 digits exactly, then round once to binary64.
 // This avoids imposing i64 limits or accumulating per-digit float rounding.
@@ -448,30 +476,22 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(args, cell, crate::number_format::DecimalRounding::Nearest)
+        self.round_arguments(args, cell, DecimalRounding::Nearest)
     }
 
     pub(crate) fn fn_roundup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(
-            args,
-            cell,
-            crate::number_format::DecimalRounding::AwayFromZero,
-        )
+        self.round_arguments(args, cell, DecimalRounding::AwayFromZero)
     }
 
     pub(crate) fn fn_rounddown(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(
-            args,
-            cell,
-            crate::number_format::DecimalRounding::TowardZero,
-        )
+        self.round_arguments(args, cell, DecimalRounding::TowardZero)
     }
 
     fn round_arguments(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        mode: crate::number_format::DecimalRounding,
+        mode: DecimalRounding,
     ) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
@@ -485,12 +505,7 @@ impl<'a> Model<'a> {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            match crate::number_format::round_decimal(value, decimals, mode) {
-                Some(number) => CalcResult::Number(number),
-                None => {
-                    CalcResult::new_error(Error::NUM, cell, "Rounding result out of range".into())
-                }
-            }
+            round_formula_number(value, decimals, mode, cell)
         })
     }
 
@@ -736,12 +751,14 @@ impl<'a> Model<'a> {
                     message: "number and multiple must have the same sign".to_string(),
                 };
             }
-            let result = (value / multiple).round() * multiple;
-            if value.is_finite() && multiple.is_finite() && result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Rounded multiple out of range".into())
+            if !value.is_finite() || !multiple.is_finite() {
+                return CalcResult::new_error(Error::NUM, cell, "Invalid MROUND arguments".into());
             }
+            let ratio = value / multiple;
+            // Compare only the fractional part so the tolerance does not grow
+            // with the size of the quotient.
+            let rounded = ratio.floor() + f64::from(ratio.fract() >= 0.5 - 5e-15);
+            CalcResult::from_number(rounded * multiple, cell)
         })
     }
 
@@ -762,16 +779,7 @@ impl<'a> Model<'a> {
             } else {
                 0.0
             };
-            match crate::number_format::round_decimal(
-                value,
-                digits,
-                crate::number_format::DecimalRounding::TowardZero,
-            ) {
-                Some(number) => CalcResult::Number(number),
-                None => {
-                    CalcResult::new_error(Error::NUM, cell, "Truncation result out of range".into())
-                }
-            }
+            round_formula_number(value, digits, DecimalRounding::TowardZero, cell)
         })
     }
 

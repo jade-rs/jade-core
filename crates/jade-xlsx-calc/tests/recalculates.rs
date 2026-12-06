@@ -1420,7 +1420,7 @@ fn unary_numeric_functions_return_local_errors_for_nonfinite_results() {
             CellValue::Text("{#NUM!,0,#NUM!}".into()),
             CellValue::Text("{#NUM!,1,#NUM!}".into()),
             CellValue::Number(64.0),
-            CellValue::Text("{0.8414709848078965,0,#VALUE!}".into()),
+            CellValue::Text("{0.841470984807897,0,#VALUE!}".into()),
         ],
         false,
     );
@@ -1823,7 +1823,7 @@ fn yearfrac_broadcasts_dates_and_bases_with_element_errors() {
                 CellValue::Text("{1,#NUM!,#NUM!,#N/A}".into()),
                 CellValue::Text("{#N/A,#N/A;#DIV/0!,#DIV/0!}".into()),
                 CellValue::Text("{#N/A,#N/A}".into()),
-                CellValue::Text("{1;0.9972222222222222;#N/A}".into()),
+                CellValue::Text("{1;0.997222222222222;#N/A}".into()),
                 CellValue::Number(64.0),
                 CellValue::Number(0.57650273),
             ],
