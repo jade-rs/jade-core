@@ -979,6 +979,17 @@ def fixed_picture_numeric_tab_variants(number):
         yield (name, seed, mode, height), widths, (640, rule), number
 
 
+def fixed_picture_long_aligned_tab_variants():
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    layouts = (('wide-start', (7440, 4440, 4560)), ('wide-middle', (4440, 7440, 4560)))
+    stops = (('center', 4320), ('right', 5160))
+    for (rule, align, mode), (layout, widths), (tab, stop) in product(profiles, layouts, stops):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = f'word-windows-pic-{label}-{align}-{mode}-{layout}-tab-words-{tab}'
+        yield (name, seed, mode, 178), widths, (640, rule), tab, stop
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
