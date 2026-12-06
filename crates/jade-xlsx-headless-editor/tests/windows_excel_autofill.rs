@@ -5,10 +5,20 @@ const EXCEL: &str = "Excel";
 
 #[test]
 fn ordinal_fill_matches_windows_excel() {
-    let mut workbook = HeadlessWorkbook::open(include_bytes!(
+    compare_autofill(include_bytes!(
         "../../../public/fixtures/windows-excel-ordinal-fill.xlsx"
-    ))
-    .expect("open Excel capture");
+    ));
+}
+
+#[test]
+fn date_fill_matches_windows_excel() {
+    compare_autofill(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-fill.xlsx"
+    ));
+}
+
+fn compare_autofill(bytes: &[u8]) {
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let mut mismatches = Vec::new();
     for row in 2..=rows {
@@ -25,10 +35,22 @@ fn ordinal_fill_matches_windows_excel() {
             let address = format!("{}{row}", char::from(col));
             let actual = workbook.cell(INPUTS, &address).unwrap();
             let expected = workbook.cell(EXCEL, &address).unwrap();
-            if (actual.kind, &actual.text) != (expected.kind, &expected.text) {
+            let numbers_match = match (actual.number, expected.number) {
+                (Some(actual), Some(expected)) => {
+                    (actual - expected).abs() <= 2e-14 * expected.abs().max(1.0)
+                }
+                (actual, expected) => actual == expected,
+            };
+            if !numbers_match
+                || actual.kind != expected.kind
+                || actual.text != expected.text
+                || actual.number_format.as_deref().unwrap_or("General")
+                    != expected.number_format.as_deref().unwrap_or("General")
+            {
                 mismatches.push(format!(
                     "{case} {address}: JADE {:?}, Excel {:?}",
-                    actual.text, expected.text
+                    (actual.number, actual.text, actual.number_format),
+                    (expected.number, expected.text, expected.number_format)
                 ));
             }
         }

@@ -17,7 +17,7 @@
 //! point so the shells and the MCP server fill the same way.
 
 use jade_xlsx_headless_api::CellInput;
-use jade_xlsx_layout::number_format::is_date_format;
+use jade_xlsx_layout::number_format::{date_format_kind, DateFormatKind};
 use jade_xlsx_reader::{translate_formula, Cell, CellRange, CellRef, CellValue, Sheet, StyleTable};
 
 /// The direction a fill extends the source in.
@@ -302,7 +302,7 @@ fn list_series(list: &'static [&'static str], texts: &[&str]) -> Option<Series> 
 
 impl Series {
     fn of(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Series {
-        if let Some(numbers) = run
+        if let Some(mut numbers) = run
             .iter()
             .map(|cell| match cell {
                 Some(Cell {
@@ -315,20 +315,35 @@ impl Series {
             .collect::<Option<Vec<f64>>>()
         {
             return match numbers.as_slice() {
-                [only] => {
-                    // A lone date is the start of a calendar; a lone number
-                    // is just copied, as in Excel without Ctrl.
-                    // A lone time of day steps an hour.
+                [only] if *only >= 0.0 => {
                     let cell = run[0].expect("a number has a cell");
-                    match date_format(cell, sheet, styles) {
-                        Some(code) => Series::Linear {
+                    match date_kind(cell, sheet, styles) {
+                        Some(DateFormatKind::Calendar) => Series::Linear {
+                            intercept: only.floor(),
+                            slope: 1.0,
+                        },
+                        Some(DateFormatKind::CalendarAndClock) => Series::Linear {
                             intercept: *only,
-                            slope: if shows_a_day(code) { 1.0 } else { 1.0 / 24.0 },
+                            slope: 1.0,
+                        },
+                        Some(DateFormatKind::Clock) => Series::Linear {
+                            intercept: *only,
+                            slope: 1.0 / 24.0,
                         },
                         None => Series::Repeat,
                     }
                 }
+                [_] => Series::Repeat,
                 _ => {
+                    if numbers.iter().all(|&number| number >= 0.0)
+                        && run.iter().flatten().all(|cell| {
+                            date_kind(cell, sheet, styles) == Some(DateFormatKind::Calendar)
+                        })
+                    {
+                        for number in &mut numbers {
+                            *number = number.floor();
+                        }
+                    }
                     let (intercept, slope) = least_squares(&numbers);
                     Series::Linear { intercept, slope }
                 }
@@ -479,54 +494,11 @@ impl Series {
     }
 }
 
-/// The cell's number format, when it shows a date or a time.
-fn date_format<'a>(cell: &Cell, sheet: &Sheet, styles: &'a StyleTable) -> Option<&'a str> {
+fn date_kind(cell: &Cell, sheet: &Sheet, styles: &StyleTable) -> Option<DateFormatKind> {
     styles
         .cell_format(sheet.effective_style_index(cell.reference, cell.style_index))
         .and_then(|format| styles.number_format_code(format))
-        .filter(|code| is_date_format(code))
-}
-
-/// Whether a date format's first section has a year, day, era or weekday
-/// in it — not just hours, minutes and seconds. Quoted and escaped
-/// literals and bracketed parts (`[$-411]`, `[Red]`, `[h]`) do not count.
-fn shows_a_day(code: &str) -> bool {
-    let mut characters = code.chars();
-    while let Some(character) = characters.next() {
-        match character {
-            ';' => break,
-            '"' => {
-                for inner in characters.by_ref() {
-                    if inner == '"' {
-                        break;
-                    }
-                }
-            }
-            '[' => {
-                for inner in characters.by_ref() {
-                    if inner == ']' {
-                        break;
-                    }
-                }
-            }
-            '\\' | '_' | '*' => {
-                characters.next();
-            }
-            // `m` alone is a month or a minute; with no `h` or `s` beside it
-            // (and no `d`, `y`) the format still reads as a date.
-            'y' | 'Y' | 'd' | 'D' | 'e' | 'g' | 'G' | 'b' | 'B' => return true,
-            'a' | 'A' => {
-                // `aaa` is a Japanese weekday; `AM/PM` and `A/P` are not.
-                let rest: String = characters.clone().take(2).collect();
-                if rest.eq_ignore_ascii_case("aa") {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    let lower = code.to_ascii_lowercase();
-    !(lower.contains('h') || lower.contains('s'))
+        .and_then(date_format_kind)
 }
 
 fn ordinal_rest<'a>(digits: &str, suffix: &'a str) -> Option<&'a str> {
