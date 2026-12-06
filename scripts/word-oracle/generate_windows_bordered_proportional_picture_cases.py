@@ -776,6 +776,20 @@ def unequal_fixed_picture_boundary_variants():
         yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
 
 
+def unequal_fixed_picture_column_break_variants(keep_lines):
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    orders = (('column', 'page'), ('page', 'column'), ('column',)) if keep_lines else (('column',),)
+    keep = 'keep-lines' if keep_lines else 'ordinary'
+    for (rule, alignment, mode), height, kinds in product(profiles, (178, 188), orders):
+        label = 'exact' if rule == 'exact' else 'min'
+        name = '-'.join((
+            'word-windows-pic', label, '32', alignment, '28', mode, 'stepped', keep,
+            *kinds, str(height),
+        ))
+        seed = f'word-windows-inline-pair-auto-480-align-{alignment}-28'
+        yield (name, seed, mode, height), (640, rule), kinds
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -799,7 +813,7 @@ def insert_picture_column_break(xml, where, count=1, kinds=None):
 def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
-    separated_breaks=(), picture_line_spacing=None,
+    separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -866,6 +880,10 @@ def generate_bordered_pictures(
             )
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
+        if keep_picture_lines:
+            text = xml.index('Paint order sample line 2')
+            start = xml.rindex('<w:pPr>', 0, text) + len('<w:pPr>')
+            xml = xml[:start] + '<w:keepLines/>' + xml[start:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
