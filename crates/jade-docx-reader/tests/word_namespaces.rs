@@ -114,6 +114,76 @@ fn inline_image_uses_scoped_drawing_and_relationship_namespace_aliases() {
     );
 }
 
+#[test]
+fn aliased_wordprocessing_shape_keeps_its_anchor_and_text_frame() {
+    use jade_docx_reader::document::{RunImageKind, TextBoxVerticalAlignment};
+
+    let xml = format!(
+        r#"<w:document xmlns:w="{WORD}">
+        <w:body><w:p><w:r><w:drawing>
+        <frame:anchor xmlns:frame="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+            <frame:positionH relativeFrom="page"><frame:posOffset>609600</frame:posOffset></frame:positionH>
+            <frame:positionV relativeFrom="paragraph"><frame:posOffset>304800</frame:posOffset></frame:positionV>
+            <frame:extent cx="914400" cy="457200"/><frame:wrapNone/>
+            <frame:docPr id="1" name="Text Box 1"/>
+            <art:graphic xmlns:art="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <art:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                <shape:wsp xmlns:shape="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                  <shape:cNvSpPr txBox="1"/>
+                  <shape:spPr><art:prstGeom prst="rect"><art:avLst/></art:prstGeom></shape:spPr>
+                  <shape:txbx><w:txbxContent><w:p><w:r><w:t>Editable text</w:t></w:r></w:p></w:txbxContent></shape:txbx>
+                  <shape:bodyPr lIns="114300" anchor="ctr"/>
+                </shape:wsp>
+              </art:graphicData>
+            </art:graphic>
+        </frame:anchor>
+        </w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let parser = DocumentParser::new();
+    let (document, tree) = parser.parse_document_xml_with_raw_tree(&xml).unwrap();
+    let body = document.body.unwrap();
+    let text_box = body.elements[0]
+        .as_paragraph()
+        .unwrap()
+        .runs
+        .iter()
+        .find_map(|run| run.text_box.as_ref())
+        .expect("text box");
+    assert_eq!(text_box.text, "Editable text");
+    assert_eq!(text_box.layout.kind, RunImageKind::Floating);
+    assert_eq!(
+        (text_box.width_px, text_box.height_px),
+        (Some(96.0), Some(48.0))
+    );
+    let horizontal = text_box.layout.position_h.as_ref().unwrap();
+    let vertical = text_box.layout.position_v.as_ref().unwrap();
+    assert_eq!(
+        (horizontal.relative_from.as_deref(), horizontal.offset_px),
+        (Some("page"), Some(64.0))
+    );
+    assert_eq!(
+        (vertical.relative_from.as_deref(), vertical.offset_px),
+        (Some("paragraph"), Some(32.0))
+    );
+    assert_eq!(text_box.insets.left_px, 12.0);
+    assert_eq!(
+        text_box.vertical_alignment,
+        TextBoxVerticalAlignment::Center
+    );
+
+    let raw = tree.unwrap().to_string().unwrap();
+    assert!(raw.contains("<frame:anchor"));
+    assert!(raw.contains("<art:graphic"));
+    assert!(raw.contains("<shape:bodyPr"));
+    assert_eq!(
+        jade_docx_reader::DocxXmlDocument::parse(&xml)
+            .unwrap()
+            .to_string()
+            .unwrap(),
+        raw
+    );
+}
+
 proptest! {
     #[test]
     fn arbitrary_word_prefix_matches_canonical_document(prefix in "ns[A-Za-z0-9_]{0,12}") {

@@ -23,6 +23,10 @@ const CANONICAL_NAMESPACES: &[(&str, &str)] = &[
     ),
     ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
     (
+        "wps",
+        "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    ),
+    (
         "pic",
         "http://schemas.openxmlformats.org/drawingml/2006/picture",
     ),
@@ -118,9 +122,7 @@ fn source_range(xml: &str, name: QName<'_>) -> Result<Range<usize>, Error> {
 /// Original declarations and QName-valued attributes remain intact. A binding
 /// of `w` to a foreign namespace is rejected rather than changing their meaning.
 pub fn normalize(xml: &str) -> Result<Cow<'_, str>, Error> {
-    // Image references have a blip element, whose local name survives
-    // aliasing. Shape-only parts can keep the Word namespace fast path.
-    normalize_namespaces(xml, memchr::memmem::find(xml.as_bytes(), b"blip").is_some())
+    normalize_namespaces(xml, true)
 }
 
 /// Preserve DrawingML spellings in the editable tree.
