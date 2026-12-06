@@ -1048,6 +1048,8 @@ def generate_picture_position_tab_breaks(output, kind):
         'line': ('textWrapping', True),
         'roomy-line': ('textWrapping', True),
         'page': ('page', True),
+        'page-unkept': ('page', False),
+        'page-single': ('page', True),
     }[kind]
     for case, widths, spacing, reference, tab in picture_position_tab_break_variants(kind):
         yield from generate_bordered_pictures(
@@ -1055,7 +1057,7 @@ def generate_picture_position_tab_breaks(output, kind):
             column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
             picture_side_indents=(240, 360) if reference == 'indent' else None,
-            opening_tab_field_text='With pictures ',
+            opening_tab_field_text='With pictures' if kind.endswith('-single') else 'With pictures ',
         )
 
 
