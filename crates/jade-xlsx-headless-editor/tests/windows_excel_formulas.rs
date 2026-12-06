@@ -465,6 +465,13 @@ fn windows_excel_match() {
     ));
 }
 
+#[test]
+fn windows_excel_xlookup_fallback_reference() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xlookup-fallback-reference.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

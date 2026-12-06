@@ -67,7 +67,7 @@ impl<'a> Model<'a> {
         operands.extend(args.iter().skip(4).cloned());
         let mut plan = None;
         let mut fallback = None;
-        let mut blank_fallback = false;
+        let mut unsupported_fallback = false;
         let result = self.map_scalar_arguments_with_references(
             &operands,
             cell,
@@ -101,15 +101,20 @@ impl<'a> Model<'a> {
                         let value = fallback.get_or_insert_with(|| {
                             model.xlookup_fallback(args.get(3), cell, result_mode)
                         });
-                        blank_fallback |= lifted && matches!(value, CalcResult::EmptyCell);
+                        unsupported_fallback |= lifted
+                            && matches!(value, CalcResult::EmptyCell | CalcResult::Range { .. });
                         value.clone()
                     }
                     Err(error) => error,
                 }
             },
         );
-        if blank_fallback {
-            CalcResult::new_error(Error::CALC, cell, "Blank fallback in lookup array".into())
+        if unsupported_fallback {
+            CalcResult::new_error(
+                Error::CALC,
+                cell,
+                "Lifted lookup fallback must contain a value".into(),
+            )
         } else {
             result
         }
@@ -185,20 +190,15 @@ impl<'a> Model<'a> {
         result_mode: ResultMode,
     ) -> CalcResult {
         let argument = argument.map(|arg| {
-            if matches!(result_mode, ResultMode::Reference) {
-                self.evaluate_node_with_reference(arg, cell)
-            } else {
+            if matches!(result_mode, ResultMode::Value) {
                 self.evaluate_node_in_context(arg, cell)
+            } else {
+                self.evaluate_node_with_reference(arg, cell)
             }
         });
         match argument {
             None | Some(CalcResult::EmptyArg) => {
                 CalcResult::new_error(Error::NA, cell, "Not found".into())
-            }
-            Some(CalcResult::Range { left, .. })
-                if matches!(result_mode, ResultMode::LiftedValue) =>
-            {
-                self.evaluate_cell(left)
             }
             Some(CalcResult::Array(rows)) if matches!(result_mode, ResultMode::LiftedValue) => rows
                 .first()
