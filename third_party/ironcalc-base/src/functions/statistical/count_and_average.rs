@@ -18,23 +18,12 @@ impl<'a> Model<'a> {
         F: FnMut(f64),
     {
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => {
-                    f(value);
-                }
-                CalcResult::Boolean(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
-                    f(if value { 1.0 } else { 0.0 });
-                }
-                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
-                    if let Some(parsed) = self.cast_number(&value) {
-                        f(parsed);
-                    } else {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Argument cannot be cast into number".to_string(),
-                        ));
-                    }
+            match self.evaluate_node_with_reference(arg, cell) {
+                value @ (CalcResult::Number(_)
+                | CalcResult::Boolean(_)
+                | CalcResult::String(_)
+                | CalcResult::EmptyArg) => {
+                    f(self.cast_to_number(value, cell)?);
                 }
                 CalcResult::Array(array) => {
                     for row in array {
@@ -42,9 +31,6 @@ impl<'a> Model<'a> {
                             match value {
                                 ArrayNode::Number(value) => {
                                     f(value);
-                                }
-                                ArrayNode::Boolean(b) => {
-                                    f(if b { 1.0 } else { 0.0 });
                                 }
                                 ArrayNode::Error(error) => {
                                     return Err(CalcResult::Error {
@@ -69,8 +55,26 @@ impl<'a> Model<'a> {
                         ));
                     }
 
-                    for row in left.row..=right.row {
-                        for column in left.column..=right.column {
+                    let (mut last_row, mut last_column) = (right.row, right.column);
+                    let whole_columns = left.row == 1 && right.row == LAST_ROW;
+                    let whole_rows = left.column == 1 && right.column == LAST_COLUMN;
+                    if whole_columns || whole_rows {
+                        let dimension = self
+                            .workbook
+                            .worksheet(left.sheet)
+                            .map_err(|_| {
+                                CalcResult::new_error(Error::REF, cell, "Invalid sheet".into())
+                            })?
+                            .dimension();
+                        if whole_columns {
+                            last_row = dimension.max_row;
+                        }
+                        if whole_rows {
+                            last_column = dimension.max_column;
+                        }
+                    }
+                    for row in left.row..=last_row {
+                        for column in left.column..=last_column {
                             match self.evaluate_cell(CellReferenceIndex {
                                 sheet: left.sheet,
                                 row,
@@ -221,7 +225,7 @@ impl<'a> Model<'a> {
                 message: "Division by Zero".to_string(),
             };
         }
-        CalcResult::Number(sum / count)
+        CalcResult::from_number(sum / count, cell)
     }
 
     pub(crate) fn fn_averagea(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

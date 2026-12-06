@@ -183,6 +183,13 @@ fn time_components_match_windows_excel_in_the_1904_system() {
     ));
 }
 
+#[test]
+fn numeric_aggregates_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-aggregate-coercion.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

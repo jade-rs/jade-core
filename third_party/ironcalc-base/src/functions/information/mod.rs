@@ -99,6 +99,13 @@ impl<'a> Model<'a> {
             | Node::RangeKind { .. }
             | Node::OpRangeKind { .. }
             | Node::Range3DKind { .. } => CalcResult::Boolean(true),
+            node @ Node::FunctionKind {
+                kind: crate::functions::Function::Index,
+                ..
+            } => CalcResult::Boolean(matches!(
+                self.evaluate_node_with_reference(node, cell),
+                CalcResult::Range { .. }
+            )),
             Node::FunctionKind { kind, args: _ } => CalcResult::Boolean(kind.returns_reference()),
             _ => CalcResult::Boolean(false),
         }

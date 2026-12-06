@@ -548,6 +548,10 @@ impl<'a> Model<'a> {
                 automatic: _,
                 child,
             } => self.evaluate_intersection(child, cell),
+            Node::FunctionKind {
+                kind: crate::functions::Function::Index,
+                args,
+            } => self.index(args, cell, true),
             _ => self.evaluate_node_in_context(node, cell),
         }
     }
