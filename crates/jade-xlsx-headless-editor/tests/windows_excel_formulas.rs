@@ -318,6 +318,13 @@ fn filter_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn array_reshape_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-array-reshape.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

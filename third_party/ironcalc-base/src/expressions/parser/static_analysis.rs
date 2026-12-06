@@ -710,27 +710,21 @@ fn args_signature_take(arg_count: usize) -> Vec<Signature> {
     if !(2..=3).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_drop(arg_count: usize) -> Vec<Signature> {
     if !(2..=3).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_tocol(arg_count: usize) -> Vec<Signature> {
     if !(1..=3).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_bycol_byrow(arg_count: usize) -> Vec<Signature> {
@@ -926,8 +920,10 @@ fn args_signature_expand(arg_count: usize) -> Vec<Signature> {
     if !(2..=4).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
+    let mut result = vec![Signature::Vector; arg_count];
+    if let Some(pad) = result.get_mut(3) {
+        *pad = Signature::Scalar;
+    }
     result
 }
 
