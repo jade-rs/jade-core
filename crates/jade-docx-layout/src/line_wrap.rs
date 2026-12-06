@@ -10174,7 +10174,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
-                let centered_position_tab = windows_position_tab && alignment == TabAlignment::Center;
+                let centered_position_tab =
+                    windows_position_tab && alignment == TabAlignment::Center;
                 // Word aligns the visible part of a center tab's picture
                 // field when automatic flow moves the whole field to a new frame.
                 let resumed_center_position_tab = centered_position_tab
@@ -10201,6 +10202,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         trailing_space_before_tab: 0.0,
                         picture_break_trailing_space: 0.0,
                         centered_position_tab,
+                        right_position_tab,
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
                             || trims_position_tab_at_break,
@@ -12713,6 +12715,7 @@ struct TabFieldPrefix {
     trailing_space_before_tab: f64,
     picture_break_trailing_space: f64,
     centered_position_tab: bool,
+    right_position_tab: bool,
     trims_space_at_flow_break: bool,
     trims_space_at_line_break: bool,
     continuation: Option<TabFieldLine>,
@@ -13059,6 +13062,28 @@ fn measure_tab_segment<C: LineWrapContext>(
                 Some(grapheme_start_abs),
             )?;
             let mut advance = computed.advance.total_advance;
+            // Word uses Arial's digit advance for a retained en space in a
+            // centered picture field, including one before a nonbreaking space.
+            if grapheme == "\u{2002}"
+                && measured_object
+                && fitting_prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.centered_position_tab)
+                && snap_cell_width.is_none()
+                && paragraph_style.oracle_advance_px_by_text_offset.is_none()
+                && matches!(
+                    style.ascii_metrics_for_descriptor(font_desc),
+                    Some(
+                        crate::line_metrics::WordAsciiMetrics::ArialWindows(_)
+                            | crate::line_metrics::WordAsciiMetrics::ArialWindowsStyled(..)
+                    )
+                )
+            {
+                let digit_advance =
+                    ctx.measure_text_with_font_key("0", font_desc, font_desc_hash, font_desc_id)?;
+                advance += adjusted_glyph_advance_width(script, digit_advance, text_scale_x)
+                    - computed.advance.glyph_width;
+            }
             if shape_arabic
                 && script == ScriptCategory::Complex
                 && is_arabic_letter_cluster(grapheme)
@@ -13105,7 +13130,14 @@ fn measure_tab_segment<C: LineWrapContext>(
                 if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = end;
                 }
-                if !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                // Trailing space characters in a right-aligned picture tab
+                // preserve the fitting words already found before the wrap.
+                let right_picture_blank = prefix.right_position_tab
+                    && measured_object
+                    && grapheme.chars().all(char::is_whitespace);
+                if !right_picture_blank
+                    && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                {
                     prefix.width = None;
                 } else if prefix.width.is_some()
                     && grapheme == " "

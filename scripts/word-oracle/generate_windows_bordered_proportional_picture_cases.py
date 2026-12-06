@@ -1162,6 +1162,30 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 
 def picture_position_tab_flow_control_variants(kind):
+    if kind == 'kept-flow-right-spaces':
+        blanks = (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0'))
+        for flow, height, (label, text) in product(('column', 'page'), (178, 196), blanks):
+            name = f'word-windows-pic-ptab-{kind}-exact-{flow}-{height}-{label}'
+            seed = 'word-windows-inline-pair-auto-480-align-top-28'
+            yield (
+                (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
+                'right', 'margin', flow, 'With pictures' + text, True, True,
+            )
+        return
+    mixed_height = {'kept-flow-wide-mixed': 178, 'kept-flow-room-mixed': 196}.get(kind)
+    if mixed_height is not None:
+        blanks = (('en-nbsp', '\u2002\u00a0\u2002'), ('nbsp-en', '\u00a0\u2002\u00a0'))
+        for (rule, align, border, _, _), flow, (label, text) in product(
+            PICTURE_POSITION_TAB_PROFILES, ('column', 'page'), blanks,
+        ):
+            profile = 'exact' if rule == 'exact' else 'minimum'
+            name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{mixed_height}-{label}'
+            seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+            yield (
+                (name, seed, border, mixed_height), (4440, 4560, 7440), (640, rule),
+                'center', 'margin', flow, 'With pictures' + text, True, True,
+            )
+        return
     special_spaces = {
         'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0' * 3), ('en', '\u2002' * 3)),
         'kept-flow-wide-last-typographic-spaces': (('em', '\u2003' * 3), ('thin', '\u2009' * 3)),
@@ -1253,6 +1277,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-wide-last-room-blank-length', 'kept-flow-wide-last-indent',
         'kept-flow-wide-last-unicode-spaces', 'kept-flow-wide-last-typographic-spaces',
         'kept-flow-space-controls',
+        'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant

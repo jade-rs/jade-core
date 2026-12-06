@@ -73826,6 +73826,102 @@
     {
       "fixture": "word-windows-pic-ptab-kept-flow-space-controls-page-196-wide",
       "docx_sha256": "803316ddb8be0e87541986375cd744afcc6f86971b3cba612c68dd3aaf23b4bd"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-column-178-narrow",
+      "docx_sha256": "5a19f3bdb5a573cc27f6c52f926b00358c94aa12a23bcbcd77f541702a5d069e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-column-178-wide",
+      "docx_sha256": "b95419303612628b4b14db65bdb5a541f4c0ee81d8020effd060fd31027cace0"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-column-196-narrow",
+      "docx_sha256": "df7d7b2e05a9efedd205cad2b40ce6d1f530d8d314b650cc59f31a37ce4a4b00"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-column-196-wide",
+      "docx_sha256": "34f76bd8525c4a73cab9a67bb7401e6ac8bcd1f77603d4034aa0ffad941c320b"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-page-178-narrow",
+      "docx_sha256": "26d3f1bea85382c43971f987b900d33bd95f8c6e76f4016e75d0742d685d5a54"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-page-178-wide",
+      "docx_sha256": "7692499f56c81b2295e06c80d586dd70621b478248b47ff13d29f092feb68b04"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-page-196-narrow",
+      "docx_sha256": "ec0391deb11faba51baff2e16d8f7d2471efe9131bafa337ffe83ab26443c09a"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-spaces-exact-page-196-wide",
+      "docx_sha256": "5c51c01d38413da9f3bac8305f346641fa4ea489d6e667774a9a123b5a7ef9c7"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-exact-column-178-en-nbsp",
+      "docx_sha256": "ffa3d5f8f8ce9e5b4e3a73ce20ce05ee8494d9fe6d12b013e0e2df0a597ad28c"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-exact-column-178-nbsp-en",
+      "docx_sha256": "3af416ac046fbb65ca56f86b6f68d67af256c33370c2f3f69ff0efce555621da"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-exact-page-178-en-nbsp",
+      "docx_sha256": "86e2036f435a8a56dfcb0cd834a00e7c66e5ca014633a2a2bc1c2b86d023ccdf"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-exact-page-178-nbsp-en",
+      "docx_sha256": "3fc8ca4ceeb4385b53478c956ecc5c17bf1e9a34d684e8836437969f94d0dd8d"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-minimum-column-178-en-nbsp",
+      "docx_sha256": "7fc0c6b94ee2f3c3128453b40625d30788f69ae24696ffaf9a808d80ced464a1"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-minimum-column-178-nbsp-en",
+      "docx_sha256": "9b28742ef6ed9059a1babe05864d58d58ed7e300444d62de1a8085c8b09b220e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-minimum-page-178-en-nbsp",
+      "docx_sha256": "9fe3648b4002f338525f4f39d81141571b89b277dc9b06f67d64282c026e0815"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-mixed-minimum-page-178-nbsp-en",
+      "docx_sha256": "406fc59114a870b1e02bd09a70ef76435c283df70558cbd23697c9cf84a4e130"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-exact-column-196-en-nbsp",
+      "docx_sha256": "c17c7f7ebef4313f7bf18979495844764d446ea03ebb8bc83ad992e215234d80"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-exact-column-196-nbsp-en",
+      "docx_sha256": "84c45c46869fa1b52de7ecdf9a977986d4042065cefb4a2505bc0a3c897dc0e9"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-exact-page-196-en-nbsp",
+      "docx_sha256": "2ab9e0355878480e2bdf696aa94ac7ca499d0a782f1123e2503279a7b03fcc16"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-exact-page-196-nbsp-en",
+      "docx_sha256": "3c23c95eb116877a7c9b8bad9d9cf886197b396a2a77d050120c84f97be00a5c"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-minimum-column-196-en-nbsp",
+      "docx_sha256": "2cdd97443e95d4070043e2e5b2d7c4869378051d2a842ea75abd6f1fa3258b10"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-minimum-column-196-nbsp-en",
+      "docx_sha256": "a60f4df2292ba6ff5a36bc301f6aa35fd5125b8be55584e0e99453133ed07b7e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-minimum-page-196-en-nbsp",
+      "docx_sha256": "ff296b253f42abcb69575bfd70732de1b2ff34d27a13b5575da01fa25a262877"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-room-mixed-minimum-page-196-nbsp-en",
+      "docx_sha256": "c35de4cd54a7627ddb9a52bf9d2f0383049a8af60e4725595a8d52a4976fd29e"
     }
   ]
 }
