@@ -423,6 +423,13 @@ fn xlookup_lift_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn xlookup_reference_context_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xlookup-reference.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

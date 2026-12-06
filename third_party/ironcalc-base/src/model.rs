@@ -552,6 +552,10 @@ impl<'a> Model<'a> {
                 kind: crate::functions::Function::Index,
                 args,
             } => self.index(args, cell, true),
+            Node::FunctionKind {
+                kind: crate::functions::Function::Xlookup,
+                args,
+            } => self.xlookup(args, cell, true),
             _ => self.evaluate_node_in_context(node, cell),
         }
     }
@@ -570,6 +574,18 @@ impl<'a> Model<'a> {
                     right: right2,
                 },
             ) => {
+                let corners = [left1, right1, left2, right2];
+                if corners.iter().all(|corner| corner.sheet == left1.sheet) {
+                    let mut left = left1;
+                    let mut right = left1;
+                    for corner in corners {
+                        left.row = left.row.min(corner.row);
+                        left.column = left.column.min(corner.column);
+                        right.row = right.row.max(corner.row);
+                        right.column = right.column.max(corner.column);
+                    }
+                    return CalcResult::Range { left, right };
+                }
                 if left1.row == right1.row
                     && left1.column == right1.column
                     && left2.row == right2.row

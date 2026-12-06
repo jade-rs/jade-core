@@ -631,7 +631,17 @@ impl<'a> Model<'a> {
                 Ok(Range { left, right: left })
             }
             _ => {
-                let value = self.evaluate_node_in_context(node, cell);
+                let value = if matches!(
+                    node,
+                    Node::FunctionKind {
+                        kind: crate::functions::Function::Xlookup,
+                        ..
+                    }
+                ) {
+                    self.evaluate_node_with_reference(node, cell)
+                } else {
+                    self.evaluate_node_in_context(node, cell)
+                };
                 if value.is_error() {
                     return Err(value);
                 }
