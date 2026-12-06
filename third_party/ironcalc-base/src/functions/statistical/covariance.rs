@@ -1,136 +1,251 @@
-use crate::expressions::types::CellReferenceIndex;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
+    calc_result::CalcResult,
+    expressions::{
+        parser::{ArrayNode, Node},
+        token::Error,
+        types::CellReferenceIndex,
+    },
+    model::Model,
 };
 
+enum PairedInput {
+    Range {
+        left: CellReferenceIndex,
+        rows: u64,
+        columns: u64,
+    },
+    Array(Vec<ArrayNode>),
+    Scalar(CalcResult),
+}
+
+impl PairedInput {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Range { rows, columns, .. } => rows * columns,
+            Self::Array(values) => values.len() as u64,
+            Self::Scalar(_) => 1,
+        }
+    }
+
+    fn number_at(
+        &self,
+        index: u64,
+        model: &mut Model<'_>,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<f64>, CalcResult> {
+        let value = match self {
+            Self::Range { left, columns, .. } => model.evaluate_cell(CellReferenceIndex {
+                row: left.row + (index / columns) as i32,
+                column: left.column + (index % columns) as i32,
+                ..*left
+            }),
+            Self::Array(values) => {
+                return match &values[index as usize] {
+                    ArrayNode::Number(value) => Ok(Some(*value)),
+                    ArrayNode::Error(error) => Err(CalcResult::new_error(
+                        error.clone(),
+                        cell,
+                        "Error in paired input".into(),
+                    )),
+                    _ => Ok(None),
+                };
+            }
+            Self::Scalar(value) => value.clone(),
+        };
+        match value {
+            CalcResult::Number(value) => Ok(Some(value)),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub(super) struct PairedMoments {
+    count: usize,
+    left_mean: f64,
+    right_mean: f64,
+    left_squares: f64,
+    right_squares: f64,
+    products: f64,
+}
+
+impl PairedMoments {
+    fn covariance(&self, sample: bool, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let adjustment = usize::from(sample);
+        if self.count <= adjustment {
+            return Err(CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "Insufficient numeric pairs".into(),
+            ));
+        }
+        Ok(self.products / (self.count - adjustment) as f64)
+    }
+
+    pub(super) fn correlation(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        // Take the roots separately so a finite correlation does not require
+        // squaring the scale of the centered sums.
+        let left = self.left_squares;
+        let right = self.right_squares;
+        self.check_divisor(left, cell)?;
+        self.check_divisor(right, cell)?;
+        Ok(self.products / (left.sqrt() * right.sqrt()))
+    }
+
+    pub(super) fn slope(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        self.check_divisor(self.right_squares, cell)?;
+        Ok(self.products / self.right_squares)
+    }
+
+    pub(super) fn intercept(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        Ok(self.left_mean - self.slope(cell)? * self.right_mean)
+    }
+
+    pub(super) fn forecast(&self, x: f64, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        Ok(self.left_mean + self.slope(cell)? * (x - self.right_mean))
+    }
+
+    pub(super) fn standard_error(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        if self.count < 3 {
+            return Err(CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "Insufficient numeric pairs".into(),
+            ));
+        }
+        self.check_divisor(self.right_squares, cell)?;
+        let explained_squares = paired_product(self.products, self.products) / self.right_squares;
+        let residual_squares = self.left_squares - explained_squares;
+        Ok((residual_squares / (self.count - 2) as f64).sqrt())
+    }
+
+    fn check_divisor(&self, value: f64, cell: CellReferenceIndex) -> Result<(), CalcResult> {
+        if !value.is_finite() || !self.products.is_finite() {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Paired moments out of range".into(),
+            ));
+        }
+        if self.count < 2 || value == 0.0 {
+            return Err(CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "Zero variance or insufficient pairs".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn paired_product(left: f64, right: f64) -> f64 {
+    let value = left * right;
+    if value.is_subnormal() {
+        0.0
+    } else {
+        value
+    }
+}
+
 impl<'a> Model<'a> {
+    fn paired_input(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<PairedInput, CalcResult> {
+        match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                Ok(PairedInput::Range {
+                    left,
+                    rows: (right.row - left.row + 1) as u64,
+                    columns: (right.column - left.column + 1) as u64,
+                })
+            }
+            CalcResult::Array(values) => {
+                Ok(PairedInput::Array(values.into_iter().flatten().collect()))
+            }
+            value @ (CalcResult::Number(_) | CalcResult::Boolean(_) | CalcResult::String(_)) => {
+                Ok(PairedInput::Scalar(value))
+            }
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected paired data".into(),
+            )),
+        }
+    }
+
+    pub(super) fn paired_moments(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<PairedMoments, CalcResult> {
+        if args.len() != 2 {
+            return Err(CalcResult::new_args_number_error(cell));
+        }
+        let left = self.paired_input(&args[0], cell)?;
+        let right = self.paired_input(&args[1], cell)?;
+        let len = left.len();
+        if len != right.len() {
+            return Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Paired inputs must contain the same number of positions".into(),
+            ));
+        }
+
+        let mut pairs = Vec::new();
+        let mut left_sum = 0.0;
+        let mut right_sum = 0.0;
+        for index in 0..len {
+            let left = left.number_at(index, self, cell)?;
+            let right = right.number_at(index, self, cell)?;
+            if let (Some(x), Some(y)) = (left, right) {
+                left_sum += x;
+                right_sum += y;
+                pairs.push((x, y));
+            }
+        }
+
+        let count = pairs.len();
+        let mut moments = PairedMoments {
+            count,
+            left_mean: left_sum / count as f64,
+            right_mean: right_sum / count as f64,
+            left_squares: 0.0,
+            right_squares: 0.0,
+            products: 0.0,
+        };
+        // Excel centers its second pass on the rounded, unshifted means.
+        for (x, y) in pairs {
+            let dx = x - moments.left_mean;
+            let dy = y - moments.right_mean;
+            moments.left_squares += paired_product(dx, dx);
+            moments.right_squares += paired_product(dy, dy);
+            moments.products += paired_product(dx, dy);
+        }
+        Ok(moments)
+    }
+
+    pub(super) fn calculate_paired(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        finish: impl FnOnce(PairedMoments) -> Result<f64, CalcResult>,
+    ) -> CalcResult {
+        match self.paired_moments(args, cell).and_then(finish) {
+            Ok(value) => CalcResult::from_number(value, cell),
+            Err(error) => error,
+        }
+    }
+
     pub(crate) fn fn_covariance_p(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        if args.len() != 2 {
-            return CalcResult::new_args_number_error(cell);
-        }
-
-        let values1_opts = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => v,
-                Err(error) => return error,
-            },
-            CalcResult::Array(a) => match self.values_from_array(a) {
-                Ok(v) => v,
-                Err(error) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        format!("Error in first array: {:?}", error),
-                    );
-                }
-            },
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "First argument must be a range or array".to_string(),
-                );
-            }
-        };
-
-        let values2_opts = match self.evaluate_node_in_context(&args[1], cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => v,
-                Err(error) => return error,
-            },
-            CalcResult::Array(a) => match self.values_from_array(a) {
-                Ok(v) => v,
-                Err(error) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        format!("Error in second array: {:?}", error),
-                    );
-                }
-            },
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Second argument must be a range or array".to_string(),
-                );
-            }
-        };
-
-        // Same number of cells
-        if values1_opts.len() != values2_opts.len() {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "COVARIANCE.P requires arrays of the same size".to_string(),
-            );
-        }
-
-        // Count numeric data points in each array (ignoring text/booleans/empty)
-        let count1 = values1_opts.iter().filter(|v| v.is_some()).count();
-        let count2 = values2_opts.iter().filter(|v| v.is_some()).count();
-
-        if count1 == 0 || count2 == 0 {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "COVARIANCE.P requires at least one numeric value in each array".to_string(),
-            );
-        }
-
-        if count1 != count2 {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "COVARIANCE.P arrays must have the same number of numeric data points".to_string(),
-            );
-        }
-
-        // Build paired numeric vectors, position by position
-        let mut xs: Vec<f64> = Vec::with_capacity(count1);
-        let mut ys: Vec<f64> = Vec::with_capacity(count2);
-
-        for (v1_opt, v2_opt) in values1_opts.into_iter().zip(values2_opts) {
-            if let (Some(x), Some(y)) = (v1_opt, v2_opt) {
-                xs.push(x);
-                ys.push(y);
-            }
-        }
-
-        let n = xs.len();
-        if n == 0 {
-            // Should be impossible given the checks above, but guard anyway
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "COVARIANCE.P has no paired numeric data points".to_string(),
-            );
-        }
-
-        let n_f = n as f64;
-
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        for i in 0..n {
-            sum_x += xs[i];
-            sum_y += ys[i];
-        }
-        let mean_x = sum_x / n_f;
-        let mean_y = sum_y / n_f;
-
-        let mut sum_prod = 0.0;
-        for i in 0..n {
-            let dx = xs[i] - mean_x;
-            let dy = ys[i] - mean_y;
-            sum_prod += dx * dy;
-        }
-
-        let cov = sum_prod / n_f;
-        CalcResult::Number(cov)
+        self.calculate_paired(args, cell, |moments| moments.covariance(false, cell))
     }
 
     pub(crate) fn fn_covariance_s(
@@ -138,127 +253,6 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        if args.len() != 2 {
-            return CalcResult::new_args_number_error(cell);
-        }
-
-        let values1_opts = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => v,
-                Err(error) => return error,
-            },
-            CalcResult::Array(a) => match self.values_from_array(a) {
-                Ok(v) => v,
-                Err(error) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        format!("Error in first array: {:?}", error),
-                    );
-                }
-            },
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "First argument must be a range or array".to_string(),
-                );
-            }
-        };
-
-        let values2_opts = match self.evaluate_node_in_context(&args[1], cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => v,
-                Err(error) => return error,
-            },
-            CalcResult::Array(a) => match self.values_from_array(a) {
-                Ok(v) => v,
-                Err(error) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        format!("Error in second array: {:?}", error),
-                    );
-                }
-            },
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Second argument must be a range or array".to_string(),
-                );
-            }
-        };
-
-        // Same number of cells
-        if values1_opts.len() != values2_opts.len() {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "COVARIANCE.S requires arrays of the same size".to_string(),
-            );
-        }
-
-        // Count numeric data points in each array (ignoring text/booleans/empty)
-        let count1 = values1_opts.iter().filter(|v| v.is_some()).count();
-        let count2 = values2_opts.iter().filter(|v| v.is_some()).count();
-
-        if count1 == 0 || count2 == 0 {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "COVARIANCE.S requires numeric values in each array".to_string(),
-            );
-        }
-
-        if count1 != count2 {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "COVARIANCE.S arrays must have the same number of numeric data points".to_string(),
-            );
-        }
-
-        // Build paired numeric vectors
-        let mut xs: Vec<f64> = Vec::with_capacity(count1);
-        let mut ys: Vec<f64> = Vec::with_capacity(count2);
-
-        for (v1_opt, v2_opt) in values1_opts.into_iter().zip(values2_opts) {
-            if let (Some(x), Some(y)) = (v1_opt, v2_opt) {
-                xs.push(x);
-                ys.push(y);
-            }
-        }
-
-        let n = xs.len();
-        if n < 2 {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "COVARIANCE.S requires at least two paired data points".to_string(),
-            );
-        }
-
-        let n_f = n as f64;
-
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        for i in 0..n {
-            sum_x += xs[i];
-            sum_y += ys[i];
-        }
-        let mean_x = sum_x / n_f;
-        let mean_y = sum_y / n_f;
-
-        let mut sum_prod = 0.0;
-        for i in 0..n {
-            let dx = xs[i] - mean_x;
-            let dy = ys[i] - mean_y;
-            sum_prod += dx * dy;
-        }
-
-        let cov = sum_prod / (n_f - 1.0);
-
-        CalcResult::Number(cov)
+        self.calculate_paired(args, cell, |moments| moments.covariance(true, cell))
     }
 }

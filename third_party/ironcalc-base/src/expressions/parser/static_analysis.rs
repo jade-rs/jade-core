@@ -2115,8 +2115,9 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Intercept => StaticResult::Scalar,
         Function::Slope => StaticResult::Scalar,
         Function::Steyx => StaticResult::Scalar,
-        Function::Forecast => StaticResult::Scalar,
-        Function::ForecastLinear => StaticResult::Scalar,
+        Function::Forecast | Function::ForecastLinear => {
+            scalar_argument_shapes(args.iter().take(1))
+        }
         Function::ForecastEts => StaticResult::Scalar,
         Function::ForecastEtsConfint => StaticResult::Scalar,
         Function::ForecastEtsSeasonality => StaticResult::Scalar,
