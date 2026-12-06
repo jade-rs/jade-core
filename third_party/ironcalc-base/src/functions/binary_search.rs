@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::cmp::Ordering;
 
 use crate::{calc_result::CalcResult, expressions::types::CellReferenceIndex, model::Model};
@@ -9,6 +10,7 @@ use super::util::compare_lookup_values;
 
 // Assumes values are in ascending order, returns matching index or the largest value smaller than target.
 // Returns None if target is smaller than the smaller value.
+#[cfg(test)]
 pub(crate) fn binary_search_or_smaller<T: Ord>(target: &T, array: &[T]) -> Option<i32> {
     // We apply binary search leftmost for value in the range
     let n = array.len();
@@ -38,6 +40,7 @@ pub(crate) fn binary_search_or_smaller<T: Ord>(target: &T, array: &[T]) -> Optio
 
 // Assumes values are in ascending order, returns matching index or the smaller value larger than target.
 // Returns None if target is smaller than the smaller value.
+#[cfg(test)]
 pub(crate) fn binary_search_or_greater<T: Ord>(target: &T, array: &[T]) -> Option<i32> {
     let mut l = 0;
     let mut r = array.len();
@@ -71,6 +74,7 @@ pub(crate) fn binary_search_or_greater<T: Ord>(target: &T, array: &[T]) -> Optio
 }
 
 // Assumes values are in descending order
+#[cfg(test)]
 pub(crate) fn binary_search_descending_or_smaller<T: Ord>(target: &T, array: &[T]) -> Option<i32> {
     let n = array.len();
     let mut l = 0;
@@ -105,6 +109,7 @@ pub(crate) fn binary_search_descending_or_smaller<T: Ord>(target: &T, array: &[T
 
 // Assumes values are in descending order, returns matching index or the smaller value larger than target.
 // Returns None if target is smaller than the smaller value.
+#[cfg(test)]
 pub(crate) fn binary_search_descending_or_greater<T: Ord>(target: &T, array: &[T]) -> Option<i32> {
     let n = array.len();
     let mut l = 0;

@@ -23,7 +23,7 @@ mod tocol_torow;
 mod transpose;
 mod trimrange;
 mod wrapcols_wraprows;
-mod xmatch;
+pub(super) mod xmatch;
 
 /// Converts a single array element into a scalar [`CalcResult`].
 fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> CalcResult {
@@ -41,14 +41,14 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
 }
 
 /// A two dimensional table for the LOOKUP family of functions. It abstracts over
-/// the two possible sources, a range reference or an in-formula array literal, so
-/// the lookup logic can be written once for both.
+/// ranges, in-formula arrays, and scalar inputs, so callers can use the same indexing.
 pub(super) enum LookupTable {
     Range {
         left: CellReferenceIndex,
         right: CellReferenceIndex,
     },
     Array(Vec<Vec<ArrayNode>>),
+    Scalar(CalcResult),
 }
 
 impl LookupTable {
@@ -56,6 +56,7 @@ impl LookupTable {
         match self {
             LookupTable::Range { left, right } => right.row - left.row + 1,
             LookupTable::Array(array) => array.len() as i32,
+            LookupTable::Scalar(_) => 1,
         }
     }
 
@@ -63,6 +64,7 @@ impl LookupTable {
         match self {
             LookupTable::Range { left, right } => right.column - left.column + 1,
             LookupTable::Array(array) => array.first().map_or(0, |row| row.len()) as i32,
+            LookupTable::Scalar(_) => 1,
         }
     }
 
@@ -84,6 +86,7 @@ impl LookupTable {
             LookupTable::Array(array) => {
                 array_node_to_calc_result(&array[row as usize][column as usize], cell)
             }
+            LookupTable::Scalar(value) => value.clone(),
         }
     }
 
