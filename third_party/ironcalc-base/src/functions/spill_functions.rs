@@ -1050,20 +1050,13 @@ fn distinct_keys(fields: &[Vec<ArrayNode>], rows: &[usize]) -> Vec<(Vec<ArrayNod
     keys
 }
 
-fn sort_keys(
-    keys: &mut [(Vec<ArrayNode>, Vec<usize>)],
-    order: i64,
-    total_depth: i64,
-    cell: CellReferenceIndex,
-) {
+fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellReferenceIndex) {
     if order == 0 {
         return;
     }
     let direction_field = order.unsigned_abs();
     keys.sort_by(|a, b| {
-        let descending_field = (total_depth.unsigned_abs() > 1
-            && direction_field <= a.0.len() as u64)
-            .then_some(direction_field);
+        let descending_field = (direction_field <= a.0.len() as u64).then_some(direction_field);
         a.0.iter()
             .zip(&b.0)
             .enumerate()
@@ -1155,16 +1148,53 @@ fn pivot_axis_groups<'a>(
 fn sort_keys_by_total(
     keys: &mut Vec<(Vec<ArrayNode>, Vec<usize>)>,
     ascending: bool,
+    parent_levels: usize,
     cell: CellReferenceIndex,
-    mut total: impl FnMut(&[usize]) -> ArrayNode,
+    mut total: impl FnMut(usize, &[usize]) -> ArrayNode,
 ) {
+    let mut parent_rows: HashMap<Vec<CellKey>, Vec<usize>> = HashMap::new();
+    for (key, rows) in &*keys {
+        for level in 1..=parent_levels {
+            parent_rows
+                .entry(row_key(&key[..level]))
+                .or_default()
+                .extend(rows);
+        }
+    }
+    let parent_totals: HashMap<_, _> = parent_rows
+        .into_iter()
+        .map(|(key, mut rows)| {
+            rows.sort_unstable();
+            let summary = total(key.len(), &rows);
+            (key, summary)
+        })
+        .collect();
     let mut ranked: Vec<_> = std::mem::take(keys)
         .into_iter()
-        .map(|group| (total(&group.1), group))
+        .map(|group| {
+            let width = group.0.len();
+            let mut totals: Vec<_> = (1..=parent_levels)
+                .map(|level| Some(parent_totals[&row_key(&group.0[..level])].clone()))
+                .collect();
+            totals.resize(width.saturating_sub(1), None);
+            totals.push(Some(total(width, &group.1)));
+            (totals, group)
+        })
         .collect();
-    ranked.sort_by(|(a, (a_key, _)), (b, (b_key, _))| {
-        sort_key_cmp(a, b, ascending, cell)
-            .then_with(|| sort_key_cmp(&a_key[0], &b_key[0], true, cell))
+    ranked.sort_by(|(a_totals, (a_key, _)), (b_totals, (b_key, _))| {
+        a_key
+            .iter()
+            .zip(b_key)
+            .enumerate()
+            .map(|(index, (a, b))| {
+                let keys = sort_key_cmp(a, b, true, cell);
+                match (&a_totals[index], &b_totals[index]) {
+                    (Some(x), Some(y)) => sort_key_cmp(x, y, ascending, cell).then(keys),
+                    _ => keys,
+                }
+            })
+            .find(|ordering| *ordering != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
     });
     keys.extend(ranked.into_iter().map(|(_, group)| group));
 }
@@ -1321,6 +1351,12 @@ impl<'a> Model<'a> {
             );
         }
 
+        let row_measure = row_sort_field
+            .checked_sub(key_width as u64 + 1)
+            .filter(|measure| *measure < value_width as u64)
+            .map(|measure| measure as usize);
+        let col_subtotal_levels = (col_total.unsigned_abs() as usize).saturating_sub(1);
+        let row_subtotal_levels = (row_total.unsigned_abs() as usize).saturating_sub(1);
         let aggregate_value =
             |model: &mut Self, rows: &[usize], relative: &[usize], column: usize| -> ArrayNode {
                 if rows.is_empty() {
@@ -1345,14 +1381,20 @@ impl<'a> Model<'a> {
                 .collect()
         };
         let parent_fields = match relative_to {
-            3 => Some((&columns, depth, col_total)),
-            4 => Some((&fields, key_width, row_total)),
+            3 => Some((&columns, depth, col_subtotal_levels)),
+            4 => {
+                let levels = if row_measure.is_some() && col_total != 0 {
+                    key_width.saturating_sub(1)
+                } else {
+                    row_subtotal_levels
+                };
+                Some((&fields, key_width, levels))
+            }
             _ => None,
         };
         let mut parent_groups = HashMap::<_, Vec<usize>>::new();
-        if let Some((parent_fields, width, total)) = parent_fields {
-            let subtotal_levels = (total.unsigned_abs() as usize).saturating_sub(1);
-            let parent_depths = (1..subtotal_levels).chain((1 < width).then(|| width - 1));
+        if let Some((parent_fields, width, levels)) = parent_fields {
+            let parent_depths = (1..levels).chain((1 < width).then(|| width - 1));
             for level in parent_depths {
                 for &row in &taken {
                     parent_groups
@@ -1378,30 +1420,39 @@ impl<'a> Model<'a> {
                 _ => taken.clone(),
             }
         };
-        if single_field_axes && row_sort_field > 1 {
+        if let Some(measure) = row_measure {
             // When there is no column of row totals, Excel falls back to
             // ascending row keys for either direction of a value sort.
             if col_total == 0 {
-                sort_keys(&mut row_keys, 1, row_total, cell);
+                sort_keys(&mut row_keys, 1, cell);
             } else {
-                sort_keys_by_total(&mut row_keys, row_sort > 0, cell, |rows| {
-                    aggregate_value(
-                        self,
-                        rows,
-                        &relative_rows(key_width, rows, 0, &taken),
-                        row_sort_field as usize - 2,
-                    )
-                });
+                sort_keys_by_total(
+                    &mut row_keys,
+                    row_sort > 0,
+                    key_width.saturating_sub(1),
+                    cell,
+                    |level, rows| {
+                        aggregate_value(self, rows, &relative_rows(level, rows, 0, &taken), measure)
+                    },
+                );
             }
         } else {
-            sort_keys(&mut row_keys, row_sort, row_total, cell);
+            sort_keys(&mut row_keys, row_sort, cell);
         }
-        if single_field_axes && col_sort_field == 2 {
-            sort_keys_by_total(&mut col_keys, col_sort > 0, cell, |columns| {
-                aggregate_value(self, columns, &relative_rows(0, &taken, depth, columns), 0)
-            });
+        if col_sort_field == depth as u64 + 1 {
+            // A column hierarchy is ranked by its first measure. Parent
+            // groups use their values only when the subtotal is displayed.
+            sort_keys_by_total(
+                &mut col_keys,
+                col_sort > 0,
+                col_subtotal_levels,
+                cell,
+                |level, rows| {
+                    aggregate_value(self, rows, &relative_rows(0, &taken, level, rows), 0)
+                },
+            );
         } else {
-            sort_keys(&mut col_keys, col_sort, col_total, cell);
+            sort_keys(&mut col_keys, col_sort, cell);
         }
         let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
         let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
