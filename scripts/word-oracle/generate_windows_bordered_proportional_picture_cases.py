@@ -1176,7 +1176,7 @@ def picture_position_tab_flow_control_variants(kind):
                     (('line', 'textWrapping'), ('column', 'column')), ('margin', 'indent'),
                 )
             )
-        elif kind == 'kept-flow-breaks':
+        elif kind in ('kept-flow-breaks', 'kept-flow-linked'):
             variants = (
                 (f'{flow}-{tab}', '   ', tab, 'margin', flow, True, True)
                 for flow, tab in product(('column', 'page'), ('left', 'center'))
@@ -1203,7 +1203,7 @@ def picture_position_tab_flow_control_variants(kind):
 
 
 def generate_picture_position_tab_flow_controls(output, kind):
-    keep_next = kind in ('column-trailing', 'page-trailing', 'left-breaks')
+    keep_next = kind in ('column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked')
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
         yield from generate_bordered_pictures(
