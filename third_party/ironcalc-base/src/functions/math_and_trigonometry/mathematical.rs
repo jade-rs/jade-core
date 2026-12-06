@@ -840,6 +840,9 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0, 1.0, 0.0];
             for (index, value) in values.iter().enumerate() {
+                if index == 1 && matches!(value, CalcResult::EmptyArg) {
+                    continue;
+                }
                 numbers[index] = match model.cast_to_number(value.clone(), cell) {
                     Ok(number) => number,
                     Err(error) => return error,
