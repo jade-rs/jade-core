@@ -118,8 +118,12 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        scalar_singleton_references: bool,
     ) -> Result<CalcResult, CalcResult> {
         match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if scalar_singleton_references && left == right => {
+                Ok(self.evaluate_cell(left))
+            }
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -149,7 +153,7 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         mut map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
     ) -> CalcResult {
-        let array = match self.evaluate_broadcast_operand(node, cell) {
+        let array = match self.evaluate_broadcast_operand(node, cell, false) {
             Ok(CalcResult::Array(array)) => array,
             Ok(value) => return map(self, value),
             Err(error) => return error,
@@ -184,16 +188,29 @@ impl<'a> Model<'a> {
         &mut self,
         nodes: &[Node],
         cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_arguments_with_references(nodes, cell, false, map)
+    }
+
+    /// Lift scalar arguments, optionally treating a one-cell reference as a
+    /// scalar while keeping an explicit 1×1 array an array.
+    pub(crate) fn map_scalar_arguments_with_references(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        scalar_singleton_references: bool,
         mut map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
     ) -> CalcResult {
         let mut values = Vec::with_capacity(nodes.len());
         let (mut rows, mut columns) = (1, 1);
         let mut has_array = false;
         for node in nodes {
-            let value = match self.evaluate_broadcast_operand(node, cell) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
+            let value =
+                match self.evaluate_broadcast_operand(node, cell, scalar_singleton_references) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
             if matches!(
                 &value,
                 CalcResult::Error {
