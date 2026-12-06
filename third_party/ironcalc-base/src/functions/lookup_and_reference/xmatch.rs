@@ -251,7 +251,7 @@ impl<'a> Model<'a> {
         let mut operands = vec![args[0].clone()];
         operands.extend_from_slice(&args[2..]);
         let mut lookup_array = None;
-        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values| {
+        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, _| {
             let lookup_value = &values[0];
             if lookup_value.is_error() {
                 return lookup_value.clone();

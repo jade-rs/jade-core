@@ -643,11 +643,7 @@ fn args_signature_xlookup(arg_count: usize) -> Vec<Signature> {
     if !(3..=6).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result[1] = Signature::Vector;
-    result[2] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_sort(arg_count: usize) -> Vec<Signature> {
