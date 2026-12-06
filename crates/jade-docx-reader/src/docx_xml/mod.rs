@@ -40,6 +40,17 @@ struct IndexEntry {
     position: usize,
 }
 
+impl IndexEntry {
+    const VACANT: Self = Self {
+        parent: None,
+        position: usize::MAX,
+    };
+
+    fn is_present(&self) -> bool {
+        self.position != Self::VACANT.position
+    }
+}
+
 /// Node ids are sequential integers; SipHash's flooding resistance buys
 /// nothing for them, so the index uses a multiplicative hash instead.
 #[derive(Default)]
@@ -65,7 +76,73 @@ impl Hasher for NodeIdHasher {
     }
 }
 
-type NodeIndex = HashMap<XmlNodeId, IndexEntry, BuildHasherDefault<NodeIdHasher>>;
+/// Parsing assigns contiguous IDs, so its parent links fit in an array. Keep
+/// that range fixed after parsing: a long editing session can hand out many
+/// IDs without increasing the number of elements in the document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NodeIndex {
+    parsed: Vec<IndexEntry>,
+    parsed_count: usize,
+    added: HashMap<XmlNodeId, IndexEntry, BuildHasherDefault<NodeIdHasher>>,
+}
+
+impl NodeIndex {
+    fn push_parsed(&mut self, id: XmlNodeId, entry: IndexEntry) {
+        let position = id.raw() as usize;
+        debug_assert!(self.parsed.len() <= position);
+        if self.parsed.len() < position {
+            self.parsed.resize(position, IndexEntry::VACANT);
+        }
+        self.parsed.push(entry);
+        self.parsed_count += 1;
+    }
+
+    fn get(&self, id: &XmlNodeId) -> Option<&IndexEntry> {
+        match self.parsed.get(id.raw() as usize) {
+            Some(entry) => entry.is_present().then_some(entry),
+            None => self.added.get(id),
+        }
+    }
+
+    fn get_mut(&mut self, id: &XmlNodeId) -> Option<&mut IndexEntry> {
+        match self.parsed.get_mut(id.raw() as usize) {
+            Some(entry) => entry.is_present().then_some(entry),
+            None => self.added.get_mut(id),
+        }
+    }
+
+    fn contains_key(&self, id: &XmlNodeId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, id: XmlNodeId, entry: IndexEntry) {
+        if let Some(previous) = self.parsed.get_mut(id.raw() as usize) {
+            self.parsed_count += usize::from(!previous.is_present());
+            *previous = entry;
+        } else {
+            self.added.insert(id, entry);
+        }
+    }
+
+    fn remove(&mut self, id: &XmlNodeId) {
+        if let Some(entry) = self.parsed.get_mut(id.raw() as usize) {
+            self.parsed_count -= usize::from(entry.is_present());
+            *entry = IndexEntry::VACANT;
+        } else {
+            self.added.remove(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.parsed.fill(IndexEntry::VACANT);
+        self.parsed_count = 0;
+        self.added.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.parsed_count + self.added.len()
+    }
+}
 
 /// How one edit changed the tree, recorded so the edit can be undone with
 /// [`DocxXmlDocument::roll_back`].
@@ -1259,7 +1336,7 @@ impl DocxXmlTreeBuilder {
                 let mut element = XmlElement::from_bytes_start(e)?;
                 element.id = self.allocate_id();
                 let entry = self.next_child_entry()?;
-                self.index.insert(element.id, entry);
+                self.index.push_parsed(element.id, entry);
                 self.stack.push(element);
             }
             Event::Empty(e) => {
@@ -1269,7 +1346,7 @@ impl DocxXmlTreeBuilder {
                     self.self_closing_elements.insert(element.id);
                 }
                 let entry = self.next_child_entry()?;
-                self.index.insert(element.id, entry);
+                self.index.push_parsed(element.id, entry);
                 self.attach_child(XmlNode::Element(element))?;
             }
             Event::End(_) => {
@@ -2927,8 +3004,8 @@ pub(crate) mod tests {
         let XmlNode::Element(second_run) = &second.children[0] else {
             panic!("run");
         };
-        let run_entry = document.index[&second_run.id];
-        let paragraph_entry = document.index[&second.id];
+        let run_entry = *document.index.get(&second_run.id).unwrap();
+        let paragraph_entry = *document.index.get(&second.id).unwrap();
 
         let paragraph = document.create_element("w:p", Vec::new(), Vec::new());
         document
@@ -2937,11 +3014,56 @@ pub(crate) mod tests {
 
         // Only the moved sibling is renumbered; its subtree keeps its entries,
         // which is what keeps an insert proportional to the sibling count.
-        assert_eq!(document.index[&second_run.id], run_entry);
+        assert_eq!(document.index.get(&second_run.id), Some(&run_entry));
         assert_eq!(
-            document.index[&second.id].position,
+            document.index.get(&second.id).unwrap().position,
             paragraph_entry.position + 1
         );
+        assert_index_matches_tree(&document);
+    }
+
+    #[test]
+    fn sparse_edit_ids_leave_the_parsed_index_range_fixed() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p/></w:body></w:document>"#;
+        let mut document = DocxXmlDocument::parse(xml).unwrap();
+        let body = body_id(&document);
+        let [XmlNode::Element(parsed)] = document.element(body).unwrap().children.as_slice() else {
+            panic!("expected one paragraph");
+        };
+        let parsed_id = parsed.id;
+        let parsed_len = document.index.parsed.len();
+        assert!(document.index.added.is_empty());
+
+        // Simulate a document that has handed out IDs over many edits.
+        document.next_id = 1_000_000_000;
+        let inserted = document.create_element("w:p", Vec::new(), Vec::new());
+        let sparse_id = inserted.id;
+        document
+            .insert_node_preserving_ids(body, 1, XmlNode::Element(inserted))
+            .unwrap();
+        let following = document.create_element("w:p", Vec::new(), Vec::new());
+        let following_id = following.id;
+        assert_eq!(following_id.raw(), sparse_id.raw() + 1);
+        document
+            .insert_node_preserving_ids(body, 2, XmlNode::Element(following))
+            .unwrap();
+        assert_eq!(document.index.parsed.len(), parsed_len);
+        assert_eq!(document.index.added.len(), 2);
+        assert_index_matches_tree(&document);
+
+        let parsed_path = document.path(parsed_id).unwrap();
+        let removed = document.remove_node(&parsed_path).unwrap();
+        assert!(document.element(parsed_id).is_none());
+        document
+            .insert_node_preserving_ids(body, 1, removed)
+            .unwrap();
+        document.rebuild_index();
+
+        assert_eq!(document.index.parsed.len(), parsed_len);
+        assert_eq!(document.index.added.len(), 2);
+        assert_eq!(document.parent_id(parsed_id), Some(body));
+        assert_eq!(document.parent_id(sparse_id), Some(body));
+        assert_eq!(document.parent_id(following_id), Some(body));
         assert_index_matches_tree(&document);
     }
 
