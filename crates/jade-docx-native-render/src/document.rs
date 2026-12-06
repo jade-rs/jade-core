@@ -1366,7 +1366,8 @@ impl NativeDocument {
         );
         let started = Instant::now();
         self.renderer.sync_word_document(&self.word_document);
-        self.renderer.set_selection_range_for_render(self.selection);
+        self.renderer
+            .set_word_selection_for_render(&self.word_document, self.selection);
         self.refresh_field_display();
         // History can restore different paragraph contents at an address
         // previously used by another snapshot. Recompute address-keyed hashes
@@ -1452,7 +1453,7 @@ impl NativeDocument {
         renderer.set_use_selection_overlay(false);
         renderer.set_view_geometry(self.view_geometry);
         renderer.set_outline_indents(self.outline_indents.clone());
-        renderer.set_selection_range_for_render(self.selection);
+        renderer.set_word_selection_for_render(&self.word_document, self.selection);
         renderer.set_current_datetime(self.field_datetime.map(renderer_datetime));
         renderer.set_field_shading(self.field_shading.clone());
         if self.field_codes != FieldCodeView::default() {
@@ -1627,7 +1628,8 @@ impl NativeDocument {
                 .as_ref()
                 .ok_or_else(|| "document went missing".to_string())?,
         );
-        self.renderer.set_selection_range_for_render(self.selection);
+        self.renderer
+            .set_word_selection_for_render(&self.word_document, self.selection);
         count_surface_document_render();
         let result = self.renderer.render_pages_over_unchanged_layout(
             document,
@@ -1672,7 +1674,14 @@ impl NativeDocument {
                 }
             }
         }
-        span
+        let (first, last) = span?;
+        Some(
+            self.renderer
+                .crossed_table_row_pages(&self.word_document, range)
+                .map_or((first, last), |(top, bottom)| {
+                    (first.min(top), last.max(bottom))
+                }),
+        )
     }
 
     /// Selects whole cells, as Word does when a drag crosses from one cell
@@ -1868,6 +1877,8 @@ impl NativeDocument {
             .clone();
         let started = Instant::now();
         self.refresh_field_display();
+        self.renderer
+            .set_word_selection_for_render(&self.word_document, self.selection);
         self.bounded_pass_since_full_layout = true;
         self.pass_covers_whole_document.set(false);
         self.renderer
@@ -3092,6 +3103,28 @@ impl NativeDocument {
             let text = self.paragraph_text(start.paragraph)?;
             return Some(text.get(start.offset..end.offset)?.to_string());
         }
+        let model_range = SelectionRange::new(
+            self.word_document.rendered_to_model_text_position(start),
+            self.word_document.rendered_to_model_text_position(end),
+        );
+        if let Some(crossing) = self.word_document.expanded_table_row_selection(model_range) {
+            let mut parts = Vec::with_capacity(crossing.paragraphs.len());
+            for (paragraph, whole) in crossing.paragraphs {
+                let text = self.paragraph_text(paragraph)?;
+                let from = if !whole && paragraph == start.paragraph {
+                    start.offset
+                } else {
+                    0
+                };
+                let to = if !whole && paragraph == end.paragraph {
+                    end.offset
+                } else {
+                    text.len()
+                };
+                parts.push(text.get(from..to)?.to_string());
+            }
+            return Some(parts.join("\n"));
+        }
         let mut parts = Vec::new();
         parts.push(
             self.paragraph_text(start.paragraph)?
@@ -3882,7 +3915,8 @@ impl NativeDocument {
             self.history
                 .push(HistoryStep::Command { executor_steps: 1 });
         }
-        self.renderer.set_selection_range_for_render(self.selection);
+        self.renderer
+            .set_word_selection_for_render(&self.word_document, self.selection);
         // Structural commands can renumber every following table paragraph.
         // Their executor footprint requires a full render, just like history
         // replay; a seek from the caret can retain stale earlier table pixels.
