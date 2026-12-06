@@ -32,6 +32,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'decimal-picture', 'integer-picture', 'tab-words', 'aligned-tabs', 'indented-tabs',
             'positional-picture', 'positional-indent',
             'ptab-column-spaces', 'ptab-column-unkept',
+            'ptab-page',
         )
         for name in required:
             group = f'proportional-picture-border-mix-{name}'

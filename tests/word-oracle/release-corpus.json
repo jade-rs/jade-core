@@ -72690,6 +72690,38 @@
     {
       "fixture": "word-windows-pic-ptab-column-unkept-start-margin-right",
       "docx_sha256": "9ffd2bc37b867c8e258628b4a1a3fba3ba57bfa30f57e4921c89d36d391ea5f2"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-middle-indent-center",
+      "docx_sha256": "bb62edc45012d2bd5126eaa969368da58903f19d4491307ca47ca8d4d1530ccc"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-middle-indent-right",
+      "docx_sha256": "e0a72342de03101bcceb2d09b1e9c4f5d8489a07bde295e0d52f16cf3a35336e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-middle-margin-center",
+      "docx_sha256": "246e5c1e98b84640543a31b9e916b4d64db93b9c07275923d3fee7b9ad70da9c"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-middle-margin-right",
+      "docx_sha256": "85bd00965ae554be6b9e9cfe80be6254360611836eb6309a18c3fe1a9032a346"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-start-indent-center",
+      "docx_sha256": "4fa14f0ccf00b4e6c5cc79070a4e924c56e6c293d10b6ada412aceea3baed7dc"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-start-indent-right",
+      "docx_sha256": "c3c967527837f4283ae847a08d81cf4c009ae99213536aeb097012cf3e4c2671"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-start-margin-center",
+      "docx_sha256": "38d97e74b053d31d19052cce6ed430226a3fbcc7798f4f4d3eaa705d10e52ca0"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-page-start-margin-right",
+      "docx_sha256": "471358367715628a3af120b4de5722ea69b6289ede22de81abc703b139433d5f"
     }
   ]
 }

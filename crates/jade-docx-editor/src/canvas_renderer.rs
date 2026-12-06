@@ -31069,15 +31069,21 @@ where
             Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak) => true,
             _ => false,
         };
+        // A manual page break inside a fixed picture paragraph ends the
+        // fit before that break, just as a manual column break does.
+        let fixed_picture_page_break = auto_line_multiple.is_none()
+            && !inline_images.is_empty()
+            && text.trim_start_matches(PAGE_BREAK_CHAR).contains(PAGE_BREAK_CHAR);
         let is_picture_break = |kind| {
-            kind == LineBreakKind::Column || mixed_picture_breaks && kind == LineBreakKind::Page
+            kind == LineBreakKind::Column
+                || (mixed_picture_breaks || fixed_picture_page_break) && kind == LineBreakKind::Page
         };
         let authored_bordered_break = plan_break_columns
             && rewrap_after_column_move
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_borders.is_some()
-            && (text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+            && (fixed_picture_page_break || text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.contains(jade_docx_reader::PAGE_BREAK_CHAR));
         let authored_picture_break = authored_bordered_break && !inline_images.is_empty();
         // The space above the closing rule participates in a mixed break's

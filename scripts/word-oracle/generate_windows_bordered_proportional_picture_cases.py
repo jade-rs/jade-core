@@ -1039,6 +1039,7 @@ def generate_picture_position_tab_breaks(output, kind):
     break_type, keep_next = {
         'column-spaces': ('column', True),
         'column-unkept': ('column', False),
+        'page': ('page', True),
     }[kind]
     for case, widths, spacing, reference, tab in picture_position_tab_break_variants(kind):
         yield from generate_bordered_pictures(
