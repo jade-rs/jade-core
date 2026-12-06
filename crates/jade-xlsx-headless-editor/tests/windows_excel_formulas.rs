@@ -437,6 +437,13 @@ fn textsplit_array_inputs_match_windows_excel() {
     ));
 }
 
+#[test]
+fn windows_excel_order_statistics() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-order-statistics.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

@@ -907,58 +907,16 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let data = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::Array(array) => self
-                .values_from_array(array)
-                .map_err(|error| CalcResult::new_error(error, cell, "Error in data array".into())),
-            CalcResult::Range { left, right } => {
-                if left.sheet != right.sheet {
-                    Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".into(),
-                    ))
-                } else {
-                    self.values_from_range(left, right)
-                }
-            }
-            CalcResult::Number(number) => Ok(vec![Some(number)]),
-            CalcResult::Boolean(value) => Ok(if matches!(args[0], Node::ReferenceKind { .. }) {
-                vec![]
-            } else {
-                vec![Some(if value { 1.0 } else { 0.0 })]
-            }),
-            CalcResult::String(value) => {
-                if matches!(args[0], Node::ReferenceKind { .. }) {
-                    Ok(vec![])
-                } else {
-                    self.cast_number(&value)
-                        .map(|number| vec![Some(number)])
-                        .ok_or_else(|| {
-                            CalcResult::new_error(Error::VALUE, cell, "Invalid data value".into())
-                        })
-                }
-            }
-            error @ CalcResult::Error { .. } => Err(error),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Unsupported data argument".into(),
-            )),
-        }
-        .and_then(|values| {
-            let mut values: Vec<f64> = values.into_iter().flatten().collect();
-            if values.iter().any(|number| !number.is_finite()) {
-                return Err(CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid data number".into(),
-                ));
-            }
-            values.sort_by(f64::total_cmp);
-            Ok(values)
-        });
+        let source = match self.sorted_values_source(&args[0], cell) {
+            Ok(source) => source,
+            Err(
+                error @ CalcResult::Error {
+                    error: Error::CIRC, ..
+                },
+            ) => return error,
+            Err(error) => return self.map_scalar_values(&args[1], cell, |_, _| error.clone()),
+        };
+        let data = self.collect_sorted_values(source, cell);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -968,24 +926,21 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         self.map_scalar_values(&args[1], cell, |model, value| {
+            let rank = match model.cast_to_number(value, cell) {
+                Ok(number) => number,
+                Err(error) => return error,
+            };
             let values = match &data {
                 Ok(values) => values,
                 Err(error) => return error.clone(),
             };
-            if matches!(value, CalcResult::Boolean(_)) {
-                return CalcResult::new_error(Error::VALUE, cell, "Expecting numeric rank".into());
-            }
-            let rank = match model.cast_to_number(value, cell) {
-                Ok(number) => number.trunc(),
-                Err(error) => return error,
-            };
-            if !rank.is_finite() || rank < 1.0 || rank > values.len() as f64 {
+            if !(1.0..=values.len() as f64).contains(&rank) {
                 return CalcResult::new_error(Error::NUM, cell, "Rank outside data bounds".into());
             }
             let index = if largest {
-                values.len() - rank as usize
+                values.len() - rank.ceil() as usize
             } else {
-                rank as usize - 1
+                rank.floor() as usize - 1
             };
             CalcResult::Number(values[index])
         })
