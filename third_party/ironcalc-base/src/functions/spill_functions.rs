@@ -1032,6 +1032,23 @@ fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellRe
     });
 }
 
+fn sort_keys_by_total(
+    keys: &mut Vec<(Vec<ArrayNode>, Vec<usize>)>,
+    ascending: bool,
+    cell: CellReferenceIndex,
+    mut total: impl FnMut(&[usize]) -> ArrayNode,
+) {
+    let mut ranked: Vec<_> = std::mem::take(keys)
+        .into_iter()
+        .map(|group| (total(&group.1), group))
+        .collect();
+    ranked.sort_by(|(a, (a_key, _)), (b, (b_key, _))| {
+        sort_key_cmp(a, b, ascending, cell)
+            .then_with(|| sort_key_cmp(&a_key[0], &b_key[0], true, cell))
+    });
+    keys.extend(ranked.into_iter().map(|(_, group)| group));
+}
+
 fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
     let Some([ArrayNode::String(_)]) = values.first().map(Vec::as_slice) else {
         return Some(false);
@@ -1156,11 +1173,20 @@ impl<'a> Model<'a> {
         }
         let mut row_keys = distinct_keys(&fields, &taken);
         let mut col_keys = distinct_keys(&columns, &taken);
-        sort_keys(&mut row_keys, row_sort, cell);
-        sort_keys(&mut col_keys, col_sort, cell);
         let key_width = fields[0].len();
         let depth = columns[0].len();
         let value_width = values[0].len();
+        let single_value = key_width == 1 && depth == 1 && value_width == 1;
+        if single_value
+            && (!(1..=2).contains(&row_sort.unsigned_abs())
+                || !(1..=2).contains(&col_sort.unsigned_abs()))
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort order must identify a field or value column".to_string(),
+            );
+        }
 
         let aggregate = |model: &mut Self, rows: &[usize], relative: &[usize]| -> Vec<ArrayNode> {
             let pick = |rows: &[usize], column: usize| -> Vec<ArrayNode> {
@@ -1202,6 +1228,45 @@ impl<'a> Model<'a> {
                     .or_default()
                     .push(row);
             }
+        }
+        let relative_rows = |group: Option<&[usize]>, column: Option<&[usize]>| {
+            let rows = group.unwrap_or(&taken);
+            match (relative_to, column) {
+                (0, Some(column_rows)) => column_rows.to_vec(),
+                (1, _) => rows.to_vec(),
+                (3, Some(column_rows)) => {
+                    let parent = &parent_groups[&parent_key(&columns, column_rows[0])];
+                    both(rows, parent)
+                }
+                (3, None) => rows.to_vec(),
+                (4, column) => {
+                    let parent = group.map_or(taken.as_slice(), |rows| {
+                        parent_groups[&parent_key(&fields, rows[0])].as_slice()
+                    });
+                    column.map_or_else(|| parent.to_vec(), |column| both(parent, column))
+                }
+                _ => taken.clone(),
+            }
+        };
+        if single_value && row_sort.unsigned_abs() == 2 {
+            // When there is no column of row totals, Excel falls back to
+            // ascending row keys for either direction of a value sort.
+            if col_total == 0 {
+                sort_keys(&mut row_keys, 1, cell);
+            } else {
+                sort_keys_by_total(&mut row_keys, row_sort > 0, cell, |rows| {
+                    aggregate(self, rows, &relative_rows(Some(rows), None)).remove(0)
+                });
+            }
+        } else {
+            sort_keys(&mut row_keys, row_sort, cell);
+        }
+        if single_value && col_sort.unsigned_abs() == 2 {
+            sort_keys_by_total(&mut col_keys, col_sort > 0, cell, |columns| {
+                aggregate(self, columns, &relative_rows(None, Some(columns))).remove(0)
+            });
+        } else {
+            sort_keys(&mut col_keys, col_sort, cell);
         }
         // The columns across: each column key (and the total) times each
         // value column.
@@ -1250,22 +1315,7 @@ impl<'a> Model<'a> {
                     Some(column_rows) => both(rows, column_rows),
                     None => rows.to_vec(),
                 };
-                let relative = match (relative_to, column) {
-                    (0, Some(column_rows)) => column_rows.to_vec(),
-                    (1, _) => rows.to_vec(),
-                    (3, Some(column_rows)) => {
-                        let parent = &parent_groups[&parent_key(&columns, column_rows[0])];
-                        both(rows, parent)
-                    }
-                    (3, None) => rows.to_vec(),
-                    (4, column) => {
-                        let parent = group.map_or(taken.as_slice(), |rows| {
-                            parent_groups[&parent_key(&fields, rows[0])].as_slice()
-                        });
-                        column.map_or_else(|| parent.to_vec(), |column| both(parent, column))
-                    }
-                    _ => taken.clone(),
-                };
+                let relative = relative_rows(group, *column);
                 row.extend(aggregate(model, &cells, &relative));
             }
             row
