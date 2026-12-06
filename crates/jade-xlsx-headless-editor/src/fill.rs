@@ -144,7 +144,14 @@ fn cell_at(sheet: &Sheet, reference: CellRef) -> Option<&Cell> {
 enum Series {
     /// `intercept + slope × position`, position counted from the first
     /// source cell.
-    Linear { intercept: f64, slope: f64 },
+    Linear {
+        intercept: f64,
+        slope: f64,
+    },
+    Clock {
+        intercept: f64,
+        slope: f64,
+    },
     /// Text whose number counts along a line, the words around it kept.
     Counting {
         prefix: String,
@@ -417,7 +424,7 @@ impl Series {
                             intercept: *only,
                             slope: 1.0,
                         },
-                        Some(DateFormatKind::Clock) => Series::Linear {
+                        Some(DateFormatKind::Clock) => Series::Clock {
                             intercept: *only,
                             slope: 1.0 / 24.0,
                         },
@@ -426,13 +433,21 @@ impl Series {
                 }
                 [_] => Series::Repeat,
                 _ => {
-                    if numbers.iter().all(|&number| number >= 0.0)
-                        && run.iter().flatten().all(|cell| {
-                            date_kind(cell, sheet, styles) == Some(DateFormatKind::Calendar)
-                        })
-                    {
-                        for number in &mut numbers {
-                            *number = number.floor();
+                    if numbers.iter().all(|&number| number >= 0.0) {
+                        let first = run[0].expect("a number has a cell");
+                        let kind = date_kind(first, sheet, styles);
+                        if matches!(kind, Some(DateFormatKind::Calendar | DateFormatKind::Clock))
+                            && run[1..]
+                                .iter()
+                                .flatten()
+                                .all(|cell| date_kind(cell, sheet, styles) == kind)
+                        {
+                            if kind == Some(DateFormatKind::Clock) {
+                                return clock_series(&numbers);
+                            }
+                            for number in &mut numbers {
+                                *number = number.floor();
+                            }
                         }
                     }
                     let (intercept, slope) = least_squares(&numbers);
@@ -531,6 +546,15 @@ impl Series {
             Series::Linear { intercept, slope } => {
                 CellInput::Number(round_to_15_digits(intercept + slope * position as f64))
             }
+            Series::Clock { intercept, slope } => {
+                let value = intercept + slope * position as f64;
+                let serial = if value < 0.0 {
+                    value.rem_euclid(1.0)
+                } else {
+                    value
+                };
+                CellInput::Number(round_to_15_digits(serial))
+            }
             Series::Counting {
                 prefix,
                 suffix,
@@ -602,6 +626,20 @@ fn date_kind(cell: &Cell, sheet: &Sheet, styles: &StyleTable) -> Option<DateForm
         .cell_format(sheet.effective_style_index(cell.reference, cell.style_index))
         .and_then(|format| styles.number_format_code(format))
         .and_then(date_format_kind)
+}
+
+fn clock_series(numbers: &[f64]) -> Series {
+    let intercept = numbers[0];
+    let slope = (numbers[1] - intercept) % 1.0;
+    let tolerance = 2e-14 * numbers.iter().copied().fold(1.0, f64::max);
+    if numbers.windows(2).all(|pair| {
+        let difference = (pair[1] - pair[0]) - slope;
+        (difference - difference.round()).abs() <= tolerance
+    }) {
+        Series::Clock { intercept, slope }
+    } else {
+        Series::Repeat
+    }
 }
 
 fn ordinal_rest<'a>(digits: &str, suffix: &'a str) -> Option<&'a str> {
