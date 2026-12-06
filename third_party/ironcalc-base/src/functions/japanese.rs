@@ -233,6 +233,23 @@ fn unique_digit(c: char) -> Option<char> {
     char::from_digit(digit, 10)
 }
 
+fn unique_hangul_jamo(c: char) -> Option<char> {
+    // Halfwidth jamo compare like their Hangul Compatibility Jamo counterparts.
+    let cp = u32::from(c);
+    let jamo = match cp {
+        // The modern leading Giyeok also belongs to this group in Excel.
+        0x1100 => 0x3131,
+        0xffa0 => 0x3164,
+        0xffa1..=0xffbe => cp - 0xffa1 + 0x3131,
+        0xffc2..=0xffc7 => cp - 0xffc2 + 0x314f,
+        0xffca..=0xffcf => cp - 0xffca + 0x3155,
+        0xffd2..=0xffd7 => cp - 0xffd2 + 0x315b,
+        0xffda..=0xffdc => cp - 0xffda + 0x3161,
+        _ => return None,
+    };
+    char::from_u32(jamo)
+}
+
 fn push_unique_character(key: &mut String, c: char) {
     match c {
         // Variation selectors do not change the compared spelling.
@@ -247,8 +264,8 @@ fn push_unique_character(key: &mut String, c: char) {
         'ﬅ' => return key.push_str("ſT"),
         _ => {}
     }
-    if let Some(digit) = unique_digit(c) {
-        key.push(digit);
+    if let Some(folded) = unique_digit(c).or_else(|| unique_hangul_jamo(c)) {
+        key.push(folded);
         return;
     }
     for c in c.to_uppercase() {
