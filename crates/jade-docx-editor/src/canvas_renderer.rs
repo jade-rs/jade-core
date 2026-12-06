@@ -8464,6 +8464,12 @@ where
         Some(entry.start_page)
     }
 
+    /// First page (1-indexed) of the paragraph's current layout group.
+    /// Capture before editing, as joins and keep-with-next can move earlier paragraphs.
+    pub fn cached_layout_group_start_page(&self, paragraph_index: usize) -> Option<usize> {
+        self.cached_paragraph_start_page(self.layout_group_owner(paragraph_index))
+    }
+
     /// Top-left of the paragraph's first laid-out line in page-local CSS
     /// coordinates. Consumers such as an ink overlay must use this shared
     /// layout result rather than estimating margins or line heights.
