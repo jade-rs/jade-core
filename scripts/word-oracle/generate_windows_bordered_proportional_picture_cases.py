@@ -808,6 +808,19 @@ def fixed_picture_kept_layout_variants(uniform_columns):
         yield (name, seed, mode, height), (640, rule), kinds, widths
 
 
+def fixed_picture_wide_first_column_break_variants():
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    layouts = (('wide-start', (7440, 4440, 4560)), ('wide-equal', (7440, 7440, 7440)))
+    for (rule, alignment, mode), height, (layout, widths) in product(profiles, (145, 160), layouts):
+        label = 'exact' if rule == 'exact' else 'min'
+        name = '-'.join((
+            'word-windows-pic', label, '32', alignment, '28', mode, layout,
+            'ordinary', 'column', str(height),
+        ))
+        seed = f'word-windows-inline-pair-auto-480-align-{alignment}-28'
+        yield (name, seed, mode, height), (640, rule), widths
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')

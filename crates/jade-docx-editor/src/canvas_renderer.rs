@@ -31483,11 +31483,16 @@ where
                 }
             }
         }
+        let single_fixed_picture_prefix =
+            fixed_picture_break && widow_band_count == 1 && !before_content;
+        let mut first_picture_band_starts_fresh_page = false;
         let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
             && !self.pageless_mode
-            && (keeps_fixed_picture_prefix || widow_control_enabled && widow_band_count > 1);
+            && (keeps_fixed_picture_prefix
+                || single_fixed_picture_prefix
+                || widow_control_enabled && widow_band_count > 1);
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() > 1
             && rewrap_after_column_move
@@ -31723,7 +31728,9 @@ where
             {
                 lines_fit += 1;
             }
-            let decision = if keeps_fixed_picture_prefix && lines_fit < widow_band_count {
+            let decision = if (keeps_fixed_picture_prefix || single_fixed_picture_prefix)
+                && lines_fit < widow_band_count
+            {
                 WidowOrphanDecision::MoveWholeParagraph
             } else {
                 resolve_widow_orphan_decision(widow_band_count, lines_fit)
@@ -31748,7 +31755,13 @@ where
                             .filter(|borders| borders.incoming.is_none())
                             .filter(|_| fixed_picture_break && first_border_flow.is_none())
                             .map_or(0.0, |borders| borders.incoming_divider_extent());
-                        self.ensure_space(required)?;
+                        let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+                        first_picture_band_starts_fresh_page = single_fixed_picture_prefix
+                            && flow.1 == 0
+                            && self.current_y <= self.current_column_top() + opening + epsilon;
+                        if !first_picture_band_starts_fresh_page {
+                            self.ensure_space(required)?;
+                        }
                         if fixed_picture_break && flow != (self.current_page_number, self.column_index) {
                             // Rewrap the bands through the authored break at the
                             // successor's width before committing the move.
@@ -31795,6 +31808,8 @@ where
                                 }
                             }
                             self.current_y += opening;
+                            first_picture_band_starts_fresh_page =
+                                single_fixed_picture_prefix && self.current_page_number != flow.0;
                         }
                     }
                 }
@@ -33251,7 +33266,11 @@ where
                 {
                     closing_fit_height = Some(fit_height);
                 }
-                if !keeps_fixed_anchor_line {
+                // An oversized first picture band can start on a fresh page,
+                // even when its border and full line pitch exceed the body.
+                if !(keeps_fixed_anchor_line
+                    || line_index == 0 && first_picture_band_starts_fresh_page)
+                {
                     self.ensure_space(fit_height)?;
                 }
                 if line_index == 0 && leading_page_breaks == 0 {
