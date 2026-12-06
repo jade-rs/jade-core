@@ -16,8 +16,12 @@
 //! point so the shells and the MCP server fill the same way.
 
 use jade_xlsx_headless_api::CellInput;
-use jade_xlsx_layout::number_format::{date_format_kind, DateFormatKind};
-use jade_xlsx_reader::{translate_formula, Cell, CellRange, CellRef, CellValue, Sheet, StyleTable};
+use jade_xlsx_layout::number_format::{
+    calendar_fields, calendar_serial, date_format_kind, is_calendar_date_valid, DateFormatKind,
+};
+use jade_xlsx_reader::{
+    translate_formula, Cell, CellRange, CellRef, CellValue, DateSystem, Sheet, StyleTable,
+};
 
 /// The direction a fill extends the source in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,12 +62,23 @@ pub struct FillWrite {
 
 /// What each cell of `target` outside `source` receives, in row order.
 ///
-/// Both ranges are taken as normalised (start at the top-left).
+/// Both ranges are taken as normalised (start at the top-left). Dates use
+/// the 1900 system.
 pub fn plan_fill(
     sheet: &Sheet,
     styles: &StyleTable,
     source: CellRange,
     target: CellRange,
+) -> Vec<FillWrite> {
+    plan_fill_with_date_system(sheet, styles, source, target, DateSystem::Nineteen00)
+}
+
+pub(crate) fn plan_fill_with_date_system(
+    sheet: &Sheet,
+    styles: &StyleTable,
+    source: CellRange,
+    target: CellRange,
+    dates: DateSystem,
 ) -> Vec<FillWrite> {
     let Some(axis) = fill_axis(source, target) else {
         return Vec::new();
@@ -75,7 +90,7 @@ pub fn plan_fill(
                 let run = (source.start.row..=source.end.row)
                     .map(|row| cell_at(sheet, CellRef::new(column, row)))
                     .collect::<Vec<_>>();
-                let series = FillSequence::of(&run, sheet, styles);
+                let series = FillSequence::of(&run, sheet, styles, dates);
                 for row in target.start.row..=target.end.row {
                     if (source.start.row..=source.end.row).contains(&row) {
                         continue;
@@ -101,7 +116,7 @@ pub fn plan_fill(
                 let run = (source.start.column..=source.end.column)
                     .map(|column| cell_at(sheet, CellRef::new(column, row)))
                     .collect::<Vec<_>>();
-                let series = FillSequence::of(&run, sheet, styles);
+                let series = FillSequence::of(&run, sheet, styles, dates);
                 for column in target.start.column..=target.end.column {
                     if (source.start.column..=source.end.column).contains(&column) {
                         continue;
@@ -157,8 +172,8 @@ enum FillSequence {
 }
 
 impl FillSequence {
-    fn of(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Self {
-        let whole = Series::fit(run, sheet, styles);
+    fn of(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable, dates: DateSystem) -> Self {
+        let whole = Series::fit(run, sheet, styles, dates);
         if run.len() == 1 || !matches!(whole, Series::Repeat) {
             return Self::Whole(whole);
         }
@@ -179,7 +194,7 @@ impl FillSequence {
                 pattern = Some(shared);
             } else {
                 if !seeds.is_empty() {
-                    segments.push(fit_segment(&seeds, sheet, styles));
+                    segments.push(fit_segment(&seeds, sheet, styles, dates));
                     seeds.clear();
                 }
                 pattern = Some(next);
@@ -191,7 +206,7 @@ impl FillSequence {
             seeds.push(cell);
         }
         if !seeds.is_empty() {
-            segments.push(fit_segment(&seeds, sheet, styles));
+            segments.push(fit_segment(&seeds, sheet, styles, dates));
         }
         if segments
             .iter()
@@ -225,8 +240,13 @@ impl FillSequence {
     }
 }
 
-fn fit_segment(seeds: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> SeriesSegment {
-    let mut series = Series::fit(seeds, sheet, styles);
+fn fit_segment(
+    seeds: &[Option<&Cell>],
+    sheet: &Sheet,
+    styles: &StyleTable,
+    dates: DateSystem,
+) -> SeriesSegment {
+    let mut series = Series::fit(seeds, sheet, styles, dates);
     if let (
         Series::Repeat,
         [Some(Cell {
@@ -335,6 +355,12 @@ enum Series {
     Clock {
         intercept: f64,
         slope: f64,
+    },
+    Calendar {
+        step: CalendarStep,
+        time: f64,
+        time_step: f64,
+        dates: DateSystem,
     },
     /// Text whose number counts along a line, the words around it kept.
     Counting {
@@ -563,7 +589,7 @@ fn quarter_series(texts: &[&str]) -> Option<Series> {
 }
 
 impl Series {
-    fn fit(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Series {
+    fn fit(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable, dates: DateSystem) -> Series {
         if let Some(numbers) = run
             .iter()
             .map(|cell| match cell {
@@ -578,7 +604,7 @@ impl Series {
             })
             .collect::<Option<Vec<_>>>()
         {
-            return fit_numbers(&numbers);
+            return fit_numbers(&numbers, dates);
         }
 
         if let Some(texts) = run
@@ -621,6 +647,17 @@ impl Series {
                     value
                 };
                 CellInput::Number(round_to_15_digits(serial))
+            }
+            Series::Calendar {
+                step,
+                time,
+                time_step,
+                dates,
+            } => {
+                let day = step.day_at(position, *dates)?;
+                let serial = round_to_15_digits(day + (time + time_step * position as f64));
+                calendar_fields(serial, *dates)?;
+                CellInput::Number(serial)
             }
             Series::Counting {
                 prefix,
@@ -727,18 +764,12 @@ fn number_date_kind(
         .and_then(date_format_kind)
 }
 
-fn fit_numbers(seeds: &[(f64, Option<DateFormatKind>)]) -> Series {
+fn fit_numbers(seeds: &[(f64, Option<DateFormatKind>)], dates: DateSystem) -> Series {
     let (first, format) = seeds[0];
     if seeds.len() == 1 {
         return match format {
-            Some(DateFormatKind::Calendar) => Series::Linear {
-                intercept: first.floor(),
-                slope: 1.0,
-            },
-            Some(DateFormatKind::CalendarAndClock) => Series::Linear {
-                intercept: first,
-                slope: 1.0,
-            },
+            Some(DateFormatKind::Calendar) => fit_calendar(&[first.floor()], dates),
+            Some(DateFormatKind::CalendarAndClock) => fit_calendar(&[first], dates),
             Some(DateFormatKind::Clock) => Series::Clock {
                 intercept: first,
                 slope: 1.0 / 24.0,
@@ -771,8 +802,144 @@ fn fit_numbers(seeds: &[(f64, Option<DateFormatKind>)]) -> Series {
             *value = value.floor() + time;
         }
     }
+    if kind == NumberSeriesKind::Calendar {
+        return fit_calendar(&values, dates);
+    }
     let (intercept, slope) = least_squares(&values);
     Series::Linear { intercept, slope }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CalendarStep {
+    Days {
+        start: f64,
+        stride: f64,
+    },
+    Months {
+        start: i64,
+        stride: i64,
+        day: MonthDay,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum MonthDay {
+    Day(u32),
+    Last,
+}
+
+impl CalendarStep {
+    fn day_at(&self, position: i64, dates: DateSystem) -> Option<f64> {
+        match self {
+            Self::Days { start, stride } => Some(start + stride * position as f64),
+            Self::Months { start, stride, day } => {
+                let month = start + stride * position;
+                match day {
+                    MonthDay::Day(day) => {
+                        let year = u32::try_from(month.div_euclid(12)).ok()?;
+                        let month = month.rem_euclid(12) as u32 + 1;
+                        (1..=*day)
+                            .rev()
+                            .find_map(|day| calendar_serial(year, month, day, dates))
+                    }
+                    MonthDay::Last => {
+                        let next = month + 1;
+                        let year = u32::try_from(next.div_euclid(12)).ok()?;
+                        let month = next.rem_euclid(12) as u32 + 1;
+                        calendar_serial(year, month, 1, dates).map(|first| first - 1.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fit_calendar(values: &[f64], dates: DateSystem) -> Series {
+    let first = values[0];
+    let time = first.fract();
+    let time_step = values.get(1).map_or(0.0, |next| next.fract() - time);
+    if let Some(step) = fit_months(values, dates) {
+        return Series::Calendar {
+            step,
+            time,
+            time_step: if values.len() == 2 { time_step } else { 0.0 },
+            dates,
+        };
+    }
+
+    let stride = values
+        .get(1)
+        .map_or(1.0, |next| next.floor() - first.floor());
+    if values
+        .windows(2)
+        .any(|pair| pair[1].floor() - pair[0].floor() != stride)
+    {
+        return Series::Repeat;
+    }
+    let tolerance = 2e-14 * values.iter().copied().fold(1.0, f64::max);
+    let time_errors = || {
+        values
+            .windows(2)
+            .map(|pair| pair[1].fract() - pair[0].fract() - time_step)
+    };
+    let time_step = if time_errors().all(|error| error.abs() <= tolerance) {
+        time_step
+    } else if time_errors().all(|error| (error - error.round()).abs() <= tolerance) {
+        return Series::Repeat;
+    } else {
+        0.0
+    };
+    Series::Calendar {
+        step: CalendarStep::Days {
+            start: first.floor(),
+            stride,
+        },
+        time,
+        time_step,
+        dates,
+    }
+}
+
+fn fit_months(values: &[f64], dates: DateSystem) -> Option<CalendarStep> {
+    if values.len() < 2 {
+        return None;
+    }
+    let fields = values
+        .iter()
+        .map(|&value| {
+            let day = value.floor();
+            if day == 0.0 && dates == DateSystem::Nineteen00 {
+                // Excel treats serial zero as January day zero when filling.
+                Some([1900, 1, 0, 0, 0, 0])
+            } else {
+                calendar_fields(day, dates)
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let [first, second, ..] = fields.as_slice() else {
+        return None;
+    };
+    let month_index = |[year, month, ..]: &[u32; 6]| i64::from(*year) * 12 + i64::from(*month) - 1;
+    let start = month_index(first);
+    let stride = month_index(second) - start;
+    if stride == 0
+        || fields
+            .windows(2)
+            .any(|pair| month_index(&pair[1]) - month_index(&pair[0]) != stride)
+    {
+        return None;
+    }
+    let day = if fields
+        .iter()
+        .all(|&[year, month, day, ..]| !is_calendar_date_valid(year, month, day + 1, dates))
+    {
+        MonthDay::Last
+    } else if fields.iter().all(|&[_, _, day, ..]| day == first[2]) {
+        MonthDay::Day(first[2])
+    } else {
+        return None;
+    };
+    Some(CalendarStep::Months { start, stride, day })
 }
 
 fn clock_series(numbers: &[f64]) -> Series {
