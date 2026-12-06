@@ -134,6 +134,20 @@ fn substitute_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn date_arguments_match_windows_excel_in_the_1900_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-1900.xlsx"
+    ));
+}
+
+#[test]
+fn date_arguments_match_windows_excel_in_the_1904_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

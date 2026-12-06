@@ -9,6 +9,37 @@ use chrono::Timelike;
 const SECONDS_PER_DAY: i32 = 86_400;
 const SECONDS_PER_DAY_F64: f64 = SECONDS_PER_DAY as f64;
 
+fn date_formula_serial([year, month, day]: [f64; 3]) -> Option<i32> {
+    // Excel applies the year bounds after taking the low 31 bits of the
+    // signed integer year. A cast also reproduces its observed saturation.
+    let mut year = (year.floor() as i32) & i32::MAX;
+    if year > 9999 {
+        return None;
+    }
+    if year < 1900 {
+        year += 1900;
+    }
+
+    let month_index = (i64::from(year) * 12).checked_add((month.floor() as i64).checked_sub(1)?)?;
+    let month_year = i32::try_from(month_index.div_euclid(12)).ok()?;
+    let month_of_year = month_index.rem_euclid(12) as u32 + 1;
+    let month_start = date_to_serial_number(1, month_of_year, month_year).ok()?;
+    let maximum = crate::date_system::maximum_serial();
+    if !(crate::date_system::minimum_serial()..=maximum).contains(&month_start) {
+        return None;
+    }
+
+    let day = day.floor();
+    let day = if (i16::MIN as f64..=i16::MAX as f64).contains(&day) {
+        day as i32
+    } else {
+        i32::from(i16::MAX)
+    };
+    // Work in Excel serials so a rollover can land on the fictional 29 February 1900.
+    let serial = month_start.checked_add(day.checked_sub(1)?)?;
+    (0..=maximum).contains(&serial).then_some(serial)
+}
+
 fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
 }
@@ -181,7 +212,6 @@ macro_rules! time_part_fn {
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::formatter::dates::date_to_serial_number;
-use crate::formatter::dates::permissive_date_to_serial_number;
 use crate::formatter::dates::DATE_OUT_OF_RANGE_MESSAGE;
 use crate::number_format::to_precision;
 use crate::{
@@ -755,17 +785,9 @@ impl<'a> Model<'a> {
             if components.iter().any(|number| !number.is_finite()) {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
-            let year = components[0].floor();
-            if !(0.0..=9999.0).contains(&year) {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            }
-            match permissive_date_to_serial_number(
-                components[2].floor() as i32,
-                components[1].floor() as i32,
-                year as i32,
-            ) {
-                Ok(serial) => CalcResult::Number(serial as f64),
-                Err(_) => CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into()),
+            match date_formula_serial(components) {
+                Some(serial) => CalcResult::Number(serial as f64),
+                None => CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into()),
             }
         })
     }
