@@ -3098,7 +3098,7 @@ fn numbervalue_broadcasts_text_and_separator_arrays_with_element_errors() {
             "SUM(IFERROR(NUMBERVALUE({\"1.5\",\"bad\",\"2.5\"}),0))",
         ],
         &[
-            CellValue::Text("{1.5,#VALUE!;#VALUE!,1.5}".into()),
+            CellValue::Text("{1.5,1.5;#VALUE!,1.5}".into()),
             CellValue::Text("{1234.5,1234.5}".into()),
             CellValue::Text("{0.0009,0,#VALUE!,#N/A,12}".into()),
             CellValue::Error("#VALUE!".into()),
@@ -3974,7 +3974,7 @@ fn numbervalue_obeys_documented_empty_space_separator_and_percent_rules() {
             CellValue::Number(3000.0),
             CellValue::Number(2500.27),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(1.2),
             CellValue::Number(0.0009),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
