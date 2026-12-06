@@ -43,6 +43,25 @@ fn checked_arithmetic_result(value: f64) -> Result<f64, Error> {
     }
 }
 
+pub(crate) fn correct_cancellation(left: f64, right: f64, result: f64) -> f64 {
+    if left.is_sign_positive() == right.is_sign_positive() || left == 0.0 || right == 0.0 {
+        return result;
+    }
+    // The threshold is eight ULPs at the magnitude of the left operand.
+    let exponent = left.to_bits() & 0x7ff0_0000_0000_0000;
+    let unit = f64::from_bits(exponent | 1) - f64::from_bits(exponent);
+    if result.abs() < 8.0 * unit {
+        0.0
+    } else {
+        result
+    }
+}
+
+pub(crate) fn is_zero_for_sign(value: f64) -> bool {
+    // 2^-1026, smaller than the minimum normal number.
+    value.abs() < f64::from_bits(1 << 48)
+}
+
 /// Maps an output index `i` back to the source array index, applying Excel's
 /// size-1 broadcasting rule: a length-1 dimension repeats its only element, an
 /// equal-length dimension maps one-to-one, and any other mismatch is out of range.
@@ -305,11 +324,11 @@ impl<'a> Model<'a> {
                 ArrayNode::Empty => CalcResult::EmptyCell,
             }
         };
-        let compare_elements = |left, right| match (&left, &right) {
+        let compare_elements = |left: &CalcResult, right: &CalcResult| match (left, right) {
             (CalcResult::Error { error, .. }, _) | (_, CalcResult::Error { error, .. }) => {
                 ArrayNode::Error(error.clone())
             }
-            _ => ArrayNode::Boolean(apply(&left, &right)),
+            _ => ArrayNode::Boolean(apply(left, right)),
         };
 
         match (l, r) {
@@ -320,7 +339,7 @@ impl<'a> Model<'a> {
                 la.iter()
                     .map(|row| {
                         row.iter()
-                            .map(|n| compare_elements(node_to_calc(n), rv.clone()))
+                            .map(|n| compare_elements(&node_to_calc(n), &rv))
                             .collect()
                     })
                     .collect(),
@@ -329,7 +348,7 @@ impl<'a> Model<'a> {
                 ra.iter()
                     .map(|row| {
                         row.iter()
-                            .map(|n| compare_elements(lv.clone(), node_to_calc(n)))
+                            .map(|n| compare_elements(&lv, &node_to_calc(n)))
                             .collect()
                     })
                     .collect(),
@@ -354,7 +373,7 @@ impl<'a> Model<'a> {
                             .and_then(|r| bcast_idx(m2, ci).and_then(|j| r.get(j)))
                             .map(node_to_calc);
                         let node = match (lv, rv) {
-                            (Some(lv), Some(rv)) => compare_elements(lv, rv),
+                            (Some(lv), Some(rv)) => compare_elements(&lv, &rv),
                             _ => ArrayNode::Error(Error::NA),
                         };
                         data_row.push(node);

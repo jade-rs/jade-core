@@ -771,7 +771,9 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         use Node::*;
         match node {
-            OpSumKind { kind, left, right } => match kind {
+            OpSumKind {
+                kind, left, right, ..
+            } => match kind {
                 OpSum::Add => self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 + f2)),
                 OpSum::Minus => self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 - f2)),
             },
@@ -1018,6 +1020,7 @@ impl<'a> Model<'a> {
                     Err(error) => return error,
                 };
                 CalcResult::Number(match kind {
+                    OpUnary::Minus if crate::arithmetic::is_zero_for_sign(number) => number.abs(),
                     OpUnary::Minus => -number,
                     OpUnary::Percentage => number / 100.0,
                 })
@@ -1875,7 +1878,27 @@ impl<'a> Model<'a> {
                 self.cells.insert(key, CellState::Evaluating);
                 let (node, _static_result) =
                     &self.parsed_formulas[cell_reference.sheet as usize][f as usize];
-                let result = self.evaluate_node_in_context(&node.clone(), cell_reference);
+                let node = node.clone();
+                let result = match &node {
+                    Node::OpSumKind {
+                        kind,
+                        left,
+                        right,
+                        parenthesized: false,
+                    } => self.handle_arithmetic(left, right, cell_reference, &|left, right| {
+                        let right = if matches!(kind, OpSum::Minus) {
+                            -right
+                        } else {
+                            right
+                        };
+                        Ok(crate::arithmetic::correct_cancellation(
+                            left,
+                            right,
+                            left + right,
+                        ))
+                    }),
+                    _ => self.evaluate_node_in_context(&node, cell_reference),
+                };
 
                 // At this point a range needs to be transformed into an array
                 let result = if let CalcResult::Range { left, right } = result {

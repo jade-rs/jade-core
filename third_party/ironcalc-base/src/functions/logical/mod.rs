@@ -73,7 +73,7 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
 fn array_node_to_bool(node: &ArrayNode) -> Result<bool, ArrayNode> {
     match node {
         ArrayNode::Boolean(b) => Ok(*b),
-        ArrayNode::Number(n) => Ok(*n != 0.0),
+        ArrayNode::Number(n) => Ok(!crate::arithmetic::is_zero_for_sign(*n)),
         ArrayNode::String(s) => {
             let lower = s.to_lowercase();
             if lower == "true" {

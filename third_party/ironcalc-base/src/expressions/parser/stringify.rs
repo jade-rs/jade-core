@@ -745,7 +745,12 @@ fn stringify(
                 language
             )
         ),
-        OpSumKind { kind, left, right } => {
+        OpSumKind {
+            kind,
+            left,
+            right,
+            parenthesized,
+        } => {
             // CompareKind has lower precedence than +/-, so wrap it to preserve semantics
             let left_str = if matches!(**left, CompareKind { .. }) {
                 format!(
@@ -795,7 +800,11 @@ fn stringify(
                 )
             };
 
-            format!("{left_str}{kind}{right_str}")
+            if *parenthesized {
+                format!("({left_str}{kind}{right_str})")
+            } else {
+                format!("{left_str}{kind}{right_str}")
+            }
         }
         OpProductKind { kind, left, right } => {
             let x = match **left {
@@ -1342,6 +1351,7 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
             kind: _,
             left,
             right,
+            ..
         } => {
             rename_sheet_in_node(left, sheet_index, new_name);
             rename_sheet_in_node(right, sheet_index, new_name);
@@ -1445,6 +1455,7 @@ pub(crate) fn rename_defined_name_in_node(
             kind: _,
             left,
             right,
+            ..
         } => {
             rename_defined_name_in_node(left, name, scope, new_name);
             rename_defined_name_in_node(right, name, scope, new_name);

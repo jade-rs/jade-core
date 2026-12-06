@@ -160,6 +160,7 @@ impl<'a> Model<'a> {
                 kind: _,
                 left,
                 right,
+                ..
             } => {
                 let left_units = self.compute_node_units(left, cell);
                 let right_units = self.compute_node_units(right, cell);
