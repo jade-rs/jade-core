@@ -1196,7 +1196,13 @@ def picture_position_tab_flow_control_variants(kind):
         'right-far': (240, -420, -360),
     }
     mixed_lines = (('right-first', '\u2002\u2003\u2002'), ('left-hang', '\u2002\u2009\u2002'))
+    hanging_line_spaces = (
+        ('shallow', '\u2002\u2003\u2002'), ('flush', '\u2002\u2003\u2002'),
+        ('deep', '\u2002\u2009\u2002'), ('far', '\u2002\u2009\u2002'),
+    )
     special_spaces = {
+        'kept-line-right-hang-margin': hanging_line_spaces,
+        'kept-line-right-hang-indent': hanging_line_spaces,
         'kept-flow-right-margin-mixed-lines': mixed_lines,
         'kept-flow-right-indent-mixed-lines': mixed_lines,
         'kept-flow-right-margin-cross-indent': crossed_spaces,
@@ -1236,7 +1242,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-thin-figure', 'kept-flow-right-indent-signed',
             'kept-flow-right-indent-first-line', 'kept-flow-right-indent-cross-indent',
             'kept-flow-right-indent-mixed-lines',
-            'kept-line-right-indent',
+            'kept-line-right-indent', 'kept-line-right-hang-indent',
         ) else 'margin'
         tab = {
             'kept-flow-left-space-mix': 'left',
@@ -1260,8 +1266,11 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-indent-mixed-lines': 'right',
             'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
+            'kept-line-right-hang-margin': 'right',
+            'kept-line-right-hang-indent': 'right',
         }.get(kind, 'center')
-        breaks = ('textWrapping',) if kind == 'kept-line-right-indent' else ('column', 'page')
+        line_break = kind in ('kept-line-right-indent', 'kept-line-right-hang-margin', 'kept-line-right-hang-indent')
+        breaks = ('textWrapping',) if line_break else ('column', 'page')
         indented_margin = kind in ('kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii')
         default_indents = (240, 360) if reference == 'indent' or indented_margin else None
         if kind in (
@@ -1272,7 +1281,10 @@ def picture_position_tab_flow_control_variants(kind):
         first_line_indents = {'first': (240, 360, 240), 'hanging': (240, 360, -360)}
         crossed_indents = {'left-first': (-240, 360, 240), 'right-hang': (240, -240, -360)}
         mixed_indents = {'right-first': (240, -240, 120), 'left-hang': (-240, 360, -240)}
+        hanging_line_indents = {**hanging_depths, 'far': hanging_depths['right-far']}
         indents_by_label = {
+            'kept-line-right-hang-margin': hanging_line_indents,
+            'kept-line-right-hang-indent': hanging_line_indents,
             'kept-flow-right-margin-mixed-lines': mixed_indents,
             'kept-flow-right-indent-mixed-lines': mixed_indents,
             'kept-flow-right-margin-cross-indent': crossed_indents,
@@ -1383,7 +1395,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-margin-cross-indent', 'kept-flow-right-indent-cross-indent',
         'kept-flow-right-margin-hang-depth',
         'kept-flow-right-margin-mixed-lines', 'kept-flow-right-indent-mixed-lines',
-        'kept-line-right-indent',
+        'kept-line-right-indent', 'kept-line-right-hang-margin', 'kept-line-right-hang-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
