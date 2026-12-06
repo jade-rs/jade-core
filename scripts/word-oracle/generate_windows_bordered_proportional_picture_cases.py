@@ -899,6 +899,16 @@ def fixed_picture_combined_keep_variants():
         yield (name,seed,mode,188), widths, (640,rule), kinds, True, None
 
 
+def fixed_picture_tall_successor_variants():
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('stepped',(4440,4560,7440)), ('wide-start',(7440,4440,4560)))
+    for (rule,align,mode),(layout,widths),height in product(profiles, layouts, (160,178,194)):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,align,mode,layout,'keep-next-tall','column',str(height)))
+        yield (name,seed,mode,height), widths, (640,rule), ('column',), False, 840
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -924,6 +934,7 @@ def generate_bordered_pictures(
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
     separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
     uniform_columns=False, keep_picture_next=False, omit_inline_pictures=False,
+    successor_exact_line_pitch=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1002,6 +1013,18 @@ def generate_bordered_pictures(
         if omit_inline_pictures:
             xml, count = re.subn(r'<w:drawing>.*?</w:drawing>', '', xml, flags=re.S)
             assert count == 2, name
+        if successor_exact_line_pitch is not None:
+            marker = xml.index('Paint order sample line 3')
+            start = xml.rindex('<w:pPr>', 0, marker)
+            end = xml.index('</w:pPr>', start)
+
+            def update_spacing(match):
+                spacing = re.sub(r' w:(?:line|lineRule)="[^"]*"', '', match[0])
+                return f'{spacing[:-2]} w:line="{successor_exact_line_pitch}" w:lineRule="exact"/>'
+
+            properties, count = re.subn(r'<w:spacing[^/>]*/>', update_spacing, xml[start:end])
+            assert count == 1, name
+            xml = xml[:start] + properties + xml[end:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
