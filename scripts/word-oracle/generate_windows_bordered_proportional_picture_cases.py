@@ -574,6 +574,22 @@ def picture_opening_padding_variants():
         yield (name, seed, mode, 188), breaks, spacing
 
 
+def mixed_picture_alignment_variants():
+    profiles = ((180, 'bottom', 28), (276, 'baseline', 28), (360, 'center', 28), (480, 'top', 28))
+    positions = (('leading',), ('between',), ('closing',))
+    modes = ('box',)
+    layouts = (('equal', None, 176),)
+    orders = (('column','page'), ('page','column'))
+    space = 2
+    for (pitch, alignment, size), where, mode, (layout, widths, height), kinds in product(
+        profiles, positions, modes, layouts, orders,
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{alignment}-{size}'
+        places = '-'.join('pre-pic' if position == 'before-first-picture' else position for position in where)
+        name = '-'.join(('word-windows-pic', f'{pitch}-{alignment}-{size}', layout, mode, f'gap{space}', places, *kinds, str(height)))
+        yield (name, seed, mode, height), widths, where, kinds, space
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
