@@ -96,6 +96,84 @@ fn delimiter_span(
     }
 }
 
+pub(super) fn match_any_delimiter(
+    text: &str,
+    delimiters: &[String],
+    instance: isize,
+    ignore_case: bool,
+    match_end: bool,
+) -> Option<Range<usize>> {
+    if let [delimiter] = delimiters {
+        return match_delimiter(text, delimiter, instance, ignore_case, match_end);
+    }
+    let forward = instance > 0;
+    if delimiters.iter().any(String::is_empty) {
+        let boundary = if forward { 0 } else { text.len() };
+        return Some(boundary..boundary);
+    }
+    let text = DelimiterText::new(text, ignore_case);
+    let delimiters: Vec<_> = delimiters
+        .iter()
+        .map(|delimiter| {
+            if ignore_case {
+                Cow::Owned(excel_lowercase(delimiter))
+            } else {
+                Cow::Borrowed(delimiter.as_str())
+            }
+        })
+        .collect();
+    let comparable = text.comparable();
+    let longest_at = |start: usize| {
+        delimiters
+            .iter()
+            .filter(|delimiter| comparable[start..].starts_with(delimiter.as_ref()))
+            .max_by_key(|delimiter| delimiter.len())
+    };
+    let mut remaining = instance.unsigned_abs();
+    if forward {
+        let mut skip_until = 0;
+        for (start, _) in comparable.char_indices() {
+            if start < skip_until {
+                continue;
+            }
+            if let Some(delimiter) = longest_at(start) {
+                skip_until = start + delimiter.len();
+                remaining -= 1;
+                if remaining == 0 {
+                    return Some(text.source_offset(start)..text.source_offset(skip_until));
+                }
+            }
+        }
+    } else {
+        // Excel searches for the rightmost start, then moves left by the
+        // matched delimiter's width before looking for another occurrence.
+        let mut skip = 0usize;
+        for (start, character) in comparable.char_indices().rev() {
+            let width = character.len_utf16();
+            if skip > width {
+                skip -= width;
+                continue;
+            }
+            if skip != 0 && width > skip {
+                skip = 0;
+                continue;
+            }
+            skip = 0;
+            if let Some(delimiter) = longest_at(start) {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Some(
+                        text.source_offset(start)..text.source_offset(start + delimiter.len()),
+                    );
+                }
+                skip = delimiter.encode_utf16().count();
+            }
+        }
+    }
+    let boundary = if forward { text.source.len() } else { 0 };
+    (match_end && remaining == 1).then_some(boundary..boundary)
+}
+
 pub(crate) fn substitute(
     text: &str,
     old_text: &str,

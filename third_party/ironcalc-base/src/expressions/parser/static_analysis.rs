@@ -771,9 +771,9 @@ fn args_signature_textsplit(arg_count: usize) -> Vec<Signature> {
 
 fn args_signature_textafter(arg_count: usize) -> Vec<Signature> {
     if !(2..=6).contains(&arg_count) {
-        vec![Signature::Scalar; arg_count]
-    } else {
         vec![Signature::Error; arg_count]
+    } else {
+        vec![Signature::Vector; arg_count]
     }
 }
 
@@ -1745,8 +1745,9 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Regextest => not_implemented(args),
         Function::T => scalar_arguments(args),
         Function::Text => scalar_arguments(args),
-        Function::Textafter => not_implemented(args),
-        Function::Textbefore => not_implemented(args),
+        Function::Textafter | Function::Textbefore => {
+            scalar_argument_shapes(args.iter().take(1).chain(args.iter().skip(2)))
+        }
         Function::Textjoin => not_implemented(args),
         Function::Trim => scalar_arguments(args),
         Function::Unicode => scalar_arguments(args),
