@@ -13355,7 +13355,8 @@ where
                 paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
             ) << 1)
-            | (u8::from(paragraph_style.fit_on_glyph_advances) << 2);
+            | (u8::from(paragraph_style.fit_on_glyph_advances) << 2)
+            | (u8::from(paragraph_style.resumes_after_automatic_wrap) << 3);
         word_metric_policy.hash(&mut hasher);
         // The default left path needs no alignment bytes. Justification and
         // its terminal-space compression must not reuse left-aligned wraps.

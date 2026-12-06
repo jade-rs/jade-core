@@ -301,6 +301,8 @@ pub struct ParagraphStyle {
     /// order among the paragraph's tabs, that align to a margin or indent
     /// position rather than to the next tab stop.
     pub positional_tabs: Option<Box<[PositionalTabStop]>>,
+    /// This slice resumes after an automatic wrap in a different frame.
+    pub resumes_after_automatic_wrap: bool,
     /// Text-wrapping breaks that clear floating objects (`w:br/@w:clear`),
     /// by layout-text offset of their `\n`, in order.
     pub break_clears: Vec<(usize, BreakClear)>,
@@ -458,6 +460,7 @@ impl Default for ParagraphStyle {
             hyphenation: None,
             advances: Vec::new(),
             positional_tabs: None,
+            resumes_after_automatic_wrap: false,
             break_clears: Vec::new(),
             break_clear_band_ends: Vec::new(),
         }
@@ -800,6 +803,8 @@ impl ParagraphStyle {
         let mut style = self.clone();
         style.leading_page_breaks = 0;
         style.first_line_indent = 0.0;
+        style.resumes_after_automatic_wrap = !consumed.is_empty()
+            && !consumed.ends_with(['\n', PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]);
         style.first_line_available_adjustment = -style.continuation_available_adjustment;
         style.manual_break_columns.clear();
         style.automatic_column_widths = None;
@@ -10165,6 +10170,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
+                // Word aligns the visible part of a center tab's picture
+                // field when automatic flow moves the whole field to a new frame.
+                let resumed_center_position_tab = windows_position_tab
+                    && alignment == TabAlignment::Center
+                    && paragraph_style.resumes_after_automatic_wrap
+                    && grapheme_start_abs == base_offset;
                 let implicit_stop_after_aligned_stop = normal_windows_tabs
                     && has_aligned_windows_tabs
                     && windows_authored_tabs
@@ -10186,7 +10197,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
                             || right_position_tab,
-                        trims_space_at_line_break: right_position_tab,
+                        trims_space_at_line_break: right_position_tab
+                            || resumed_center_position_tab,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
