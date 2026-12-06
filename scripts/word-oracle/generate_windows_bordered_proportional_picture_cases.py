@@ -560,6 +560,20 @@ def kept_alternating_picture_padding_variants():
         yield (name, seed, mode, height), widths, where, kinds, space
 
 
+def picture_opening_padding_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('keep-lines', f'{base}-keep-lines-page-153', 'box'),
+                ('keep-next', f'{base}-keep-next-after-page-153', 'join-after'))
+    gaps = ((28, 'all'), (30, 'all'), (31, 'top'), (31, 'bottom'))
+    for (setting, seed, mode), (gap, edges), kinds in product(
+        profiles, gaps, (('column', 'page', 'column'), ('page', 'column', 'page')),
+    ):
+        name = '-'.join(('word-windows-picture-open', setting, mode, f'gap{gap}', edges, *kinds, '188'))
+        spacing = gap if edges == 'all' else {edges: gap}
+        breaks = tuple(zip(('before-first-picture', 'between', 'closing'), kinds))
+        yield (name, seed, mode, 188), breaks, spacing
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
