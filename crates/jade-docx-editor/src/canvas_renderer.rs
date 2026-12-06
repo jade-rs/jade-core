@@ -42372,10 +42372,7 @@ where
         let uses_bands = direction == TextDirection::TbRl
             && self.current_vertical_band().is_some()
             && self.vertical_footnote_extent.is_none();
-        if uses_bands
-            && !self.measuring_keep_next
-            && text.contains(breaks)
-        {
+        if uses_bands && !self.measuring_keep_next && text.contains(breaks) {
             use jade_docx_layout::line_wrap::run_styles_for_text_range;
 
             let mut start = 0;
@@ -42442,9 +42439,27 @@ where
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let grid_pitch = self.vertical_section_grid_pitch(paragraph_style);
+        let required_length = leading_indent + trailing_indent.max(0.0) + line_height;
+        let band_is_too_short = |renderer: &Self| {
+            uses_bands
+                && !renderer.measuring_keep_next
+                && renderer
+                    .current_vertical_band()
+                    .is_some_and(|(top, bottom)| bottom - top < required_length)
+                && renderer
+                    .column_layout
+                    .vertical_bands
+                    .iter()
+                    .any(|(top, bottom)| bottom - top >= required_length)
+        };
         let mut numbering = pending_numbering;
         let mut offset = 0usize;
         'rewrap: loop {
+            // A large authored indent can leave an unequal band with no room
+            // for even the first glyph. Continue in a band that can hold it.
+            while band_is_too_short(self) {
+                self.force_column_break()?;
+            }
             let column_length = writing_length(self);
             let adjusted_styles;
             let styles = if offset == 0 {
@@ -42522,7 +42537,8 @@ where
                 let (x, count) = self.place_vertical_columns(direction, pitch, same_pitch_count)?;
                 let rewrap_start = if uses_bands
                     && previous_band != (self.current_page_number, self.column_index)
-                    && (writing_length(self) - column_length).abs() > 0.01
+                    && (band_is_too_short(self)
+                        || (writing_length(self) - column_length).abs() > 0.01)
                 {
                     paragraph_layout
                         .vertical_column_start(drawn)
@@ -81302,6 +81318,35 @@ mod tests {
                 .map(|(start, _)| start)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn vertical_body_skips_a_band_shorter_than_the_paragraph_indent() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:ind w:left="2500"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>
+                <w:sectPr>
+                    <w:pgSz w:w="5000" w:h="8000"/>
+                    <w:pgMar w:left="100" w:right="100" w:top="100" w:bottom="100"/>
+                    <w:textDirection w:val="tbRl"/>
+                    <w:cols w:num="2" w:equalWidth="0">
+                        <w:col w:w="1800" w:space="120"/><w:col w:w="5000"/>
+                    </w:cols>
+                </w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer.render(&document, &options_for_seek_tests()).unwrap();
+
+        let painted = painted_at(&painter.ops(), &["甲"]);
+        assert_eq!(painted.len(), 1);
+        assert_eq!(renderer.current_page_number, 1);
+        assert_eq!(renderer.column_index, 1);
+        assert!(painted[0].2 >= points_to_px((100.0 + 1800.0 + 120.0 + 2500.0) / 20.0));
+        assert!(painted[0].2 < renderer.page_height);
     }
 
     #[test]
