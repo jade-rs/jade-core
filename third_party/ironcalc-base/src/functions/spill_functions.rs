@@ -121,6 +121,31 @@ fn col_key(data: &[Vec<ArrayNode>], j: usize) -> Vec<CellKey> {
     data.iter().map(|row| cell_key(&row[j])).collect()
 }
 
+fn unique_indices(data: &[Vec<ArrayNode>], by_col: bool, exactly_once: bool) -> Vec<usize> {
+    let count = if by_col { data[0].len() } else { data.len() };
+    let key = |index: usize| {
+        if by_col {
+            col_key(data, index)
+        } else {
+            row_key(&data[index])
+        }
+    };
+    if exactly_once {
+        let mut counts = HashMap::with_capacity(count);
+        for index in 0..count {
+            *counts.entry(key(index)).or_insert(0) += 1;
+        }
+        (0..count)
+            .filter(|&index| counts[&key(index)] == 1)
+            .collect()
+    } else {
+        let mut seen = HashSet::with_capacity(count);
+        (0..count)
+            .filter(|&index| seen.insert(key(index)))
+            .collect()
+    }
+}
+
 impl<'a> Model<'a> {
     /// Evaluate a node and convert the result to a 2-D array of ArrayNodes.
     /// Handles Range references, inline Arrays, and scalar values.
@@ -465,98 +490,73 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
+        let data = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![vec![ArrayNode::Empty]]),
+            value => self.array_from_result(value, cell),
         };
-
-        if data.is_empty() || data[0].is_empty() {
+        if data
+            .as_ref()
+            .is_ok_and(|data| data.first().is_none_or(Vec::is_empty))
+        {
             return CalcResult::Array(vec![]);
         }
 
-        let by_col: bool = if args.len() >= 2 {
-            match self.get_boolean(&args[1], cell) {
-                Ok(b) => b,
-                Err(e) => return e,
-            }
-        } else {
-            false
-        };
-
-        let exactly_once: bool = if args.len() >= 3 {
-            match self.get_boolean(&args[2], cell) {
-                Ok(b) => b,
-                Err(e) => return e,
-            }
-        } else {
-            false
-        };
-
-        if !by_col {
-            let num_rows = data.len();
-
-            // First pass: count how many times each row key appears.
-            let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::with_capacity(num_rows);
-            for row in &data {
-                *counts.entry(row_key(row)).or_insert(0) += 1;
-            }
-
-            // Second pass: collect rows in original order.
-            let result: Vec<Vec<ArrayNode>> = if exactly_once {
-                data.into_iter()
-                    .filter(|row| counts[&row_key(row)] == 1)
-                    .collect()
-            } else {
-                let mut seen: HashSet<Vec<CellKey>> = HashSet::with_capacity(num_rows);
-                data.into_iter()
-                    .filter(|row| seen.insert(row_key(row)))
-                    .collect()
+        let mut used_controls = false;
+        let mut selection = None;
+        let first = self.map_scalar_arguments(&args[1..], cell, |model, values| {
+            let data = match &data {
+                Ok(data) => data,
+                Err(error) => return error.clone(),
             };
-
-            if result.is_empty() {
-                return CalcResult::new_error(
-                    Error::CALC,
-                    cell,
-                    "UNIQUE found no matching rows".to_string(),
-                );
+            let mut controls = [false; 2];
+            for (control, value) in controls.iter_mut().zip(values) {
+                *control = match model.cast_to_bool(value.clone(), cell) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
             }
 
-            CalcResult::Array(result)
-        } else {
-            let num_cols = data[0].len();
-
-            // First pass: count how many times each column key appears.
-            let mut counts: HashMap<Vec<CellKey>, usize> = HashMap::with_capacity(num_cols);
-            for j in 0..num_cols {
-                *counts.entry(col_key(&data, j)).or_insert(0) += 1;
+            // When options spill, only the first valid slot gets a UNIQUE result.
+            if used_controls {
+                return CalcResult::EmptyCell;
             }
-
-            // Second pass: collect column indices in original order.
-            let result_cols: Vec<usize> = if exactly_once {
-                (0..num_cols)
-                    .filter(|&j| counts[&col_key(&data, j)] == 1)
-                    .collect()
-            } else {
-                let mut seen: HashSet<Vec<CellKey>> = HashSet::with_capacity(num_cols);
-                (0..num_cols)
-                    .filter(|&j| seen.insert(col_key(&data, j)))
-                    .collect()
+            used_controls = true;
+            let [by_col, exactly_once] = controls;
+            let indices = unique_indices(data, by_col, exactly_once);
+            let Some(&index) = indices.first() else {
+                return CalcResult::new_error(Error::CALC, cell, "UNIQUE found no matches".into());
             };
-
-            if result_cols.is_empty() {
-                return CalcResult::new_error(
-                    Error::CALC,
-                    cell,
-                    "UNIQUE found no matching columns".to_string(),
-                );
-            }
-
-            CalcResult::Array(
-                data.iter()
-                    .map(|row| result_cols.iter().map(|&c| row[c].clone()).collect())
-                    .collect(),
-            )
+            let first = if by_col {
+                &data[0][index]
+            } else {
+                &data[index][0]
+            };
+            selection = Some((by_col, indices));
+            array_node_to_calc_result(first, cell)
+        });
+        if matches!(first, CalcResult::Array(_)) {
+            return first;
         }
+        let (Ok(mut data), Some((by_col, indices))) = (data, selection) else {
+            return first;
+        };
+
+        let result = if by_col {
+            data.iter_mut()
+                .map(|row| {
+                    indices
+                        .iter()
+                        .map(|&index| std::mem::replace(&mut row[index], ArrayNode::Empty))
+                        .collect()
+                })
+                .collect()
+        } else {
+            indices
+                .into_iter()
+                .map(|index| std::mem::take(&mut data[index]))
+                .collect()
+        };
+        CalcResult::Array(result)
     }
 
     // ── FILTER ────────────────────────────────────────────────────────────────
