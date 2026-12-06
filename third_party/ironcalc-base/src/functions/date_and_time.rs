@@ -197,14 +197,20 @@ macro_rules! time_part_fn {
                 return CalcResult::new_args_number_error(cell);
             }
             self.map_scalar_values(&args[0], cell, |model, value| {
+                if let CalcResult::String(text) = &value {
+                    if let Some(seconds) = parse_time_component_text(text, model.locale) {
+                        return CalcResult::Number(($extract)(seconds) as f64);
+                    }
+                }
                 let value = match model.cast_to_number(value, cell) {
                     Ok(value) => value,
                     Err(error) => return error,
                 };
-                if !value.is_finite() || value < 0.0 {
+                let maximum = f64::from(crate::date_system::maximum_serial()) + 1.0;
+                if !(0.0..maximum).contains(&value) {
                     return CalcResult::new_error(Error::NUM, cell, "Invalid time".into());
                 }
-                CalcResult::Number(($extract)(value))
+                CalcResult::Number(($extract)(rounded_seconds_of_day(value)) as f64)
             })
         }
     };
@@ -213,7 +219,6 @@ macro_rules! time_part_fn {
 use crate::expressions::types::CellReferenceIndex;
 use crate::formatter::dates::date_to_serial_number;
 use crate::formatter::dates::DATE_OUT_OF_RANGE_MESSAGE;
-use crate::number_format::to_precision;
 use crate::{
     calc_result::CalcResult,
     expressions::parser::{ArrayNode, Node},
@@ -355,7 +360,7 @@ fn parse_time_string(text: &str) -> Option<f64> {
     None
 }
 
-fn parse_localized_date_time_string(text: &str, locale: &crate::locale::Locale) -> Option<f64> {
+fn localized_date_time_clock<'a>(text: &'a str, locale: &crate::locale::Locale) -> Option<&'a str> {
     let text = text.trim();
     let colon = text.find(':')?;
     // The whitespace immediately before the clock separates it from a date
@@ -363,7 +368,53 @@ fn parse_localized_date_time_string(text: &str, locale: &crate::locale::Locale) 
     let boundary = text[..colon].rfind(char::is_whitespace)?;
     let (date, clock) = text.split_at(boundary);
     parse_datevalue_text(date, locale).ok()?;
-    parse_time_string(clock.trim_start())
+    Some(clock.trim_start())
+}
+
+fn parse_time_component_text(text: &str, locale: &crate::locale::Locale) -> Option<i64> {
+    let text = text.trim();
+    let clock = localized_date_time_clock(text, locale).unwrap_or(text);
+    let serial = parse_component_clock_seconds(clock)
+        .map(|seconds| seconds / SECONDS_PER_DAY_F64)
+        .or_else(|| parse_time_string(clock))
+        .or_else(|| parse_time_string(text))?;
+    Some(rounded_seconds_of_day(serial))
+}
+
+fn rounded_seconds_of_day(serial: f64) -> i64 {
+    // Add half a second to the serial before discarding its whole days.
+    // Moving the addition across that subtraction changes half-second ties.
+    let fraction = (serial + 0.5 / SECONDS_PER_DAY_F64).fract();
+    (fraction * SECONDS_PER_DAY_F64) as i64 % i64::from(SECONDS_PER_DAY)
+}
+
+fn parse_component_clock_seconds(clock: &str) -> Option<f64> {
+    // A fractional clock with one colon is minutes and seconds. With two
+    // colons the first component is hours, which may extend past midnight.
+    let mut components = clock.split(':');
+    let first = components.next()?;
+    let second = components.next()?;
+    let (hours, minutes, seconds, elapsed_minutes) = match (components.next(), components.next()) {
+        (Some(seconds), None) => (first, second, seconds, false),
+        (None, None) if second.contains('.') => ("0", first, second, true),
+        (None, None) => (first, second, "0", false),
+        _ => return None,
+    };
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    if (!elapsed_minutes && minutes >= 60)
+        || !seconds
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    let seconds = seconds.parse::<f64>().ok()?;
+    if !(0.0..60.0).contains(&seconds) {
+        return None;
+    }
+    let seconds = (seconds * 1000.0).round() / 1000.0;
+    Some(f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
 }
 
 // Custom parser that handles time normalization like Excel does
@@ -1260,16 +1311,19 @@ impl<'a> Model<'a> {
             {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid time component".into());
             }
-            let total_seconds = hour.floor() * 3600.0 + minute.floor() * 60.0 + second.floor();
-            if total_seconds < 0.0 {
+            // Excel narrows the floored integers to signed 16-bit components
+            // after rejecting positive values above 32767.
+            let [hour, minute, second] =
+                [hour, minute, second].map(|component| i32::from(component.floor() as i32 as i16));
+            let total_seconds = hour * 3600 + minute * 60 + second;
+            if total_seconds < 0 {
                 return CalcResult::Error {
                     error: Error::NUM,
                     origin: cell,
                     message: "Invalid time".to_string(),
                 };
             }
-            let secs = total_seconds.rem_euclid(SECONDS_PER_DAY_F64);
-            CalcResult::Number(secs / SECONDS_PER_DAY_F64)
+            CalcResult::Number((f64::from(total_seconds) / SECONDS_PER_DAY_F64).fract())
         })
     }
 
@@ -1277,15 +1331,9 @@ impl<'a> Model<'a> {
     // Auto-generated TIME part helpers (HOUR / MINUTE / SECOND)
     // -----------------------------------------------------------------------
 
-    time_part_fn!(fn_hour, |v: f64| (v.rem_euclid(1.0) * 24.0).floor());
-    time_part_fn!(fn_minute, |v: f64| {
-        let total_seconds = (v.rem_euclid(1.0) * SECONDS_PER_DAY_F64).floor();
-        ((total_seconds / 60.0) as i64 % 60) as f64
-    });
-    time_part_fn!(fn_second, |v: f64| {
-        let total_seconds = to_precision(v.rem_euclid(1.0) * SECONDS_PER_DAY_F64, 15).floor();
-        (total_seconds as i64 % 60) as f64
-    });
+    time_part_fn!(fn_hour, |seconds: i64| seconds / 3600);
+    time_part_fn!(fn_minute, |seconds: i64| seconds / 60 % 60);
+    time_part_fn!(fn_second, |seconds: i64| seconds % 60);
 
     pub(crate) fn fn_timevalue(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
@@ -1296,9 +1344,9 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            match parse_time_string(&text)
-                .or_else(|| parse_localized_date_time_string(&text, model.locale))
-            {
+            match parse_time_string(&text).or_else(|| {
+                localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
+            }) {
                 Some(value) => CalcResult::Number(value),
                 None => CalcResult::Error {
                     error: Error::VALUE,

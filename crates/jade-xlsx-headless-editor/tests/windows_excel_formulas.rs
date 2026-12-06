@@ -169,6 +169,20 @@ fn month_shifts_match_windows_excel_in_the_1904_system() {
     ));
 }
 
+#[test]
+fn time_components_match_windows_excel_in_the_1900_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-1900.xlsx"
+    ));
+}
+
+#[test]
+fn time_components_match_windows_excel_in_the_1904_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
