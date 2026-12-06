@@ -681,6 +681,23 @@ def exact_mixed_picture_break_variants():
         yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
 
 
+def minimum_mixed_picture_break_variants():
+    rule = 'atLeast'
+    profiles = ((18,'baseline',28,'box'),(32,'center',28,'join-after'))
+    placements = (('leading','closing'),('between','closing'))
+    layouts = (('equal',None,184),('stepped',LAST_WIDE_PICTURE_COLUMN_WIDTHS,206))
+    space = 8
+    orders = (('column','page'), ('page','column'))
+    for (pitch,align,size,mode), where, (layout,widths,height), kinds in product(
+        profiles, placements, layouts, orders,
+    ):
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-{size}'
+        places = '-'.join('pre-pic' if mark == 'before-first-picture' else mark for mark in where)
+        label = 'min' if rule == 'atLeast' else rule
+        name = '-'.join(('word-windows-pic',label,str(pitch),align,str(size),mode,layout,places,*kinds,str(height)))
+        yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
