@@ -31148,32 +31148,35 @@ where
             minimum_picture_line
                 && ascent > paragraph_mark_font_box.map_or(line_height, |(ascent, _)| ascent)
         };
-        let line_heights = if minimum_picture_line {
-            Some(line_height_cache::LineHeights::Fresh(
-                lines
-                    .iter()
-                    .map(|line| {
-                        let bounds = line
-                            .content_box_px_with_paragraph_mark(None)
-                            .filter(|(ascent, _)| tall_minimum_picture(*ascent))
-                            .or_else(|| {
-                                line.content_box_px_with_paragraph_mark(paragraph_mark_font_box)
-                            });
-                        bounds.map_or(line_height, |(ascent, descent)| {
-                            line_height.max(ascent + descent)
+        let measure_line_heights = |renderer: &Self, wrapped: &Rc<[WrappedLine]>| {
+            if minimum_picture_line {
+                Some(line_height_cache::LineHeights::Fresh(
+                    wrapped
+                        .iter()
+                        .map(|line| {
+                            let bounds = line
+                                .content_box_px_with_paragraph_mark(None)
+                                .filter(|(ascent, _)| tall_minimum_picture(*ascent))
+                                .or_else(|| {
+                                    line.content_box_px_with_paragraph_mark(paragraph_mark_font_box)
+                                });
+                            bounds.map_or(line_height, |(ascent, descent)| {
+                                line_height.max(ascent + descent)
+                            })
                         })
-                    })
-                    .collect(),
-            ))
-        } else {
-            self.line_height_plan_cache.borrow_mut().heights(
-                &lines,
-                paragraph_style,
-                line_height,
-                paragraph_mark_font_box,
-                numbering_ascent,
-            )
+                        .collect(),
+                ))
+            } else {
+                renderer.line_height_plan_cache.borrow_mut().heights(
+                    wrapped,
+                    paragraph_style,
+                    line_height,
+                    paragraph_mark_font_box,
+                    numbering_ascent,
+                )
+            }
         };
+        let line_heights = measure_line_heights(self, &lines);
         let alignment_share = match paragraph_style.text_alignment.as_deref() {
             Some("top") => Some(0.0),
             Some("center") => Some(0.5),
@@ -31737,9 +31740,44 @@ where
                             .map_or(0.0, |borders| borders.incoming_divider_extent());
                         self.ensure_space(required)?;
                         if fixed_picture_break && flow != (self.current_page_number, self.column_index) {
-                            // Equal-width successors can use the measured fit.
+                            // Rewrap the bands through the authored break at the
+                            // successor's width before committing the move.
                             // A new page can split a prefix taller than a column.
-                            while same_column_width && self.current_page_number == flow.0 {
+                            while (same_column_width || can_probe_unequal_columns)
+                                && self.current_page_number == flow.0
+                            {
+                                let width_delta = self.current_column_width() - entry_column_width;
+                                let required = if width_delta.abs() <= COLUMN_EPS {
+                                    required
+                                } else {
+                                    let wrapped = self.wrap_text_into_lines_cached(
+                                        text,
+                                        run_styles,
+                                        base_x,
+                                        paragraph_style,
+                                        base_offset,
+                                        column_right_edge + width_delta,
+                                    )?;
+                                    let through_break = wrapped
+                                        .iter()
+                                        .position(|line| is_picture_break(line.break_kind))
+                                        .map_or(wrapped.len(), |index| index + 1);
+                                    let heights = measure_line_heights(self, &wrapped);
+                                    let height = wrapped[..through_break]
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(index, line)| {
+                                            let aligned = flexible_word_lines
+                                                .as_ref()
+                                                .and_then(|_| measure_flexible_word_line(self, line));
+                                            aligned.map_or_else(
+                                                || heights.as_ref().map_or(line_height, |h| h[index]),
+                                                |bounds| bounds.height,
+                                            )
+                                        })
+                                        .sum::<f64>();
+                                    height + prefix_padding
+                                };
                                 let column = self.column_index;
                                 self.ensure_space(required + opening)?;
                                 if self.column_index == column {
