@@ -362,30 +362,44 @@ impl Series {
                     value: CellValue::Text(text),
                     formula: None,
                     ..
-                }) => split_trailing_number(text),
+                }) => {
+                    let (prefix, digits, suffix) = split_trailing_number(text)?;
+                    let ordinal_rest = if prefix.is_empty() {
+                        ordinal_rest(digits, suffix)
+                    } else {
+                        None
+                    };
+                    Some((
+                        prefix,
+                        digits,
+                        ordinal_rest.unwrap_or(suffix),
+                        ordinal_rest.is_some(),
+                    ))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
         {
-            let (prefix, digits, suffix) = &counted[0];
-            if counted.iter().all(|(other_prefix, _, other_suffix)| {
-                other_prefix == prefix && other_suffix == suffix
-            }) {
+            let (prefix, digits, suffix, ordinal) = counted[0];
+            if counted
+                .iter()
+                .all(|&(other_prefix, _, other_suffix, other_ordinal)| {
+                    (other_prefix, other_suffix, other_ordinal) == (prefix, suffix, ordinal)
+                })
+            {
                 let numbers = counted
                     .iter()
-                    .map(|(_, digits, _)| digits.parse::<f64>().unwrap_or_default())
+                    .map(|(_, digits, _, _)| digits.parse::<f64>().unwrap_or_default())
                     .collect::<Vec<_>>();
                 let (intercept, slope) = match numbers.as_slice() {
                     [only] => (*only, 1.0),
                     _ => least_squares(&numbers),
                 };
                 return Series::Counting {
-                    prefix: prefix.clone(),
-                    suffix: suffix.clone(),
-                    ordinal: counted
-                        .iter()
-                        .all(|(_, digits, suffix)| ordinal_suffix(digits, suffix).is_some()),
-                    width: if digits.starts_with('0') && digits.len() > 1 {
+                    prefix: prefix.to_owned(),
+                    suffix: suffix.to_owned(),
+                    ordinal,
+                    width: if !ordinal && digits.starts_with('0') && digits.len() > 1 {
                         digits.len()
                     } else {
                         0
@@ -421,11 +435,11 @@ impl Series {
                 // Counting down goes through zero and back up: Excel keeps
                 // the minus sign out of `Item 1`, `Item 0`, `Item 1`.
                 let number = (intercept + slope * position as f64).round().abs() as u64;
-                let suffix = match ordinal_suffix("", suffix).filter(|_| *ordinal) {
-                    Some((ending, rest)) => format!("{}{rest}", ordinal_ending(number, ending)),
-                    None => suffix.clone(),
-                };
-                CellInput::Text(format!("{prefix}{number:0width$}{suffix}", width = *width))
+                let ending = if *ordinal { ordinal_ending(number) } else { "" };
+                CellInput::Text(format!(
+                    "{prefix}{number:0width$}{ending}{suffix}",
+                    width = *width
+                ))
             }
             Series::List {
                 list,
@@ -515,43 +529,22 @@ fn shows_a_day(code: &str) -> bool {
     !(lower.contains('h') || lower.contains('s'))
 }
 
-/// The English ordinal ending at the start of `suffix` after `digits`
-/// (`st` after `1`, `TH` after `4`), as typed, and what follows it; `None`
-/// when the suffix does not start with one or a letter runs on after it.
-/// With no digits, any of the four endings is taken.
-fn ordinal_suffix<'a>(digits: &str, suffix: &'a str) -> Option<(&'a str, &'a str)> {
+fn ordinal_rest<'a>(digits: &str, suffix: &'a str) -> Option<&'a str> {
     let ending = suffix.get(..2)?;
     let rest = &suffix[2..];
-    if rest.chars().next().is_some_and(char::is_alphabetic) {
-        return None;
-    }
-    let lower = ending.to_ascii_lowercase();
-    if !matches!(lower.as_str(), "st" | "nd" | "rd" | "th") {
-        return None;
-    }
-    if !digits.is_empty() {
-        let number = digits.parse::<u64>().ok()?;
-        if ordinal_ending(number, "") != lower {
-            return None;
-        }
-    }
-    Some((ending, rest))
+    let number = digits.parse().ok()?;
+    (ending.eq_ignore_ascii_case(ordinal_ending(number))
+        && (rest.is_empty() || rest.starts_with(' ')))
+    .then_some(rest)
 }
 
-/// `st`, `nd`, `rd` or `th` for `number`, in the case of `typed`'s first
-/// letter (upper when `typed` is upper case).
-fn ordinal_ending(number: u64, typed: &str) -> String {
-    let ending = match (number % 10, number % 100) {
+fn ordinal_ending(number: u64) -> &'static str {
+    match (number % 10, number % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",
         (2, _) => "nd",
         (3, _) => "rd",
         _ => "th",
-    };
-    if !typed.is_empty() && typed.chars().all(|c| c.is_ascii_uppercase()) {
-        ending.to_ascii_uppercase()
-    } else {
-        ending.to_string()
     }
 }
 
@@ -588,7 +581,7 @@ fn round_to_15_digits(value: f64) -> f64 {
 
 /// `Item 12` → `("Item ", "12", "")`, splitting at the last run of ASCII
 /// digits; `None` when there is no number to count.
-fn split_trailing_number(text: &str) -> Option<(String, String, String)> {
+fn split_trailing_number(text: &str) -> Option<(&str, &str, &str)> {
     let end = text.rfind(|c: char| c.is_ascii_digit())? + 1;
     // The character before the digits may be several bytes wide (`第3回`).
     let start = text[..end]
@@ -600,9 +593,5 @@ fn split_trailing_number(text: &str) -> Option<(String, String, String)> {
     if end - start > 15 {
         return None;
     }
-    Some((
-        text[..start].to_string(),
-        text[start..end].to_string(),
-        text[end..].to_string(),
-    ))
+    Some((&text[..start], &text[start..end], &text[end..]))
 }

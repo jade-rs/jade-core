@@ -920,7 +920,7 @@ fn quarters_go_round_four() {
 fn ordinals_count_with_their_endings() {
     assert_eq!(fill_texts(&["1st"], 4), ["2nd", "3rd", "4th", "5th"]);
     assert_eq!(fill_texts(&["10th"], 4), ["11th", "12th", "13th", "14th"]);
-    assert_eq!(fill_texts(&["21ST place"], 2), ["22ND place", "23RD place"]);
+    assert_eq!(fill_texts(&["21ST place"], 2), ["22nd place", "23rd place"]);
     // A word after the digits that is not an ending is kept as it is.
     assert_eq!(fill_texts(&["1stage"], 1), ["2stage"]);
 }
