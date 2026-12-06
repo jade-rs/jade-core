@@ -2040,6 +2040,7 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-line-edge-keep-lines-no-widow-kept',
         'ptab-kept-flow-equal',
         'ptab-kept-flow-right-margin-uneven',
+        'ptab-kept-room-right-signed',
         'ptab-kept-flow-right-hang-wide-mid',
         'ptab-kept-room-right-hang-margin',
         'ptab-kept-room-right-hang-indent',
@@ -2490,6 +2491,8 @@ def check_bordered_proportional_pictures(
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
     print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-room-right-signed', '51d643e0f687d2b7a2fe186a1dca6802f72ca60360c91a099b65d0309fcf3929',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-room-right-signed'))),
         ('proportional-picture-border-mix-ptab-kept-flow-right-hang-wide-mid', 'a23a2405706904314cd3276ad7369ab42e948962fedeb7df0fdff1585155b034',
          (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-hang-wide-mid'))),
         ('proportional-picture-border-mix-ptab-kept-room-right-hang-margin', '561c75bac7ecdb25f7359eb9e4d528d39ee5b5ae3080245d0a0d1635a52ae2ff',
