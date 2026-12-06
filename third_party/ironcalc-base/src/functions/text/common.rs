@@ -16,7 +16,6 @@ use crate::{
         util::wildcard_regex_pattern,
     },
     model::Model,
-    number_format::to_precision,
 };
 
 enum DelimitedPart {
@@ -614,7 +613,7 @@ impl<'a> Model<'a> {
         })
     }
     pub(crate) fn fn_lower(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.apply_text_unary(args, cell, super::util::excel_lowercase)
+        self.apply_text_unary(args, cell, super::case_mapping::excel_lowercase)
     }
 
     /// Applies a single-argument string transform element-wise.
@@ -664,7 +663,7 @@ impl<'a> Model<'a> {
         })
     }
     pub(crate) fn fn_upper(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.apply_text_unary(args, cell, |s| s.to_uppercase())
+        self.apply_text_unary(args, cell, super::case_mapping::excel_uppercase)
     }
 
     /// Evaluates a LEFT/RIGHT/MID argument into a scalar value or a 2-D array of
@@ -1127,12 +1126,7 @@ impl<'a> Model<'a> {
             let (Some(left), Some(right)) = (left.elem(i, j), right.elem(i, j)) else {
                 return Err(Error::NA);
             };
-            let equal = if let (ArrayNode::Number(left), ArrayNode::Number(right)) = (left, right) {
-                // Retain the scalar comparison's 15-digit numeric precision.
-                to_precision(*left, 15) == to_precision(*right, 15)
-            } else {
-                array_node_to_string(left)? == array_node_to_string(right)?
-            };
+            let equal = array_node_to_string(left)? == array_node_to_string(right)?;
             Ok(ArrayNode::Boolean(equal))
         })
     }

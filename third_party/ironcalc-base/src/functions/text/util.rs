@@ -1,40 +1,6 @@
 use std::{borrow::Cow, ops::Range};
 
-fn excel_lowercase_chars(text: &str) -> impl Iterator<Item = (usize, char, char)> + '_ {
-    let mut chars = text.char_indices().peekable();
-    std::iter::from_fn(move || {
-        let (offset, original) = chars.next()?;
-        let lower = match original {
-            'Σ' if chars.peek().is_none_or(|(_, next)| {
-                matches!(
-                    *next,
-                    '\t' | '\n' | '\r'
-                        | ' '..='\''
-                        | '+'..='/'
-                        | ':'..='@'
-                        | '['..=']'
-                        | '_'
-                        | '{'..='}'
-                )
-            }) =>
-            {
-                'ς'
-            }
-            'K' | 'ẞ' => original,
-            other => other.to_lowercase().next().unwrap_or(other),
-        };
-        Some((offset, original, lower))
-    })
-}
-
-pub(super) fn excel_lowercase(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_ascii_lowercase();
-    }
-    excel_lowercase_chars(text)
-        .map(|(_, _, lower)| lower)
-        .collect()
-}
+use super::case_mapping::{excel_lowercase, excel_lowercase_chars};
 
 /// Comparison text retains offsets to its source when case conversion changes
 /// a character's UTF-8 width.

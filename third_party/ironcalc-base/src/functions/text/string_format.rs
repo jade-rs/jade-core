@@ -156,7 +156,7 @@ impl<'a> Model<'a> {
     }
     /// PROPER(text) — Converts text to title case (first letter of each word uppercase).
     pub(crate) fn fn_proper(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.apply_text_unary(args, cell, proper_case)
+        self.apply_text_unary(args, cell, super::case_mapping::proper_case)
     }
 
     /// REPLACE(old_text, start_num, num_chars, new_text)
@@ -214,25 +214,6 @@ impl<'a> Model<'a> {
         })
     }
 }
-fn proper_case(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut capitalize_next = true;
-    for c in s.chars() {
-        if c.is_alphabetic() {
-            if capitalize_next {
-                result.extend(c.to_uppercase());
-                capitalize_next = false;
-            } else {
-                result.extend(c.to_lowercase());
-            }
-        } else {
-            result.push(c);
-            capitalize_next = true;
-        }
-    }
-    result
-}
-
 fn parse_numbervalue(
     text: String,
     decimal_sep: String,
