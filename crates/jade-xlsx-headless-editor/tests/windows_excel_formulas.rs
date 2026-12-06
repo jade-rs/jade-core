@@ -395,6 +395,13 @@ fn pivotby_inferred_value_headers_match_windows_excel() {
     ));
 }
 
+#[test]
+fn pivotby_value_sorting_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-value-sorting.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
