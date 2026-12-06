@@ -34,7 +34,11 @@ fn sort_key_cmp(
             let key_a = array_node_to_calc_result(a, cell);
             let key_b = array_node_to_calc_result(b, cell);
             let cmp = compare_values(&key_a, &key_b);
-            if ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) }
+            if ascending {
+                cmp.cmp(&0)
+            } else {
+                0.cmp(&cmp)
+            }
         }
     }
 }
@@ -1598,7 +1602,7 @@ impl<'a> Model<'a> {
             row.resize(key_width + across.len() * value_width, blank());
             out.push(row);
         }
-        for level in 0..depth {
+        for (level, _) in columns[0].iter().enumerate() {
             let mut row = vec![blank(); key_width];
             for column in &across {
                 let label = if level < column.depth {
