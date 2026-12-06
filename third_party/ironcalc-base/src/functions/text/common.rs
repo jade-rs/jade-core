@@ -302,19 +302,14 @@ fn mid_element(
     if length < 0.0 {
         return Err(Error::VALUE);
     }
-    let start_num = start.floor() as usize;
+    let offset = start.floor() as usize - 1;
     let num_chars = length.floor() as usize;
-    let mut result = String::new();
-    let mut count: usize = 0;
-    for (index, ch) in s.chars().enumerate() {
-        if count >= num_chars {
-            break;
-        }
-        if index + 1 >= start_num {
-            result.push(ch);
-            count += 1;
-        }
-    }
+    let result = if model.calculation.utf16_text_indices {
+        let units: Vec<_> = s.encode_utf16().skip(offset).take(num_chars).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        s.chars().skip(offset).take(num_chars).collect()
+    };
     Ok(ArrayNode::String(result))
 }
 

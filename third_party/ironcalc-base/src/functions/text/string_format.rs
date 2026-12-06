@@ -191,16 +191,21 @@ impl<'a> Model<'a> {
                 return Err(Error::VALUE);
             }
             let new = array_node_to_string(values[3])?;
-            let chars: Vec<_> = old.chars().collect();
-            let start = (start - 1.0).min(chars.len() as f64) as usize;
-            let count = count.min(chars.len() as f64) as usize;
-            let end = start.saturating_add(count).min(chars.len());
-            let result: String = chars[..start]
-                .iter()
-                .copied()
-                .chain(new.chars())
-                .chain(chars[end..].iter().copied())
-                .collect();
+            let offset = start as usize - 1;
+            let count = count as usize;
+            let result = if self.calculation.utf16_text_indices {
+                let mut units: Vec<_> = old.encode_utf16().collect();
+                let start = offset.min(units.len());
+                let end = start.saturating_add(count).min(units.len());
+                units.splice(start..end, new.encode_utf16());
+                String::from_utf16_lossy(&units)
+            } else {
+                let mut chars: Vec<_> = old.chars().collect();
+                let start = offset.min(chars.len());
+                let end = start.saturating_add(count).min(chars.len());
+                chars.splice(start..end, new.chars());
+                chars.into_iter().collect()
+            };
             if result.encode_utf16().count() > 32767 {
                 return Err(Error::VALUE);
             }
