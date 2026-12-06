@@ -1169,7 +1169,7 @@ def picture_position_tab_flow_control_variants(kind):
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
                 (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
-                'right', 'margin', flow, 'With pictures' + text, True, True,
+                'right', 'margin', flow, 'With pictures' + text, True, True, None,
             )
         return
     mixed_height = {'kept-flow-wide-mixed': 178, 'kept-flow-room-mixed': 196}.get(kind)
@@ -1183,7 +1183,7 @@ def picture_position_tab_flow_control_variants(kind):
             seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
             yield (
                 (name, seed, border, mixed_height), (4440, 4560, 7440), (640, rule),
-                'center', 'margin', flow, 'With pictures' + text, True, True,
+                'center', 'margin', flow, 'With pictures' + text, True, True, None,
             )
         return
     special_spaces = {
@@ -1198,6 +1198,8 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-right-indent-blanks': (('plain', ''), ('ascii', '   ')),
         'kept-flow-right-uneven-indent': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
         'kept-flow-center-uneven-indent': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
+        'kept-flow-left-uneven-indent': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
+        'kept-flow-right-single-indent': (('left', '\u2002\u2003\u2002'), ('right', '\u2002\u2003\u2002')),
         'kept-line-right-indent': (
             ('plain', ''), ('ascii', '   '),
             ('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0'),
@@ -1207,24 +1209,33 @@ def picture_position_tab_flow_control_variants(kind):
         reference = 'indent' if kind in (
             'kept-flow-center-indent', 'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
+            'kept-flow-left-uneven-indent',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
             'kept-flow-left-space-mix': 'left',
+            'kept-flow-left-uneven-indent': 'left',
             'kept-flow-right-ascii-mix': 'right',
             'kept-flow-right-indent': 'right',
             'kept-flow-right-indent-blanks': 'right',
             'kept-flow-right-uneven-indent': 'right',
+            'kept-flow-right-single-indent': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
         breaks = ('textWrapping',) if kind == 'kept-line-right-indent' else ('column', 'page')
+        default_indents = (240, 360) if reference == 'indent' else None
+        if kind in (
+            'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent', 'kept-flow-left-uneven-indent',
+        ):
+            default_indents = (360, 240)
+        indents_by_label = {'left': (240, 0), 'right': (0, 360)} if kind == 'kept-flow-right-single-indent' else {}
         for flow, height, (label, blank) in product(breaks, (178, 196), special_spaces):
             flow_name = 'line' if flow == 'textWrapping' else flow
             name = f'word-windows-pic-ptab-{kind}-{flow_name}-{height}-{label}'
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
                 (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
-                tab, reference, flow, 'With pictures' + blank, True, True,
+                tab, reference, flow, 'With pictures' + blank, True, True, indents_by_label.get(label, default_indents),
             )
         return
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
@@ -1244,7 +1255,7 @@ def picture_position_tab_flow_control_variants(kind):
                 name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
                 yield (
                     (name, seed, border, height), (4440, 4440, 4440), (640, rule),
-                    'left', 'margin', flow, 'With pictures   ', True, True,
+                    'left', 'margin', flow, 'With pictures   ', True, True, None,
                 )
             continue
         if kind in ('kept-flow-wide-last-room', 'kept-flow-wide-last-indent'):
@@ -1253,7 +1264,7 @@ def picture_position_tab_flow_control_variants(kind):
                 name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
                 yield (
                     (name, seed, border, height), widths, (640, rule), 'center',
-                    reference, flow, 'With pictures   ', True, True,
+                    reference, flow, 'With pictures   ', True, True, (240, 360) if reference == 'indent' else None,
                 )
             continue
         if blank_length_height is not None:
@@ -1261,7 +1272,7 @@ def picture_position_tab_flow_control_variants(kind):
                 name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{spaces}'
                 yield (
                     (name, seed, border, blank_length_height), widths, (640, rule), 'center',
-                    'margin', flow, 'With pictures' + ' ' * spaces, True, True,
+                    'margin', flow, 'With pictures' + ' ' * spaces, True, True, None,
                 )
             continue
         if kind == 'left-breaks':
@@ -1293,7 +1304,7 @@ def picture_position_tab_flow_control_variants(kind):
             name = f'word-windows-pic-ptab-{kind}-{profile}-{label}'
             yield (
                 (name, seed, border, 178), widths, (640, rule), tab, reference,
-                break_type, 'With pictures' + trailing, keep_lines, no_widow,
+                break_type, 'With pictures' + trailing, keep_lines, no_widow, (240, 360) if reference == 'indent' else None,
             )
 
 
@@ -1307,15 +1318,12 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-left-space-mix', 'kept-flow-right-ascii-mix',
         'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
         'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
+        'kept-flow-left-uneven-indent', 'kept-flow-right-single-indent',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
-        case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
-        side_indents = {
-            'kept-flow-right-uneven-indent': (360, 240),
-            'kept-flow-center-uneven-indent': (360, 240),
-        }.get(kind, (240, 360) if reference == 'indent' else None)
+        case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow, side_indents = variant
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
             uniform_columns=kind == 'kept-flow-equal',
