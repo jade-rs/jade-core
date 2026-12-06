@@ -842,7 +842,7 @@ impl<'a> Model<'a> {
         let delimiters = self.collect_text_delimiters(delimiter, cell);
         let mut operands = vec![args[0].clone()];
         operands.extend_from_slice(&args[2..]);
-        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values| {
+        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, _| {
             model
                 .text_delimited_scalar(values, &delimiters, delimiter_is_list, cell, &part)
                 .unwrap_or_else(|error| error)

@@ -5,9 +5,16 @@ use crate::{
 };
 
 use super::lookup_and_reference::{
+    array_node_to_calc_result,
     xmatch::{find_match, MatchVector},
     LookupTable,
 };
+
+struct XlookupPlan {
+    keys: MatchVector,
+    output: LookupTable,
+    vertical: bool,
+}
 
 impl<'a> Model<'a> {
     /// The XLOOKUP function searches a range or an array, and then returns the item corresponding
@@ -40,45 +47,72 @@ impl<'a> Model<'a> {
         if args.len() < 3 || args.len() > 6 {
             return CalcResult::new_args_number_error(cell);
         }
-        let lookup_value = self.evaluate_node_in_context(&args[0], cell);
-        if lookup_value.is_error() {
-            return lookup_value;
+        let mut operands = vec![args[0].clone()];
+        operands.extend(args.iter().skip(4).cloned());
+        let mut plan = None;
+        let mut fallback = None;
+        let mut blank_fallback = false;
+        let result = self.map_scalar_arguments_with_references(
+            &operands,
+            cell,
+            true,
+            |model, values, lifted| {
+                let lookup_value = &values[0];
+                if lookup_value.is_error() {
+                    return lookup_value.clone();
+                }
+                let match_mode = match model.lookup_match_mode(values.get(1), cell) {
+                    Ok(mode) => mode,
+                    Err(error) => return error,
+                };
+                let search_mode = match model.lookup_search_mode(values.get(2), cell) {
+                    Ok(mode) => mode,
+                    Err(error) => return error,
+                };
+                let plan = match plan.get_or_insert_with(|| model.xlookup_plan(args, cell)) {
+                    Ok(plan) => plan,
+                    Err(error) => return error.clone(),
+                };
+                match find_match(lookup_value, &plan.keys, search_mode, match_mode, cell) {
+                    Ok(Some(index)) => plan.result_at(model, index as i32, cell, lifted),
+                    Ok(None) => {
+                        let value = fallback.get_or_insert_with(|| {
+                            model.xlookup_fallback(args.get(3), cell, lifted)
+                        });
+                        blank_fallback |= lifted && matches!(value, CalcResult::EmptyCell);
+                        value.clone()
+                    }
+                    Err(error) => error,
+                }
+            },
+        );
+        if blank_fallback {
+            CalcResult::new_error(Error::CALC, cell, "Blank fallback in lookup array".into())
+        } else {
+            result
         }
-        let match_value = args
-            .get(4)
-            .map(|arg| self.evaluate_node_in_context(arg, cell));
-        let match_mode = match self.lookup_match_mode(match_value.as_ref(), cell) {
-            Ok(mode) => mode,
-            Err(error) => return error,
-        };
-        let search_value = args
-            .get(5)
-            .map(|arg| self.evaluate_node_in_context(arg, cell));
-        let search_mode = match self.lookup_search_mode(search_value.as_ref(), cell) {
-            Ok(mode) => mode,
-            Err(error) => return error,
-        };
-        let lookup = match lookup_table(self.evaluate_node_in_context(&args[1], cell), cell) {
-            Ok(table) => table,
-            Err(error) => return error,
-        };
+    }
+
+    fn xlookup_plan(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<XlookupPlan, CalcResult> {
+        let lookup = lookup_table(self.evaluate_node_in_context(&args[1], cell), cell)?;
         let (lookup_rows, lookup_columns) = (lookup.rows(), lookup.columns());
         if lookup_rows <= 0
             || lookup_columns <= 0
             || (lookup_rows > 1 && lookup_columns > 1)
             || !rectangular(&lookup)
         {
-            return CalcResult::new_error(
+            return Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
                 "Lookup array must be a vector".into(),
-            );
+            ));
         }
 
-        let output = match lookup_table(self.evaluate_node_in_context(&args[2], cell), cell) {
-            Ok(table) => table,
-            Err(error) => return error,
-        };
+        let output = lookup_table(self.evaluate_node_in_context(&args[2], cell), cell)?;
         let (return_rows, return_columns) = (output.rows(), output.columns());
         let vertical =
             lookup_columns == 1 && (lookup_rows > 1 || (return_rows == 1 && return_columns > 1));
@@ -88,22 +122,15 @@ impl<'a> Model<'a> {
             || (vertical && return_rows != lookup_rows)
             || (!vertical && return_columns != lookup_columns)
         {
-            return CalcResult::new_error(
+            return Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
                 "Lookup and return arrays must have the same length along the lookup axis".into(),
-            );
+            ));
         }
-        let wrap_scalar =
-            matches!(lookup, LookupTable::Array(_)) || matches!(output, LookupTable::Array(_));
 
         let keys = match &lookup {
-            LookupTable::Range { left, right } => {
-                match self.lookup_match_range(*left, *right, cell) {
-                    Ok(keys) => keys,
-                    Err(error) => return error,
-                }
-            }
+            LookupTable::Range { left, right } => self.lookup_match_range(*left, *right, cell)?,
             _ => {
                 let length = if vertical {
                     lookup_rows
@@ -116,29 +143,50 @@ impl<'a> Model<'a> {
                 }))
             }
         };
-        let index = match find_match(&lookup_value, &keys, search_mode, match_mode, cell) {
-            Ok(Some(index)) => index as i32,
-            Ok(None) => {
-                let fallback = args
-                    .get(3)
-                    .map(|arg| self.evaluate_node_in_context(arg, cell));
-                return match fallback {
-                    None | Some(CalcResult::EmptyArg) => {
-                        CalcResult::new_error(Error::NA, cell, "Not found".into())
-                    }
-                    Some(value) => array_scalar(value, wrap_scalar),
-                };
-            }
-            Err(error) => return error,
-        };
+        Ok(XlookupPlan {
+            keys,
+            output,
+            vertical,
+        })
+    }
 
-        let (row, column, height, width) = if vertical {
-            (index, 0, 1, return_columns)
+    fn xlookup_fallback(
+        &mut self,
+        argument: Option<&Node>,
+        cell: CellReferenceIndex,
+        lifted: bool,
+    ) -> CalcResult {
+        match argument.map(|arg| self.evaluate_node_in_context(arg, cell)) {
+            None | Some(CalcResult::EmptyArg) => {
+                CalcResult::new_error(Error::NA, cell, "Not found".into())
+            }
+            Some(CalcResult::Range { left, .. }) if lifted => self.evaluate_cell(left),
+            Some(CalcResult::Array(rows)) if lifted => rows
+                .first()
+                .and_then(|row| row.first())
+                .map_or(CalcResult::EmptyCell, |value| {
+                    array_node_to_calc_result(value, cell)
+                }),
+            Some(value) => value,
+        }
+    }
+}
+
+impl XlookupPlan {
+    fn result_at(
+        &self,
+        model: &mut Model,
+        index: i32,
+        cell: CellReferenceIndex,
+        lifted: bool,
+    ) -> CalcResult {
+        let (row, column, height, width) = if self.vertical {
+            (index, 0, 1, self.output.columns())
         } else {
-            (0, index, return_rows, 1)
+            (0, index, self.output.rows(), 1)
         };
-        if height == 1 && width == 1 {
-            return array_scalar(output.get(self, row, column, cell), wrap_scalar);
+        if lifted || height == 1 && width == 1 {
+            return self.output.get(model, row, column, cell);
         }
         if let Some((error, message)) = super::check_array_size(height as usize, width as usize) {
             return CalcResult::new_error(error, cell, message);
@@ -147,7 +195,7 @@ impl<'a> Model<'a> {
             (row..row + height)
                 .map(|r| {
                     (column..column + width)
-                        .map(|c| calc_result_to_array_node(output.get(self, r, c, cell)))
+                        .map(|c| calc_result_to_array_node(self.output.get(model, r, c, cell)))
                         .collect()
                 })
                 .collect(),
@@ -159,19 +207,6 @@ fn rectangular(table: &LookupTable) -> bool {
     match table {
         LookupTable::Range { .. } | LookupTable::Scalar(_) => true,
         LookupTable::Array(rows) => rows.iter().all(|row| row.len() == table.columns() as usize),
-    }
-}
-
-fn array_scalar(value: CalcResult, wrap_scalar: bool) -> CalcResult {
-    if wrap_scalar
-        && matches!(
-            value,
-            CalcResult::Number(_) | CalcResult::String(_) | CalcResult::Boolean(_)
-        )
-    {
-        CalcResult::Array(vec![vec![calc_result_to_array_node(value)]])
-    } else {
-        value
     }
 }
 

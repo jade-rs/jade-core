@@ -188,19 +188,23 @@ impl<'a> Model<'a> {
         &mut self,
         nodes: &[Node],
         cell: CellReferenceIndex,
-        map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+        mut map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
     ) -> CalcResult {
-        self.map_scalar_arguments_with_references(nodes, cell, false, map)
+        self.map_scalar_arguments_with_references(nodes, cell, false, |model, values, _| {
+            map(model, values)
+        })
     }
 
     /// Lift scalar arguments, optionally treating a one-cell reference as a
     /// scalar while keeping an explicit 1×1 array an array.
+    /// The callback receives whether any operand is lifted so it can produce one
+    /// result per output position instead of returning a nested array.
     pub(crate) fn map_scalar_arguments_with_references(
         &mut self,
         nodes: &[Node],
         cell: CellReferenceIndex,
         scalar_singleton_references: bool,
-        mut map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+        mut map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
     ) -> CalcResult {
         let mut values = Vec::with_capacity(nodes.len());
         let (mut rows, mut columns) = (1, 1);
@@ -228,7 +232,7 @@ impl<'a> Model<'a> {
             values.push(value);
         }
         if !has_array {
-            return map(self, &values);
+            return map(self, &values, false);
         }
         if let Some((error, message)) = crate::functions::check_array_size(rows, columns) {
             return CalcResult::new_error(error, cell, message);
@@ -263,7 +267,7 @@ impl<'a> Model<'a> {
                     };
                     elements.push(value);
                 }
-                output.push(calc_result_to_array_node(map(self, &elements)));
+                output.push(calc_result_to_array_node(map(self, &elements, true)));
             }
             result.push(output);
         }
