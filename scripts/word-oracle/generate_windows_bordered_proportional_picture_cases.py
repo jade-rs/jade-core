@@ -305,6 +305,49 @@ def mixed_picture_keep_variants():
         yield (name, seed, mode, height), where, kinds, False
 
 
+def equal_column_mixed_picture_pagination_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('widow-off', 'join-after'), ('keep-lines', 'box'), ('keep-next-after', 'join-after'))
+    for (setting, mode), where, kinds in product(
+        profiles, ('between', 'closing'), (('column', 'page'), ('page', 'column')),
+    ):
+        widow_off = setting == 'widow-off'
+        seed = base if widow_off else f'{base}-{setting}-page-153'
+        name = '-'.join(('word-windows-picture-equal', setting, mode, where, *kinds, '188'))
+        yield (name, seed, mode, 188), where, kinds, widow_off
+
+
+def mixed_picture_keep_boundary_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (
+        ('keep-lines', 'box', 'between'), ('keep-lines', 'box', 'closing'),
+        ('keep-next-after', 'join-after', 'leading'), ('keep-next-after', 'join-after', 'closing'),
+    )
+    for (setting, mode, where), height, kinds in product(
+        profiles, (176, 192), (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture-stepped', setting, mode, where, *kinds, str(height)))
+        yield (name, f'{base}-{setting}-page-153', mode, height), where, kinds
+
+
+def mixed_picture_leading_join_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for height, kinds in product((168, 176), (('column', 'page'), ('page', 'column'))):
+        name = '-'.join(('word-windows-picture-stepped-join-after-leading', *kinds, str(height)))
+        yield (name, seed, 'join-after', height), 'leading', kinds
+
+
+def mixed_picture_keep_text_prefix_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for (setting, mode), height, kinds in product(
+        (('keep-lines', 'box'), ('keep-next-after', 'join-after')),
+        (168, 205), (('column', 'page'), ('page', 'column')),
+    ):
+        where = 'before-first-picture'
+        name = '-'.join(('word-windows-picture-stepped', setting, mode, where, *kinds, str(height)))
+        yield (name, f'{base}-{setting}-page-153', mode, height), where, kinds
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -314,8 +357,9 @@ def insert_picture_column_break(xml, where, count=1, kinds=None):
     else:
         pictures = tuple(re.finditer(r'<wp:inline(?=[\s>])', xml[picture_text:paragraph_end]))
         assert len(pictures) == 2
-        if where == 'between':
-            offset = xml.rindex('<w:r>', property_end, picture_text + pictures[1].start())
+        if where in ('before-first-picture', 'between'):
+            picture = pictures[0 if where == 'before-first-picture' else 1]
+            offset = xml.rindex('<w:r>', property_end, picture_text + picture.start())
         else:
             offset = xml.rindex('<w:r>', property_end, xml.index(' Closing ', picture_text, paragraph_end))
     marks = ''.join(
