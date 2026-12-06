@@ -290,6 +290,13 @@ fn array_string_rendering_and_scalar_transposition_match_windows_excel() {
     ));
 }
 
+#[test]
+fn array_selectors_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-array-selectors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
