@@ -16,6 +16,13 @@ struct XlookupPlan {
     vertical: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ResultMode {
+    Value,
+    LiftedValue,
+    Reference,
+}
+
 impl<'a> Model<'a> {
     /// The XLOOKUP function searches a range or an array, and then returns the item corresponding
     /// to the first match it finds. If no match exists, then XLOOKUP can return the closest (approximate) match.
@@ -44,6 +51,15 @@ impl<'a> Model<'a> {
     ///   * -2 - Perform a binary search that relies on lookup_array being sorted
     ///     in descending order. If not sorted, invalid results will be returned.
     pub(crate) fn fn_xlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.xlookup(args, cell, false)
+    }
+
+    pub(crate) fn xlookup(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
         if args.len() < 3 || args.len() > 6 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -69,15 +85,21 @@ impl<'a> Model<'a> {
                     Ok(mode) => mode,
                     Err(error) => return error,
                 };
-                let plan = match plan.get_or_insert_with(|| model.xlookup_plan(args, cell)) {
-                    Ok(plan) => plan,
-                    Err(error) => return error.clone(),
+                let result_mode = match (lifted, preserve_reference) {
+                    (true, _) => ResultMode::LiftedValue,
+                    (false, true) => ResultMode::Reference,
+                    (false, false) => ResultMode::Value,
                 };
+                let plan =
+                    match plan.get_or_insert_with(|| model.xlookup_plan(args, cell, result_mode)) {
+                        Ok(plan) => plan,
+                        Err(error) => return error.clone(),
+                    };
                 match find_match(lookup_value, &plan.keys, search_mode, match_mode, cell) {
-                    Ok(Some(index)) => plan.result_at(model, index as i32, cell, lifted),
+                    Ok(Some(index)) => plan.result_at(model, index as i32, cell, result_mode),
                     Ok(None) => {
                         let value = fallback.get_or_insert_with(|| {
-                            model.xlookup_fallback(args.get(3), cell, lifted)
+                            model.xlookup_fallback(args.get(3), cell, result_mode)
                         });
                         blank_fallback |= lifted && matches!(value, CalcResult::EmptyCell);
                         value.clone()
@@ -97,6 +119,7 @@ impl<'a> Model<'a> {
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
+        result_mode: ResultMode,
     ) -> Result<XlookupPlan, CalcResult> {
         let lookup = lookup_table(self.evaluate_node_in_context(&args[1], cell), cell)?;
         let (lookup_rows, lookup_columns) = (lookup.rows(), lookup.columns());
@@ -112,7 +135,12 @@ impl<'a> Model<'a> {
             ));
         }
 
-        let output = lookup_table(self.evaluate_node_in_context(&args[2], cell), cell)?;
+        let output = if matches!(result_mode, ResultMode::Reference) {
+            self.evaluate_node_with_reference(&args[2], cell)
+        } else {
+            self.evaluate_node_in_context(&args[2], cell)
+        };
+        let output = lookup_table(output, cell)?;
         let (return_rows, return_columns) = (output.rows(), output.columns());
         let vertical =
             lookup_columns == 1 && (lookup_rows > 1 || (return_rows == 1 && return_columns > 1));
@@ -154,14 +182,25 @@ impl<'a> Model<'a> {
         &mut self,
         argument: Option<&Node>,
         cell: CellReferenceIndex,
-        lifted: bool,
+        result_mode: ResultMode,
     ) -> CalcResult {
-        match argument.map(|arg| self.evaluate_node_in_context(arg, cell)) {
+        let argument = argument.map(|arg| {
+            if matches!(result_mode, ResultMode::Reference) {
+                self.evaluate_node_with_reference(arg, cell)
+            } else {
+                self.evaluate_node_in_context(arg, cell)
+            }
+        });
+        match argument {
             None | Some(CalcResult::EmptyArg) => {
                 CalcResult::new_error(Error::NA, cell, "Not found".into())
             }
-            Some(CalcResult::Range { left, .. }) if lifted => self.evaluate_cell(left),
-            Some(CalcResult::Array(rows)) if lifted => rows
+            Some(CalcResult::Range { left, .. })
+                if matches!(result_mode, ResultMode::LiftedValue) =>
+            {
+                self.evaluate_cell(left)
+            }
+            Some(CalcResult::Array(rows)) if matches!(result_mode, ResultMode::LiftedValue) => rows
                 .first()
                 .and_then(|row| row.first())
                 .map_or(CalcResult::EmptyCell, |value| {
@@ -178,14 +217,29 @@ impl XlookupPlan {
         model: &mut Model,
         index: i32,
         cell: CellReferenceIndex,
-        lifted: bool,
+        result_mode: ResultMode,
     ) -> CalcResult {
         let (row, column, height, width) = if self.vertical {
             (index, 0, 1, self.output.columns())
         } else {
             (0, index, self.output.rows(), 1)
         };
-        if lifted || height == 1 && width == 1 {
+        if matches!(result_mode, ResultMode::Reference) {
+            if let LookupTable::Range { left, .. } = &self.output {
+                let left = CellReferenceIndex {
+                    row: left.row + row,
+                    column: left.column + column,
+                    ..*left
+                };
+                let right = CellReferenceIndex {
+                    row: left.row + height - 1,
+                    column: left.column + width - 1,
+                    ..left
+                };
+                return CalcResult::Range { left, right };
+            }
+        }
+        if matches!(result_mode, ResultMode::LiftedValue) || height == 1 && width == 1 {
             return self.output.get(model, row, column, cell);
         }
         if let Some((error, message)) = super::check_array_size(height as usize, width as usize) {
