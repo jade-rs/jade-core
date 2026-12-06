@@ -1346,6 +1346,35 @@ impl SkiaPainter {
         })
     }
 
+    /// Approximate GDI's normalized advances from the selected static Arial face.
+    /// These widths are used only for the physical Windows print model.
+    #[cfg(not(target_os = "windows"))]
+    fn nominal_arial_pdf_widths(typeface: &Typeface, text: &str) -> Option<Vec<f64>> {
+        if text.is_empty() || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return None;
+        }
+        if typeface.font_style() != skia_safe::FontStyle::normal() {
+            return None;
+        }
+        let family = typeface.family_name();
+        if !family.eq_ignore_ascii_case("Arial") && !family.eq_ignore_ascii_case("ArialMT") {
+            return None;
+        }
+        let data = Self::shaping_data(typeface)?;
+        let face = rustybuzz::ttf_parser::Face::parse(&data.0, data.1).ok()?;
+        if face.is_variable() || face.tables().glyf.is_none() {
+            return None;
+        }
+        let scale = 1000.0 / f64::from(face.units_per_em());
+        text.bytes()
+            .map(|byte| {
+                let glyph = face.glyph_index(char::from(byte))?;
+                let units = face.glyph_hor_advance(glyph)?;
+                (units != 0).then_some((f64::from(units) * scale).round())
+            })
+            .collect()
+    }
+
     fn glyph_for_char(typeface: &Typeface, ch: char) -> u16 {
         #[cfg(target_os = "macos")]
         {
@@ -2803,8 +2832,10 @@ impl Painter for SkiaPainter {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = text;
-            Ok(None)
+            Ok(Self::nominal_arial_pdf_widths(
+                &self.font().typeface(),
+                text,
+            ))
         }
     }
 
