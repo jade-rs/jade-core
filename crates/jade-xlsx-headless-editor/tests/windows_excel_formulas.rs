@@ -283,6 +283,13 @@ fn sequence_rounding_and_errors_match_windows_excel() {
     ));
 }
 
+#[test]
+fn array_string_rendering_and_scalar_transposition_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-array-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
