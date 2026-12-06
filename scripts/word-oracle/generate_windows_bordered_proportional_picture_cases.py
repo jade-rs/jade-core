@@ -1114,28 +1114,37 @@ def generate_picture_position_tab_breaks(output, kind):
 
 
 def picture_position_tab_line_space_variants(kind='roomy-line-spaces'):
+    narrow_columns = kind == 'line-edge-narrow-keep-lines'
     profiles = {
         'roomy-line-spaces': (
-            ('exact', 'exact', 'top', 'box', 245),
-            ('minimum', 'atLeast', 'center', 'join-after', 245),
+            ('exact', 'exact', 'top', 'box', 245, 4440),
+            ('minimum', 'atLeast', 'center', 'join-after', 245, 4440),
         ),
         'line-edge-keep-lines-spaces': (
-            ('178', 'exact', 'top', 'box', 178),
-            ('179', 'exact', 'top', 'box', 179),
+            ('178', 'exact', 'top', 'box', 178, 4440),
+            ('179', 'exact', 'top', 'box', 179, 4440),
+        ),
+        'line-edge-narrow-keep-lines': tuple(
+            (str(width // 20), 'exact', 'top', 'box', 179, width)
+            for width in (2320, 2400, 2520, 2640)
         ),
     }[kind]
-    for (profile, rule, align, border, height), (label, trailing), tab in product(
-            profiles, (('plain', ''), ('spaces', '   ')), ('center', 'right')):
-        name = f'word-windows-pic-ptab-{kind}-{profile}-{label}-{tab}'
+    tabs = ('center',) if narrow_columns else ('center', 'right')
+    for (profile, rule, align, border, height, width), (label, trailing), tab in product(
+            profiles, (('plain', ''), ('spaces', '   ')), tabs):
+        name = f'word-windows-pic-ptab-{kind}-{profile}-{label}'
+        if not narrow_columns:
+            name += f'-{tab}'
+        widths = (7440, width, 9000 - width)
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
-        yield (name, seed, border, height), (640, rule), tab, 'With pictures' + trailing
+        yield (name, seed, border, height), widths, (640, rule), tab, 'With pictures' + trailing
 
 
 def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
-    short_page = kind == 'line-edge-keep-lines-spaces'
-    for case, spacing, tab, text in picture_position_tab_line_space_variants(kind):
+    short_page = kind != 'roomy-line-spaces'
+    for case, widths, spacing, tab, text in picture_position_tab_line_space_variants(kind):
         yield from generate_bordered_pictures(
-            output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
+            output, cases=(case,), column_widths=widths, space=6,
             picture_line_spacing=spacing, column_break='between',
             column_break_kinds=('textWrapping',), keep_picture_next=True,
             keep_picture_lines=short_page, disable_widow_control=short_page,
