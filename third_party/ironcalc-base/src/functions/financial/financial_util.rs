@@ -29,13 +29,30 @@ pub(crate) fn compute_rate(
         return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
     }
     for _ in 1..=max_iterations {
-        let t = (1.0 + rate).powf(nper - 1.0);
-        let tt = t * (1.0 + rate);
-        let f = pv * tt + pmt * (1.0 + rate * annuity_type) * (tt - 1.0) / rate + fv;
-        let f_prime = pv * nper * t - pmt * (tt - 1.0) / (rate * rate)
-            + pmt * (1.0 + rate * annuity_type) * t * nper / rate;
-        let new_rate = rate - f / f_prime;
-        if new_rate <= -1.0 {
+        let previous_growth = (1.0 + rate).powf(nper - 1.0);
+        let growth = previous_growth * (1.0 + rate);
+        let growth_derivative = nper * previous_growth;
+        let (annuity_factor, annuity_derivative) = if rate.abs() * nper.abs().max(1.0) < 1e-3 {
+            // Binomial coefficients give (growth - 1) / rate and its
+            // derivative without subtracting nearly equal numbers.
+            let c2 = nper * (nper - 1.0) / 2.0;
+            let c3 = c2 * (nper - 2.0) / 3.0;
+            let c4 = c3 * (nper - 3.0) / 4.0;
+            let c5 = c4 * (nper - 4.0) / 5.0;
+            (
+                nper + rate * (c2 + rate * (c3 + rate * (c4 + rate * c5))),
+                c2 + rate * (2.0 * c3 + rate * (3.0 * c4 + rate * 4.0 * c5)),
+            )
+        } else {
+            let factor = (growth - 1.0) / rate;
+            (factor, (growth_derivative - factor) / rate)
+        };
+        let timing = 1.0 + rate * annuity_type;
+        let residual = pv * growth + pmt * timing * annuity_factor + fv;
+        let derivative = pv * growth_derivative
+            + pmt * (annuity_type * annuity_factor + timing * annuity_derivative);
+        let new_rate = rate - residual / derivative;
+        if !new_rate.is_finite() || new_rate <= -1.0 {
             return Err((Error::NUM, "Failed to converge".to_string()));
         }
         if (new_rate - rate).abs() < eps {
