@@ -33296,14 +33296,18 @@ where
                         self.current_y += extent;
                     } else if flow != (page_before_space, column_before_space)
                         && (flexible_raster_line.is_some()
-                            || authored_picture_break
-                                && mixed_picture_breaks
-                                && first_border_flow.is_none()
-                                && is_picture_break(break_kind)
-                                && line_has_visible_text)
+                            || first_border_flow.is_none()
+                                && line_has_visible_text
+                                && (authored_picture_break
+                                    && mixed_picture_breaks
+                                    && is_picture_break(break_kind)
+                                    || !before_content
+                                        && self.column_layout.count() > 1
+                                        && paragraph_style.word_platform
+                                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows))
                     {
-                        // The first visible band opens the box, even if a
-                        // break puts every picture in a later column.
+                        // The opening edge was reserved in the old column.
+                        // Reapply it when the first visible band moves.
                         if let Some(borders) = paragraph_borders.as_ref() {
                             self.current_y += borders.incoming_divider_extent();
                         }
