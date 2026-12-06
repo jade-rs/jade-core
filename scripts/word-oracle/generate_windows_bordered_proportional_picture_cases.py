@@ -1028,21 +1028,26 @@ def picture_position_tab_break_variants(kind):
         ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
         ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
     )
-    equal_width_edge = kind in ('line-edge', 'line-edge-indent')
+    equal_width_edge = kind in ('line-edge', 'line-edge-indent', 'line-edge-unkept')
     if kind == 'roomy-line' or equal_width_edge:
         profiles = (
             ('exact', 'top', 'box', 'exact', (7440, 4440, 4560)),
             ('atLeast', 'center', 'join-after', 'minimum', (7440, 4440, 4560)),
         )
-    heights = (178, 179) if equal_width_edge else (245,) if kind == 'roomy-line' else (178,)
+    heights = {
+        'line-edge-unequal': (179, 180), 'roomy-line': (245,),
+    }.get(kind, (178, 179) if equal_width_edge else (178,))
     references = {
         'line-edge': ('margin',), 'line-edge-indent': ('indent',),
+        'line-edge-unequal': ('margin',), 'line-edge-unkept': ('margin',),
     }.get(kind, ('margin', 'indent'))
     for (rule, align, mode, column, widths), reference, tab, height in product(
             profiles, references, ('center', 'right'), heights):
-        if equal_width_edge:
-            name = f'word-windows-pic-ptab-{kind}-{column}-{tab}-{height}'
-            widths = (7440, 7440, 7440)
+        if equal_width_edge or kind == 'line-edge-unequal':
+            profile = 'exact' if rule == 'exact' else 'minimum'
+            name = f'word-windows-pic-ptab-{kind}-{profile}-{tab}-{height}'
+            if equal_width_edge:
+                widths = (7440, 7440, 7440)
         else:
             name = f'word-windows-pic-ptab-{kind}-{column}-{reference}-{tab}'
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
@@ -1056,6 +1061,8 @@ def generate_picture_position_tab_breaks(output, kind):
         'line': ('textWrapping', True),
         'line-edge': ('textWrapping', True),
         'line-edge-indent': ('textWrapping', True),
+        'line-edge-unkept': ('textWrapping', False),
+        'line-edge-unequal': ('textWrapping', True),
         'line-unkept': ('textWrapping', False),
         'line-single': ('textWrapping', True),
         'roomy-line': ('textWrapping', True),

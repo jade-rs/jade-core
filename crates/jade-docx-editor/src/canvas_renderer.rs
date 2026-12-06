@@ -31554,14 +31554,16 @@ where
             && (keeps_fixed_bordered_prefix
                 || single_fixed_bordered_prefix
                 || widow_control_enabled && widow_band_count > 1);
+        let manual_picture_fit = manual_line_picture_borders.is_some();
+        let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() > 1
             && rewrap_after_column_move
             && (!keep_lines_enabled || keeps_fixed_bordered_prefix)
-            && (!self.current_paragraph_keep_next || keep_next_stopped_by_break)
+            && (!self.current_paragraph_keep_next || keep_next_stopped_by_break || manual_picture_fit)
             && !first_line_positioned
             && !reapply_facing_indent
-            && (fixed_bordered_break || !text.contains('\t'));
+            && (fit_picture_borders || !text.contains('\t'));
         let picture_bands_fit =
             |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
                 let prefix = if authored_picture_break {
@@ -31703,7 +31705,7 @@ where
             let remaining = (bottom_limit - self.current_y).max(0.0);
             // Exact and minimum-spaced picture bands use the normal widow
             // plan. Its last band still reserves the authored break's padding.
-            let prefix_padding = if fixed_bordered_break {
+            let prefix_padding = if fit_picture_borders {
                 picture_break_extent()
             } else {
                 0.0
@@ -31814,7 +31816,7 @@ where
                         let opening = paragraph_borders
                             .as_ref()
                             .filter(|borders| borders.incoming.is_none())
-                            .filter(|_| fixed_bordered_break && first_border_flow.is_none())
+                            .filter(|_| fit_picture_borders && first_border_flow.is_none())
                             .map_or(0.0, |borders| borders.incoming_divider_extent());
                         let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
                         first_bordered_band_starts_fresh_page = single_fixed_bordered_prefix
@@ -31823,9 +31825,9 @@ where
                         if !first_bordered_band_starts_fresh_page {
                             self.ensure_space(required)?;
                         }
-                        if fixed_bordered_break && flow != (self.current_page_number, self.column_index) {
-                            // Rewrap the bands through the authored break at the
-                            // successor's width before committing the move.
+                        if fit_picture_borders && flow != (self.current_page_number, self.column_index) {
+                            // Rewrap the kept picture bands at the successor's
+                            // width before committing the move.
                             // A new page can split a prefix taller than a column.
                             while (same_column_width || can_probe_unequal_columns)
                                 && self.current_page_number == flow.0
