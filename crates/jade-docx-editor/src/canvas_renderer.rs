@@ -80798,6 +80798,55 @@ mod tests {
     }
 
     #[test]
+    fn overwide_fixed_table_in_vertical_section_overhangs_the_left_margin() {
+        for (columns, leading_text, pages) in [(1, true, 2), (2, true, 1), (1, false, 1)] {
+            let before = if leading_text {
+                "<w:p><w:r><w:t>天地</w:t></w:r></w:p>"
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body>
+                        {before}
+                        <w:tbl>
+                            <w:tblPr><w:tblW w:w="18000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+                            <w:tblGrid><w:gridCol w:w="9000"/><w:gridCol w:w="9000"/></w:tblGrid>
+                            <w:tr>
+                                <w:tc><w:p><w:r><w:t>First</w:t></w:r></w:p></w:tc>
+                                <w:tc><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:tc>
+                            </w:tr>
+                        </w:tbl>
+                        <w:sectPr><w:cols w:num="{columns}"/><w:textDirection w:val="tbRl"/></w:sectPr>
+                    </w:body>
+                </w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let (mut renderer, _) = recording_renderer();
+            renderer.pageless_mode = false;
+            renderer
+                .render(&document, &options_for_seek_tests())
+                .unwrap();
+
+            assert_eq!(
+                renderer.current_page_number, pages,
+                "{columns}, {leading_text}"
+            );
+            let table = renderer.table_row_handles.last().unwrap();
+            let page_right = renderer.page_width - renderer.margin_right;
+            assert!(table.left < 0.0, "{table:?}");
+            assert!((table.right - table.left - points_to_px(900.0)).abs() < 1.0);
+            if columns == 2 {
+                assert!(table.right < page_right && table.right > page_right - 40.0);
+            } else {
+                assert!((table.right - page_right).abs() < 1.0, "{table:?}");
+            }
+        }
+    }
+
+    #[test]
     fn word_vertical_section_aliases_paint_upright_columns_left_to_right() {
         let paint = |direction| {
             let (mut renderer, painter) = recording_renderer();
