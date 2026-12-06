@@ -402,6 +402,18 @@ def separated_picture_keep_width_variants():
         yield (name, f'{base}-{setting}-page-153', mode, 170), columns, tuple(zip(positions, kinds))
 
 
+def separated_alternating_picture_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('plain', base, 'box'), ('plain', base, 'join-before'), ('plain', base, 'join-after'))
+    positions = (('leading', 'between', 'closing'), ('before-first-picture', 'between', 'closing'))
+    layouts = (('equal', None, 176), ('stepped', LAST_WIDE_PICTURE_COLUMN_WIDTHS, 188))
+    for (setting, seed, mode), where, (layout, widths, height), kinds in product(
+        profiles, positions, layouts, (('column', 'page', 'column'), ('page', 'column', 'page')),
+    ):
+        name = '-'.join(('word-windows-picture', layout, setting, mode, *where, *kinds, str(height)))
+        yield (name, seed, mode, height), widths, tuple(zip(where, kinds))
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
