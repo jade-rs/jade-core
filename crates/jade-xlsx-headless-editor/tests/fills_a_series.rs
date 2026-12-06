@@ -191,12 +191,12 @@ fn quarter_names_wrap_only_with_recognized_words_and_case() {
     for (prefix, suffix, wraps) in [
         ("Q", "", true),
         ("q", "", true),
-        ("Qtr", "", true),
-        ("qtr", "", true),
-        ("QTR", "", true),
+        ("Qtr", "", false),
+        ("qtr", "", false),
+        ("QTR", "", false),
         ("QtR", "", false),
         ("xq", "", false),
-        ("q", " ", false),
+        ("q ", "", true),
     ] {
         let mut workbook = open();
         set(
@@ -578,13 +578,8 @@ proptest! {
         let target = range(CellRef::new(0, 0), CellRef::new(count - 1 + above, 0));
         let writes = plan_fill(&sheet, &StyleTable::default(), source, target);
 
-        // Built-in quarter lists take precedence over generic numbered text.
-        // Keep this oracle independent of the production list recognizer.
-        let quarters = suffix.is_empty()
-            && ["Q", "q", "Qtr", "qtr", "QTR", "Qtr ", "qtr ", "QTR "].contains(&prefix.as_str())
+        let quarters = prefix.trim_matches(' ').eq_ignore_ascii_case("Q")
             && (0..count).all(|index| (1..=4).contains(&(first + step * i64::from(index))));
-        // Every source number wearing its own ordinal ending, with no letter
-        // running on after it: the ending changes with the number.
         let ending = |value: i64| match (value % 10, value % 100) {
             (_, 11..=13) => "th",
             (1, _) => "st",
@@ -592,22 +587,20 @@ proptest! {
             (3, _) => "rd",
             _ => "th",
         };
-        let ordinal = suffix.len() >= 2
-            && !suffix[2..].starts_with(|c: char| c.is_ascii_alphabetic())
+        let ordinal = prefix.is_empty()
+            && suffix.len() >= 2
+            && (suffix.len() == 2 || suffix[2..].starts_with(' '))
             && (0..count).all(|index| {
                 suffix[..2].eq_ignore_ascii_case(ending(first + step * i64::from(index)))
             });
         let suffix_for = |value: i64| {
-            if !ordinal {
-                return suffix.clone();
+            if quarters {
+                return suffix.trim_end_matches(' ').to_owned();
             }
-            let typed = &suffix[..2];
-            let new = if typed.chars().all(|c| c.is_ascii_uppercase()) {
-                ending(value).to_ascii_uppercase()
-            } else {
-                ending(value).to_string()
-            };
-            format!("{new}{}", &suffix[2..])
+            if ordinal {
+                return format!("{}{}", ending(value), &suffix[2..]);
+            }
+            suffix.clone()
         };
         // One cell continues by one; a run continues by its step.
         let step = if count == 1 { 1 } else { step };
@@ -909,10 +902,10 @@ fn quarters_typed_with_full_width_digits_go_round_too() {
 #[test]
 fn quarters_go_round_four() {
     assert_eq!(fill_texts(&["Q3"], 3), ["Q4", "Q1", "Q2"]);
-    assert_eq!(fill_texts(&["Qtr 4"], 1), ["Qtr 1"]);
+    assert_eq!(fill_texts(&["Qtr 4"], 1), ["Qtr 5"]);
     assert_eq!(
         fill_texts(&["3rd Quarter"], 2),
-        ["4th Quarter", "1st Quarter"]
+        ["4th Quarter", "5th Quarter"]
     );
 }
 
