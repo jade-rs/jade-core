@@ -1200,7 +1200,10 @@ def picture_position_tab_flow_control_variants(kind):
         ('shallow', '\u2002\u2003\u2002'), ('flush', '\u2002\u2003\u2002'),
         ('deep', '\u2002\u2009\u2002'), ('far', '\u2002\u2009\u2002'),
     )
+    hanging_control_spaces = (('right', '\u2002\u2003\u2002'), ('left', '\u2002\u2009\u2002'))
     special_spaces = {
+        'kept-flow-center-hang': hanging_control_spaces,
+        'kept-flow-left-hang': hanging_control_spaces,
         'kept-line-right-hang-margin': hanging_line_spaces,
         'kept-line-right-hang-indent': hanging_line_spaces,
         'kept-flow-right-margin-mixed-lines': mixed_lines,
@@ -1247,6 +1250,7 @@ def picture_position_tab_flow_control_variants(kind):
         tab = {
             'kept-flow-left-space-mix': 'left',
             'kept-flow-left-uneven-indent': 'left',
+            'kept-flow-left-hang': 'left',
             'kept-flow-right-ascii-mix': 'right',
             'kept-flow-right-indent': 'right',
             'kept-flow-right-indent-blanks': 'right',
@@ -1282,7 +1286,10 @@ def picture_position_tab_flow_control_variants(kind):
         crossed_indents = {'left-first': (-240, 360, 240), 'right-hang': (240, -240, -360)}
         mixed_indents = {'right-first': (240, -240, 120), 'left-hang': (-240, 360, -240)}
         hanging_line_indents = {**hanging_depths, 'far': hanging_depths['right-far']}
+        hanging_controls = {'right': crossed_indents['right-hang'], 'left': crossed_indents['left-first']}
         indents_by_label = {
+            'kept-flow-center-hang': hanging_controls,
+            'kept-flow-left-hang': hanging_controls,
             'kept-line-right-hang-margin': hanging_line_indents,
             'kept-line-right-hang-indent': hanging_line_indents,
             'kept-flow-right-margin-mixed-lines': mixed_indents,
@@ -1397,6 +1404,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-margin-mixed-lines', 'kept-flow-right-indent-mixed-lines',
         'kept-line-right-indent', 'kept-line-right-hang-margin', 'kept-line-right-hang-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
+        'kept-flow-center-hang', 'kept-flow-left-hang',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow, side_indents = variant
