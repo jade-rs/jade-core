@@ -31115,8 +31115,9 @@ where
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         // A keepNext link does not pull the bands before an authored break
         // into the same column as the following paragraph.
-        let keep_next_stopped_by_break =
-            mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
+        let fixed_picture_break = authored_picture_break && auto_line_multiple.is_none();
+        let keep_next_stopped_by_break = fixed_picture_break
+            || mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
         let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break;
         let widow_control_enabled = widow_control_enabled && !before_content;
         let same_column_width = self
@@ -31124,7 +31125,6 @@ where
             .widths
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
-        let fixed_picture_break = authored_picture_break && auto_line_multiple.is_none();
         let keeps_fixed_picture_prefix =
             fixed_picture_break && keep_lines_enabled && !after_leading_picture_break;
 
