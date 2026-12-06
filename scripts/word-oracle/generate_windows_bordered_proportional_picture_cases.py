@@ -1477,6 +1477,30 @@ def generate_picture_position_tab_flow_controls(output, kind):
         )
 
 
+
+def picture_position_tab_ending_variants(kind):
+    sides = {
+        'kept-room-right-tab-right-out': ((240, -240), '\u2002\u2003\u2002'),
+    }
+    indents, spaces = sides[kind]
+    seed = 'word-windows-inline-pair-auto-480-align-top-28'
+    for height, reference, end in product((226, 252), ('margin', 'indent'), ('end', 'text')):
+        case = (f'word-windows-pic-ptab-{kind}-room-{height}-{reference}-{end}', seed, 'box', height)
+        yield case, reference, indents, spaces, ' ', 'End' if end == 'text' else ''
+
+
+def generate_picture_position_tab_ending_controls(output, kind):
+    for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):
+        yield from generate_bordered_pictures(
+            output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
+            picture_line_spacing=(640, 'exact'), keep_picture_lines=True, keep_picture_next=True,
+            disable_widow_control=True, opening_tab=True, opening_position_tab='right',
+            opening_position_tab_reference=reference, picture_side_indents=indents,
+            opening_tab_field_text='With pictures' + spaces,
+            closing_space=closing_space, closing_tab_text=closing_tab_text,
+        )
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -1507,6 +1531,7 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
+    closing_space=None, closing_tab_text=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1632,6 +1657,15 @@ def generate_bordered_pictures(
         if opening_tab_field_text is not None:
             assert xml.count(' With pictures ') == 1, name
             xml = xml.replace(' With pictures ', f' {escape(opening_tab_field_text)} ')
+        if closing_space is not None:
+            closing = '<w:t xml:space="preserve"> Closing </w:t>'
+            assert xml.count(closing) == 1, name
+            replacement = f'<w:t xml:space="preserve"> Closing{escape(closing_space)}</w:t>'
+            if closing_tab_text is not None:
+                replacement += '<w:tab/>'
+                if closing_tab_text:
+                    replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
+            xml = xml.replace(closing, replacement)
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
