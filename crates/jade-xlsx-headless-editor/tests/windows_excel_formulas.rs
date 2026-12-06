@@ -8,6 +8,13 @@ fn rounding_arguments_match_windows_excel() {
     ));
 }
 
+#[test]
+fn search_boundaries_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-search-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

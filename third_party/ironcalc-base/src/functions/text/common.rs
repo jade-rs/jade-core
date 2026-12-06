@@ -499,8 +499,13 @@ impl<'a> Model<'a> {
             } else {
                 1.0
             };
-            if !start.is_finite() || start < 1.0 || start > text.chars().count() as f64 {
+            let empty_find = !wildcard && needle.is_empty();
+            let last_start = text.chars().count() + usize::from(empty_find);
+            if !start.is_finite() || start < 1.0 || start > last_start as f64 {
                 return Err(Error::VALUE);
+            }
+            if empty_find {
+                return Ok(ArrayNode::Number(start));
             }
             let position = if wildcard {
                 if patterns.len() >= 8 && !patterns.contains_key(&needle) {
