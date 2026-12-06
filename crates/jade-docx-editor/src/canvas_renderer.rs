@@ -31080,6 +31080,17 @@ where
             && !inline_images.is_empty()
             && (text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.contains(jade_docx_reader::PAGE_BREAK_CHAR));
+        // The space above the closing rule participates in a mixed break's
+        // fit, even when that boundary paints only the sides of the box.
+        let picture_break_padding = paragraph_borders
+            .as_ref()
+            .filter(|_| mixed_picture_breaks && authored_picture_break)
+            .map_or(0.0, |borders| {
+                borders.outgoing.map_or_else(
+                    || borders.bottom.as_ref().map_or(0.0, |edge| edge.space_px),
+                    ParagraphBorderAfter::divider_padding,
+                )
+            });
         let leading_picture_break = authored_picture_break
             && (text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.starts_with(jade_docx_reader::PAGE_BREAK_CHAR));
@@ -31347,7 +31358,12 @@ where
                             .or_else(|| borders.closing_edge_extent())
                     })
                     .unwrap_or(0.0);
-                (0..last_band).map(band_height).sum::<f64>() + last_fit + edge_fit
+                let break_padding = if kept_band_count < band_count {
+                    picture_break_padding
+                } else {
+                    0.0
+                };
+                (0..last_band).map(band_height).sum::<f64>() + last_fit + edge_fit + break_padding
             });
 
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
@@ -31506,9 +31522,9 @@ where
             })
             .and_then(|planned| {
                 let borders = paragraph_borders.as_ref()?;
-                let (fit, ends_at_column_break) = picture_bands_fit(&lines, planned)?;
-                let edge = if ends_at_column_break {
-                    0.0
+                let (fit, ends_at_authored_break) = picture_bands_fit(&lines, planned)?;
+                let edge = if ends_at_authored_break {
+                    picture_break_padding
                 } else {
                     borders
                         .outgoing
@@ -33114,7 +33130,14 @@ where
                             })
                     })
                     .unwrap_or(0.0);
-                let fit_height = fit_height + outgoing_extent;
+                let break_padding = if is_picture_break(break_kind)
+                    && (line_has_visible_text || has_inline_object)
+                {
+                    picture_break_padding
+                } else {
+                    0.0
+                };
+                let fit_height = fit_height + outgoing_extent + break_padding;
                 if keep_next_tail_bands.is_some()
                     && outgoing_extent > 0.0
                     && paragraph_borders.as_ref().is_some_and(|borders| {
