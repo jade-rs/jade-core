@@ -962,6 +962,15 @@ impl<'a> Model<'a> {
             _ => None,
         };
         if let Some(name) = bare {
+            const ETA_PREFIX: &str = "_xleta.";
+            let name = if name
+                .get(..ETA_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ETA_PREFIX))
+            {
+                &name[ETA_PREFIX.len()..]
+            } else {
+                name
+            };
             if let Some(kind) = self.language.functions.lookup(name) {
                 let args = if kind == super::Function::Percentof {
                     vec![argument, relative]
