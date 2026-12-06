@@ -24,21 +24,30 @@ fn quarter_fill_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn clock_series_matches_windows_excel() {
+    compare_autofill(include_bytes!(
+        "../../../public/fixtures/windows-excel-clock-fill.xlsx"
+    ));
+}
+
 fn compare_autofill(bytes: &[u8]) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let mut mismatches = Vec::new();
     for row in 2..=rows {
         let case = workbook.cell(INPUTS, &format!("A{row}")).unwrap().display;
-        let last_seed = workbook.cell(INPUTS, &format!("B{row}")).unwrap().display;
+        let columns = workbook.cell(INPUTS, &format!("B{row}")).unwrap().display;
+        let (first_seed, last_seed) = columns.split_once(':').unwrap_or(("C", &columns));
+        let seeds = first_seed.as_bytes()[0]..=last_seed.as_bytes()[0];
         workbook
             .fill(
                 INPUTS,
-                &format!("C{row}:{last_seed}{row}"),
+                &format!("{first_seed}{row}:{last_seed}{row}"),
                 &format!("C{row}:H{row}"),
             )
             .unwrap();
-        for col in (last_seed.as_bytes()[0] + 1)..=b'H' {
+        for col in (b'C'..=b'H').filter(|col| !seeds.contains(col)) {
             let address = format!("{}{row}", char::from(col));
             let actual = workbook.cell(INPUTS, &address).unwrap();
             let expected = workbook.cell(EXCEL, &address).unwrap();

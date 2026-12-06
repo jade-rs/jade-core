@@ -26,8 +26,10 @@ try {
     $expected.Range('A1').Formula = "Windows Excel $($excel.Version) build $($excel.Build), UI language $language"
 
     for ($row = 2; $row -le $inputs.UsedRange.Rows.Count; $row++) {
-        $lastSeed = $inputs.Range("B${row}").Value2
-        $seedRange = "C${row}:${lastSeed}${row}"
+        $columns = $inputs.Range("B${row}").Value2.Split(':')
+        $firstSeed = if ($columns.Count -eq 2) { $columns[0] } else { 'C' }
+        $lastSeed = $columns[-1]
+        $seedRange = "${firstSeed}${row}:${lastSeed}${row}"
         [void]$inputs.Range($seedRange).Copy($expected.Range($seedRange))
         [void]$expected.Range($seedRange).AutoFill($expected.Range("C${row}:H${row}"), 0)
     }
