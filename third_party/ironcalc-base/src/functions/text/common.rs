@@ -1068,22 +1068,16 @@ impl<'a> Model<'a> {
             let instance = if let Some(value) = values.get(3) {
                 let number = match value {
                     ArrayNode::Number(n) => *n,
-                    ArrayNode::Boolean(b) => {
-                        if *b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
                     ArrayNode::Empty => 0.0,
                     ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
+                    ArrayNode::Boolean(_) => return Err(Error::VALUE),
                     ArrayNode::Error(error) => return Err(error.clone()),
                 }
                 .floor();
-                if !number.is_finite() || number < 1.0 {
+                if !(1.0..=f64::from(i32::MAX - 1)).contains(&number) {
                     return Err(Error::VALUE);
                 }
-                Some(number)
+                Some(number as usize)
             } else {
                 None
             };
