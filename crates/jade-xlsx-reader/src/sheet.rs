@@ -433,7 +433,7 @@ pub(crate) fn parse_sheet_noting_order(
                 }
             }
             Event::Text(ref text) => {
-                let decoded = text.decode()?;
+                let decoded = text.xml10_content()?;
                 if in_value {
                     if let Some(value) = raw_value.as_mut() {
                         value.push_str(&decoded);
@@ -447,7 +447,7 @@ pub(crate) fn parse_sheet_noting_order(
                 }
             }
             Event::CData(ref text) => {
-                let decoded = text.decode()?;
+                let decoded = text.xml10_content()?;
                 if in_value {
                     if let Some(value) = raw_value.as_mut() {
                         value.push_str(&decoded);

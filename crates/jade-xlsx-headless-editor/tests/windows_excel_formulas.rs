@@ -99,6 +99,13 @@ fn xlookup_array_arguments_match_windows_excel() {
     ));
 }
 
+#[test]
+fn text_splits_and_case_matching_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-textsplit.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
