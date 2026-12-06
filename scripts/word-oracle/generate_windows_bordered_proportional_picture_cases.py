@@ -1158,13 +1158,28 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 
 def picture_position_tab_flow_control_variants(kind):
-    break_type = {'column-trailing': 'column', 'page-trailing': 'page'}[kind]
-    for (rule, align, border, _, widths), (label, trailing), tab in product(
-            PICTURE_POSITION_TAB_PROFILES, (('plain', ''), ('spaces', '   ')), ('center', 'right')):
-        profile, reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
-        name = f'word-windows-pic-ptab-{kind}-{profile}-{reference}-{label}-{tab}'
+    for rule, align, border, _, widths in PICTURE_POSITION_TAB_PROFILES:
+        profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
-        yield (name, seed, border, 178), widths, (640, rule), tab, reference, break_type, 'With pictures' + trailing
+        if kind == 'left-breaks':
+            variants = (
+                (f'{label}-{reference}', '', 'left', reference, break_type)
+                for (label, break_type), reference in product(
+                    (('line', 'textWrapping'), ('column', 'column')), ('margin', 'indent'),
+                )
+            )
+        else:
+            flow_break = {'column-trailing': 'column', 'page-trailing': 'page'}[kind]
+            variants = (
+                (f'{default_reference}-{label}', trailing, tab, default_reference, flow_break)
+                for (label, trailing), tab in product((('plain', ''), ('spaces', '   ')), ('center', 'right'))
+            )
+        for label, trailing, tab, reference, break_type in variants:
+            name = f'word-windows-pic-ptab-{kind}-{profile}-{label}-{tab}'
+            yield (
+                (name, seed, border, 178), widths, (640, rule), tab, reference,
+                break_type, 'With pictures' + trailing,
+            )
 
 
 def generate_picture_position_tab_flow_controls(output, kind):
