@@ -27,6 +27,10 @@ const CANONICAL_NAMESPACES: &[(&str, &str)] = &[
         "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
     ),
     (
+        "wpg",
+        "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    ),
+    (
         "pic",
         "http://schemas.openxmlformats.org/drawingml/2006/picture",
     ),
@@ -135,6 +139,8 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
     let mut changes = Vec::new();
     let mut declarations = HashSet::new();
     let mut root_name_end = None;
+    let mut drawing_alias_markers = Vec::new();
+    let mut skip_unaliased_events = false;
     loop {
         let event = match reader.read_event() {
             Ok(event) => event,
@@ -142,12 +148,22 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
             Err(_) if root_name_end.is_none() => return Ok(Cow::Borrowed(xml)),
             Err(error) => return Err(error.into()),
         };
-        let name = match &event {
-            Event::Start(element) | Event::Empty(element) => element.name(),
-            Event::End(element) => element.name(),
+        let (name, attributes) = match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                (element.name(), element.attributes_raw())
+            }
+            Event::End(element) => (element.name(), &[][..]),
             Event::Eof => break,
             _ => continue,
         };
+        if skip_unaliased_events
+            && drawing_alias_markers.iter().all(|marker: &Vec<u8>| {
+                !name.as_ref().starts_with(marker)
+                    && memchr::memmem::find(attributes, marker).is_none()
+            })
+        {
+            continue;
+        }
         let resolver = reader.resolver();
         let (resolved, local) = resolver.resolve_element(name);
         if root_name_end.is_none() && matches!(resolved, ResolveResult::Unknown(_)) {
@@ -176,6 +192,7 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
         let mut expanded = HashSet::new();
         let mut aliased_namespace = false;
         let mut canonical_binding = false;
+        let mut only_explicit_drawing_aliases = true;
         for attribute in element.attributes() {
             let attribute = attribute?;
             if attribute.key.0 == b"xmlns" || attribute.key.0.starts_with(b"xmlns:") {
@@ -191,8 +208,21 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                     canonical_binding = true;
                 }
                 if let Some(prefix) = canonical_prefix(&uri, include_drawings) {
-                    aliased_namespace |=
-                        attribute.key.0.strip_prefix(b"xmlns:") != Some(prefix.as_bytes());
+                    let bound_prefix = attribute.key.0.strip_prefix(b"xmlns:");
+                    if bound_prefix != Some(prefix.as_bytes()) {
+                        aliased_namespace = true;
+                        if is_root {
+                            if let Some(alias) =
+                                bound_prefix.filter(|_| !matches!(prefix, "w" | "mc"))
+                            {
+                                let mut marker = alias.to_vec();
+                                marker.push(b':');
+                                drawing_alias_markers.push(marker);
+                            } else {
+                                only_explicit_drawing_aliases = false;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -219,10 +249,15 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
             // second tokenization of their potentially very large body.
             let after_root = reader.buffer_position() as usize;
             if canonical_binding
-                && !aliased_namespace
                 && memchr::memmem::find(&xml.as_bytes()[after_root..], b"xmlns").is_none()
             {
-                return Ok(Cow::Borrowed(xml));
+                if !aliased_namespace {
+                    return Ok(Cow::Borrowed(xml));
+                }
+                // With fixed root bindings, only names using a DrawingML alias
+                // can change. Avoid resolving every body run and attribute in
+                // long documents with a handful of drawings.
+                skip_unaliased_events = only_explicit_drawing_aliases;
             }
             if !canonical_binding {
                 declarations.insert("w");

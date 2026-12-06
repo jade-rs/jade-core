@@ -184,6 +184,59 @@ fn aliased_wordprocessing_shape_keeps_its_anchor_and_text_frame() {
     );
 }
 
+#[test]
+fn root_drawing_aliases_preserve_shape_group_and_relationships() {
+    let xml = format!(
+        r#"<w:document xmlns:w="{WORD}"
+            xmlns:frame="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:art="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:group="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+            xmlns:shape="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            xmlns:link="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <w:body><w:p>
+          <w:hyperlink link:id="rId7"><w:r><w:t>Link</w:t></w:r></w:hyperlink>
+          <w:r><w:drawing><frame:inline>
+            <frame:extent cx="914400" cy="457200"/>
+            <frame:docPr id="1" name="Group 1"/>
+            <art:graphic><art:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup">
+              <group:wgp>
+                <group:cNvGrpSpPr/>
+                <group:grpSpPr><art:xfrm>
+                  <art:off x="0" y="0"/><art:ext cx="914400" cy="457200"/>
+                  <art:chOff x="0" y="0"/><art:chExt cx="1000" cy="500"/>
+                </art:xfrm></group:grpSpPr>
+                <shape:wsp>
+                  <shape:cNvSpPr txBox="1"/>
+                  <shape:spPr><art:xfrm><art:off x="50" y="30"/><art:ext cx="700" cy="300"/></art:xfrm></shape:spPr>
+                  <shape:txbx><w:txbxContent><w:p><w:r><w:t>Grouped text</w:t></w:r></w:p></w:txbxContent></shape:txbx>
+                  <shape:bodyPr/>
+                </shape:wsp>
+              </group:wgp>
+            </art:graphicData></art:graphic>
+          </frame:inline></w:drawing></w:r>
+        </w:p></w:body></w:document>"#
+    );
+    let parser = DocumentParser::new();
+    let (document, raw) = parser.parse_document_xml_with_raw_tree(&xml).unwrap();
+    let body = document.body.unwrap();
+    let group = body.elements[0]
+        .as_paragraph()
+        .unwrap()
+        .runs
+        .iter()
+        .find_map(|run| run.image.as_ref()?.shape_group.as_ref())
+        .expect("shape group");
+    assert_eq!(group.children.len(), 1);
+    assert_eq!(group.children[0].text, "Grouped text");
+    assert_eq!((group.children[0].x, group.children[0].y), (50.0, 30.0));
+
+    let normalized = jade_docx_reader::word_namespaces::normalize(&xml).unwrap();
+    assert!(normalized.contains(r#"<w:hyperlink r:id="rId7">"#));
+    let raw = raw.unwrap().to_string().unwrap();
+    assert!(raw.contains("<group:wgp"));
+    assert!(raw.contains(r#"<w:hyperlink link:id="rId7">"#));
+}
+
 proptest! {
     #[test]
     fn arbitrary_word_prefix_matches_canonical_document(prefix in "ns[A-Za-z0-9_]{0,12}") {
