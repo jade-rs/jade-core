@@ -1161,6 +1161,14 @@ def picture_position_tab_flow_control_variants(kind):
     for rule, align, border, _, widths in PICTURE_POSITION_TAB_PROFILES:
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        if kind == 'kept-flow-equal':
+            for flow, height in product(('column', 'page'), (178, 196)):
+                name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
+                yield (
+                    (name, seed, border, height), (4440, 4440, 4440), (640, rule),
+                    'left', 'margin', flow, 'With pictures   ', True, True,
+                )
+            continue
         if kind == 'left-breaks':
             variants = (
                 (f'{label}-{reference}-left', '', 'left', reference, break_type, False, False)
@@ -1200,6 +1208,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
+            uniform_columns=kind == 'kept-flow-equal',
             column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
             keep_picture_lines=keep_lines, disable_widow_control=no_widow,
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
