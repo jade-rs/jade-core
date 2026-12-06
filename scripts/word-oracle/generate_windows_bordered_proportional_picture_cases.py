@@ -469,6 +469,22 @@ def kept_mixed_picture_padding_variants():
         yield (name, seed, mode, height), widths, where, kinds, space
 
 
+def mixed_picture_padding_boundary_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (
+        ('plain', base, 'box'),
+        ('keep-next', f'{base}-keep-next-after-page-153', 'join-after'),
+    )
+    positions = ('leading', 'closing')
+    layouts = (('equal', None, 172), ('wide-start', (7440, 4440, 4560), 176))
+    gaps = (12,)
+    for (setting, seed, mode), where, (layout, widths, height), space, kinds in product(
+        profiles, positions, layouts, gaps, (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture', layout, setting, mode, f'gap{space}', where, *kinds, str(height)))
+        yield (name, seed, mode, height), widths, where, kinds, space
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
