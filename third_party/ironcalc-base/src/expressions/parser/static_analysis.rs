@@ -938,9 +938,7 @@ fn args_signature_wrapcols(arg_count: usize) -> Vec<Signature> {
     if !(2..=3).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 // The signature of the functions should be defined only once
