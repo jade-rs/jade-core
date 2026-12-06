@@ -402,6 +402,44 @@ fn zip_docx(body: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_local_edit_does_not_repaint_pages_before_its_layout_window() {
+    let paragraph = format!("<w:p><w:r><w:t>{FILLER}</w:t></w:r></w:p>");
+    let mut document = open_bytes(&zip_docx(&paragraph.repeat(220)));
+    let page = 4;
+    let edited = paragraph_on_page(&mut document, page).expect("text on page 5") + 1;
+    let caret = document.place_caret(edited, 0).unwrap();
+    assert_eq!(document.page_and_offset(caret.document_y).0, page);
+    // The first edit prepares the round-trip XML and may repaint the whole document.
+    document.insert_text(edited, 0, "a", page + 1).unwrap();
+    document.replace_range(edited, 0, 1, "", page + 1).unwrap();
+    let wrapping_text = "あ".repeat(120);
+    for inserted in ["あ", wrapping_text.as_str(), ""] {
+        let end = document
+            .paragraph_text(edited)
+            .unwrap()
+            .find(FILLER)
+            .unwrap();
+        let first_generation = document.page_raster_generation(0).unwrap();
+        document
+            .replace_range(edited, 0, end, inserted, page + 1)
+            .unwrap();
+        assert_eq!(document.page_raster_generation(0), Some(first_generation));
+
+        let fresh = open_bytes(&document.export_docx().unwrap());
+        assert_eq!(document.page_pixels(page), fresh.page_pixels(page));
+        document.paint_stale_pages(0..usize::MAX).unwrap();
+        assert_eq!(document.page_count(), fresh.page_count());
+        for page in 0..document.page_count() {
+            assert_eq!(
+                document.page_pixels(page),
+                fresh.page_pixels(page),
+                "page {page}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_repeated_header_paints_the_entire_merged_cell() {
     let mut table = String::from(
         r#"<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
