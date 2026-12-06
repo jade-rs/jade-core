@@ -10198,6 +10198,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         with_space: 0.0,
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
+                        picture_line_end_space: 0.0,
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
                             || right_position_tab,
@@ -10229,12 +10230,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let continuation = fitting_prefix
                     .as_ref()
                     .filter(|prefix| prefix.width.is_some())
-                    .and_then(|prefix| prefix.continuation.as_ref())
-                    .map(|line| {
+                    .and_then(|prefix| {
+                        let line = prefix.continuation.as_ref()?;
                         if segment_width <= line.capacity {
-                            (segment_width, segment_width)
+                            // A centered picture field moved to its own line
+                            // excludes the blanks before a manual line break.
+                            let width = if windows_position_tab && alignment == TabAlignment::Center {
+                                segment_width - prefix.picture_line_end_space
+                            } else {
+                                segment_width
+                            };
+                            Some((width, segment_width))
                         } else {
-                            line.words_width.unwrap_or((line.width, line.width))
+                            Some(line.words_width.unwrap_or((line.width, line.width)))
                         }
                     })
                     .filter(|(width, _)| *width > 0.0);
@@ -12702,6 +12710,7 @@ struct TabFieldPrefix {
     with_space: f64,
     glyph_width: f64,
     trailing_space_before_tab: f64,
+    picture_line_end_space: f64,
     trims_space_at_flow_break: bool,
     trims_space_at_line_break: bool,
     continuation: Option<TabFieldLine>,
@@ -12978,6 +12987,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
                     // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
+                    if measured_object && grapheme == "\n" {
+                        prefix.picture_line_end_space = trailing_space;
+                    }
                     if grapheme == "\t"
                         || measured_object
                             && ((prefix.trims_space_at_line_break && grapheme == "\n")
