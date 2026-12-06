@@ -553,12 +553,7 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> Result<bool, CalcResult> {
         match result {
-            CalcResult::Number(f) => {
-                if f == 0.0 {
-                    return Ok(false);
-                }
-                Ok(true)
-            }
+            CalcResult::Number(f) => Ok(!crate::arithmetic::is_zero_for_sign(f)),
             CalcResult::String(s) => {
                 if s.to_lowercase() == *"true" {
                     return Ok(true);

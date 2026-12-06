@@ -31,6 +31,7 @@ fn names_are_parsed_correctly() {
             Node::NumberKind(2.0),
             Node::OpSumKind {
                 kind: token::OpSum::Add,
+                parenthesized: false,
                 left: Box::new(Node::NamedVariableKind {
                     name: "x".to_string(),
                     id: None,

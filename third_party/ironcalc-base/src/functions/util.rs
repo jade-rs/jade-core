@@ -6,7 +6,7 @@ use crate::{
     expressions::token::{is_english_error_string, Error},
     formatter::format::parse_date,
     locale::Locale,
-    number_format::to_excel_precision,
+    number_format::comparison_precision,
 };
 
 /// If `s` looks like a date literal in the given locale, return its Excel
@@ -74,8 +74,8 @@ pub(crate) fn compare_lookup_values(left: &CalcResult, right: &CalcResult) -> i3
 pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            let left = CalcResult::Number(to_excel_precision(*value1, 15));
-            let right = CalcResult::Number(to_excel_precision(*value2, 15));
+            let left = CalcResult::Number(comparison_precision(*value1));
+            let right = CalcResult::Number(comparison_precision(*value2));
             left.cmp(&right) as i32
         }
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
