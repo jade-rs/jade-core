@@ -832,6 +832,7 @@ impl CellParagraph {
 struct VerticalTextLayout {
     column_ranges: Vec<Range<usize>>,
     column_widths: Rc<[f64]>,
+    ruby_side_width: f64,
     section_column_pitch: Option<f64>,
     turn_cell_text: bool,
     column_height: f64,
@@ -1709,9 +1710,14 @@ fn vertical_block_placements(
                 .as_ref()
                 .filter(|l| l.turn_cell_text)
             {
-                layout.column_widths.iter().sum()
+                layout.column_widths.iter().sum::<f64>() + count as f64 * layout.ruby_side_width
             } else {
-                count as f64 * paragraph.max_line_width.max(paragraph.line_height).max(1.0)
+                let ruby_side_width = paragraph
+                    .vertical_layout
+                    .as_ref()
+                    .map_or(0.0, |layout| layout.ruby_side_width);
+                count as f64
+                    * (paragraph.vertical_column_pitch(paragraph.line_height) + ruby_side_width)
             };
             let left = match direction_column_flow(direction) {
                 ColumnFlow::LeftToRight => {
@@ -6500,6 +6506,7 @@ where
                                             top: line_top,
                                             height: line_height,
                                         },
+                                        false,
                                     );
                                 }
                             }
@@ -6797,6 +6804,7 @@ where
             fallback_layout_holder = Some(VerticalTextLayout {
                 column_ranges: std::iter::once(0..paragraph.lines.len()).collect(),
                 column_widths: Rc::from([]),
+                ruby_side_width: 0.0,
                 section_column_pitch: None,
                 turn_cell_text: false,
                 column_height: paragraph.height.max(line_height),
@@ -6820,7 +6828,7 @@ where
         let column_widths = layout.turn_cell_text.then_some(&layout.column_widths);
         let total_width = column_widths.map_or(column_count as f64 * column_width, |widths| {
             widths.iter().sum()
-        });
+        }) + column_count as f64 * layout.ruby_side_width;
         let content_left = x_start + padding_x;
         let content_right = (x_start + cell_width - padding_x).max(content_left);
         let available_width = (content_right - content_left).max(0.0);
@@ -6890,9 +6898,11 @@ where
             let column_x = base_x
                 + match column_flow {
                     ColumnFlow::LeftToRight => used_width,
-                    ColumnFlow::RightToLeft => total_width - used_width - column_width,
+                    ColumnFlow::RightToLeft => {
+                        total_width - used_width - column_width - layout.ruby_side_width
+                    }
                 };
-            used_width += column_width;
+            used_width += column_width + layout.ruby_side_width;
             if draw_enabled {
                 if let Some(background) = paragraph.background.as_deref() {
                     context.set_fill_style_str(background);
@@ -7265,6 +7275,27 @@ where
                 self.last_line_baseline = line_bottom;
             }
             drop(_turned_column_guard);
+            if draw_enabled && layout.ruby_side_width > 0.0 {
+                let placement = CellLinePlacement {
+                    start_x: column_x + column_width + points_to_px(1.0),
+                    top: block_top,
+                    height: column_height,
+                };
+                let guides = self.draw_vertical_cell_ruby(
+                    paragraph,
+                    column,
+                    vertical_cell_advance,
+                    placement,
+                    default_color,
+                )?;
+                self.capture_cell_ruby_guides(
+                    &guides,
+                    selection_context.map_or(0, |(index, _)| index),
+                    selection_column_start.unwrap_or(0),
+                    placement,
+                    true,
+                );
+            }
             // Selection rectangles are in page coordinates. Paint them after
             // restoring the column transform, reusing the recorded lines.
             if turned_angle.is_some() {
@@ -7280,6 +7311,113 @@ where
         }
 
         Ok(column_height)
+    }
+
+    /// Paint upright ruby beside the base column without adding caret stops.
+    fn draw_vertical_cell_ruby(
+        &self,
+        paragraph: &CellParagraph,
+        column: &[LineLayout],
+        advance: impl Fn(&LineLayout) -> f64,
+        placement: CellLinePlacement,
+        default_color: &str,
+    ) -> Result<Vec<CellRubyGuide>, JsValue> {
+        let Some((first, last)) = column.first().zip(column.last()) else {
+            return Ok(Vec::new());
+        };
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        let capture = self.auxiliary_story_capture_mode.enabled();
+        let mut guides = Vec::new();
+        let first_run = paragraph
+            .styled_runs
+            .partition_point(|run| run.start < first.start);
+        for (index, run) in paragraph.styled_runs.iter().enumerate().skip(first_run) {
+            if run.start >= last.end {
+                break;
+            }
+            let style = self.resolve_applied_run_style_cached(run.properties.as_ref());
+            let Some(ruby) = style.ruby.as_ref() else {
+                continue;
+            };
+            let base_end = paragraph.styled_runs[index + 1..]
+                .iter()
+                .take_while(|run| {
+                    run.properties
+                        .as_ref()
+                        .and_then(|properties| properties.ruby.as_ref())
+                        .is_some_and(|ruby| ruby.continuation)
+                })
+                .last()
+                .map_or(run.end, |run| run.end);
+            let mut base_start = first.left_inset;
+            let mut base_height = 0.0;
+            for line in column {
+                if line.end <= run.start {
+                    base_start += advance(line);
+                } else if line.start < base_end {
+                    base_height += advance(line);
+                } else {
+                    break;
+                }
+            }
+            let mut glyphs = Vec::new();
+            for guide in &ruby.runs {
+                let mut properties = (*guide.properties).clone();
+                if properties.color.is_none() {
+                    properties.color = Some(default_color.into());
+                }
+                let style = self.apply_run_style(Some(&properties))?;
+                for text in guide.text.graphemes(true) {
+                    let width = self.measure_text_with_spacing(text, &style, None)?;
+                    glyphs.push((text, width, style.clone()));
+                }
+            }
+            let guide_height = glyphs.iter().map(|(_, width, _)| width).sum::<f64>();
+            let slack = base_height - guide_height;
+            let (leading, gap) = jade_docx_layout::ruby::ruby_distribution(
+                ruby.align.as_deref(),
+                glyphs.len(),
+                slack,
+            );
+            let mut y = (base_start + leading + slack.min(0.0) * 0.5)
+                .clamp(0.0, (placement.height - guide_height).max(0.0));
+            let mut captured = Vec::new();
+            painter.set_text_baseline("top");
+            for (text, width, style) in &glyphs {
+                self.activate_applied_run_style(style);
+                let slot = style
+                    .resolved
+                    .font_slot_for_grapheme(text, classify_script(text));
+                let font = style.resolved.descriptor_for_slot(slot);
+                painter.set_font(font);
+                let x = placement.start_x - style.baseline_shift_px;
+                painter
+                    .fill_upright_text(text, x, placement.top + y)
+                    .map_err(PainterError::into_js_value)?;
+                if capture {
+                    let font_px = points_to_px(style.font_size_pt);
+                    let (ascent, _) =
+                        self.font_vertical_metrics_cached(font, font_px * 0.8, font_px * 0.25)?;
+                    captured.push(RubyGuideGlyph {
+                        text: (*text).to_string(),
+                        x,
+                        width: *width,
+                        baseline_shift_px: y + ascent,
+                    });
+                }
+                y += width + gap;
+            }
+            if !captured.is_empty() {
+                guides.push(CellRubyGuide {
+                    baseline: placement.top,
+                    glyphs: captured,
+                });
+            }
+        }
+        self.reset_font_state();
+        self.reset_fill_style_state();
+        Ok(guides)
     }
 
     /// Redraws the table's leading header rows (`w:tblHeader`, ECMA-376 Part 1
@@ -7733,6 +7871,7 @@ where
                                     top: line_top,
                                     height: line_height,
                                 },
+                                false,
                             );
                         }
                     }
@@ -8565,6 +8704,7 @@ where
         paragraph_index: usize,
         line_index: usize,
         placement: CellLinePlacement,
+        vertical: bool,
     ) {
         if guides.is_empty() {
             return;
@@ -8586,7 +8726,7 @@ where
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             column_index: self.column_index,
-            vertical: false,
+            vertical,
             vertical_reversed: false,
         };
         for guide in guides {
@@ -21543,6 +21683,28 @@ fn layout_paragraph_with_table_context<P: Painter<Error: PainterError>>(
             } else {
                 result.layout.column_height
             };
+            let ruby_side_width = if matches!(dir, TextDirection::TbRl | TextDirection::TbRlV) {
+                styled_runs
+                    .iter()
+                    .filter_map(|run| run.properties.as_ref())
+                    .filter_map(|properties| {
+                        let ruby = properties.ruby.as_ref()?;
+                        (!ruby.continuation).then_some((properties, ruby))
+                    })
+                    .flat_map(|(properties, ruby)| {
+                        jade_docx_layout::ruby::ruby_guide_runs(
+                            Some(properties),
+                            properties.font_size.unwrap_or((line_height * 0.75) as f32),
+                            ruby,
+                        )
+                    })
+                    .filter(|(text, _)| !text.is_empty())
+                    .filter_map(|(_, properties)| properties.font_size)
+                    .map(|size| points_to_px(size + 1.0))
+                    .fold(0.0, f64::max)
+            } else {
+                0.0
+            };
             return Ok(CellParagraph {
                 text: text.to_string(),
                 lines: Rc::new(lines),
@@ -21552,6 +21714,7 @@ fn layout_paragraph_with_table_context<P: Painter<Error: PainterError>>(
                 vertical_layout: Some(Box::new(VerticalTextLayout {
                     column_ranges: result.layout.column_ranges,
                     column_widths: result.layout.column_widths.into(),
+                    ruby_side_width,
                     section_column_pitch: None,
                     turn_cell_text: windows_turn,
                     column_height,
@@ -21730,6 +21893,7 @@ fn layout_vertical_paragraph_on_grid<C: LineWrapContext>(
     let vertical_layout = VerticalTextLayout {
         column_ranges: wrapped.column_ranges,
         column_widths: wrapped.column_widths.into(),
+        ruby_side_width: 0.0,
         section_column_pitch: None,
         turn_cell_text: false,
         column_height: wrapped.column_height,

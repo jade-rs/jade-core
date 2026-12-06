@@ -64414,6 +64414,73 @@ mod tests {
         assert_eq!(model.table_by_order(nested_order).unwrap().rows.len(), 1);
     }
 
+    #[test]
+    fn text_box_vertical_table_cell_keeps_ruby_beside_its_base() {
+        use jade_docx_reader::document::{RubyAnnotation, TableCell, TableRow};
+
+        let annotated = [("漢", false), ("字", true)]
+            .into_iter()
+            .map(|(text, continuation)| {
+                let mut run = text_box_run(text, None);
+                run.properties = Some(RunProperties {
+                    font_size: Some(12.0),
+                    bold: Some(continuation),
+                    ruby: Some(Box::new(RubyAnnotation {
+                        text: "かんじ".into(),
+                        size_pt: Some(6.0),
+                        align: Some("center".into()),
+                        continuation,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                run
+            });
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![BodyElement::Table(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![BodyElement::from_paragraph(band_test_paragraph(
+                        annotated.collect(),
+                    ))],
+                    text_direction: Some(TextDirection::TbRl),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![host]))],
+            }),
+            ..Default::default()
+        };
+        let (mut renderer, painter) = recording_renderer();
+        renderer.set_auxiliary_story_capture_enabled(true);
+        renderer.render(&document, &Options::default()).unwrap();
+        let painted = painted_at(&painter.ops(), &["か", "ん", "じ"]);
+        let lines = renderer.layout_debug_lines();
+        let base = lines.iter().find(|line| line.text == "漢").unwrap();
+        assert_eq!(painted.len(), 3, "{painted:?}");
+        for (_, x, _) in &painted {
+            assert!(*x > base.start_x, "{painted:?}, {base:?}");
+        }
+        assert!(painted.windows(2).all(|pair| pair[0].2 < pair[1].2));
+        let guides: Vec<_> = renderer
+            .auxiliary_story_debug_lines()
+            .iter()
+            .filter(|record| record.story == "ruby")
+            .collect();
+        assert_eq!(guides.len(), 1);
+        assert_eq!(guides[0].line.text, "かんじ");
+        assert!(guides[0].line.vertical);
+        assert_eq!(guides[0].line.paragraph, base.paragraph);
+    }
+
     /// The last `rect` traced before the last stroke: the text box frame.
     fn stroked_frame(painter: &jade_painter::recording::RecordingPainter) -> (f64, f64, f64, f64) {
         let ops = painter.ops();
