@@ -90,6 +90,18 @@ class PictureTabSelectionTests(unittest.TestCase):
             self.assertTrue(kwargs['independent_print_layout'])
             self.assertIs(kwargs['compare_vector_shapes'], oracle.compare_bordered_picture_bounds)
 
+    def test_print_layout_only_captures_use_the_word_emf_and_system_fonts(self):
+        focused = self.selected('only')
+        for label in ('kept-flow-right-margin-signed', 'kept-flow-right-indent-signed'):
+            with self.subTest(group=label):
+                args, kwargs = focused[f'proportional-picture-border-mix-ptab-{label}']
+                self.assertEqual(len(args[2]), 8)
+                self.assertTrue(args[0].name.endswith('-print-layout.zip'))
+                self.assertTrue(args[5])
+                self.assertTrue(kwargs['independent_print_layout'])
+                self.assertTrue(kwargs['print_layout_only'])
+                self.assertNotIn('compare_vector_shapes', kwargs)
+
     def test_missing_early_gate_registration_fails_before_running_a_renderer(self):
         groups = oracle.PICTURE_TAB_REGRESSION_GROUPS | {'missing-picture-tab-group'}
         with patch.object(oracle, 'PICTURE_TAB_REGRESSION_GROUPS', groups):

@@ -1186,7 +1186,10 @@ def picture_position_tab_flow_control_variants(kind):
                 'center', 'margin', flow, 'With pictures' + text, True, True, None,
             )
         return
+    signed_indents = (('left-out', '\u2002\u2009\u2002'), ('right-out', '\u2002\u2003\u2002'))
     special_spaces = {
+        'kept-flow-right-margin-signed': signed_indents,
+        'kept-flow-right-indent-signed': signed_indents,
         'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0' * 3), ('en', '\u2002' * 3)),
         'kept-flow-wide-last-typographic-spaces': (('em', '\u2003' * 3), ('thin', '\u2009' * 3)),
         'kept-flow-space-controls': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
@@ -1214,7 +1217,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-center-indent', 'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
             'kept-flow-left-uneven-indent',
-            'kept-flow-right-thin-figure',
+            'kept-flow-right-thin-figure', 'kept-flow-right-indent-signed',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
@@ -1228,6 +1231,8 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-margin-indented': 'right',
             'kept-flow-right-margin-ascii': 'right',
             'kept-flow-right-margin-uneven': 'right',
+            'kept-flow-right-margin-signed': 'right',
+            'kept-flow-right-indent-signed': 'right',
             'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
@@ -1238,7 +1243,10 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent', 'kept-flow-left-uneven-indent',
         ):
             default_indents = (360, 240)
+        signed_sides = {'left-out': (-240, 360), 'right-out': (360, -240)}
         indents_by_label = {
+            'kept-flow-right-margin-signed': signed_sides,
+            'kept-flow-right-indent-signed': signed_sides,
             'kept-flow-right-single-indent': {'left': (240, 0), 'right': (0, 360)},
             'kept-flow-right-margin-uneven': {'small': (120, 200), 'reversed': (360, 240)},
         }.get(kind, {})
@@ -1334,6 +1342,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-left-uneven-indent', 'kept-flow-right-single-indent',
         'kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii', 'kept-flow-right-thin-figure',
         'kept-flow-right-margin-uneven',
+        'kept-flow-right-margin-signed', 'kept-flow-right-indent-signed',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
