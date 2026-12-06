@@ -71138,6 +71138,54 @@
     {
       "fixture": "word-windows-pic-min-32-center-28-join-after-stepped-leading-closing-page-column-206",
       "docx_sha256": "e49023d806dacb5e731e9e8645785b21e7f86e2fe62dd83e0816058c5768aa52"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-column-page-184",
+      "docx_sha256": "42d5bf0691daf1172d4e0154b54058fb69ac3f4227f09825558b4f04ac32f328"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-column-page-194",
+      "docx_sha256": "cc6e5f838e2a7c5f1fd8149d7c678276b929e467950d567f3f6fe45d2a9a8d05"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-column-page-202",
+      "docx_sha256": "3d0332084dbe6df79789c4f6e14be7e907c62f907347e29d5274efbb8d08f400"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-page-column-184",
+      "docx_sha256": "5c593bc23eb1342c9348960977a5d23032f1932447e3472e39ec5ec6c9e61bcb"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-page-column-194",
+      "docx_sha256": "a45ee8cd3245530f7348db77c82b1594c8f456c25607dfe0579bf17d2d5da08b"
+    },
+    {
+      "fixture": "word-windows-pic-fit-exact-32-top-box-page-column-202",
+      "docx_sha256": "00d56670034334bd41aa95ff1343ce6054aefa1cbc0838a123e7567c70117da1"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-column-page-178",
+      "docx_sha256": "b7380fd73db9f525e3793383c67ce3e1bcbdb0538cf0d2ccb5016751144f1f76"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-column-page-190",
+      "docx_sha256": "d3834486fcccc46d4871cac22e4d2222e2a6ba302fcba7a8b2c0becab31dd020"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-column-page-198",
+      "docx_sha256": "1db3971142bcc52ee89f06d2906c69d368ea40ae216028dd1d38370a5e884dc3"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-page-column-178",
+      "docx_sha256": "9587f95c57f1ad616e293c02d6905b4ca8ff0fac7a0b7adfe5858661a0a2b65e"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-page-column-190",
+      "docx_sha256": "c9cb0dea333456844b56bd8addf63967bfc75b6ddce19ed799b79a67eda5b7fc"
+    },
+    {
+      "fixture": "word-windows-pic-fit-min-32-center-join-after-page-column-198",
+      "docx_sha256": "87f6636099a6eaf40361ed6d268c1efd2fc15c7c6cb8ac8a84c93fed36e952b3"
     }
   ]
 }

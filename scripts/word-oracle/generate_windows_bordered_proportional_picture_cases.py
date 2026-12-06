@@ -698,6 +698,19 @@ def minimum_mixed_picture_break_variants():
         yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
 
 
+def fixed_picture_break_boundary_variants():
+    profiles = (
+        ('exact',32,'top','box',(184,194,202)),
+        ('atLeast',32,'center','join-after',(178,190,198)),
+    )
+    for (rule,pitch,align,mode,heights), kinds in product(profiles,(('column','page'),('page','column'))):
+        for height in heights:
+            seed=f'word-windows-inline-pair-auto-480-align-{align}-28'
+            label='min' if rule=='atLeast' else rule
+            name='-'.join(('word-windows-pic-fit',label,str(pitch),align,mode,*kinds,str(height)))
+            yield (name,seed,mode,height), None, ('between',), kinds, 6, (pitch*20,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
