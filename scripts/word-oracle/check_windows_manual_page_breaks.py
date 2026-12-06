@@ -487,12 +487,14 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                   native_executable, system_fonts, native_options, *,
                   page_size_tolerance=0.0, require_pdf_reading_order=False,
                   compare_vector_shapes=None, project_text_clipping=False,
-                  independent_print_layout=False):
+                  independent_print_layout=False, print_layout_only=False):
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
+    require(not print_layout_only or (system_fonts and not project_text_clipping),
+            'Print Layout-only captures require system fonts and unclipped extraction')
     failures = []
     fixtures = pages = glyphs = 0
     check_spaced_borders = capture_path.parent.name == 'spaced-table-border-content'
-    check_screen = independent_print_layout or capture_path.parent.name in (
+    check_screen = print_layout_only or independent_print_layout or capture_path.parent.name in (
         'inline-page-breaks', 'nested-table-page-breaks', 'nested-table-overflow', 'nested-table-row-heights',
         'nested-table-alignment', 'nested-table-depth', 'nested-table-preferred-widths',
         'nested-table-resize', 'table-cell-border-content', 'nested-table-percent-resize',
@@ -542,20 +544,22 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 before = FIXTURES / f'{original["before_fixture"]}.docx'
                 require(sha256(before.read_bytes()) == original['before_input_sha256'],
                         f'{name}: Word edited different DOCX bytes')
-            pdf_bytes = bundle.read(f'word/{name}.pdf')
-            require(sha256(pdf_bytes) == original['pdf_sha256'], f'{name}: Word PDF changed')
             case_dir = output_dir / name
             case_dir.mkdir(parents=True, exist_ok=True)
-            word_pdf = case_dir / 'word.pdf'
-            word_pdf.write_bytes(pdf_bytes)
-            word = pdf_origins(word_pdf)
-            require(word['page_count'] == original['page_count'],
-                    f'{name}: Word PDF and Word page counts differ')
+            page_count = original['page_count']
+            if not print_layout_only:
+                pdf_bytes = bundle.read(f'word/{name}.pdf')
+                require(sha256(pdf_bytes) == original['pdf_sha256'], f'{name}: Word PDF changed')
+                word_pdf = case_dir / 'word.pdf'
+                word_pdf.write_bytes(pdf_bytes)
+                word = pdf_origins(word_pdf)
+                require(word['page_count'] == page_count,
+                        f'{name}: Word PDF and Word page counts differ')
             if check_screen:
                 metafiles = original['metafiles']
-                require([page['page'] for page in metafiles] == list(range(1, word['page_count'] + 1)),
+                require([page['page'] for page in metafiles] == list(range(1, page_count + 1)),
                         f'{name}: incomplete Word print layout capture')
-                screen = {'page_count': word['page_count'], 'glyphs': []}
+                screen = {'page_count': page_count, 'glyphs': []}
                 outside_text_clip = [] if project_text_clipping else None
                 for page in metafiles:
                     data = bundle.read(f'word/{page["file"]}')
@@ -576,15 +580,17 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                                for px, py in visible[page, char]):
                             screen['glyphs'].append([page, char, x, y])
             fixtures += 1
-            pages += word['page_count']
-            glyphs += len(word['glyphs'])
+            pages += page_count
+            glyphs += len((screen if print_layout_only else word)['glyphs'])
             if native_executable is None:
                 continue
 
             native_json = case_dir / 'native.json'
             native_pdf = case_dir / 'native.pdf'
-            argv = [str(native_executable), str(source), str(native_json), 'windows',
-                    str(native_pdf), '--without-formatting-marks', *native_options]
+            argv = [str(native_executable), str(source), str(native_json), 'windows']
+            if not print_layout_only:
+                argv.append(str(native_pdf))
+            argv.extend(('--without-formatting-marks', *native_options))
             if not system_fonts:
                 fonts_dir = case_dir / 'word-fonts'
                 if not fonts_dir.exists():
@@ -595,6 +601,9 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 snapshot = json.loads(native_json.read_bytes())
                 require(snapshot['input_sha256'] == original['input_sha256'],
                         f'{name}: renderer opened different DOCX bytes')
+                if print_layout_only:
+                    compare(screen, snapshot, f'{name} Word print layout')
+                    continue
                 if not system_fonts:
                     require_original_font_programs_registered(fonts_dir, snapshot)
                 require(native_pdf.read_bytes() != pdf_bytes, f'{name}: Word self-comparison')
@@ -2031,6 +2040,8 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-line-edge-keep-lines-no-widow-kept',
         'ptab-kept-flow-equal',
         'ptab-kept-flow-right-margin-uneven',
+        'ptab-kept-flow-right-margin-signed',
+        'ptab-kept-flow-right-indent-signed',
         'ptab-kept-flow-right-thin-figure',
         'ptab-kept-flow-right-margin-ascii',
         'ptab-kept-flow-right-margin-indented',
@@ -2460,6 +2471,14 @@ def check_bordered_proportional_pictures(
         ('proportional-picture-border-chain-lead', '219ddb43ef37919133f60f4fefcda3eb1828dde338a9156d6bb81e9b50499b63',
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
+    print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-flow-right-margin-signed', '1533fd8ab6b0fecdad07f4fab2f914693eb97f0564a63e1704eec88994fa192b',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-margin-signed'))),
+        ('proportional-picture-border-mix-ptab-kept-flow-right-indent-signed', 'f8d9c482095071c430c660fa40c0741a2cf03ac82520bcca4981cf0b7bafd0d1',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-indent-signed'))),
+    )
+    print_layout_groups = {group for group, _, _ in print_layout_captures}
+    captures += print_layout_captures
     registered_groups = {group for group, _, _ in captures}
     missing = PICTURE_TAB_REGRESSION_GROUPS - registered_groups
     require(not missing, f'Unregistered picture tab regression groups: {sorted(missing)}')
@@ -2469,12 +2488,19 @@ def check_bordered_proportional_pictures(
             continue
         if picture_tab_mode == 'skip' and is_picture_tab:
             continue
-        check_capture(
-            CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
-            digest, {name for name, *_ in cases}, output_dir, native_executable,
-            system_fonts, ('--without-page-image',), page_size_tolerance=.05,
-            independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
-        )
+        if group in print_layout_groups:
+            check_capture(
+                CAPTURE_ROOT / group / f'word-{WORD_VERSION}-print-layout.zip',
+                digest, {name for name, *_ in cases}, output_dir, native_executable,
+                True, ('--without-page-image',), independent_print_layout=True, print_layout_only=True,
+            )
+        else:
+            check_capture(
+                CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
+                digest, {name for name, *_ in cases}, output_dir, native_executable,
+                system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+                independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
+            )
 
     if picture_tab_mode == 'only':
         return
