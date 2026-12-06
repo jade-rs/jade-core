@@ -92,7 +92,10 @@ class PictureTabSelectionTests(unittest.TestCase):
 
     def test_print_layout_only_captures_use_the_word_emf_and_system_fonts(self):
         focused = self.selected('only')
-        for label in ('kept-flow-right-margin-signed', 'kept-flow-right-indent-signed'):
+        for label in (
+            'kept-flow-right-margin-signed', 'kept-flow-right-indent-signed',
+            'kept-flow-right-margin-first-line', 'kept-flow-right-indent-first-line',
+        ):
             with self.subTest(group=label):
                 args, kwargs = focused[f'proportional-picture-border-mix-ptab-{label}']
                 self.assertEqual(len(args[2]), 8)
