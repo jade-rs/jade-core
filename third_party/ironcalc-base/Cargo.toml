@@ -62,6 +62,12 @@ version = "0.18.0"
 features = []
 default-features = false
 
+[dependencies.unicode-normalization]
+version = "0.1.25"
+
+[dependencies.unicode-script]
+version = "0.5.8"
+
 [dev-dependencies.serde_json]
 version = "1.0"
 
