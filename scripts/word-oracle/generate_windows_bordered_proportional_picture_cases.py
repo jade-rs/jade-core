@@ -1028,6 +1028,9 @@ def picture_position_tab_break_variants(kind):
         ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
         ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
     )
+    if kind == 'line-edge-crossed':
+        exact, minimum = profiles
+        profiles = ((*exact[:-1], minimum[-1]), (*minimum[:-1], exact[-1]))
     equal_width_edge = kind in ('line-edge', 'line-edge-indent', 'line-edge-unkept')
     if kind == 'roomy-line' or equal_width_edge:
         profiles = (
@@ -1036,16 +1039,18 @@ def picture_position_tab_break_variants(kind):
         )
     heights = {
         'line-edge-unequal': (179, 180), 'roomy-line': (245,),
+        'line-edge-crossed': (179, 180),
         'line-edge-unequal-indent': (179, 180),
     }.get(kind, (178, 179) if equal_width_edge else (178,))
     references = {
         'line-edge': ('margin',), 'line-edge-indent': ('indent',),
         'line-edge-unequal': ('margin',), 'line-edge-unkept': ('margin',),
+        'line-edge-crossed': ('margin',),
         'line-edge-unequal-indent': ('indent',),
     }.get(kind, ('margin', 'indent'))
     for (rule, align, mode, column, widths), reference, tab, height in product(
             profiles, references, ('center', 'right'), heights):
-        if equal_width_edge or kind in ('line-edge-unequal', 'line-edge-unequal-indent'):
+        if equal_width_edge or kind in ('line-edge-unequal', 'line-edge-unequal-indent', 'line-edge-crossed'):
             profile = 'exact' if rule == 'exact' else 'minimum'
             name = f'word-windows-pic-ptab-{kind}-{profile}-{tab}-{height}'
             if equal_width_edge:
@@ -1065,6 +1070,7 @@ def generate_picture_position_tab_breaks(output, kind):
         'line-edge-indent': ('textWrapping', True),
         'line-edge-unkept': ('textWrapping', False),
         'line-edge-unequal': ('textWrapping', True),
+        'line-edge-crossed': ('textWrapping', True),
         'line-edge-unequal-indent': ('textWrapping', True),
         'line-unkept': ('textWrapping', False),
         'line-single': ('textWrapping', True),
