@@ -10174,10 +10174,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
+                let centered_position_tab = windows_position_tab && alignment == TabAlignment::Center;
                 // Word aligns the visible part of a center tab's picture
                 // field when automatic flow moves the whole field to a new frame.
-                let resumed_center_position_tab = windows_position_tab
-                    && alignment == TabAlignment::Center
+                let resumed_center_position_tab = centered_position_tab
                     && paragraph_style.resumes_after_automatic_wrap
                     && grapheme_start_abs == base_offset;
                 let trims_position_tab_at_break = right_position_tab || resumed_center_position_tab;
@@ -10200,6 +10200,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
                         picture_break_trailing_space: 0.0,
+                        centered_position_tab,
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
                             || trims_position_tab_at_break,
@@ -10227,20 +10228,20 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     .as_ref()
                     .filter(|_| fits_aligned_prefix && segment_width > capacity)
                     .and_then(|prefix| prefix.width);
+                // Word centers the moved picture field through its last visible advance
+                // when an authored break follows it, even on the ordinary wrapping path.
+                let next_line_field_width = segment_width
+                    - fitting_prefix
+                        .as_ref()
+                        .filter(|prefix| prefix.centered_position_tab)
+                        .map_or(0.0, |prefix| prefix.picture_break_trailing_space);
                 let continuation = fitting_prefix
                     .as_ref()
                     .filter(|prefix| prefix.width.is_some())
                     .and_then(|prefix| {
                         let line = prefix.continuation.as_ref()?;
                         if segment_width <= line.capacity {
-                            // A centered picture field moved to its own line
-                            // excludes the blanks before an authored break.
-                            let width = if windows_position_tab && alignment == TabAlignment::Center {
-                                segment_width - prefix.picture_break_trailing_space
-                            } else {
-                                segment_width
-                            };
-                            Some((width, segment_width))
+                            Some((next_line_field_width, segment_width))
                         } else {
                             Some(line.words_width.unwrap_or((line.width, line.width)))
                         }
@@ -10396,7 +10397,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         0.0,
                         next_available,
                         next_alignment,
-                        segment_width,
+                        next_line_field_width,
                     );
                     let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
                     // If the implicit successor of an aligned stop has no
@@ -12711,6 +12712,7 @@ struct TabFieldPrefix {
     glyph_width: f64,
     trailing_space_before_tab: f64,
     picture_break_trailing_space: f64,
+    centered_position_tab: bool,
     trims_space_at_flow_break: bool,
     trims_space_at_line_break: bool,
     continuation: Option<TabFieldLine>,
@@ -13091,7 +13093,11 @@ fn measure_tab_segment<C: LineWrapContext>(
             });
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
                 let end = width + advance + fitted_gap;
-                if grapheme == " " {
+                // Word counts en and em spaces as trailing blanks in a centered picture field.
+                let picture_space = prefix.centered_position_tab
+                    && measured_object
+                    && matches!(grapheme, "\u{2002}" | "\u{2003}");
+                if grapheme == " " || picture_space {
                     trailing_space += advance + fitted_gap;
                 } else {
                     trailing_space = 0.0;
