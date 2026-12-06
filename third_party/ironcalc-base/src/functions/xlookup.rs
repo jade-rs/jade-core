@@ -9,7 +9,7 @@ use super::{
         binary_search_descending_or_greater, binary_search_descending_or_smaller,
         binary_search_or_greater, binary_search_or_smaller,
     },
-    util::{compare_values, from_wildcard_to_regex, result_matches_regex},
+    util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex},
 };
 
 #[derive(PartialEq)]
@@ -48,7 +48,7 @@ fn linear_search(
                 };
 
                 let value = &array[index];
-                if compare_values(value, lookup_value) == 0 {
+                if compare_lookup_values(value, lookup_value) == 0 {
                     return Some(index);
                 }
             }
@@ -67,7 +67,7 @@ fn linear_search(
                 };
 
                 let value = &array[index];
-                let c = compare_values(value, lookup_value);
+                let c = compare_lookup_values(value, lookup_value);
                 if c == 0 {
                     return Some(index);
                 } else if c == m_mode {
@@ -77,7 +77,7 @@ fn linear_search(
                             found_index = index;
                         }
                         Some(ref p) => {
-                            if compare_values(p, value) == m_mode {
+                            if compare_lookup_values(p, value) == m_mode {
                                 approx = Some(value.clone());
                                 found_index = index;
                             }
@@ -100,7 +100,7 @@ fn linear_search(
                         Box::new(move |_| false)
                     }
                 } else {
-                    Box::new(move |x| compare_values(x, lookup_value) == 0)
+                    Box::new(move |x| compare_lookup_values(x, lookup_value) == 0)
                 };
             for l in 0..length {
                 let index = if search_mode == SearchMode::StartAtFirstItem {
@@ -341,7 +341,7 @@ impl<'a> Model<'a> {
                                                 column: left.column
                                                     + if is_row_vector { 0 } else { l },
                                             });
-                                            if compare_values(&value, &lookup_value) == 0 {
+                                            if compare_lookup_values(&value, &lookup_value) == 0 {
                                                 self.evaluate_cell(CellReferenceIndex {
                                                     sheet: result_left.sheet,
                                                     row,

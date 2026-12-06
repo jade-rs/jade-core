@@ -41,12 +41,7 @@ fn error_sort_rank(e: &Error) -> u8 {
 ///   * empty cell is not cast into empty string or zero
 pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
     match (left, right) {
-        (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            if (value2 - value1).abs() < f64::EPSILON {
-                return true;
-            }
-            false
-        }
+        (CalcResult::Number(value1), CalcResult::Number(value2)) => value1 == value2,
         (CalcResult::String(value1), CalcResult::String(value2)) => {
             let value1 = value1.to_uppercase();
             let value2 = value2.to_uppercase();
@@ -59,6 +54,18 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
     }
 }
 
+/// Lookup functions compare stored numbers, including digits past the formula
+/// comparison precision. Keep the existing coercions for other operand types.
+pub(crate) fn compare_lookup_values(left: &CalcResult, right: &CalcResult) -> i32 {
+    if matches!(
+        (left, right),
+        (CalcResult::Number(_), CalcResult::Number(_))
+    ) {
+        return left.cmp(right) as i32;
+    }
+    compare_values(left, right)
+}
+
 // In Excel there are two ways of comparing cell values.
 // The old school comparison valid in formulas like D3 < D4 or HLOOKUP,... cast empty cells into empty strings or 0
 // For the new formulas like XLOOKUP or SORT an empty cell is always larger than anything else.
@@ -67,15 +74,9 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
 pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            let value1 = to_excel_precision(*value1, 15);
-            let value2 = to_excel_precision(*value2, 15);
-            if (value2 - value1).abs() < f64::EPSILON {
-                return 0;
-            }
-            if value1 < value2 {
-                return -1;
-            }
-            1
+            let left = CalcResult::Number(to_excel_precision(*value1, 15));
+            let right = CalcResult::Number(to_excel_precision(*value2, 15));
+            left.cmp(&right) as i32
         }
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
         (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => -1,

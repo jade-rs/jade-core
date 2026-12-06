@@ -10,7 +10,9 @@ use crate::{
 };
 
 use super::binary_search::binary_search_on_array;
-use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
+use super::util::{
+    compare_lookup_values, from_wildcard_to_regex, result_matches_regex, values_are_equal,
+};
 
 mod address_areas;
 mod choosecols_chooserows;
@@ -125,7 +127,7 @@ fn lookup_index(
                 }
             } else {
                 let lookup_value = lookup_value.clone();
-                Box::new(move |x| compare_values(x, &lookup_value) == 0)
+                Box::new(move |x| compare_lookup_values(x, &lookup_value) == 0)
             };
         search_vector.iter().position(result_matches)
     }
@@ -427,7 +429,7 @@ impl<'a> Model<'a> {
                 let mut r = values.len();
                 while l < r {
                     let m = (l + r) / 2;
-                    if compare_values(&values[m], &target) >= 0 {
+                    if compare_lookup_values(&values[m], &target) >= 0 {
                         l = m + 1;
                     } else {
                         r = m;
