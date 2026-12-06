@@ -12,7 +12,8 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::patch::{
-    apply, cell_attribute as attribute, escape as xml_escape, number_text, qualified_name, Splice,
+    apply, cell_attribute as attribute, escape as xml_escape, number_text, preserve_text_space,
+    qualified_name, Splice,
 };
 use crate::{Result, WriteError};
 use jade_xlsx_reader::CellRef;
@@ -125,13 +126,28 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
             });
         }
         let encoded = value_text(value);
+        let preserve_space = matches!(value, CachedValue::Text(text) if preserve_text_space(text));
+        let space = if preserve_space {
+            " xml:space=\"preserve\""
+        } else {
+            ""
+        };
         let insertion = cell.missing_cache_insertion();
         for span in cell.values {
             let mut value_reader = Reader::from_str(&xml[span.clone()]);
             if let Event::Start(value_element) | Event::Empty(value_element) =
                 value_reader.read_event()?
             {
-                let head = crate::patch::element_head(&value_element)?;
+                let head = if preserve_space {
+                    crate::patch::element_head_with_attribute(
+                        &value_element,
+                        b"xml:space",
+                        "preserve",
+                        false,
+                    )?
+                } else {
+                    crate::patch::element_head(&value_element)?
+                };
                 let name = qualified_name(value_element.name().as_ref());
                 splices.push(Splice {
                     start: span.start,
@@ -148,7 +164,7 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                         formula_reader.read_event()?
                     {
                         let prefix = crate::patch::namespace_prefix(formula.name().as_ref());
-                        let value = format!("<{prefix}v>{encoded}</{prefix}v>");
+                        let value = format!("<{prefix}v{space}>{encoded}</{prefix}v>");
                         let value = crate::patch::preserve_namespaces(value, &formula)?;
                         splices.push(Splice {
                             start: span.end,
@@ -158,8 +174,10 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                     }
                 }
                 jade_xlsx_reader::cell_content::CacheInsertion::InBranch(at) => {
-                    let value =
-                        format!("<v xmlns=\"{}\">{encoded}</v>", xml_escape(&cell.namespace));
+                    let value = format!(
+                        "<v xmlns=\"{}\"{space}>{encoded}</v>",
+                        xml_escape(&cell.namespace)
+                    );
                     splices.push(Splice {
                         start: at,
                         end: at,
@@ -171,8 +189,10 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                     if let Event::Empty(branch) = branch_reader.read_event()? {
                         let head = crate::patch::element_head(&branch)?;
                         let close = qualified_name(branch.name().as_ref());
-                        let value =
-                            format!("<v xmlns=\"{}\">{encoded}</v>", xml_escape(&cell.namespace));
+                        let value = format!(
+                            "<v xmlns=\"{}\"{space}>{encoded}</v>",
+                            xml_escape(&cell.namespace)
+                        );
                         splices.push(Splice {
                             start: span.start,
                             end: span.end,

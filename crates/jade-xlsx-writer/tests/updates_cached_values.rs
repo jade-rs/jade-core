@@ -80,6 +80,80 @@ fn a_number_result_replaces_the_stale_value_and_keeps_the_formula() {
 }
 
 #[test]
+fn extreme_numeric_caches_keep_excel_readable_values_and_precision() {
+    let pairs = [("C1", 1e253), ("B2", 1e254), ("C2", 2.22507385850721e-308)];
+    let (_, written) = write(
+        pairs
+            .iter()
+            .map(|(reference, value)| update(reference, CachedValue::Number(*value)))
+            .collect(),
+    );
+    let xml = sheet_xml(&written);
+    assert!(xml.contains(&format!("<v>{}</v>", "1".to_owned() + &"0".repeat(253))));
+    assert!(xml.contains("<v>1e254</v>"), "{xml}");
+    assert!(xml.contains("<v>2.22507385850721e-308</v>"), "{xml}");
+
+    let workbook = read_xlsx(&written).expect("read back");
+    for (address, value) in pairs {
+        let reference = CellRef::parse(address).unwrap();
+        let cell = workbook.sheets[0]
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .find(|cell| cell.reference == reference)
+            .unwrap();
+        assert_eq!(cell.value, CellValue::Number(value));
+    }
+}
+
+#[test]
+fn formula_text_caches_mark_leading_and_trailing_space_for_excel() {
+    let original = workbook_with_sheet(FORMULA_SHEET);
+    let written = write_cached_values(
+        &original,
+        &[SheetCachedValues {
+            part_name: SHEET.to_string(),
+            cells: vec![
+                update("A2", CachedValue::Text(" leading".into())),
+                update("C2", CachedValue::Text("trailing ".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("write");
+    let xml = sheet_xml(&written);
+    assert!(
+        xml.contains(r#"<v xml:space="preserve"> leading</v>"#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<v xml:space="preserve">trailing </v>"#),
+        "{xml}"
+    );
+
+    let written = jade_xlsx_writer::write_xlsx(
+        &original,
+        &[jade_xlsx_writer::SheetEdits {
+            part_name: SHEET.to_string(),
+            cells: vec![jade_xlsx_writer::CellEdit {
+                reference: CellRef::parse("C1").expect("C1"),
+                value: jade_xlsx_writer::NewValue::FormulaCached {
+                    formula: "\" padded \"".into(),
+                    cached: CellValue::Text(" padded ".into()),
+                },
+                style_index: None,
+            }],
+        }],
+    )
+    .expect("write formula cache");
+    let xml = sheet_xml(&written);
+    assert!(
+        xml.contains(r#"<v xml:space="preserve"> padded </v>"#),
+        "{xml}"
+    );
+}
+
+#[test]
 fn a_text_result_gains_the_str_type_and_a_number_result_sheds_it() {
     let (_, written) = write(vec![
         update("A2", CachedValue::Number(1.0)),
