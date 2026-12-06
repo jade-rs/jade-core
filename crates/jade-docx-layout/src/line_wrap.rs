@@ -12954,6 +12954,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut numeric_prefix_width = None;
     let mut numeric_prefix_ended = false;
     let mut trailing_space = 0.0;
+    let mut paragraph_end_space = 0.0;
     let mut measured_object = false;
     let mut run_index = start_run_index;
     let mut cursor_rel = start_abs_offset.saturating_sub(base_offset);
@@ -13003,6 +13004,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
             }
             trailing_space = 0.0;
+            paragraph_end_space = 0.0;
             state = TextAdvanceState {
                 follows_inline_object: true,
                 ..TextAdvanceState::default()
@@ -13236,12 +13238,18 @@ fn measure_tab_segment<C: LineWrapContext>(
                 // Word counts en and em spaces as trailing blanks in these picture fields.
                 let picture_space = prefix.aligns_trimmed_picture_field
                     && measured_object
-                    && (matches!(grapheme, "\u{2002}" | "\u{2003}")
-                        || (prefix.trims_space_at_paragraph_end && grapheme == "\u{2009}"));
-                if grapheme == " " || picture_space {
-                    trailing_space += advance + fitted_gap;
+                    && matches!(grapheme, "\u{2002}" | "\u{2003}");
+                let trailing_blank = grapheme == " " || picture_space;
+                let space_width = advance + fitted_gap;
+                if trailing_blank {
+                    trailing_space += space_width;
                 } else {
                     trailing_space = 0.0;
+                }
+                if trailing_blank || (measured_object && grapheme == "\u{2009}") {
+                    paragraph_end_space += space_width;
+                } else {
+                    paragraph_end_space = 0.0;
                 }
                 if !grapheme.chars().all(char::is_whitespace) {
                     prefix.retained_en_spaces = prefix.en_space_advances.len();
@@ -13304,7 +13312,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     if let Some(prefix) =
         fitting_prefix.filter(|prefix| measured_object && prefix.trims_space_at_paragraph_end)
     {
-        prefix.trailing_space_before_tab = trailing_space;
+        prefix.trailing_space_before_tab = paragraph_end_space;
     }
     let total = width + character_border_extent_px(previous_border);
     let implicit_prefix = if windows {
