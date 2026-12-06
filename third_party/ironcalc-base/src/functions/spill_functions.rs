@@ -64,14 +64,6 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
     }
 }
 
-fn array_node_is_truthy(node: &ArrayNode) -> bool {
-    match node {
-        ArrayNode::Boolean(b) => *b,
-        ArrayNode::Number(n) => *n != 0.0,
-        _ => false,
-    }
-}
-
 /// A hashable, equality-normalised representation of a single cell value.
 /// Strings are uppercased (matching case-insensitive array_nodes_equal).
 /// Numbers use bit-level identity (f64::to_bits), which is exact for all
@@ -690,6 +682,46 @@ fn blank() -> ArrayNode {
 }
 
 impl<'a> Model<'a> {
+    fn report_filter(
+        &mut self,
+        filter: Option<&Node>,
+        row_count: usize,
+        first_data_row: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<Vec<bool>>, CalcResult> {
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        let invalid = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "filter_array must have one logical value per row".to_string(),
+            )
+        };
+        let value = self.evaluate_node_in_context(filter, cell);
+        let rows = match value {
+            CalcResult::EmptyArg => return Ok(None),
+            error @ CalcResult::Error { .. } => return Err(error),
+            CalcResult::Array(_) | CalcResult::Range { .. } => {
+                self.array_from_result(value, cell)?
+            }
+            scalar => {
+                let keep = self.cast_to_bool(scalar, cell).map_err(|_| invalid())?;
+                return Ok((!keep).then(|| vec![false; row_count]));
+            }
+        };
+        if rows.len() != row_count || rows.iter().any(|row| row.len() != 1) {
+            return Err(invalid());
+        }
+        let mut mask = vec![false; first_data_row];
+        for row in rows.iter().skip(first_data_row) {
+            let value = array_node_to_calc_result(&row[0], cell);
+            mask.push(self.cast_to_bool(value, cell).map_err(|_| invalid())?);
+        }
+        Ok(Some(mask))
+    }
+
     /// `=GROUPBY(row_fields, values, function, [field_headers], [total_depth],
     /// [sort_order], [filter_array])`
     ///
@@ -762,30 +794,12 @@ impl<'a> Model<'a> {
             Ok(n) => n,
             Err(error) => return error,
         };
-        let filter = if args.len() > 6 {
-            match self.evaluate_node_in_context(&args[6], cell) {
-                CalcResult::EmptyArg => None,
-                _ => match self.eval_to_array(&args[6], cell) {
-                    Ok(array) => {
-                        let flat: Vec<bool> =
-                            array.iter().flatten().map(array_node_is_truthy).collect();
-                        if flat.len() != fields.len() {
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "filter_array must have a value for each row".to_string(),
-                            );
-                        }
-                        Some(flat)
-                    }
-                    Err(error) => return error,
-                },
-            }
-        } else {
-            None
-        };
         let has_headers = headers == 1 || headers == 3;
         let first = usize::from(has_headers);
+        let filter = match self.report_filter(args.get(6), fields.len(), first, cell) {
+            Ok(mask) => mask,
+            Err(error) => return error,
+        };
         let key_width = fields[0].len();
         let value_width = values[0].len();
 
@@ -808,7 +822,7 @@ impl<'a> Model<'a> {
             }
         }
         if groups.is_empty() {
-            return CalcResult::new_error(Error::CALC, cell, "nothing to group".to_string());
+            return CalcResult::new_error(Error::VALUE, cell, "nothing to group".to_string());
         }
         // A function of two arguments measures each group against the
         // grand total.
@@ -1069,27 +1083,11 @@ impl<'a> Model<'a> {
                 | (_, _, _, Err(error), _)
                 | (_, _, _, _, Err(error)) => return error,
             };
-        let filter = if args.len() > 9 {
-            match self.evaluate_node_in_context(&args[9], cell) {
-                CalcResult::EmptyArg => None,
-                _ => match self.eval_to_array(&args[9], cell) {
-                    Ok(array) => {
-                        let flat: Vec<bool> =
-                            array.iter().flatten().map(array_node_is_truthy).collect();
-                        if flat.len() != fields.len() {
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "filter_array must have a value for each row".to_string(),
-                            );
-                        }
-                        Some(flat)
-                    }
-                    Err(error) => return error,
-                },
-            }
-        } else {
-            None
+        let has_headers = headers == 1 || headers == 3;
+        let first = usize::from(has_headers);
+        let filter = match self.report_filter(args.get(9), fields.len(), first, cell) {
+            Ok(mask) => mask,
+            Err(error) => return error,
         };
         let relative_to = if args.len() > 10 {
             match self.evaluate_node_in_context(&args[10], cell) {
@@ -1102,13 +1100,11 @@ impl<'a> Model<'a> {
         } else {
             0
         };
-        let has_headers = headers == 1 || headers == 3;
-        let first = usize::from(has_headers);
         let taken: Vec<usize> = (first..fields.len())
             .filter(|row| filter.as_ref().is_none_or(|keep| keep[*row]))
             .collect();
         if taken.is_empty() {
-            return CalcResult::new_error(Error::CALC, cell, "nothing to pivot".to_string());
+            return CalcResult::new_error(Error::VALUE, cell, "nothing to pivot".to_string());
         }
         let mut row_keys = distinct_keys(&fields, &taken);
         let mut col_keys = distinct_keys(&columns, &taken);
