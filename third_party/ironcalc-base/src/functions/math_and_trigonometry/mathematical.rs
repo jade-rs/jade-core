@@ -1042,6 +1042,7 @@ impl<'a> Model<'a> {
                 Err(s) => return s,
             };
             match crate::arithmetic::checked_power(x, y) {
+                Ok(value) if y.fract() != 0.0 => CalcResult::Number(value),
                 Ok(value) => CalcResult::from_number(value, cell),
                 Err(error) => CalcResult::new_error(error, cell, "Invalid POWER result".into()),
             }
