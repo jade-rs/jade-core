@@ -167,3 +167,38 @@ fn repairs_untouched_and_overridden_word_xml_instead_of_raw_copying_it() {
         raw_member(&output, "custom/opaque.bin")
     );
 }
+
+#[test]
+fn saves_an_overridden_main_story_and_copies_other_members() {
+    let old = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#.to_vec();
+    let new = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}</w:body></w:document>"#,
+        "<w:p><w:r><w:t>保存した本文</w:t></w:r></w:p>".repeat(512),
+    )
+    .into_bytes();
+    let media = vec![9; 65_536];
+    let original = source(
+        &HashMap::from([
+            ("word/document.xml".into(), old),
+            ("word/media/blob.bin".into(), media.clone()),
+        ]),
+        true,
+    );
+    let saved = write_docx_preserving_archive(
+        &original,
+        &HashMap::from([("word/document.xml".into(), new.clone())]),
+        &HashSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        inflated(&saved),
+        HashMap::from([
+            ("word/document.xml".into(), new),
+            ("word/media/blob.bin".into(), media),
+        ])
+    );
+    assert_eq!(
+        raw_member(&saved, "word/media/blob.bin"),
+        raw_member(&original, "word/media/blob.bin")
+    );
+}
