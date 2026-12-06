@@ -9814,6 +9814,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         if let Some(object) = run_style.inline_object {
             let object_width = object.width.max(1.0);
             let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
+            let effective_available = tab_fit_width(
+                &current_line_tab_stops,
+                paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent,
+                effective_available,
+            );
             if current_width + object_width > effective_available && current_width > 0.0 {
                 lines.push(WrappedLine {
                     segments: std::mem::take(&mut current_line),
@@ -12788,6 +12793,11 @@ fn measure_tab_segment<C: LineWrapContext>(
     mut fitting_prefix: Option<&mut TabFieldPrefix>,
 ) -> Result<(f64, Option<f64>), C::Error> {
     let mut width = 0.0;
+    let measures_objects = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style.tab_stops.iter().any(|stop| {
+            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right)
+        });
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
     // scanning in those common paths (including implicit default tabs).
     let has_decimal_stop = paragraph_style
@@ -12823,6 +12833,30 @@ fn measure_tab_segment<C: LineWrapContext>(
             cursor_rel = run_start;
         }
         if cursor_rel >= run.end {
+            run_index += 1;
+            continue;
+        }
+
+        if let Some(object) = run.inline_object.filter(|_| measures_objects && cursor_rel < text.len()) {
+            // The aligned field begins at the picture, so its advance also
+            // determines where the text following the picture will start.
+            width += object.width.max(1.0);
+            if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                if width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
+                    prefix.glyph_width = width;
+                }
+                if let Some(line) = prefix.continuation.as_mut() {
+                    if width <= line.capacity + WRAP_FIT_TOLERANCE_PX {
+                        line.width = width;
+                    }
+                }
+            }
+            trailing_space = 0.0;
+            state = TextAdvanceState {
+                follows_inline_object: true,
+                ..TextAdvanceState::default()
+            };
+            cursor_rel = run.end;
             run_index += 1;
             continue;
         }
