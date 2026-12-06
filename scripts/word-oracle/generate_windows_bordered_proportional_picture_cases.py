@@ -759,6 +759,23 @@ def unequal_minimum_picture_break_variants():
         yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
 
 
+def unequal_fixed_picture_boundary_variants():
+    layouts = (('stepped', LAST_WIDE_PICTURE_COLUMN_WIDTHS), ('wide-start', (7440,4440,4560)))
+    profiles = (('exact',32,'top','box',28,6), ('atLeast',32,'center','join-after',28,6))
+    layouts = (('stepped', LAST_WIDE_PICTURE_COLUMN_WIDTHS), ('wide-middle', (4440,7440,4560)))
+    heights = (180,184)
+    placements = (('between',),)
+    orders = (('column','page'), ('page','column'))
+    for (rule,pitch,align,mode,size,space), (layout,widths), height, where, kinds in product(
+        profiles,layouts,heights,placements,orders,
+    ):
+        seed=f'word-windows-inline-pair-auto-480-align-{align}-{size}'
+        positions='-'.join('pre-pic' if place=='before-first-picture' else place for place in where)
+        label='min' if rule=='atLeast' else rule
+        name='-'.join(('word-windows-pic',label,str(pitch),align,str(size),mode,layout,positions,*kinds,str(height)))
+        yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
