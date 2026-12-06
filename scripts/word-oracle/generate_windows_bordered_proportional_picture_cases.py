@@ -1,5 +1,6 @@
 from itertools import product
 import re
+from xml.sax.saxutils import escape
 
 from generate_windows_local_picture_anchor_cases import FIXTURES, read_seed
 from generate_windows_script_cases import write
@@ -967,6 +968,17 @@ def fixed_picture_roomy_aligned_tab_variants():
         yield (name, seed, mode, height), widths, (640, rule), tab, stop
 
 
+def fixed_picture_numeric_tab_variants(number):
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    layouts = (('wide-start', (7440, 4440, 4560)), ('wide-middle', (4440, 7440, 4560)))
+    kind = 'amount' if '.' in number else 'integer'
+    for (rule, align, mode), (layout, widths), height in product(profiles, layouts, (160, 178)):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = f'word-windows-pic-{label}-{align}-{mode}-{layout}-tab-{kind}-{height}'
+        yield (name, seed, mode, height), widths, (640, rule), number
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -995,6 +1007,7 @@ def generate_bordered_pictures(
     successor_exact_line_pitch=None, opening_tab=False, opening_tab_stop=None,
     picture_side_indents=None,
     opening_tab_alignment="left",
+    opening_tab_field_text=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1106,6 +1119,9 @@ def generate_bordered_pictures(
             )
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
+        if opening_tab_field_text is not None:
+            assert xml.count(' With pictures ') == 1, name
+            xml = xml.replace(' With pictures ', f' {escape(opening_tab_field_text)} ')
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
