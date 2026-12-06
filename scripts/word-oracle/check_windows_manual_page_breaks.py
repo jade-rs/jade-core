@@ -2022,6 +2022,7 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'signed-picture', 'spaced-tab-text',
         'positional-picture', 'positional-indent',
         'ptab-column-spaces', 'ptab-column-unkept',
+        'ptab-roomy-line',
         'ptab-page',
     )
 )
@@ -2175,6 +2176,8 @@ def check_bordered_proportional_pictures(
          (case for case, *_ in picture_position_tab_break_variants('column-unkept'))),
         ('proportional-picture-border-mix-ptab-column-spaces', 'e8e495733b53a714d1bcc9bfa01df505c3b5cc511b5c40afe9a85b3afe13a996',
          (case for case, *_ in picture_position_tab_break_variants('column-spaces'))),
+        ('proportional-picture-border-mix-ptab-roomy-line', 'e250b86c0df8c7ca20ab504a65a8b7b034875d15d8c830862220024178c931dc',
+         (case for case, *_ in picture_position_tab_break_variants('roomy-line'))),
         ('proportional-picture-border-mix-ptab-page', '5258acd8f8b3280787f71e894481754875dbaaefce723598dbe6a886bfb377d6',
          (case for case, *_ in picture_position_tab_break_variants('page'))),
         ("proportional-picture-border-mix-spaced-tab-text", "1eca747c4eac36382abf96d10edc6006a7a97e459d0e031b55bd27b8767b7782",
