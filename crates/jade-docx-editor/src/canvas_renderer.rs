@@ -9628,6 +9628,7 @@ where
         let saved_last_line_baseline = self.last_line_baseline;
         let saved_trailing_spacing_after = self.trailing_spacing_after.take();
         let saved_current_text_direction = self.current_text_direction;
+        let saved_vertical_flow = self.vertical_flow.take();
         let saved_render_skip_draw = self.render_skip_draw;
         let saved_paragraph_counter = self.paragraph_counter;
         let saved_frozen = self.selection.is_frozen();
@@ -9670,6 +9671,7 @@ where
         self.last_line_baseline = saved_last_line_baseline;
         self.trailing_spacing_after = saved_trailing_spacing_after;
         self.current_text_direction = saved_current_text_direction;
+        self.vertical_flow = saved_vertical_flow;
         self.paragraph_counter = saved_paragraph_counter;
 
         result.map(|_| measured_height)
@@ -42256,7 +42258,11 @@ where
                 fits.min(wanted)
             };
             if count == 0 {
-                self.force_page_break()?;
+                // Note measurement can exhaust a set of vertical columns
+                // without advancing the document page being measured.
+                if !self.measuring_notes {
+                    self.force_page_break()?;
+                }
                 self.vertical_flow = None;
                 continue;
             }
@@ -80795,6 +80801,43 @@ mod tests {
         assert!((painted[0].2 - painted[1].2).abs() < 0.5, "{painted:?}");
         assert!((painted[1].2 - painted[2].2).abs() < 0.5, "{painted:?}");
         assert_eq!(renderer.current_page_number, 1);
+    }
+
+    #[test]
+    fn measuring_a_vertical_footnote_preserves_the_body_flow() {
+        for paragraphs in [1, 80] {
+            let mut document = vertical_document(&vec!["脚注"; paragraphs]);
+            let note_body = document.body.take().unwrap().elements;
+            document.footnotes.insert(
+                "1".into(),
+                jade_docx_reader::document::Note {
+                    id: "1".into(),
+                    body: note_body,
+                    ..Default::default()
+                },
+            );
+            let (mut renderer, _) = recording_renderer();
+            renderer.pageless_mode = false;
+            renderer.footnote_display_map.insert("1".into(), 1);
+            let body_flow = (renderer.current_page_number, renderer.page_width - 100.0);
+            renderer.vertical_flow = Some(body_flow);
+
+            renderer
+                .measure_note_ids_height(
+                    &document,
+                    &options_for_seek_tests(),
+                    None,
+                    &NumberingCounter::default(),
+                    true,
+                    &["1".into()],
+                    0,
+                    0,
+                )
+                .unwrap();
+
+            assert_eq!(renderer.vertical_flow, Some(body_flow));
+            assert_eq!(renderer.current_page_number, body_flow.0);
+        }
     }
 
     #[test]
