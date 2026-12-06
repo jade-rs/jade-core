@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     calc_result::CalcResult,
+    cast::array_node_to_string,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -1080,7 +1081,7 @@ fn sort_keys_by_total(
 }
 
 fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
-    let Some([ArrayNode::String(_)]) = values.first().map(Vec::as_slice) else {
+    let Some(ArrayNode::String(_)) = values.first().and_then(|row| row.first()) else {
         return Some(false);
     };
     let mut text_rows = values
@@ -1102,7 +1103,7 @@ impl<'a> Model<'a> {
     /// top, `function` applied to the values each pair has; totals for each
     /// row and column and in all.
     ///   * function             – a LAMBDA, or a function by name, as `SUM`
-    ///   * field_headers        – automatic for a single value column;
+    ///   * field_headers        – inferred from the first value column;
     ///     0 none, 1 headers not shown, 3 shown
     ///   * row/col_total_depth  – 1 totals after (default), 0 none, -1 before
     ///   * row/col_sort_order   – 1 ascending (default), -1 descending
@@ -1308,31 +1309,39 @@ impl<'a> Model<'a> {
             across.push(None);
         }
 
+        let show_headers = headers == 3;
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
-        // Header rows: one per column field, then the value names when there
-        // are several value columns.
-        for (level, _) in columns[0].iter().enumerate() {
+        if show_headers {
+            let title = match columns[0]
+                .iter()
+                .map(array_node_to_string)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(names) => ArrayNode::String(names.join(", ")),
+                Err(error) => ArrayNode::Error(error),
+            };
+            let preceding_totals = across.iter().take_while(|column| column.is_none()).count();
+            let mut row = vec![blank(); key_width + preceding_totals * value_width];
+            row.push(title);
+            row.resize(key_width + across.len() * value_width, blank());
+            out.push(row);
+        }
+        for level in 0..depth {
             let mut row = vec![blank(); key_width];
-            if headers == 3 && level + 1 == depth {
-                row = fields[0].clone();
-            }
             for column in &across {
                 let label = match column {
                     Some(rows) => columns[rows[0]][level].clone(),
                     None if level == 0 => ArrayNode::String("Total".to_string()),
                     None => blank(),
                 };
-                row.push(label);
-                row.extend(std::iter::repeat_n(blank(), value_width - 1));
+                row.extend(std::iter::repeat_n(label, value_width));
             }
             out.push(row);
         }
-        if value_width > 1 {
-            let mut row = vec![blank(); key_width];
+        if show_headers {
+            let mut row = fields[0].clone();
             for _ in &across {
-                for name in &values[0] {
-                    row.push(if has_headers { name.clone() } else { blank() });
-                }
+                row.extend(values[0].iter().cloned());
             }
             out.push(row);
         }
