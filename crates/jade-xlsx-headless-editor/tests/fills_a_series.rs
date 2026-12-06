@@ -211,7 +211,7 @@ fn quarter_names_wrap_only_with_recognized_words_and_case() {
 }
 
 #[test]
-fn text_runs_with_different_words_repeat_instead() {
+fn text_runs_with_different_words_continue_separately() {
     let mut workbook = open();
     set(
         &mut workbook,
@@ -223,9 +223,9 @@ fn text_runs_with_different_words_repeat_instead() {
 
     workbook.fill(SHEET, "F1:F2", "F1:F5").expect("fill");
 
-    assert_eq!(text(&workbook, "F3"), "a1");
-    assert_eq!(text(&workbook, "F4"), "b2");
-    assert_eq!(text(&workbook, "F5"), "a1");
+    assert_eq!(text(&workbook, "F3"), "a2");
+    assert_eq!(text(&workbook, "F4"), "b3");
+    assert_eq!(text(&workbook, "F5"), "a3");
 }
 
 #[test]
@@ -414,9 +414,9 @@ fn each_column_of_a_downward_fill_is_its_own_run() {
 }
 
 #[test]
-fn a_run_with_a_gap_repeats_rather_than_guessing() {
+fn a_numeric_series_continues_around_a_gap() {
     let sheet = sheet_with(vec![(CellRef::new(0, 0), CellValue::Number(1.0), None)]);
-    // A1:A2 with A2 empty: the pattern is "1, blank".
+    // The blank keeps its place while the numeric seed counts up.
     let writes = plan_fill(
         &sheet,
         &StyleTable::default(),
@@ -426,9 +426,9 @@ fn a_run_with_a_gap_repeats_rather_than_guessing() {
     assert_eq!(
         values(&writes),
         vec![
-            (CellRef::new(0, 2), CellInput::Number(1.0)),
+            (CellRef::new(0, 2), CellInput::Number(2.0)),
             (CellRef::new(0, 3), CellInput::Blank),
-            (CellRef::new(0, 4), CellInput::Number(1.0)),
+            (CellRef::new(0, 4), CellInput::Number(3.0)),
         ]
     );
 }
@@ -477,10 +477,10 @@ fn list_names_step_wrap_and_use_the_lists_capitals() {
     assert_eq!(listed(&["月", "水"], 2), ["金", "日"]);
     assert_eq!(listed(&["師走"], 1), ["睦月"]);
     assert_eq!(listed(&["亥"], 1), ["子"]);
-    // Uneven steps or a stranger in the run keep the source pattern.
+    // Uneven steps keep the source pattern. A literal alongside a list repeats.
     assert_eq!(listed(&["Mon", "Tue", "Thu"], 3), ["Mon", "Tue", "Thu"]);
     assert_eq!(listed(&["Jan", "FEB"], 2), ["Mar", "Apr"]);
-    assert_eq!(listed(&["Mon", "Lunch"], 2), ["Mon", "Lunch"]);
+    assert_eq!(listed(&["Mon", "Lunch"], 2), ["Tue", "Lunch"]);
     // A name that is not a list entry counts on as before.
     assert_eq!(listed(&["Week 52"], 1), ["Week 53"]);
 }
@@ -587,12 +587,12 @@ proptest! {
             (3, _) => "rd",
             _ => "th",
         };
-        let ordinal = prefix.is_empty()
+        let is_ordinal = |value| prefix.is_empty()
             && suffix.len() >= 2
             && (suffix.len() == 2 || suffix[2..].starts_with(' '))
-            && (0..count).all(|index| {
-                suffix[..2].eq_ignore_ascii_case(ending(first + step * i64::from(index)))
-            });
+            && suffix[..2].eq_ignore_ascii_case(ending(value));
+        let ordinal = is_ordinal(first);
+        prop_assume!((0..count).all(|index| is_ordinal(first + step * i64::from(index)) == ordinal));
         let suffix_for = |value: i64| {
             if quarters {
                 return suffix.trim_end_matches(' ').to_owned();
