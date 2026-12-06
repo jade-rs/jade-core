@@ -10159,6 +10159,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
+                let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
                 let implicit_stop_after_aligned_stop = normal_windows_tabs
                     && has_aligned_windows_tabs
                     && windows_authored_tabs
@@ -10179,7 +10180,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         trailing_space_before_tab: 0.0,
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
-                            || (windows_position_tab && alignment == TabAlignment::Right),
+                            || right_position_tab,
+                        trims_space_at_line_break: right_position_tab,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -12680,6 +12682,7 @@ struct TabFieldPrefix {
     glyph_width: f64,
     trailing_space_before_tab: f64,
     trims_space_at_flow_break: bool,
+    trims_space_at_line_break: bool,
     continuation: Option<TabFieldLine>,
 }
 
@@ -12949,11 +12952,13 @@ fn measure_tab_segment<C: LineWrapContext>(
             {
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
-                    // A flow break after a picture field can leave its final
+                    // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
                     if grapheme == "\t"
-                        || measured_object && prefix.trims_space_at_flow_break
-                            && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)
+                        || measured_object
+                            && ((prefix.trims_space_at_line_break && grapheme == "\n")
+                                || (prefix.trims_space_at_flow_break
+                                    && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)))
                     {
                         prefix.trailing_space_before_tab = trailing_space;
                     }

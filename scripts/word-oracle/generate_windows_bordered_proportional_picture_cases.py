@@ -1028,17 +1028,24 @@ def picture_position_tab_break_variants(kind):
         ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
         ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
     )
+    if kind == 'roomy-line':
+        profiles = (
+            ('exact', 'top', 'box', 'exact', (7440, 4440, 4560)),
+            ('atLeast', 'center', 'join-after', 'minimum', (7440, 4440, 4560)),
+        )
+    height = 245 if kind == 'roomy-line' else 178
     for (rule, align, mode, column, widths), reference, tab in product(
             profiles, ('margin', 'indent'), ('center', 'right')):
         name = f'word-windows-pic-ptab-{kind}-{column}-{reference}-{tab}'
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
-        yield (name, seed, mode, 178), widths, (640, rule), reference, tab
+        yield (name, seed, mode, height), widths, (640, rule), reference, tab
 
 
 def generate_picture_position_tab_breaks(output, kind):
     break_type, keep_next = {
         'column-spaces': ('column', True),
         'column-unkept': ('column', False),
+        'roomy-line': ('textWrapping', True),
         'page': ('page', True),
     }[kind]
     for case, widths, spacing, reference, tab in picture_position_tab_break_variants(kind):
