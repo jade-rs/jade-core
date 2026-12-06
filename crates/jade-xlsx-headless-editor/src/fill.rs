@@ -165,6 +165,13 @@ enum Series {
         step: i64,
         case: Case,
     },
+    Quarter {
+        prefix: String,
+        suffix: String,
+        first_digit: char,
+        start: usize,
+        step: i64,
+    },
     /// The source repeated with its own period.
     Repeat,
 }
@@ -241,15 +248,6 @@ pub const BUILT_IN_LISTS: &[&[&str]] = &[
         "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
     ],
     &["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"],
-    &["Q1", "Q2", "Q3", "Q4"],
-    &["Qtr1", "Qtr2", "Qtr3", "Qtr4"],
-    &["Quarter1", "Quarter2", "Quarter3", "Quarter4"],
-    &["Qtr 1", "Qtr 2", "Qtr 3", "Qtr 4"],
-    &["Quarter 1", "Quarter 2", "Quarter 3", "Quarter 4"],
-    &["1st Qtr", "2nd Qtr", "3rd Qtr", "4th Qtr"],
-    &["1st Quarter", "2nd Quarter", "3rd Quarter", "4th Quarter"],
-    // The quarters typed with full-width digits, as a Japanese IME gives them.
-    &["第１四半期", "第２四半期", "第３四半期", "第４四半期"],
 ];
 
 /// Where `text` sits in `list`, and in what capitals.
@@ -284,19 +282,112 @@ fn list_series(list: &'static [&'static str], texts: &[&str]) -> Option<Series> 
     if entries.iter().any(|&(_, other)| other != case) {
         return None;
     }
-    let period = list.len() as i64;
-    let steps = entries
-        .windows(2)
-        .map(|pair| (pair[1].0 as i64 - pair[0].0 as i64).rem_euclid(period))
-        .collect::<Vec<_>>();
-    if steps.windows(2).any(|pair| pair[0] != pair[1]) {
-        return None;
-    }
     Some(Series::List {
         list,
         start,
-        step: steps.first().copied().unwrap_or(1),
+        step: cyclic_step(entries.iter().map(|&(index, _)| index), list.len())?,
         case,
+    })
+}
+
+fn cyclic_step(indices: impl Iterator<Item = usize>, period: usize) -> Option<i64> {
+    let mut indices = indices.map(|index| index as i64);
+    let mut previous = indices.next()?;
+    let Some(next) = indices.next() else {
+        return Some(1);
+    };
+    let period = period as i64;
+    let step = (next - previous).rem_euclid(period);
+    previous = next;
+    for index in indices {
+        if (index - previous).rem_euclid(period) != step {
+            return None;
+        }
+        previous = index;
+    }
+    Some(step)
+}
+
+#[derive(PartialEq, Eq)]
+enum QuarterFamily {
+    Latin,
+    WideLatin,
+    Japanese,
+}
+
+struct QuarterSeed<'a> {
+    family: QuarterFamily,
+    prefix: &'a str,
+    suffix: &'a str,
+    index: usize,
+    full_width_digit: bool,
+}
+
+fn quarter_seed(text: &str) -> Option<QuarterSeed<'_>> {
+    let text = text.trim_end_matches(' ');
+    let head = text.trim_start_matches(' ');
+    let marker = head.chars().next()?;
+    let tail = &head[marker.len_utf8()..];
+    let (family, digits) = match marker {
+        'Q' | 'q' => (QuarterFamily::Latin, tail.trim_start_matches(' ')),
+        'Ｑ' | 'ｑ' => (
+            QuarterFamily::WideLatin,
+            tail.trim_start_matches([' ', '　']),
+        ),
+        '第' => (QuarterFamily::Japanese, tail),
+        _ => return None,
+    };
+    let digit = digits.chars().next()?;
+    let suffix = &digits[digit.len_utf8()..];
+    let (index, full_width_digit) = match digit {
+        '1'..='4' => (digit as usize - '1' as usize, false),
+        '１'..='４' => (digit as usize - '１' as usize, true),
+        _ => return None,
+    };
+    if match family {
+        QuarterFamily::Japanese => suffix != "四半期",
+        _ => suffix.chars().any(|c| matches!(c, '0'..='9' | '０'..='９')),
+    } {
+        return None;
+    }
+    Some(QuarterSeed {
+        family,
+        prefix: &text[..text.len() - digits.len()],
+        suffix,
+        index,
+        full_width_digit,
+    })
+}
+
+fn quarter_series(texts: &[&str]) -> Option<Series> {
+    let seeds = texts
+        .iter()
+        .map(|text| quarter_seed(text))
+        .collect::<Option<Vec<_>>>()?;
+    let first = seeds.first()?;
+    if seeds
+        .iter()
+        .any(|seed| seed.family != first.family || seed.suffix != first.suffix)
+    {
+        return None;
+    }
+    let Some(step) = cyclic_step(seeds.iter().map(|seed| seed.index), 4) else {
+        return Some(Series::Repeat);
+    };
+    let (prefix, first_digit) = match first.family {
+        QuarterFamily::Latin => (first.prefix.to_owned(), '1'),
+        QuarterFamily::WideLatin => (first.prefix.replace(' ', "　"), '１'),
+        QuarterFamily::Japanese => (
+            first.prefix.to_owned(),
+            if first.full_width_digit { '１' } else { '1' },
+        ),
+    };
+    Some(Series::Quarter {
+        prefix,
+        suffix: first.suffix.to_owned(),
+        first_digit,
+        start: first.index,
+        step,
     })
 }
 
@@ -362,10 +453,11 @@ impl Series {
             })
             .collect::<Option<Vec<_>>>()
         {
-            if let Some(series) = BUILT_IN_LISTS
-                .iter()
-                .find_map(|list| list_series(list, &texts))
-            {
+            if let Some(series) = quarter_series(&texts).or_else(|| {
+                BUILT_IN_LISTS
+                    .iter()
+                    .find_map(|list| list_series(list, &texts))
+            }) {
                 return series;
             }
         }
@@ -469,6 +561,17 @@ impl Series {
                     Case::Upper => entry.to_ascii_uppercase(),
                     Case::Lower => entry.to_ascii_lowercase(),
                 })
+            }
+            Series::Quarter {
+                prefix,
+                suffix,
+                first_digit,
+                start,
+                step,
+            } => {
+                let index = (*start as i64 + step * position).rem_euclid(4) as u32;
+                let digit = char::from_u32(*first_digit as u32 + index).expect("quarter digit");
+                CellInput::Text(format!("{prefix}{digit}{suffix}"))
             }
             Series::Repeat => {
                 let index = pattern_index(position, run.len());
