@@ -255,6 +255,13 @@ fn rate_matches_windows_excel() {
     );
 }
 
+#[test]
+fn criteria_range_geometry_and_arrays_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-ranges.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

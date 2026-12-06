@@ -378,6 +378,10 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
 // If all the arguments are scalars the function will return a scalar
 // If any of the arguments is a range or an array it will return an array
 fn scalar_arguments(args: &[Node]) -> StaticResult {
+    scalar_argument_shapes(args.iter())
+}
+
+fn scalar_argument_shapes<'a>(args: impl Iterator<Item = &'a Node>) -> StaticResult {
     let mut n = 0;
     let mut m = 0;
     for arg in args {
@@ -401,21 +405,6 @@ fn scalar_arguments(args: &[Node]) -> StaticResult {
 // We only care if the function can return a range or not
 fn not_implemented(_args: &[Node]) -> StaticResult {
     StaticResult::Scalar
-}
-
-/// SUMIF spills according to the shape of its criteria argument (`args[1]`); the
-/// criteria_range and sum_range arguments are consumed, not broadcast. A scalar
-/// criterion yields a scalar; a range/array criterion yields an array of the
-/// same dimensions.
-fn sumif_static_result(args: &[Node]) -> StaticResult {
-    match args.get(1) {
-        Some(criteria) => match run_static_analysis_on_node(criteria) {
-            StaticResult::Array(a, b) | StaticResult::Range(a, b) => StaticResult::Array(a, b),
-            StaticResult::Scalar => StaticResult::Scalar,
-            StaticResult::Unknown => StaticResult::Unknown,
-        },
-        None => StaticResult::Scalar,
-    }
 }
 
 fn static_analysis_offset(args: &[Node]) -> StaticResult {
@@ -545,20 +534,6 @@ fn args_signature_one_vector(arg_count: usize) -> Vec<Signature> {
 }
 
 fn args_signature_sumif(arg_count: usize) -> Vec<Signature> {
-    if arg_count == 2 {
-        vec![Signature::Vector, Signature::Scalar]
-    } else if arg_count == 3 {
-        vec![Signature::Vector, Signature::Scalar, Signature::Vector]
-    } else {
-        vec![Signature::Error; arg_count]
-    }
-}
-
-/// SUMIF signature with the criteria argument as a `Vector` instead of a
-/// `Scalar`. This stops a range/array criteria from being collapsed by implicit
-/// intersection, so SUMIF can spill one sum per criterion. (COUNTIF/AVERAGEIF
-/// keep the classic [`args_signature_sumif`], intersecting range criteria.)
-fn args_signature_sumif_spill(arg_count: usize) -> Vec<Signature> {
     if arg_count == 2 {
         vec![Signature::Vector, Signature::Vector]
     } else if arg_count == 3 {
@@ -1030,7 +1005,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Sqrt => args_signature_scalars(arg_count, 1, 0),
         Function::Sqrtpi => args_signature_scalars(arg_count, 1, 0),
         Function::Sum => vec![Signature::Vector; arg_count],
-        Function::Sumif => args_signature_sumif_spill(arg_count),
+        Function::Sumif => args_signature_sumif(arg_count),
         Function::Sumifs => vec![Signature::Vector; arg_count],
         Function::Tan => args_signature_scalars(arg_count, 1, 0),
         Function::Tanh => args_signature_scalars(arg_count, 1, 0),
@@ -1129,7 +1104,13 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Count => vec![Signature::Vector; arg_count],
         Function::Counta => vec![Signature::Vector; arg_count],
         Function::Countblank => vec![Signature::Vector; arg_count],
-        Function::Countif => args_signature_sumif(arg_count),
+        Function::Countif => {
+            if arg_count == 2 {
+                args_signature_sumif(arg_count)
+            } else {
+                vec![Signature::Error; arg_count]
+            }
+        }
         Function::Countifs => vec![Signature::Vector; arg_count],
         Function::Maxifs => vec![Signature::Vector; arg_count],
         Function::Minifs => vec![Signature::Vector; arg_count],
@@ -1695,8 +1676,8 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Sqrt => scalar_arguments(args),
         Function::Sqrtpi => StaticResult::Scalar,
         Function::Sum => StaticResult::Scalar,
-        Function::Sumif => sumif_static_result(args),
-        Function::Sumifs => not_implemented(args),
+        Function::Sumif => scalar_argument_shapes(args.iter().skip(1).take(1)),
+        Function::Sumifs => scalar_argument_shapes(args.iter().skip(2).step_by(2)),
         Function::Tan => scalar_arguments(args),
         Function::Tanh => scalar_arguments(args),
         Function::ErrorType => scalar_arguments(args),
@@ -1810,15 +1791,15 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Average => not_implemented(args),
         Function::Averagea => not_implemented(args),
         Function::Avedev => not_implemented(args),
-        Function::Averageif => not_implemented(args),
-        Function::Averageifs => not_implemented(args),
+        Function::Averageif => scalar_argument_shapes(args.iter().skip(1).take(1)),
+        Function::Averageifs => scalar_argument_shapes(args.iter().skip(2).step_by(2)),
         Function::Count => not_implemented(args),
         Function::Counta => not_implemented(args),
         Function::Countblank => not_implemented(args),
-        Function::Countif => not_implemented(args),
-        Function::Countifs => not_implemented(args),
-        Function::Maxifs => not_implemented(args),
-        Function::Minifs => not_implemented(args),
+        Function::Countif => scalar_argument_shapes(args.iter().skip(1).take(1)),
+        Function::Countifs => scalar_argument_shapes(args.iter().skip(1).step_by(2)),
+        Function::Maxifs => scalar_argument_shapes(args.iter().skip(2).step_by(2)),
+        Function::Minifs => scalar_argument_shapes(args.iter().skip(2).step_by(2)),
         // DATE broadcasts element-wise: an array/range argument yields an array.
         Function::Date => scalar_arguments(args),
         Function::Datedif => scalar_arguments(args),
