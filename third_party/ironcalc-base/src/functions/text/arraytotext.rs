@@ -2,6 +2,7 @@
 
 use crate::{
     calc_result::CalcResult,
+    cast::number_to_formula_text,
     expressions::{parser::ArrayNode, parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
 };
@@ -175,13 +176,7 @@ impl ArrayText {
 
 fn format_array_value(node: &ArrayNode, strict: bool) -> String {
     match node {
-        ArrayNode::Number(n) => {
-            if *n == n.floor() && n.abs() < 1e15 {
-                format!("{}", *n as i64)
-            } else {
-                format!("{}", n)
-            }
-        }
+        ArrayNode::Number(n) => number_to_formula_text(*n),
         ArrayNode::Boolean(b) => {
             if *b {
                 "TRUE".to_string()
