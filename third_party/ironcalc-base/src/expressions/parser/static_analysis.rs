@@ -884,9 +884,7 @@ fn args_signature_xmatch(arg_count: usize) -> Vec<Signature> {
     if !(2..=4).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[1] = Signature::Vector;
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_trimrange(arg_count: usize) -> Vec<Signature> {
@@ -1701,7 +1699,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
         Function::Xlookup => not_implemented(args),
-        Function::Xmatch => not_implemented(args),
+        Function::Xmatch => scalar_argument_shapes(args.iter().take(1).chain(args.iter().skip(2))),
         Function::Trimrange => StaticResult::Unknown,
         Function::Sort => StaticResult::Unknown,
         Function::Sortby => StaticResult::Unknown,
