@@ -1207,10 +1207,12 @@ impl<'a> Model<'a> {
         let key_width = fields[0].len();
         let depth = columns[0].len();
         let value_width = values[0].len();
-        let single_value = key_width == 1 && depth == 1 && value_width == 1;
-        if single_value
-            && (!(1..=2).contains(&row_sort.unsigned_abs())
-                || !(1..=2).contains(&col_sort.unsigned_abs()))
+        let single_field_axes = key_width == 1 && depth == 1;
+        let row_sort_field = row_sort.unsigned_abs();
+        let col_sort_field = col_sort.unsigned_abs();
+        if single_field_axes
+            && (!(1..=value_width as u64 + 1).contains(&row_sort_field)
+                || !(1..=2).contains(&col_sort_field))
         {
             return CalcResult::new_error(
                 Error::VALUE,
@@ -1219,26 +1221,23 @@ impl<'a> Model<'a> {
             );
         }
 
-        let aggregate = |model: &mut Self, rows: &[usize], relative: &[usize]| -> Vec<ArrayNode> {
-            let pick = |rows: &[usize], column: usize| -> Vec<ArrayNode> {
-                rows.iter()
-                    .map(|row| {
-                        values[*row]
-                            .get(column)
-                            .cloned()
-                            .unwrap_or(ArrayNode::Empty)
-                    })
-                    .collect()
+        let aggregate_value =
+            |model: &mut Self, rows: &[usize], relative: &[usize], column: usize| -> ArrayNode {
+                if rows.is_empty() {
+                    return blank();
+                }
+                let pick = |rows: &[usize]| -> Vec<ArrayNode> {
+                    rows.iter()
+                        .map(|row| {
+                            values[*row]
+                                .get(column)
+                                .cloned()
+                                .unwrap_or(ArrayNode::Empty)
+                        })
+                        .collect()
+                };
+                model.groupby_apply(&args[3], pick(rows), pick(relative), cell)
             };
-            (0..value_width)
-                .map(|column| {
-                    if rows.is_empty() {
-                        return blank();
-                    }
-                    model.groupby_apply(&args[3], pick(rows, column), pick(relative, column), cell)
-                })
-                .collect()
-        };
         let both = |a: &[usize], b: &[usize]| -> Vec<usize> {
             a.iter().copied().filter(|row| b.contains(row)).collect()
         };
@@ -1279,22 +1278,27 @@ impl<'a> Model<'a> {
                 _ => taken.clone(),
             }
         };
-        if single_value && row_sort.unsigned_abs() == 2 {
+        if single_field_axes && row_sort_field > 1 {
             // When there is no column of row totals, Excel falls back to
             // ascending row keys for either direction of a value sort.
             if col_total == 0 {
                 sort_keys(&mut row_keys, 1, cell);
             } else {
                 sort_keys_by_total(&mut row_keys, row_sort > 0, cell, |rows| {
-                    aggregate(self, rows, &relative_rows(Some(rows), None)).remove(0)
+                    aggregate_value(
+                        self,
+                        rows,
+                        &relative_rows(Some(rows), None),
+                        row_sort_field as usize - 2,
+                    )
                 });
             }
         } else {
             sort_keys(&mut row_keys, row_sort, cell);
         }
-        if single_value && col_sort.unsigned_abs() == 2 {
+        if single_field_axes && col_sort_field == 2 {
             sort_keys_by_total(&mut col_keys, col_sort > 0, cell, |columns| {
-                aggregate(self, columns, &relative_rows(None, Some(columns))).remove(0)
+                aggregate_value(self, columns, &relative_rows(None, Some(columns)), 0)
             });
         } else {
             sort_keys(&mut col_keys, col_sort, cell);
@@ -1355,7 +1359,10 @@ impl<'a> Model<'a> {
                     None => rows.to_vec(),
                 };
                 let relative = relative_rows(group, *column);
-                row.extend(aggregate(model, &cells, &relative));
+                row.extend(
+                    (0..value_width)
+                        .map(|column| aggregate_value(model, &cells, &relative, column)),
+                );
             }
             row
         };
