@@ -78,9 +78,16 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let sorted = self
-            .sorted_values_source(&args[0], cell)
-            .and_then(|source| self.collect_sorted_values(source, cell));
+        let source = match self.sorted_values_source(&args[0], cell) {
+            Ok(source) => source,
+            Err(
+                error @ CalcResult::Error {
+                    error: Error::CIRC, ..
+                },
+            ) => return error,
+            Err(error) => return self.map_scalar_values(&args[1], cell, |_, _| error.clone()),
+        };
+        let sorted = self.collect_sorted_values(source, cell);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -90,20 +97,19 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         self.map_scalar_values(&args[1], cell, |model, value| {
+            let mut k = match model.cast_to_number(value, cell) {
+                Ok(number) => number,
+                Err(error) => return error,
+            };
             let sorted = match &sorted {
                 Ok(values) => values,
                 Err(error) => return error.clone(),
             };
             let invalid =
                 || CalcResult::new_error(Error::NUM, cell, "Percentile outside data bounds".into());
-            if sorted.is_empty() {
+            if sorted.is_empty() || !k.is_finite() {
                 return invalid();
             }
-            let mut k = match model.cast_to_number(value, cell) {
-                Ok(number) if number.is_finite() => number,
-                Ok(_) => return invalid(),
-                Err(error) => return error,
-            };
             if quartile {
                 let quart = k.floor();
                 let valid = if exclusive {
@@ -165,9 +171,17 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let sorted = self
-            .sorted_values_source(&args[0], cell)
-            .and_then(|source| self.collect_sorted_values(source, cell));
+        let operands = &args[1..];
+        let source = match self.sorted_values_source(&args[0], cell) {
+            Ok(source) => source,
+            Err(
+                error @ CalcResult::Error {
+                    error: Error::CIRC, ..
+                },
+            ) => return error,
+            Err(error) => return self.map_scalar_arguments(operands, cell, |_, _| error.clone()),
+        };
+        let sorted = self.collect_sorted_values(source, cell);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -176,37 +190,28 @@ impl<'a> Model<'a> {
         {
             return error.clone();
         }
-        self.map_scalar_arguments(&args[1..], cell, |model, values| {
-            let sorted = match &sorted {
-                Ok(values) => values,
-                Err(error) => return error.clone(),
-            };
-            if sorted.is_empty() {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Empty percentile-rank data".into(),
-                );
-            }
-            if !exclusive && sorted.len() < 2 {
-                return CalcResult::new_error(
-                    Error::NA,
-                    cell,
-                    "Insufficient percentile-rank data".into(),
-                );
-            }
+        self.map_scalar_arguments(operands, cell, |model, values| {
             let x = match model.cast_to_number(values[0].clone(), cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let significance = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
-                    Ok(number) => number.floor(),
+            let significance = match values.get(1) {
+                None | Some(CalcResult::EmptyArg) => 3.0,
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                    Ok(number) => number.trunc(),
                     Err(error) => return error,
-                }
-            } else {
-                3.0
+                },
             };
+            let sorted = match &sorted {
+                Ok(values) => values,
+                Err(error) => return error.clone(),
+            };
+            if sorted.is_empty() || x < sorted[0] || x > sorted[sorted.len() - 1] {
+                return CalcResult::new_error(Error::NA, cell, "Value outside data range".into());
+            }
+            if sorted.len() == 1 && x == sorted[0] {
+                return CalcResult::Number(1.0);
+            }
             if !x.is_finite() || !significance.is_finite() || significance < 1.0 {
                 return CalcResult::new_error(
                     Error::NUM,
@@ -214,13 +219,27 @@ impl<'a> Model<'a> {
                     "Invalid percentile-rank arguments".into(),
                 );
             }
-            if x < sorted[0] || x > sorted[sorted.len() - 1] {
-                return CalcResult::new_error(Error::NA, cell, "Value outside data range".into());
+            if significance > f64::from(f64::MAX_10_EXP) {
+                return CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "Percentile-rank significance exceeds the decimal scale".into(),
+                );
             }
+            let position = match percentrank_position(sorted, x) {
+                Ok(position) => position,
+                Err(error) => {
+                    return CalcResult::new_error(
+                        error,
+                        cell,
+                        "Percentile rank out of range".into(),
+                    );
+                }
+            };
             let rank = if exclusive {
-                percentrank_exc_impl(sorted, x)
+                (position + 1.0) / (sorted.len() as f64 + 1.0)
             } else {
-                percentrank_inc_impl(sorted, x)
+                position / (sorted.len() as f64 - 1.0)
             };
             match crate::number_format::round_decimal(
                 rank,
@@ -256,53 +275,25 @@ fn interpolate_percentile(low: f64, high: f64, fraction: f64) -> f64 {
     if fraction == 1.0 {
         return high;
     }
-    if low.is_sign_negative() != high.is_sign_negative() {
-        // Opposite-sign endpoints can have an infinite difference even when
-        // every interpolated value is finite and within the endpoints.
-        low * (1.0 - fraction) + high * fraction
-    } else {
-        low + fraction * (high - low)
-    }
+    low + fraction * (high - low)
 }
 
-/// PERCENTRANK.INC: virtual position in sorted array, divided by (n-1).
-pub(crate) fn percentrank_inc_impl(sorted: &[f64], x: f64) -> f64 {
-    let n = sorted.len();
-    // Number of values strictly less than x
-    let k = sorted.partition_point(|&v| v < x);
-
-    if k == n || (k < n && sorted[k] == x) {
-        // x exactly matches sorted[k] or x >= all values
-        return k as f64 / (n - 1) as f64;
+fn percentrank_position(sorted: &[f64], x: f64) -> Result<f64, Error> {
+    let first = sorted.partition_point(|&value| value < x);
+    if sorted[first] == x {
+        let after = first + sorted[first..].partition_point(|&value| value == x);
+        // Exact matches report an unrepresentable adjacent gap as #NUM!.
+        let lower_overflow = first > 0 && !(x - sorted[first - 1]).is_finite();
+        let upper_overflow = after < sorted.len() && !(sorted[after] - x).is_finite();
+        if lower_overflow || upper_overflow {
+            return Err(Error::NUM);
+        }
+        return Ok(first as f64);
     }
-
-    // x is between sorted[k-1] and sorted[k]
-    let frac = percentile_fraction(sorted[k - 1], sorted[k], x);
-    (k as f64 - 1.0 + frac) / (n - 1) as f64
-}
-
-/// PERCENTRANK.EXC: rank = (virtual_position + 1) / (n + 1).
-pub(crate) fn percentrank_exc_impl(sorted: &[f64], x: f64) -> f64 {
-    let n = sorted.len();
-    let k = sorted.partition_point(|&v| v < x);
-
-    let virtual_pos = if k < n && sorted[k] == x {
-        k as f64
-    } else if k > 0 && k < n {
-        let frac = percentile_fraction(sorted[k - 1], sorted[k], x);
-        k as f64 - 1.0 + frac
-    } else {
-        k as f64
-    };
-
-    (virtual_pos + 1.0) / (n + 1) as f64
-}
-
-fn percentile_fraction(low: f64, high: f64, value: f64) -> f64 {
-    if low.is_sign_negative() != high.is_sign_negative() {
-        let scale = low.abs().max(high.abs());
-        (value / scale - low / scale) / (high / scale - low / scale)
-    } else {
-        (value - low) / (high - low)
+    let low = sorted[first - 1];
+    let span = sorted[first] - low;
+    if !span.is_finite() {
+        return Err(Error::DIV);
     }
+    Ok(first as f64 - 1.0 + (x - low) / span)
 }
