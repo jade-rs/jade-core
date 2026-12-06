@@ -31505,7 +31505,7 @@ where
             && (!self.current_paragraph_keep_next || keep_next_stopped_by_break)
             && !first_line_positioned
             && !reapply_facing_indent
-            && !text.contains('\t');
+            && (fixed_bordered_break || !text.contains('\t'));
         let picture_bands_fit =
             |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
                 let prefix = if authored_picture_break {
