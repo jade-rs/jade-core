@@ -622,6 +622,22 @@ def small_mixed_picture_alignment_variants():
         yield (name, seed, mode, height), widths, where, kinds, space
 
 
+def mixed_picture_alignment_boundary_variants():
+    profiles = (
+        (276, 'top', 'box', 'equal', None, 188),
+        (360, 'bottom', 'join-after', 'stepped', LAST_WIDE_PICTURE_COLUMN_WIDTHS, 196),
+    )
+    for (pitch, alignment, mode, layout, widths, height), positions, spacing, kinds in product(
+        profiles, (('leading', 'closing'), ('before-first-picture', 'between')),
+        (24, 31), (('column', 'page'), ('page', 'column')),
+    ):
+        seed = f'word-windows-inline-pair-auto-{pitch}-align-{alignment}-28'
+        where = '-'.join('pre-pic' if position == 'before-first-picture' else position for position in positions)
+        name = '-'.join(('word-windows-pic', f'{pitch}-{alignment}-28', layout, mode,
+                         f'gap{spacing}', where, *kinds, str(height)))
+        yield (name, seed, mode, height), widths, tuple(zip(positions, kinds)), spacing
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
