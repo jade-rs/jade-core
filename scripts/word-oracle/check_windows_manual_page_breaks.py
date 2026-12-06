@@ -2014,7 +2014,19 @@ def check_kept_proportional_lines(output_dir, native_executable, system_fonts):
     )
 
 
-def check_bordered_proportional_pictures(output_dir, native_executable, system_fonts):
+PICTURE_TAB_REGRESSION_GROUPS = frozenset(
+    'proportional-picture-border-mix-' + label
+    for label in (
+        'tab-keep', 'tab-stop', 'left-tab-edge', 'aligned-tabs', 'indented-tabs',
+        'roomy-tab', 'decimal-picture', 'integer-picture', 'tab-words',
+    )
+)
+
+
+def check_bordered_proportional_pictures(
+    output_dir, native_executable, system_fonts, *, picture_tab_mode='include',
+):
+    require(picture_tab_mode in ('include', 'only', 'skip'), 'Unknown picture tab mode')
     from generate_windows_bordered_proportional_picture_cases import (
         aligned_picture_border_variants, authored_picture_column_flow_variants,
         authored_picture_column_variants, bordered_picture_variants,
@@ -2089,7 +2101,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         unequal_picture_column_split_variants, unequal_picture_column_variants,
     )
 
-    for group, digest, cases in (
+    captures = (
         ('proportional-picture-border-controls', '001b5407b7958f8e635c072d03d7c128fe7ea463fb39f6ec3a5ee090458a8de2',
          (case for case in bordered_picture_variants() if not is_border_fit_regression(case))),
         ('proportional-picture-border-fit', '83b6df0780dd87e7879add13743293714d553fa5b16077f5c5ad5ac382149a70',
@@ -2269,13 +2281,25 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
          (case for case, _, _ in consecutive_inline_picture_column_border_variants())),
         ('proportional-picture-border-chain-lead', '219ddb43ef37919133f60f4fefcda3eb1828dde338a9156d6bb81e9b50499b63',
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
-    ):
+    )
+    registered_groups = {group for group, _, _ in captures}
+    missing = PICTURE_TAB_REGRESSION_GROUPS - registered_groups
+    require(not missing, f'Unregistered picture tab regression groups: {sorted(missing)}')
+    for group, digest, cases in captures:
+        is_picture_tab = group in PICTURE_TAB_REGRESSION_GROUPS
+        if picture_tab_mode == 'only' and not is_picture_tab:
+            continue
+        if picture_tab_mode == 'skip' and is_picture_tab:
+            continue
         check_capture(
             CAPTURE_ROOT / group / f'word-{WORD_VERSION}.zip',
             digest, {name for name, *_ in cases}, output_dir, native_executable,
             system_fonts, ('--without-page-image',), page_size_tolerance=.05,
             independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
         )
+
+    if picture_tab_mode == 'only':
+        return
 
     check_capture(
         CAPTURE_ROOT / 'proportional-picture-border-mix-plain-keep-next' / f'word-{WORD_VERSION}.zip',
@@ -2835,7 +2859,7 @@ def check_facing_cell_pictures_and_math(output_dir, native_executable, system_fo
                       independent_print_layout=True, compare_vector_shapes=shapes)
 
 
-def check(output_dir, native_executable, system_fonts):
+def check(output_dir, native_executable, system_fonts, *, picture_tab_mode='include'):
     for cohort, digest, prefix, cases, native_options in CAPTURES:
         expected = {
             f'{prefix}{name}-compat{mode}'
@@ -2906,7 +2930,9 @@ def check(output_dir, native_executable, system_fonts):
     check_proportional_picture_only(output_dir, native_executable, system_fonts)
     check_proportional_page_fit(output_dir, native_executable, system_fonts)
     check_kept_proportional_lines(output_dir, native_executable, system_fonts)
-    check_bordered_proportional_pictures(output_dir, native_executable, system_fonts)
+    check_bordered_proportional_pictures(
+        output_dir, native_executable, system_fonts, picture_tab_mode=picture_tab_mode,
+    )
     check_mixed_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_line_alignment(output_dir, native_executable, system_fonts)
     check_flexible_picture_page_fit(output_dir, native_executable, system_fonts)
@@ -2975,6 +3001,14 @@ if __name__ == '__main__':
     parser.add_argument('--native-executable', type=Path)
     parser.add_argument('--output-directory', type=Path, required=True)
     parser.add_argument('--system-fonts', action='store_true')
+    parser.add_argument(
+        '--picture-tab-regressions', choices=('include', 'only', 'skip'), default='include',
+        help='Run only the fixed-picture tab gate or skip that gate in a full run.',
+    )
     args = parser.parse_args()
-    check(args.output_directory.resolve(),
-          args.native_executable.resolve() if args.native_executable else None, args.system_fonts)
+    verifier = check_bordered_proportional_pictures if args.picture_tab_regressions == 'only' else check
+    verifier(
+        args.output_directory.resolve(),
+        args.native_executable.resolve() if args.native_executable else None,
+        args.system_fonts, picture_tab_mode=args.picture_tab_regressions,
+    )

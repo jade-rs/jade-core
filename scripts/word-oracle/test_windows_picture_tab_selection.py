@@ -1,0 +1,50 @@
+
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import check_windows_manual_page_breaks as oracle
+
+
+class PictureTabSelectionTests(unittest.TestCase):
+    def selected(self, mode):
+        with patch.object(oracle, 'check_capture') as capture:
+            oracle.check_bordered_proportional_pictures(
+                Path('unused-output'), Path('unused-renderer'), False, picture_tab_mode=mode,
+            )
+        groups = {}
+        for call in capture.call_args_list:
+            group = call.args[0].parent.name
+            self.assertNotIn(group, groups)
+            self.assertTrue(call.args[2], group)
+            groups[group] = (call.args, call.kwargs)
+        return groups
+
+    def test_early_gate_and_later_full_run_cover_each_capture_once(self):
+        full = self.selected('include')
+        focused = self.selected('only')
+        remaining = self.selected('skip')
+        self.assertEqual(set(focused), oracle.PICTURE_TAB_REGRESSION_GROUPS)
+        self.assertFalse(set(focused) & set(remaining))
+        self.assertEqual(full, {**focused, **remaining})
+
+        for name in ('decimal-picture', 'integer-picture', 'tab-words', 'aligned-tabs', 'indented-tabs'):
+            group = f'proportional-picture-border-mix-{name}'
+            args, kwargs = focused[group]
+            self.assertTrue(args[2], group)
+            self.assertTrue(kwargs['independent_print_layout'])
+            self.assertIs(kwargs['compare_vector_shapes'], oracle.compare_bordered_picture_bounds)
+
+    def test_missing_early_gate_registration_fails_before_running_a_renderer(self):
+        groups = oracle.PICTURE_TAB_REGRESSION_GROUPS | {'missing-picture-tab-group'}
+        with patch.object(oracle, 'PICTURE_TAB_REGRESSION_GROUPS', groups):
+            with patch.object(oracle, 'check_capture') as capture:
+                with self.assertRaisesRegex(ValueError, 'missing-picture-tab-group'):
+                    oracle.check_bordered_proportional_pictures(
+                        Path('unused-output'), None, False, picture_tab_mode='only',
+                    )
+                capture.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
