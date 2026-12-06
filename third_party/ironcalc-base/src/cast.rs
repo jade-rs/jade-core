@@ -1,6 +1,7 @@
 use crate::{
     arithmetic::bcast_idx,
     calc_result::{CalcResult, Range},
+    constants::EXCEL_PRECISION,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -44,7 +45,7 @@ pub(crate) fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
 /// [`Model::cast_to_string`]. Errors propagate.
 pub(crate) fn array_node_to_string(node: &ArrayNode) -> Result<String, Error> {
     match node {
-        ArrayNode::Number(f) => Ok(format!("{f}")),
+        ArrayNode::Number(f) => Ok(number_to_formula_text(*f)),
         ArrayNode::String(s) => Ok(s.clone()),
         ArrayNode::Boolean(b) => Ok(if *b {
             "TRUE".to_string()
@@ -53,6 +54,48 @@ pub(crate) fn array_node_to_string(node: &ArrayNode) -> Result<String, Error> {
         }),
         ArrayNode::Empty => Ok("".to_string()),
         ArrayNode::Error(e) => Err(e.clone()),
+    }
+}
+
+pub(crate) fn number_to_formula_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    if !value.is_finite() || (magnitude < 1e15 && value.fract() == 0.0) {
+        return value.to_string();
+    }
+
+    let scientific = format!("{:.*e}", EXCEL_PRECISION - 1, magnitude);
+    let (coefficient, exponent) = scientific
+        .split_once('e')
+        .expect("finite scientific number");
+    let exponent: i32 = exponent.parse().expect("decimal exponent");
+    let coefficient = coefficient.trim_end_matches('0').trim_end_matches('.');
+    let digits = coefficient.replace('.', "");
+    let point = exponent + 1;
+    let width = if point <= 0 {
+        2 + (-point) as usize + digits.len()
+    } else if (point as usize) < digits.len() {
+        digits.len() + 1
+    } else {
+        point as usize
+    };
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    // Excel's fixed-form limit counts the decimal point and excludes the sign.
+    if width > 20 {
+        return format!("{sign}{coefficient}E{exponent:+03}");
+    }
+
+    if point <= 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-point) as usize));
+    }
+    let point = point as usize;
+    if point < digits.len() {
+        let (whole, fraction) = digits.split_at(point);
+        format!("{sign}{whole}.{fraction}")
+    } else {
+        format!("{sign}{digits}{}", "0".repeat(point - digits.len()))
     }
 }
 
@@ -456,10 +499,8 @@ impl<'a> Model<'a> {
         result: CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<String, CalcResult> {
-        // FIXME: I think when casting a number we should convert it to_precision(x, 15)
-        // See function Exact
         match result {
-            CalcResult::Number(f) => Ok(format!("{f}")),
+            CalcResult::Number(f) => Ok(number_to_formula_text(f)),
             CalcResult::String(s) => Ok(s),
             CalcResult::Boolean(f) => {
                 if f {
