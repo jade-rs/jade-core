@@ -884,14 +884,7 @@ impl<'a> Model<'a> {
                 }),
             },
             OpPowerKind { left, right } => {
-                self.handle_arithmetic(left, right, cell, &|base, exponent| {
-                    let value = crate::arithmetic::checked_power(base, exponent)?;
-                    Ok(if exponent < 0.0 && value.is_subnormal() {
-                        0.0
-                    } else {
-                        value
-                    })
-                })
+                self.handle_arithmetic(left, right, cell, &crate::arithmetic::checked_power)
             }
             FunctionKind { kind, args } => {
                 if args

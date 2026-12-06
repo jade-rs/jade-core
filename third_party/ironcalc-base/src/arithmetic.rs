@@ -22,17 +22,38 @@ pub(crate) fn checked_power(base: f64, exponent: f64) -> Result<f64, Error> {
             Error::DIV
         });
     }
-    let result = if base < 0.0 && exponent.fract() != 0.0 {
+    let fractional = exponent.fract() != 0.0;
+    let negative = if base < 0.0 && fractional {
         // Excel accepts unit fractions with an odd signed 32-bit denominator.
         let denominator = to_excel_precision(exponent.abs().recip(), 15);
         if denominator >= f64::from(i32::MAX) || denominator % 2.0 != 1.0 {
             return Err(Error::NUM);
         }
-        -base.abs().powf(exponent)
+        true
     } else {
-        base.powf(exponent)
+        base < 0.0 && exponent % 2.0 != 0.0
     };
-    checked_arithmetic_result(result)
+
+    let magnitude = base.abs();
+    let power = exponent.abs();
+    let mut value = if power == 0.5 {
+        magnitude.sqrt()
+    } else if fractional {
+        (magnitude.ln() * power).exp()
+    } else {
+        magnitude.powf(power)
+    };
+    if exponent < 0.0 {
+        // Excel treats subnormal denominators as zero when taking a reciprocal.
+        if value < f64::MIN_POSITIVE {
+            return Err(Error::DIV);
+        }
+        value = value.recip();
+        if value.is_subnormal() {
+            value = 0.0;
+        }
+    }
+    checked_arithmetic_result(if negative { -value } else { value })
 }
 
 fn checked_arithmetic_result(value: f64) -> Result<f64, Error> {
