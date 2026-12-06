@@ -790,6 +790,24 @@ def unequal_fixed_picture_column_break_variants(keep_lines):
         yield (name, seed, mode, height), (640, rule), kinds
 
 
+def fixed_picture_kept_layout_variants(uniform_columns):
+    profiles = (('exact', 'top', 'box'), ('atLeast', 'center', 'join-after'))
+    layouts = (
+        (('uniform', (4560, 4560, 4560)),) if uniform_columns else
+        (('wide-middle', (4440, 7440, 4560)), ('equal', (4560, 4560, 4560)))
+    )
+    for (rule, alignment, mode), height, kinds, (layout, widths) in product(
+        profiles, (178, 188), (('page', 'column'), ('column',)), layouts,
+    ):
+        label = 'exact' if rule == 'exact' else 'min'
+        name = '-'.join((
+            'word-windows-pic', label, '32', alignment, '28', mode, layout, 'keep-lines',
+            *kinds, str(height),
+        ))
+        seed = f'word-windows-inline-pair-auto-480-align-{alignment}-28'
+        yield (name, seed, mode, height), (640, rule), kinds, widths
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -814,6 +832,7 @@ def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
     separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
+    uniform_columns=False,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -851,6 +870,9 @@ def generate_bordered_pictures(
             )
             column_count = len(column_widths)
             replacement = f'<w:cols w:num="{column_count}" w:equalWidth="0" w:space="720">{children}</w:cols>'
+            if uniform_columns:
+                assert len(set(column_widths)) == 1, name
+                replacement = f'<w:cols w:num="{column_count}" w:space="720"/>'
             page_width = sum(column_widths) + 2640 + 720 * (column_count - 1)
             xml = xml.replace(columns, replacement)
             xml = xml.replace('<w:pgSz w:w="12240"', f'<w:pgSz w:w="{page_width}"', 1)
