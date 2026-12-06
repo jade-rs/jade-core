@@ -216,15 +216,42 @@ fn normalize_unique_text(text: &str, order_accents: bool) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
-/// Excel’s UNIQUE compares width variants and certain composed accents as equal.
-pub(super) fn unique_text_key(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_ascii_uppercase();
-    }
+fn unique_digit(c: char) -> Option<char> {
+    // Excel compares these single-digit spellings with their ASCII digits.
+    let digit = match c {
+        '\u{2070}' | '\u{24ea}' => 0,
+        '\u{00b9}' => 1,
+        '\u{00b2}' => 2,
+        '\u{00b3}' => 3,
+        '\u{2074}'..='\u{2079}' => u32::from(c) - 0x2070,
+        '\u{2080}'..='\u{2089}' => u32::from(c) - 0x2080,
+        '\u{2460}'..='\u{2468}' => u32::from(c) - 0x2460 + 1,
+        '\u{24f5}'..='\u{24fd}' => u32::from(c) - 0x24f5 + 1,
+        '\u{2776}'..='\u{277e}' => u32::from(c) - 0x2776 + 1,
+        _ => return None,
+    };
+    char::from_digit(digit, 10)
+}
 
-    let text = normalize_unique_text(text, false);
-    let mut key = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_uppercase) {
+fn push_unique_character(key: &mut String, c: char) {
+    match c {
+        // Variation selectors do not change the compared spelling.
+        '\u{180b}'..='\u{180d}'
+        | '\u{180f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0100}'..='\u{e01ef}' => return,
+        'Æ' | 'æ' => return key.push_str("AE"),
+        'Œ' | 'œ' => return key.push_str("OE"),
+        // Long s stays distinct from ordinary S, including in the historical ligature.
+        'ſ' | 'ẛ' => return key.push(c),
+        'ﬅ' => return key.push_str("ſT"),
+        _ => {}
+    }
+    if let Some(digit) = unique_digit(c) {
+        key.push(digit);
+        return;
+    }
+    for c in c.to_uppercase() {
         match c {
             '\u{3099}' => key.push('ﾞ'),
             '\u{309a}' => key.push('ﾟ'),
@@ -232,8 +259,21 @@ pub(super) fn unique_text_key(text: &str) -> String {
             '＼' => key.push(c),
             '¥' | '￥' => key.push('\\'),
             '￦' => key.push('₩'),
-            _ => push_halfwidth(&mut key, c),
+            _ => push_halfwidth(key, c),
         }
+    }
+}
+
+/// Excel’s UNIQUE groups text by case, width and selected equivalent spellings.
+pub(super) fn unique_text_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_uppercase();
+    }
+
+    let text = normalize_unique_text(text, false);
+    let mut key = String::with_capacity(text.len());
+    for c in text.chars() {
+        push_unique_character(&mut key, c);
     }
     // Width folding can bring a Latin letter next to a combining mark.
     match normalize_unique_text(&key, true) {

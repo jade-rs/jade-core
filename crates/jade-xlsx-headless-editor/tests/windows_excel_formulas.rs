@@ -549,6 +549,13 @@ fn windows_excel_pivotby_sort_vectors() {
     ));
 }
 
+#[test]
+fn windows_excel_unique_compatibility() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unique-compatibility.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
