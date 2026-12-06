@@ -6763,7 +6763,7 @@ pub fn layout_text_vertically<C: LineWrapContext>(
         available_height,
         line_height,
         None,
-        false,
+        None,
     )
 }
 
@@ -6782,7 +6782,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
     available_height: Option<f64>,
     line_height: f64,
     snap_char_space_px: Option<f64>,
-    mac_section: bool,
+    section_platform: Option<crate::line_metrics::WordLayoutPlatform>,
 ) -> Result<VerticalWrappedLayout, C::Error> {
     let joined_runs = join_equal_runs_inside_graphemes(text, run_styles);
     let run_styles = joined_runs.as_ref();
@@ -6984,7 +6984,9 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
                 * style.text_scale_x.max(0.01))
             .max(1.0);
             max_line_width = max_line_width.max(em);
-            let advance = if mac_section && run_text.is_ascii() {
+            let advance = if section_platform == Some(crate::line_metrics::WordLayoutPlatform::Mac)
+                && run_text.is_ascii()
+            {
                 crate::line_metrics::word_font_vertical_metrics_px(
                     &style.font_descriptor_latin_hansi,
                 )
@@ -7086,17 +7088,42 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
             )? * style.text_scale_x.max(0.01))
             .max(1.0);
             max_line_width = max_line_width.max(width);
+            // Authored tracking advances along the writing direction of a
+            // section. Keep the measured ink across the column independent.
+            let advance = if section_platform.is_some() && cell.is_none() {
+                (width + style.letter_spacing_px).max(1.0)
+            } else {
+                width
+            };
             push_vertical_line(
                 &mut lines,
                 grapheme.to_string(),
                 grapheme_start_abs..grapheme_end_abs,
-                width,
+                advance,
                 SegmentMeta {
                     properties: &run_style.properties,
                     revision: &run_style.revision,
                     hyperlink: &run_style.hyperlink,
                 },
             );
+            if let Some(cluster) = lines
+                .last_mut()
+                .and_then(|line| line.clusters.first_mut())
+                .filter(|_| advance != width)
+            {
+                cluster.layout = Some(InlineClusterLayout {
+                    character_border_edges: 0,
+                    script,
+                    font_slot: style.font_slot_for_grapheme(grapheme, script),
+                    leading_advance: 0.0,
+                    glyph_box_width: width,
+                    measured_glyph_width: width,
+                    adjusted_glyph_width: width,
+                    font_descriptor_hash,
+                    font_ascent: None,
+                    font_descent: None,
+                });
+            }
             snap_last_line_to_cells(&mut lines, cell, &style);
         }
     }
@@ -7197,8 +7224,7 @@ pub fn layout_section_text_vertically_on_grid<C: LineWrapContext>(
 ) -> Result<VerticalWrappedLayout, C::Error> {
     let joined_runs = join_equal_runs_inside_graphemes(text, run_styles);
     let run_styles = joined_runs.as_ref();
-    let mac_section =
-        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac;
+    let platform = crate::line_metrics::word_layout_platform();
     let mut layout = layout_text_vertically_on_grid(
         ctx,
         text,
@@ -7208,11 +7234,11 @@ pub fn layout_section_text_vertically_on_grid<C: LineWrapContext>(
         available_height,
         line_height,
         snap_char_space_px,
-        mac_section,
+        Some(platform),
     )?;
     // Word for Mac reserves the width of an upright horizontal group
     // across a section column. Its advance down the column is independent.
-    if mac_section {
+    if platform == crate::line_metrics::WordLayoutPlatform::Mac {
         for range in &layout.column_ranges {
             let mut width: f64 = 0.0;
             for line in &layout.lines[range.clone()] {
@@ -20147,6 +20173,38 @@ mod tests {
         assert!((layout.max_line_width - 10.0).abs() < f64::EPSILON);
         assert_eq!(collect_line_infos(&layout.lines)[0].text, "あ");
         assert_eq!(collect_line_infos(&layout.lines)[2].text, "う");
+    }
+
+    #[test]
+    fn vertical_section_tracking_changes_glyph_advance_without_changing_ink() {
+        let mut ctx = TestContext::new(10.0);
+        ctx.style = ResolvedRunStyle::new(
+            "7.50pt 'Yu Mincho'",
+            "7.50pt 'Yu Mincho'",
+            "7.50pt 'Yu Mincho'",
+            "7.50pt 'Yu Mincho'",
+            -1.0,
+            1.0,
+            false,
+            None,
+        );
+        let text = "あいう";
+        let layout = layout_section_text_vertically(
+            &ctx,
+            text,
+            &[make_run(text)],
+            false,
+            0,
+            Some(27.5),
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(layout.column_ranges, vec![0..3]);
+        assert_eq!(layout.max_line_width, 10.0);
+        assert!(layout.lines.iter().all(|line| {
+            let cluster = &line.clusters[0];
+            cluster.width == 9.0 && cluster.layout.as_ref().unwrap().measured_glyph_width == 10.0
+        }));
     }
 
     #[test]
