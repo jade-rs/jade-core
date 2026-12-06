@@ -1204,6 +1204,8 @@ def picture_position_tab_flow_control_variants(kind):
     special_spaces = {
         'kept-flow-center-hang': hanging_control_spaces,
         'kept-flow-left-hang': hanging_control_spaces,
+        'loose-line-right-hang': hanging_line_spaces,
+        'loose-flow-right-hang': hanging_control_spaces,
         'kept-line-right-hang-margin': hanging_line_spaces,
         'kept-line-right-hang-indent': hanging_line_spaces,
         'kept-flow-right-margin-mixed-lines': mixed_lines,
@@ -1251,6 +1253,8 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-left-space-mix': 'left',
             'kept-flow-left-uneven-indent': 'left',
             'kept-flow-left-hang': 'left',
+            'loose-line-right-hang': 'right',
+            'loose-flow-right-hang': 'right',
             'kept-flow-right-ascii-mix': 'right',
             'kept-flow-right-indent': 'right',
             'kept-flow-right-indent-blanks': 'right',
@@ -1273,7 +1277,11 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-line-right-hang-margin': 'right',
             'kept-line-right-hang-indent': 'right',
         }.get(kind, 'center')
-        line_break = kind in ('kept-line-right-indent', 'kept-line-right-hang-margin', 'kept-line-right-hang-indent')
+        line_break = kind in (
+            'kept-line-right-indent', 'kept-line-right-hang-margin',
+            'kept-line-right-hang-indent', 'loose-line-right-hang',
+        )
+        keep_lines = kind not in ('loose-line-right-hang', 'loose-flow-right-hang')
         breaks = ('textWrapping',) if line_break else ('column', 'page')
         indented_margin = kind in ('kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii')
         default_indents = (240, 360) if reference == 'indent' or indented_margin else None
@@ -1290,6 +1298,8 @@ def picture_position_tab_flow_control_variants(kind):
         indents_by_label = {
             'kept-flow-center-hang': hanging_controls,
             'kept-flow-left-hang': hanging_controls,
+            'loose-line-right-hang': hanging_line_indents,
+            'loose-flow-right-hang': hanging_controls,
             'kept-line-right-hang-margin': hanging_line_indents,
             'kept-line-right-hang-indent': hanging_line_indents,
             'kept-flow-right-margin-mixed-lines': mixed_indents,
@@ -1311,7 +1321,8 @@ def picture_position_tab_flow_control_variants(kind):
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
                 (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
-                tab, reference, flow, 'With pictures' + blank, True, True, indents_by_label.get(label, default_indents),
+                tab, reference, flow, 'With pictures' + blank, keep_lines, True,
+                indents_by_label.get(label, default_indents),
             )
         return
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
