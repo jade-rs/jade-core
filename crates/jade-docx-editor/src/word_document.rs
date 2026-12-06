@@ -44918,7 +44918,7 @@ impl WordDocument {
         }
         if places_drawings {
             // The text builder places the children in order, each at its
-            // offset (`build_run_text_nodes`).
+            // offset (`append_run_text_nodes`).
             preserved_inline_children.sort_by_key(|child| child.offset);
         }
         if !has_serialized_text {
@@ -44950,20 +44950,20 @@ impl WordDocument {
             return Some((run_element, None));
         }
 
-        let (text_nodes, text_id) = Self::build_run_text_nodes(
+        let mut rebuilt_children = Vec::new();
+        if let Some(rpr) = run_properties_element {
+            rebuilt_children.push(XmlNode::Element(rpr));
+        }
+        rebuilt_children.extend(reference_nodes);
+        let text_id = Self::append_run_text_nodes(
             doc,
             run,
             Some(break_templates.as_slice()),
             Some(page_break_templates.as_slice()),
             Some(tab_templates.as_slice()),
             preserved_inline_children,
+            &mut rebuilt_children,
         );
-        let mut rebuilt_children = Vec::new();
-        if let Some(rpr) = run_properties_element {
-            rebuilt_children.push(XmlNode::Element(rpr));
-        }
-        rebuilt_children.extend(reference_nodes);
-        rebuilt_children.extend(text_nodes);
         run_element.children = rebuilt_children;
         Some((run_element, text_id))
     }
@@ -45046,8 +45046,6 @@ impl WordDocument {
         doc: &mut DocxXmlDocument,
         run: &Run,
     ) -> Option<(XmlElement, Option<XmlNodeId>)> {
-        let (text_nodes, text_id) =
-            Self::build_run_text_nodes(doc, run, None, None, None, Vec::new());
         let mut children = Vec::new();
 
         if let Some(rpr) = Self::sync_run_properties_node(doc, run, None) {
@@ -45066,15 +45064,16 @@ impl WordDocument {
             )));
         }
 
-        if !text_nodes.is_empty() {
-            children.extend(text_nodes);
-        }
+        let text_id =
+            Self::append_run_text_nodes(doc, run, None, None, None, Vec::new(), &mut children);
 
         if children.is_empty() && run.field.is_none() {
             return None;
         }
 
-        let run_element = doc.create_element("w:r", Vec::new(), children);
+        // All children were built in this document, including the text node
+        // whose ID the model keeps for later edits.
+        let run_element = doc.create_element_preserving_child_ids("w:r", Vec::new(), children);
         Some((run_element, text_id))
     }
 
@@ -45114,7 +45113,11 @@ impl WordDocument {
                 return None;
             }
             let (text, text_id) = Self::create_text_element(doc, "", "w:t");
-            let element = doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
+            let element = doc.create_element_preserving_child_ids(
+                "w:r",
+                Vec::new(),
+                vec![XmlNode::Element(text)],
+            );
             Some((element, Some(text_id)))
         })
     }
@@ -47782,17 +47785,17 @@ impl WordDocument {
         doc.create_element("w:noBreakHyphen", Vec::new(), Vec::new())
     }
 
-    /// Converts run text into a sequence of `<w:t>` and `<w:br>` nodes,
-    /// returning the generated children and the identifier of the first text
-    /// node, when present.
-    fn build_run_text_nodes(
+    /// Appends the run's text and inline elements to its children, returning
+    /// the identifier of the first text node, when present.
+    fn append_run_text_nodes(
         doc: &mut DocxXmlDocument,
         run: &Run,
         break_templates: Option<&[BreakTemplate]>,
         page_break_templates: Option<&[XmlElement]>,
         tab_templates: Option<&[TabTemplate]>,
         preserved_inline_children: Vec<PreservedRunChild>,
-    ) -> (Vec<XmlNode>, Option<XmlNodeId>) {
+        nodes: &mut Vec<XmlNode>,
+    ) -> Option<XmlNodeId> {
         let text = if run.text.is_empty() {
             run.field
                 .as_ref()
@@ -47802,7 +47805,7 @@ impl WordDocument {
             run.text.as_str()
         };
         if text.is_empty() {
-            return (Vec::new(), None);
+            return None;
         }
 
         let tag_name = match run.revision.as_ref().map(|mark| mark.kind.clone()) {
@@ -47827,10 +47830,10 @@ impl WordDocument {
             })
         {
             let (element, id) = Self::create_text_element(doc, text, tag_name);
-            return (vec![XmlNode::Element(element)], Some(id));
+            nodes.push(XmlNode::Element(element));
+            return Some(id);
         }
 
-        let mut nodes = Vec::new();
         let mut first_text_id = None;
 
         let mut buffer = String::new();
@@ -47887,7 +47890,7 @@ impl WordDocument {
         for (byte_offset, ch) in text.char_indices() {
             let consumed_by_preserved = push_preserved_at_offset(
                 doc,
-                &mut nodes,
+                nodes,
                 &mut buffer,
                 &mut first_text_id,
                 logical_offset,
@@ -47901,7 +47904,7 @@ impl WordDocument {
             if let Some(symbol) =
                 symbol.filter(|symbol| symbol.offset == byte_offset && symbol.character == ch)
             {
-                push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                 let attributes = symbol
                     .attributes
                     .iter()
@@ -47920,7 +47923,7 @@ impl WordDocument {
             }
             match ch {
                 '\n' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let template = break_templates
                         .and_then(|templates| templates.get(break_index).cloned())
                         .unwrap_or(BreakTemplate::SoftBreak(None));
@@ -47934,7 +47937,7 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 '\t' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let element = match tab_templates.and_then(|templates| templates.get(tab_index))
                     {
                         Some(TabTemplate::Positional(element)) => element.clone(),
@@ -47945,7 +47948,7 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 PAGE_BREAK_CHAR | crate::document::COLUMN_BREAK_CHAR => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let element = page_break_templates
                         .and_then(|templates| templates.get(page_break_index))
                         .cloned()
@@ -47961,12 +47964,12 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 '\u{00AD}' if !run.is_literal_soft_hyphen(byte_offset) => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_soft_hyphen_element(doc)));
                     logical_offset += 1;
                 }
                 '\u{2011}' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_no_break_hyphen_element(doc)));
                     logical_offset += 1;
                 }
@@ -47978,17 +47981,17 @@ impl WordDocument {
         }
         push_preserved_at_offset(
             doc,
-            &mut nodes,
+            nodes,
             &mut buffer,
             &mut first_text_id,
             logical_offset,
             None,
         );
 
-        push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+        push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
         nodes.extend(preserved.map(|child| child.node));
 
-        (nodes, first_text_id)
+        first_text_id
     }
 
     /// `w:rPr` child tags that [`Self::sync_run_properties_node`] writes from the
@@ -50227,8 +50230,11 @@ impl WordDocument {
                 // `w:fldSimple` wrapper — and the run ids later edits update —
                 // survive export instead of dropping the whole field.
                 let (text_element, text_id) = Self::create_text_element(doc, "", "w:t");
-                let run_element =
-                    doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text_element)]);
+                let run_element = doc.create_element_preserving_child_ids(
+                    "w:r",
+                    Vec::new(),
+                    vec![XmlNode::Element(text_element)],
+                );
                 (run_element, Some(text_id))
             }
         };
@@ -74624,6 +74630,48 @@ mod tests {
     }
 
     #[test]
+    fn new_run_text_bindings_point_to_the_written_nodes() {
+        let data = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut formatted = blank_run("first\tsecond");
+        formatted.properties = Some(RunProperties {
+            bold: Some(true),
+            ..RunProperties::default()
+        });
+        let mut footnote = blank_run("");
+        footnote.footnote_reference_ids.push("1".to_string());
+        let mut field = blank_run("");
+        field.field = Some(RunField {
+            kind: RunFieldKind::PageNumber,
+            cached_text: None,
+            source_field_id: None,
+            resolved_value: None,
+            word_mac_body_result: None,
+        });
+
+        for (case, runs, expected_text) in [
+            ("formatted text with a tab", vec![formatted], "first"),
+            ("empty run beside a note", vec![blank_run(""), footnote], ""),
+            ("empty field result", vec![field], ""),
+        ] {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            doc.paragraph_mut(0).unwrap().runs = runs;
+            doc.sync_paragraph_text(0);
+
+            let run = &doc.paragraph(0).unwrap().runs[0];
+            let raw = doc.raw_document.as_ref().unwrap();
+            let element = raw.element(run.node_id.unwrap()).unwrap();
+            let text = content_controls::child(Some(element), "w:t").unwrap();
+            assert_eq!(run.text_node_id, Some(text.id), "{case}");
+            assert!(
+                matches!(raw.element(text.id).unwrap().children.as_slice(),
+                    [XmlNode::Text(value)] if value == expected_text),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn plain_run_text_nodes_keep_unicode_whitespace_and_revision_tags() {
         for (text, preserve) in [
             ("", false),
@@ -74657,13 +74705,15 @@ mod tests {
                             insertion: None,
                         });
                     }
-                    let (nodes, first_id) = WordDocument::build_run_text_nodes(
+                    let mut nodes = Vec::new();
+                    let first_id = WordDocument::append_run_text_nodes(
                         &mut raw,
                         &run,
                         None,
                         None,
                         None,
                         Vec::new(),
+                        &mut nodes,
                     );
                     if text.is_empty() {
                         assert!(nodes.is_empty());
