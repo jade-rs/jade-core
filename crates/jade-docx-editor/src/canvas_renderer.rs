@@ -27052,6 +27052,18 @@ where
                     } else {
                         initial_first_line_indent
                     };
+                // An authored break starts a fresh kept segment. A natural
+                // overflow has already used the keep rule for its segment.
+                let keep_lines_after_break = keep_lines_enabled
+                    && mixed_picture_breaks
+                    && first_border_flow.is_some()
+                    && paragraph_box_borders.is_some()
+                    && !inline_images.is_empty()
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self.column_layout.count() > 1
+                    && layout_text[..resume_from]
+                        .ends_with([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]);
                 let (text, styles): (&str, Cow<'_, [RunStyle]>) = if resuming {
                     (
                         &layout_text[resume_from..],
@@ -27439,7 +27451,7 @@ where
                     current_direction,
                     widow_control_enabled,
                     suppress_line_numbers,
-                    keep_lines_enabled && !continuing_in_column,
+                    keep_lines_enabled && (!continuing_in_column || keep_lines_after_break),
                     keep_next_enabled && !continuing_in_column,
                     top_leading_share,
                     exact_line_baseline_share,
@@ -31512,9 +31524,12 @@ where
             let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
             let at_top = self.current_y <= self.current_column_top() + current_opening + epsilon;
             // A leading break can leave the first visible band at the top of
-            // a later column. Try its successors before allowing an orphan.
-            let can_split_here =
-                at_top && !(after_leading_picture_break && self.column_index > 0);
+            // a later column. Try its successors when the remaining bands
+            // have no further authored boundary.
+            let try_successor = after_leading_picture_break
+                && self.column_index > 0
+                && !(mixed_picture_breaks && authored_picture_break);
+            let can_split_here = at_top && !try_successor;
             let will_move = !can_split_here && self.current_y + fit > self.effective_body_bottom() + epsilon;
             let measure_destinations = || -> Result<Option<Vec<f64>>, JsValue> {
                 let mut fits = Vec::new();
