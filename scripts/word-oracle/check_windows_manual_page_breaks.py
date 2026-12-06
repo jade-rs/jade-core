@@ -2021,6 +2021,7 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'roomy-tab', 'decimal-picture', 'integer-picture', 'tab-words',
         'signed-picture', 'spaced-tab-text',
         'positional-picture', 'positional-indent',
+        'ptab-column-spaces', 'ptab-column-unkept',
     )
 )
 
@@ -2043,6 +2044,7 @@ def check_bordered_proportional_pictures(
         alternating_picture_break_variants, mixed_picture_break_variants, small_picture_border_variants,
         separated_picture_break_variants,
         fixed_picture_positional_tab_variants,
+        picture_position_tab_break_variants,
         fixed_picture_spaced_tab_variants,
         fixed_picture_signed_tab_variants,
         fixed_picture_long_aligned_tab_variants,
@@ -2168,6 +2170,10 @@ def check_bordered_proportional_pictures(
          (case for case, *_ in fixed_picture_positional_tab_variants('indent'))),
         ('proportional-picture-border-mix-positional-picture', 'd500d3e15cd8c3bc971570483c9a6bb13433bcdcd1d2512dcf350cf6eb79ca16',
          (case for case, *_ in fixed_picture_positional_tab_variants('margin'))),
+        ('proportional-picture-border-mix-ptab-column-unkept', 'a0a904a1f31515d94fb651a6ce7dcbf24345c2295f4049bbb3ca0b2acd1c5bcc',
+         (case for case, *_ in picture_position_tab_break_variants('column-unkept'))),
+        ('proportional-picture-border-mix-ptab-column-spaces', 'e8e495733b53a714d1bcc9bfa01df505c3b5cc511b5c40afe9a85b3afe13a996',
+         (case for case, *_ in picture_position_tab_break_variants('column-spaces'))),
         ("proportional-picture-border-mix-spaced-tab-text", "1eca747c4eac36382abf96d10edc6006a7a97e459d0e031b55bd27b8767b7782",
          (case for case, *_ in fixed_picture_spaced_tab_variants())),
         ("proportional-picture-border-mix-signed-picture", "95a2f0356f2916cf81b809b19cec9645a947a18470d3de0d753c4b1205cd4f08",
