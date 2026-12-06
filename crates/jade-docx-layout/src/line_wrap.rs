@@ -10174,8 +10174,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
-                let right_indent_position_tab =
-                    right_position_tab && positional.is_some_and(|stop| stop.relative_to_indent);
+                // With both sides indented, Word measures a margin-relative right
+                // picture tab the same way as an indent-relative right picture tab.
+                let indented_right_position_tab = right_position_tab
+                    && (positional.is_some_and(|stop| stop.relative_to_indent)
+                        || (paragraph_style.tab_origin_offset < -f64::EPSILON
+                            && paragraph_style.right_indent > f64::EPSILON));
                 let centered_position_tab =
                     windows_position_tab && alignment == TabAlignment::Center;
                 // Word aligns the visible part of a center tab's picture
@@ -10203,9 +10207,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
                         picture_break_trailing_space: 0.0,
-                        centered_position_tab,
                         right_position_tab,
-                        right_indent_position_tab,
+                        aligns_trimmed_picture_field: centered_position_tab
+                            || indented_right_position_tab,
                         trims_space_at_flow_break: (authored_stop
                             && alignment == TabAlignment::Center)
                             || trims_position_tab_at_break,
@@ -10234,13 +10238,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     .filter(|_| fits_aligned_prefix && segment_width > capacity)
                     .and_then(|prefix| prefix.width);
                 // Before an authored break, Word aligns the moved picture field through
-                // its last visible advance for center and indent-relative right stops.
+                // its last visible advance for center and indented right stops.
                 let next_line_field_width = segment_width
                     - fitting_prefix
                         .as_ref()
-                        .filter(|prefix| {
-                            prefix.centered_position_tab || prefix.right_indent_position_tab
-                        })
+                        .filter(|prefix| prefix.aligns_trimmed_picture_field)
                         .map_or(0.0, |prefix| prefix.picture_break_trailing_space);
                 let continuation = fitting_prefix
                     .as_ref()
@@ -12719,9 +12721,8 @@ struct TabFieldPrefix {
     glyph_width: f64,
     trailing_space_before_tab: f64,
     picture_break_trailing_space: f64,
-    centered_position_tab: bool,
     right_position_tab: bool,
-    right_indent_position_tab: bool,
+    aligns_trimmed_picture_field: bool,
     trims_space_at_flow_break: bool,
     trims_space_at_line_break: bool,
     continuation: Option<TabFieldLine>,
@@ -13068,13 +13069,13 @@ fn measure_tab_segment<C: LineWrapContext>(
                 Some(grapheme_start_abs),
             )?;
             let mut advance = computed.advance.total_advance;
-            // Word uses Arial's digit advance for a retained en space in a
-            // centered picture field, including one before a nonbreaking space.
+            // Word uses Arial's digit advance for a retained en space in
+            // picture fields aligned through their last visible advance.
             if grapheme == "\u{2002}"
                 && measured_object
                 && fitting_prefix
                     .as_ref()
-                    .is_some_and(|prefix| prefix.centered_position_tab)
+                    .is_some_and(|prefix| prefix.aligns_trimmed_picture_field)
                 && snap_cell_width.is_none()
                 && paragraph_style.oracle_advance_px_by_text_offset.is_none()
                 && matches!(
@@ -13125,8 +13126,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
                 let end = width + advance + fitted_gap;
                 // Word counts en and em spaces as trailing blanks in these picture fields.
-                let picture_space = (prefix.centered_position_tab
-                    || prefix.right_indent_position_tab)
+                let picture_space = prefix.aligns_trimmed_picture_field
                     && measured_object
                     && matches!(grapheme, "\u{2002}" | "\u{2003}");
                 if grapheme == " " || picture_space {

@@ -1200,6 +1200,9 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-center-uneven-indent': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
         'kept-flow-left-uneven-indent': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
         'kept-flow-right-single-indent': (('left', '\u2002\u2003\u2002'), ('right', '\u2002\u2003\u2002')),
+        'kept-flow-right-margin-indented': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
+        'kept-flow-right-margin-ascii': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
+        'kept-flow-right-thin-figure': (('en-thin', '\u2002\u2009\u2002'), ('figure', '\u2007' * 3)),
         'kept-line-right-indent': (
             ('plain', ''), ('ascii', '   '),
             ('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0'),
@@ -1210,6 +1213,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-center-indent', 'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
             'kept-flow-left-uneven-indent',
+            'kept-flow-right-thin-figure',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
@@ -1220,10 +1224,14 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-indent-blanks': 'right',
             'kept-flow-right-uneven-indent': 'right',
             'kept-flow-right-single-indent': 'right',
+            'kept-flow-right-margin-indented': 'right',
+            'kept-flow-right-margin-ascii': 'right',
+            'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
         breaks = ('textWrapping',) if kind == 'kept-line-right-indent' else ('column', 'page')
-        default_indents = (240, 360) if reference == 'indent' else None
+        indented_margin = kind in ('kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii')
+        default_indents = (240, 360) if reference == 'indent' or indented_margin else None
         if kind in (
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent', 'kept-flow-left-uneven-indent',
         ):
@@ -1319,6 +1327,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
         'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
         'kept-flow-left-uneven-indent', 'kept-flow-right-single-indent',
+        'kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii', 'kept-flow-right-thin-figure',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
