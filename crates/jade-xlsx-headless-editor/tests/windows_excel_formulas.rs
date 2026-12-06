@@ -232,6 +232,13 @@ fn matrix_functions_match_windows_excel() {
     ));
 }
 
+#[test]
+fn dispersion_functions_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dispersion.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
