@@ -3769,6 +3769,31 @@ where
             .or(rtl_wrapping_widths.as_deref())
             .unwrap_or(&column_widths);
 
+        // Word 16 Mac and Windows keep the authored widths of an overwide
+        // fixed table in tbRl text. The default table edge follows the
+        // right-hand text flow, so the excess extends past the left margin.
+        let overwide_vertical_table = body_element_index != usize::MAX
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && matches!(self.current_text_direction, Some(TextDirection::TbRl))
+            && resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+            && table_width > page_content_width + ROW_SPLIT_EPSILON
+            && table_alignment(table).is_none()
+            && !table.bidi_visual
+            && !table_floats(table);
+        if overwide_vertical_table
+            && !use_column_frame
+            && self
+                .vertical_flow
+                .is_some_and(|(page, _)| page == self.current_page_number)
+        {
+            // An overwide table after a vertical paragraph in a one-column
+            // section starts at the right edge of a fresh page.
+            self.force_page_break()?;
+        }
+
         let order_index = self.table_counter;
         self.table_counter += 1;
         let table_index = self.table_layouts.len();
@@ -3868,6 +3893,20 @@ where
             };
             let x = floating_table_x.map_or_else(
                 || {
+                    if overwide_vertical_table && jc.is_none() {
+                        let used_width = renderer
+                            .vertical_flow
+                            .filter(|(page, _)| *page == renderer.current_page_number)
+                            .map_or(0.0, |(_, edge)| {
+                                (renderer.current_column_x() + renderer.current_column_width()
+                                    - edge)
+                                    .max(0.0)
+                            });
+                        return renderer.page_width
+                            - renderer.margin_right
+                            - used_width
+                            - frame_width;
+                    }
                     compute_inline_body_table_x_inner(
                         left,
                         alignment_width,
