@@ -7126,15 +7126,8 @@ impl OffscreenDocumentView {
             // cell. While the cursor stays inside the anchor cell we keep
             // the normal text selection (Word-like behaviour).
             //
-            // If the drag leaves the anchor's table entirely — e.g., the
-            // cursor is on a body paragraph above/below the table — we
-            // convert the rectangular selection to "whole table selected"
-            // (so every cell is highlighted) and keep the linear text range
-            // so body paragraphs beyond the table boundary are highlighted
-            // alongside. This matches Word: you can select a column inside
-            // a table and keep dragging down past it, and the table becomes
-            // fully selected while the body paragraphs below are also
-            // swept into the selection.
+            // When the drag leaves the table, the model expands the crossed
+            // rows of the text range for both Cut and the selection overlay.
             if let Some(anchor_cell_id) = anchor_cell {
                 let anchor_table = renderer_mut.cell_table_id(anchor_cell_id);
                 let focus_cell_from_point = renderer_mut.cell_at_point(x, y);
@@ -7164,12 +7157,8 @@ impl OffscreenDocumentView {
                         renderer_mut.clear_cell_selection();
                     }
                     None => {
-                        // Focus is outside the anchor's table — expand the
-                        // cell selection to cover the whole table.
+                        renderer_mut.clear_cell_selection();
                         renderer_mut.set_selection_range(Some(range));
-                        if let Some(table_id) = anchor_table {
-                            renderer_mut.select_entire_table(table_id);
-                        }
                     }
                 }
             } else {
@@ -22801,7 +22790,11 @@ impl OffscreenDocumentView {
                 .unwrap_or_else(|_| Array::new().into());
         }
         let renderer = self.renderer.borrow();
-        let rects = renderer.get_selection_rects();
+        let state = self.state.borrow();
+        let rects = state.word_doc.as_ref().map_or_else(
+            || renderer.get_selection_rects(),
+            |doc| renderer.get_word_selection_rects(doc),
+        );
         let result = Array::new();
 
         for rect in rects {
