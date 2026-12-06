@@ -40,6 +40,8 @@ class PictureTabSelectionTests(unittest.TestCase):
             'ptab-line-edge-keep-lines-no-widow',
             'ptab-line-edge-keep-lines-no-widow-kept',
             'ptab-kept-flow-equal',
+            'ptab-kept-flow-center-ascii-mix',
+            'ptab-kept-flow-center-indent',
             'ptab-kept-flow-room-mixed',
             'ptab-kept-flow-wide-mixed',
             'ptab-kept-flow-right-spaces',
