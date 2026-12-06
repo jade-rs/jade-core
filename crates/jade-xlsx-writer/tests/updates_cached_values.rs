@@ -202,6 +202,55 @@ fn bool_and_error_results_carry_their_types() {
 }
 
 #[test]
+fn a_calc_error_uses_rich_metadata_and_a_value_error_fallback() {
+    let (_, written) = write(vec![update("C1", CachedValue::Error("#CALC!".into()))]);
+    let xml = sheet_xml(&written);
+    assert!(xml.contains(r#"r="C1" s="2" t="e" vm="1""#), "{xml}");
+    assert!(xml.contains("<v>#VALUE!</v>"), "{xml}");
+    let workbook = read_xlsx(&written).expect("read rich error");
+    assert_eq!(
+        workbook.sheets[0].rows[0].cells[2].value,
+        CellValue::Error("#CALC!".into())
+    );
+
+    let changed = write_cached_values(
+        &written,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![
+                update("C1", CachedValue::Error("#VALUE!".into())),
+                update("A2", CachedValue::Error("#CALC!".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("refresh");
+    let xml = sheet_xml(&changed);
+    assert!(xml.contains(r#"r="C1" s="2" t="e"><f>"#), "{xml}");
+    assert!(xml.contains(r#"r="A2" t="e" vm="1""#), "{xml}");
+    let workbook = read_xlsx(&changed).expect("read both errors");
+    assert_eq!(
+        workbook.sheets[0].rows[0].cells[2].value,
+        CellValue::Error("#VALUE!".into())
+    );
+    assert_eq!(
+        workbook.sheets[0].rows[1].cells[0].value,
+        CellValue::Error("#CALC!".into())
+    );
+}
+
+#[test]
+fn an_ineligible_calc_cache_does_not_create_metadata() {
+    let (_, written) = write(vec![update("A1", CachedValue::Error("#CALC!".into()))]);
+    assert!(sheet_xml(&written).contains(r#"<c r="A1"><v>2</v></c>"#));
+    let package = OpcPackage::open(&written).expect("open");
+    assert!(package
+        .part_names()
+        .iter()
+        .all(|name| !name.contains("richData")));
+}
+
+#[test]
 fn cells_without_formulas_and_untouched_cells_do_not_move() {
     let (original, written) = write(vec![
         // A1 has no formula: refreshing a cached value must not touch it.

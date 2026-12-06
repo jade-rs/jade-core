@@ -120,6 +120,13 @@ fn left_and_right_match_excel_compatibility_version_two() {
     ));
 }
 
+#[test]
+fn calculation_error_caches_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calc-errors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

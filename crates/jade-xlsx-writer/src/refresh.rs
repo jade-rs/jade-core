@@ -66,6 +66,14 @@ fn value_text(value: &CachedValue) -> String {
 /// not write) is ignored: there is no cached result there to refresh, and
 /// replacing a stored value is [`crate::patch_sheet`]'s job.
 pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
+    refresh_sheet_with_metadata(xml, edits, &[])
+}
+
+pub(crate) fn refresh_sheet_with_metadata(
+    xml: &str,
+    edits: &[CachedValueEdit],
+    calc_error_indexes: &[u32],
+) -> Result<String> {
     for edit in edits {
         if matches!(edit.value, CachedValue::Number(number) if !number.is_finite()) {
             return Err(WriteError::NonFiniteNumber {
@@ -103,11 +111,14 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
             continue;
         };
         let wanted = type_attribute(value);
-        if attribute(element, b"t")?.as_deref() != wanted {
+        let clear_vm = attribute(element, b"vm")?
+            .and_then(|index| index.parse().ok())
+            .is_some_and(|index| calc_error_indexes.contains(&index));
+        if attribute(element, b"t")?.as_deref() != wanted || clear_vm {
             let mut head = format!("<{}", qualified_name(element.name().as_ref()));
             for a in element.attributes() {
                 let a = a?;
-                if a.key.as_ref() != b"t" {
+                if a.key.as_ref() != b"t" && !(clear_vm && a.key.as_ref() == b"vm") {
                     head.push(' ');
                     head.push_str(&String::from_utf8_lossy(a.key.as_ref()));
                     head.push_str("=\"");

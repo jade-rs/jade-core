@@ -6,6 +6,8 @@ use crate::{
 use jade_opc::OpcPackage;
 use quick_xml::{events::Event, name::ResolveResult, NsReader, Reader};
 mod conditional;
+mod value;
+pub(crate) use value::append_calc_error;
 
 #[derive(Default)]
 struct Node {
@@ -181,7 +183,7 @@ pub(crate) fn unused_cell_metadata_index(
             let Some(xml) = package.part_str(&part)? else {
                 return Ok(None);
             };
-            let Some(links) = worksheet_metadata_links(&xml)? else {
+            let Some(links) = worksheet_metadata_links(&xml, "cm")? else {
                 return Ok(None);
             };
             for link in links {
@@ -220,7 +222,7 @@ fn grid_children(tree: &[Node], parent: usize, namespace: &str, name: &str) -> V
     result
 }
 
-fn worksheet_metadata_links(xml: &str) -> Result<Option<Vec<Option<usize>>>> {
+fn worksheet_metadata_links(xml: &str, attribute: &str) -> Result<Option<Vec<Option<usize>>>> {
     let tree = nodes(xml)?;
     if tree[0].children.len() != 1 {
         return Ok(None);
@@ -234,8 +236,8 @@ fn worksheet_metadata_links(xml: &str) -> Result<Option<Vec<Option<usize>>>> {
     for data in grid_children(&tree, root, namespace, "sheetData") {
         for row in grid_children(&tree, data, namespace, "row") {
             for cell in grid_children(&tree, row, namespace, "c") {
-                if tree[cell].attr("cm").is_some() {
-                    links.push(tree[cell].index("cm"));
+                if tree[cell].attr(attribute).is_some() {
+                    links.push(tree[cell].index(attribute));
                 }
             }
         }
@@ -379,7 +381,7 @@ pub(crate) fn append_dynamic(
         let Some(sheet) = package.part_str(&part)? else {
             return Ok(None);
         };
-        let Some(links) = worksheet_metadata_links(&sheet)? else {
+        let Some(links) = worksheet_metadata_links(&sheet, "cm")? else {
             return Ok(None);
         };
         if links
