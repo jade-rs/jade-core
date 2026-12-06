@@ -33133,7 +33133,24 @@ where
                 let break_padding = if is_picture_break(break_kind)
                     && (line_has_visible_text || has_inline_object)
                 {
-                    picture_break_padding
+                    if authored_picture_break
+                        && mixed_picture_breaks
+                        && first_border_flow.is_none()
+                        && !has_inline_object
+                    {
+                        // The opening text band must clear the closing stroke
+                        // as well as its spacing before the first picture.
+                        paragraph_borders
+                            .as_ref()
+                            .and_then(|borders| {
+                                borders.outgoing
+                                    .and_then(ParagraphBorderAfter::divider_fit_extent)
+                                    .or_else(|| borders.closing_edge_extent())
+                            })
+                            .unwrap_or(picture_break_padding)
+                    } else {
+                        picture_break_padding
+                    }
                 } else {
                     0.0
                 };
