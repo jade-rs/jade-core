@@ -72274,6 +72274,102 @@
     {
       "fixture": "word-windows-pic-min-center-join-after-wide-start-tab-left-3840-180",
       "docx_sha256": "9bf51e15d3a3f7302b74b89771e521f7cb60ecc09ce54a3ab0aae4a3d5d518ae"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-tab-center-4320-160",
+      "docx_sha256": "d3253650070f389aa0937b3f7896e05b82f759b6a93ad9095843188ab0062b73"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-tab-center-4320-178",
+      "docx_sha256": "b94487c4523d26672fc95ea7a95af8eb6754268cdc55f4877201d7fc11aceb94"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-tab-right-5160-160",
+      "docx_sha256": "7999208b7ebda852f8f3f3bbacfc96d63ef6e09c889e1c847f7cf6be738af4b8"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-tab-right-5160-178",
+      "docx_sha256": "4660cbe55e3f364be3537bdddbd3c23a4ec2dfca8ff660bfe9d0c2e07a3fc220"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-tab-center-4320-160",
+      "docx_sha256": "62507f516da89fe16d80acdec18416827295d8cf935d751cd6c55b7cca4d1e77"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-tab-center-4320-178",
+      "docx_sha256": "4e3c17e106d0d8be2eba3a63a057bd6cab94bb967d2778477e0a55879d0459a3"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-tab-right-5160-160",
+      "docx_sha256": "cfe51bb2c38f404c231108c0e0bd47096b7af9a066b74bf6e5ac9d00adadad37"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-tab-right-5160-178",
+      "docx_sha256": "233f5e9d904a02374243efd347880e1db4593e22bdcecbe2da9b4bc5a7c42dcc"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-tab-center-4320-160",
+      "docx_sha256": "24a82e876a79fc237123a061936d9c7b3fb580af605a64a3dcba4772b3e98eda"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-tab-center-4320-178",
+      "docx_sha256": "42bf9260e1ef9512d77374c4f16a4d0f9fa03b2badb22785d8d4e10865cf46ec"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-tab-right-5160-160",
+      "docx_sha256": "9a5e9716b3ab47c587360a7dd4692878607ba355fa8d4acca43f5fafbfad5cef"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-tab-right-5160-178",
+      "docx_sha256": "bf28e3fd9feb21ac8d917586fe27c6bdd42fd9c9434627fa88b5dfbf9c3c0732"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-tab-center-4320-160",
+      "docx_sha256": "6eee778663c9fc889561bafaf204f41e65590496c1bd88f75060a1ea8db31dbd"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-tab-center-4320-178",
+      "docx_sha256": "ea964526294f6799e5b6eb1083a707517c23737a285fe230671e0c390cb8698e"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-tab-right-5160-160",
+      "docx_sha256": "f3677acfebf0ab1485171c18ee373683070a6d7138d1c1b5bf1b6460872559f5"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-tab-right-5160-178",
+      "docx_sha256": "524dd85f2fce2d43039d29aabd6c31ee734fafdf4f34649a699cd165b6f5dee2"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-indent-tab-left-3600-162",
+      "docx_sha256": "8b3bc8df35d60ecaad376834b5d3faa20ece81c8f81d5fc629f0e0febe88dc90"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-middle-indent-tab-left-3600-180",
+      "docx_sha256": "e7036df217dc2341215c352dfd60546fd9455f4de1bbfeae753ebb563557172e"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-indent-tab-left-3600-162",
+      "docx_sha256": "cb8294c4bd7f4da2071723384b2e76f91585452a1f497d9754392ec4a02fb499"
+    },
+    {
+      "fixture": "word-windows-pic-exact-top-box-wide-start-indent-tab-left-3600-180",
+      "docx_sha256": "782ae5a019873ff6a544a614eef52b27e3e14e7b413fd2f757e5fc483cd0e563"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-indent-tab-left-3600-162",
+      "docx_sha256": "a658d3fccbec388e9d7e862a58bf860c17f64c82d54fca8b064217833ba0d711"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-middle-indent-tab-left-3600-180",
+      "docx_sha256": "17931e0b69e3cbcc4649fe8c1b535add8b022082a3908c29e4ce6355cfdcd307"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-indent-tab-left-3600-162",
+      "docx_sha256": "3dad0a20cde6c95e4815f60cf2696e4d437e4806943e8a7dee33229cfed2072c"
+    },
+    {
+      "fixture": "word-windows-pic-min-center-join-after-wide-start-indent-tab-left-3600-180",
+      "docx_sha256": "2896c9e87685bf0868edb770c4a874f98f9379dfae582214737b131daedc57fa"
     }
   ]
 }
