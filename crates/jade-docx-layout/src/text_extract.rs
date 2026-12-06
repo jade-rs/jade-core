@@ -295,13 +295,8 @@ impl SectionLayoutGeometry {
                     .is_some_and(|props| props.bidi),
             ),
             text_direction: section
+                .or(document.default_section.as_ref())
                 .and_then(|properties| properties.text_direction)
-                .or_else(|| {
-                    document
-                        .default_section
-                        .as_ref()
-                        .and_then(|properties| properties.text_direction)
-                })
                 .map(word_section_text_direction),
         }
     }
@@ -5807,6 +5802,25 @@ mod tests {
         assert!((lines[0].x - points_to_px(10.0)).abs() < 0.01);
         assert!((lines[1].x - points_to_px(30.0)).abs() < 0.01);
         assert!((lines[1].y - points_to_px(20.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn omitted_section_direction_is_horizontal_before_final_vertical_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>AB</w:t></w:r></w:p>
+                <w:p><w:r><w:t>天地</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let lines: Vec<_> = layout
+            .get_lines()
+            .map(|line| (line.page, line.text.as_str()))
+            .collect();
+        assert_eq!(lines, [(1, "AB"), (2, "天"), (2, "地")]);
     }
 
     #[test]
