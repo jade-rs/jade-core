@@ -92442,8 +92442,10 @@ mod tests {
             .collect();
         assert_eq!(keep_next::group_end(&elements, 0, 3), Some(2));
         assert_eq!(keep_next::group_end(&elements, 0, 2), Some(1));
-        elements[0].as_paragraph_mut().unwrap().runs[0].text = PAGE_BREAK_CHAR.to_string();
-        assert_eq!(keep_next::group_end(&elements, 0, 3), None);
+        for break_char in [PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR] {
+            elements[0].as_paragraph_mut().unwrap().runs[0].text = break_char.to_string();
+            assert_eq!(keep_next::group_end(&elements, 0, 3), None);
+        }
         elements[0].as_paragraph_mut().unwrap().runs[0].text = "a".into();
         elements[1]
             .as_paragraph_mut()
