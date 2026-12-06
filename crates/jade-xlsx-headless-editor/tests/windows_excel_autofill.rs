@@ -38,6 +38,13 @@ fn text_series_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn mixed_series_matches_windows_excel() {
+    compare_autofill(include_bytes!(
+        "../../../public/fixtures/windows-excel-mixed-fill.xlsx"
+    ));
+}
+
 fn compare_autofill(bytes: &[u8]) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
@@ -67,13 +74,24 @@ fn compare_autofill(bytes: &[u8]) {
             if !numbers_match
                 || actual.kind != expected.kind
                 || actual.text != expected.text
+                || actual.formula != expected.formula
                 || actual.number_format.as_deref().unwrap_or("General")
                     != expected.number_format.as_deref().unwrap_or("General")
             {
                 mismatches.push(format!(
                     "{case} {address}: JADE {:?}, Excel {:?}",
-                    (actual.number, actual.text, actual.number_format),
-                    (expected.number, expected.text, expected.number_format)
+                    (
+                        actual.number,
+                        actual.text,
+                        actual.formula,
+                        actual.number_format
+                    ),
+                    (
+                        expected.number,
+                        expected.text,
+                        expected.formula,
+                        expected.number_format
+                    )
                 ));
             }
         }

@@ -5,10 +5,9 @@
 //! lone date steps a day at a time and a lone time an hour; a day, month or
 //! quarter name from Excel's built-in lists goes round its list; text ending
 //! in a number counts on, an ordinal (`1st`) with its ending (`2nd`); and
-//! anything else — a lone number, formulas, booleans, a run with a gap or a
-//! mix — repeats as a pattern, with formulas moved along the way a paste
-//! moves them. Each column of a downward fill, and each row of a rightward
-//! one, is its own run.
+//! compatible seeds in a mixed selection continue in groups. Blanks retain
+//! their places, and formulas repeat with their references moved. Each column
+//! of a downward fill and each row of a rightward fill is its own sequence.
 //!
 //! Every filled cell also wears the format of the source cell it continues
 //! from, with the source's period, as Excel's fill does.
@@ -76,7 +75,7 @@ pub fn plan_fill(
                 let run = (source.start.row..=source.end.row)
                     .map(|row| cell_at(sheet, CellRef::new(column, row)))
                     .collect::<Vec<_>>();
-                let series = Series::of(&run, sheet, styles);
+                let series = FillSequence::of(&run, sheet, styles);
                 for row in target.start.row..=target.end.row {
                     if (source.start.row..=source.end.row).contains(&row) {
                         continue;
@@ -102,7 +101,7 @@ pub fn plan_fill(
                 let run = (source.start.column..=source.end.column)
                     .map(|column| cell_at(sheet, CellRef::new(column, row)))
                     .collect::<Vec<_>>();
-                let series = Series::of(&run, sheet, styles);
+                let series = FillSequence::of(&run, sheet, styles);
                 for column in target.start.column..=target.end.column {
                     if (source.start.column..=source.end.column).contains(&column) {
                         continue;
@@ -137,6 +136,191 @@ fn pattern_index(position: i64, period: usize) -> u32 {
 
 fn cell_at(sheet: &Sheet, reference: CellRef) -> Option<&Cell> {
     sheet.cell_at(reference)
+}
+
+struct SeriesSegment {
+    series: Series,
+    len: usize,
+}
+
+struct SeriesSlot {
+    segment: usize,
+    offset: usize,
+}
+
+enum FillSequence {
+    Whole(Series),
+    Mixed {
+        segments: Vec<SeriesSegment>,
+        slots: Vec<Option<SeriesSlot>>,
+    },
+}
+
+impl FillSequence {
+    fn of(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Self {
+        let whole = Series::fit(run, sheet, styles);
+        if run.len() == 1 || !matches!(whole, Series::Repeat) {
+            return Self::Whole(whole);
+        }
+
+        let mut segments = Vec::new();
+        let mut slots = Vec::with_capacity(run.len());
+        let mut seeds = Vec::new();
+        let mut pattern: Option<SeedPattern<'_>> = None;
+        for &cell in run {
+            let Some(seed) =
+                cell.filter(|cell| cell.formula.is_some() || cell.value != CellValue::Empty)
+            else {
+                slots.push(None);
+                continue;
+            };
+            let next = SeedPattern::of(seed, sheet, styles);
+            if let Some(shared) = pattern.and_then(|current| current.common(next)) {
+                pattern = Some(shared);
+            } else {
+                if !seeds.is_empty() {
+                    segments.push(fit_segment(&seeds, sheet, styles));
+                    seeds.clear();
+                }
+                pattern = Some(next);
+            }
+            slots.push(Some(SeriesSlot {
+                segment: segments.len(),
+                offset: seeds.len(),
+            }));
+            seeds.push(cell);
+        }
+        if !seeds.is_empty() {
+            segments.push(fit_segment(&seeds, sheet, styles));
+        }
+        if segments
+            .iter()
+            .all(|part| matches!(part.series, Series::Repeat))
+        {
+            Self::Whole(Series::Repeat)
+        } else {
+            Self::Mixed { segments, slots }
+        }
+    }
+
+    fn value_at(
+        &self,
+        position: i64,
+        run: &[Option<&Cell>],
+        at: CellRef,
+        source_reference: impl Fn(u32) -> CellRef,
+    ) -> CellInput {
+        let index = pattern_index(position, run.len());
+        let generated = match self {
+            Self::Whole(series) => series.value_at(position),
+            Self::Mixed { segments, slots } => slots[index as usize].as_ref().and_then(|slot| {
+                let segment = &segments[slot.segment];
+                let cycle = position.div_euclid(run.len() as i64);
+                segment
+                    .series
+                    .value_at(cycle * segment.len as i64 + slot.offset as i64)
+            }),
+        };
+        generated.unwrap_or_else(|| repeat_value(run[index as usize], source_reference(index), at))
+    }
+}
+
+fn fit_segment(seeds: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> SeriesSegment {
+    let mut series = Series::fit(seeds, sheet, styles);
+    if let (
+        Series::Repeat,
+        [Some(Cell {
+            value: CellValue::Number(number),
+            formula: None,
+            ..
+        })],
+    ) = (&series, seeds)
+    {
+        series = Series::Linear {
+            intercept: *number,
+            slope: 1.0,
+        };
+    }
+    SeriesSegment {
+        series,
+        len: seeds.len(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SeedPattern<'a> {
+    Number(NumberSeriesKind),
+    Text {
+        lists: u32,
+        quarter: Option<QuarterSeed<'a>>,
+        counter: Option<CounterSeed<'a>>,
+    },
+    Literal,
+}
+
+impl<'a> SeedPattern<'a> {
+    fn of(cell: &'a Cell, sheet: &Sheet, styles: &StyleTable) -> Self {
+        match (&cell.value, &cell.formula) {
+            (CellValue::Number(value), None) => Self::Number(NumberSeriesKind::from(
+                number_date_kind(*value, cell, sheet, styles),
+            )),
+            (CellValue::Text(text), None) => {
+                let lists = BUILT_IN_LISTS
+                    .iter()
+                    .enumerate()
+                    .fold(0, |mask, (index, list)| {
+                        mask | if list_entry(list, text).is_some() {
+                            1 << index
+                        } else {
+                            0
+                        }
+                    });
+                let quarter = quarter_seed(text);
+                let counter = counter_seed(text);
+                if lists != 0 || quarter.is_some() || counter.is_some() {
+                    Self::Text {
+                        lists,
+                        quarter,
+                        counter,
+                    }
+                } else {
+                    Self::Literal
+                }
+            }
+            _ => Self::Literal,
+        }
+    }
+
+    fn common(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) if a == b => Some(self),
+            (Self::Literal, Self::Literal) => Some(self),
+            (
+                Self::Text {
+                    lists,
+                    quarter,
+                    counter,
+                },
+                Self::Text {
+                    lists: other_lists,
+                    quarter: other_quarter,
+                    counter: other_counter,
+                },
+            ) => {
+                let lists = lists & other_lists;
+                let quarter = quarter
+                    .filter(|seed| other_quarter.is_some_and(|other| seed.same_pattern(&other)));
+                let counter = counter
+                    .filter(|seed| other_counter.is_some_and(|other| seed.same_pattern(&other)));
+                (lists != 0 || quarter.is_some() || counter.is_some()).then_some(Self::Text {
+                    lists,
+                    quarter,
+                    counter,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// How one run continues.
@@ -291,19 +475,26 @@ fn cyclic_step(indices: impl Iterator<Item = usize>, period: usize) -> Option<i6
     Some(step)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum QuarterFamily {
     Latin,
     WideLatin,
     Japanese,
 }
 
+#[derive(Clone, Copy)]
 struct QuarterSeed<'a> {
     family: QuarterFamily,
     prefix: &'a str,
     suffix: &'a str,
     index: usize,
     full_width_digit: bool,
+}
+
+impl QuarterSeed<'_> {
+    fn same_pattern(&self, other: &Self) -> bool {
+        self.family == other.family && self.suffix == other.suffix
+    }
 }
 
 fn quarter_seed(text: &str) -> Option<QuarterSeed<'_>> {
@@ -348,10 +539,7 @@ fn quarter_series(texts: &[&str]) -> Option<Series> {
         .map(|text| quarter_seed(text))
         .collect::<Option<Vec<_>>>()?;
     let first = seeds.first()?;
-    if seeds
-        .iter()
-        .any(|seed| seed.family != first.family || seed.suffix != first.suffix)
-    {
+    if seeds.iter().any(|seed| !first.same_pattern(seed)) {
         return None;
     }
     let Some(step) = cyclic_step(seeds.iter().map(|seed| seed.index), 4) else {
@@ -375,61 +563,22 @@ fn quarter_series(texts: &[&str]) -> Option<Series> {
 }
 
 impl Series {
-    fn of(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Series {
-        if let Some(mut numbers) = run
+    fn fit(run: &[Option<&Cell>], sheet: &Sheet, styles: &StyleTable) -> Series {
+        if let Some(numbers) = run
             .iter()
             .map(|cell| match cell {
-                Some(Cell {
-                    value: CellValue::Number(number),
-                    formula: None,
-                    ..
-                }) => Some(*number),
+                Some(
+                    cell @ Cell {
+                        value: CellValue::Number(number),
+                        formula: None,
+                        ..
+                    },
+                ) => Some((*number, number_date_kind(*number, cell, sheet, styles))),
                 _ => None,
             })
-            .collect::<Option<Vec<f64>>>()
+            .collect::<Option<Vec<_>>>()
         {
-            return match numbers.as_slice() {
-                [only] if *only >= 0.0 => {
-                    let cell = run[0].expect("a number has a cell");
-                    match date_kind(cell, sheet, styles) {
-                        Some(DateFormatKind::Calendar) => Series::Linear {
-                            intercept: only.floor(),
-                            slope: 1.0,
-                        },
-                        Some(DateFormatKind::CalendarAndClock) => Series::Linear {
-                            intercept: *only,
-                            slope: 1.0,
-                        },
-                        Some(DateFormatKind::Clock) => Series::Clock {
-                            intercept: *only,
-                            slope: 1.0 / 24.0,
-                        },
-                        None => Series::Repeat,
-                    }
-                }
-                [_] => Series::Repeat,
-                _ => {
-                    if numbers.iter().all(|&number| number >= 0.0) {
-                        let first = run[0].expect("a number has a cell");
-                        let kind = date_kind(first, sheet, styles);
-                        if matches!(kind, Some(DateFormatKind::Calendar | DateFormatKind::Clock))
-                            && run[1..]
-                                .iter()
-                                .flatten()
-                                .all(|cell| date_kind(cell, sheet, styles) == kind)
-                        {
-                            if kind == Some(DateFormatKind::Clock) {
-                                return clock_series(&numbers);
-                            }
-                            for number in &mut numbers {
-                                *number = number.floor();
-                            }
-                        }
-                    }
-                    let (intercept, slope) = least_squares(&numbers);
-                    Series::Linear { intercept, slope }
-                }
-            };
+            return fit_numbers(&numbers);
         }
 
         if let Some(texts) = run
@@ -459,14 +608,8 @@ impl Series {
         Series::Repeat
     }
 
-    fn value_at(
-        &self,
-        position: i64,
-        run: &[Option<&Cell>],
-        at: CellRef,
-        source_reference: impl Fn(u32) -> CellRef,
-    ) -> CellInput {
-        match self {
+    fn value_at(&self, position: i64) -> Option<CellInput> {
+        Some(match self {
             Series::Linear { intercept, slope } => {
                 CellInput::Number(round_to_15_digits(intercept + slope * position as f64))
             }
@@ -531,35 +674,105 @@ impl Series {
                 let digit = char::from_u32(*first_digit as u32 + index).expect("quarter digit");
                 CellInput::Text(format!("{prefix}{digit}{suffix}"))
             }
-            Series::Repeat => {
-                let index = pattern_index(position, run.len());
-                match run[index as usize] {
-                    Some(cell) => match &cell.formula {
-                        Some(formula) => CellInput::Formula(translate_formula(
-                            formula,
-                            source_reference(index),
-                            at,
-                        )),
-                        None => match &cell.value {
-                            CellValue::Number(number) => CellInput::Number(*number),
-                            CellValue::Text(text) => CellInput::Text(text.clone()),
-                            CellValue::Bool(flag) => CellInput::Bool(*flag),
-                            CellValue::Error(error) => CellInput::Text(error.clone()),
-                            CellValue::Empty => CellInput::Blank,
-                        },
-                    },
-                    None => CellInput::Blank,
-                }
-            }
+            Series::Repeat => return None,
+        })
+    }
+}
+
+fn repeat_value(cell: Option<&Cell>, source: CellRef, at: CellRef) -> CellInput {
+    let Some(cell) = cell else {
+        return CellInput::Blank;
+    };
+    if let Some(formula) = &cell.formula {
+        return CellInput::Formula(translate_formula(formula, source, at));
+    }
+    match &cell.value {
+        CellValue::Number(number) => CellInput::Number(*number),
+        CellValue::Text(text) => CellInput::Text(text.clone()),
+        CellValue::Bool(flag) => CellInput::Bool(*flag),
+        CellValue::Error(error) => CellInput::Text(error.clone()),
+        CellValue::Empty => CellInput::Blank,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberSeriesKind {
+    General,
+    Calendar,
+    Clock,
+}
+
+impl From<Option<DateFormatKind>> for NumberSeriesKind {
+    fn from(format: Option<DateFormatKind>) -> Self {
+        match format {
+            Some(DateFormatKind::Calendar | DateFormatKind::CalendarAndClock) => Self::Calendar,
+            Some(DateFormatKind::Clock) => Self::Clock,
+            None => Self::General,
         }
     }
 }
 
-fn date_kind(cell: &Cell, sheet: &Sheet, styles: &StyleTable) -> Option<DateFormatKind> {
+fn number_date_kind(
+    number: f64,
+    cell: &Cell,
+    sheet: &Sheet,
+    styles: &StyleTable,
+) -> Option<DateFormatKind> {
+    if number < 0.0 {
+        return None;
+    }
     styles
         .cell_format(sheet.effective_style_index(cell.reference, cell.style_index))
         .and_then(|format| styles.number_format_code(format))
         .and_then(date_format_kind)
+}
+
+fn fit_numbers(seeds: &[(f64, Option<DateFormatKind>)]) -> Series {
+    let (first, format) = seeds[0];
+    if seeds.len() == 1 {
+        return match format {
+            Some(DateFormatKind::Calendar) => Series::Linear {
+                intercept: first.floor(),
+                slope: 1.0,
+            },
+            Some(DateFormatKind::CalendarAndClock) => Series::Linear {
+                intercept: first,
+                slope: 1.0,
+            },
+            Some(DateFormatKind::Clock) => Series::Clock {
+                intercept: first,
+                slope: 1.0 / 24.0,
+            },
+            None => Series::Repeat,
+        };
+    }
+    let kind = NumberSeriesKind::from(format);
+    if seeds
+        .iter()
+        .any(|&(_, format)| NumberSeriesKind::from(format) != kind)
+    {
+        return Series::Repeat;
+    }
+    let mut values: Vec<_> = seeds.iter().map(|&(number, _)| number).collect();
+    if kind == NumberSeriesKind::Clock {
+        return clock_series(&values);
+    }
+    if seeds
+        .iter()
+        .any(|&(_, format)| format == Some(DateFormatKind::Calendar))
+    {
+        let time = seeds
+            .iter()
+            .find_map(|&(value, format)| {
+                (format == Some(DateFormatKind::CalendarAndClock)).then(|| value.fract())
+            })
+            .unwrap_or(0.0);
+        for value in &mut values {
+            *value = value.floor() + time;
+        }
+    }
+    let (intercept, slope) = least_squares(&values);
+    Series::Linear { intercept, slope }
 }
 
 fn clock_series(numbers: &[f64]) -> Series {
