@@ -37,6 +37,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'ptab-line-edge-indent',
             'ptab-line-edge-unkept', 'ptab-line-edge-unequal',
             'ptab-line-edge-keep-lines', 'ptab-line-edge-keep-lines-unkept',
+            'ptab-line-edge-keep-lines-no-widow',
             'ptab-line-edge-crossed',
             'ptab-line-edge-unequal-indent',
             'ptab-line-unkept', 'ptab-line-single',

@@ -31139,11 +31139,7 @@ where
                 && lines.iter().any(|line| matches!(line.break_kind, LineBreakKind::Hard(_)))
         });
         let oversized_picture_break = manual_line_picture_borders
-            .filter(|_| {
-                (widow_control_enabled || keep_lines_enabled)
-                    && !first_line_positioned
-                    && first_border_flow.is_none()
-            })
+            .filter(|_| widow_control_enabled && !first_line_positioned && first_border_flow.is_none())
             .filter(|borders| {
                 let closing = borders
                     .outgoing
@@ -31193,10 +31189,11 @@ where
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
         let manual_picture_fit = manual_line_picture_borders.is_some();
         let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
-        // Use the destination-width fit for keepLines too. The generic
-        // keepLines advance measures the paragraph only at its current width.
-        let keeps_fixed_picture_bands =
-            fit_picture_borders && keep_lines_enabled && !after_leading_picture_break;
+        // At a manual line break, Word tries the remaining column widths
+        // before splitting kept picture bands when widow control applies.
+        let keeps_fixed_picture_bands = keep_lines_enabled
+            && !after_leading_picture_break
+            && (fixed_bordered_break || manual_picture_fit && widow_control_enabled);
 
         // Keep the arena borrow independent of `self` while render helpers
         // continue mutating renderer state.
@@ -31478,7 +31475,7 @@ where
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
                 let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
-                if kept_raster_height.is_some()
+                if (kept_raster_height.is_some() || manual_picture_fit && first_border_flow.is_none())
                     && flow != (self.current_page_number, self.column_index)
                 {
                     if let Some(borders) = paragraph_borders
