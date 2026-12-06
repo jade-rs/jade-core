@@ -479,6 +479,13 @@ fn windows_excel_unique_combining() {
     ));
 }
 
+#[test]
+fn windows_excel_rank_reference() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rank-reference.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
