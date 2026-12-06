@@ -239,7 +239,27 @@ fn dispersion_functions_match_windows_excel() {
     ));
 }
 
+#[test]
+fn rate_matches_windows_excel() {
+    compare_formulas_with_tolerance(
+        include_bytes!("../../../public/fixtures/windows-excel-rate.xlsx"),
+        // Excel stops iterating within 1e-7. Keep a tighter bound on the raw
+        // RATE results and use the normal comparison for formula controls.
+        |formula| {
+            if formula.starts_with("RATE(") {
+                1e-8
+            } else {
+                0.0
+            }
+        },
+    );
+}
+
 fn compare_formulas(bytes: &[u8]) {
+    compare_formulas_with_tolerance(bytes, |_| 0.0);
+}
+
+fn compare_formulas_with_tolerance(bytes: &[u8], absolute_tolerance: impl Fn(&str) -> f64) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let compatibility_version = workbook.workbook().compatibility_version;
@@ -282,8 +302,9 @@ fn compare_formulas(bytes: &[u8]) {
         for (expected, (address, _)) in expected.iter().zip(&edits) {
             let actual = book.cell(SHEET, address).unwrap();
             let numbers_match = match (actual.number, expected.number) {
-                (Some(actual), Some(expected)) => {
-                    (actual - expected).abs() <= 2e-14 * expected.abs()
+                (Some(actual), Some(value)) => {
+                    let formula = expected.formula.as_deref().unwrap();
+                    (actual - value).abs() <= (2e-14 * value.abs()).max(absolute_tolerance(formula))
                 }
                 (actual, expected) => actual == expected,
             };

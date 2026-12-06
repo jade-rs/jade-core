@@ -1871,7 +1871,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Pmt => not_implemented(args),
         Function::Ppmt => not_implemented(args),
         Function::Pv => not_implemented(args),
-        Function::Rate => not_implemented(args),
+        Function::Rate => scalar_arguments(args),
         Function::Rri => scalar_arguments(args),
         Function::Sln => scalar_arguments(args),
         Function::Syd => scalar_arguments(args),

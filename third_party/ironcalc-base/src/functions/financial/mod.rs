@@ -491,58 +491,25 @@ impl<'a> Model<'a> {
 
     // RATE(nper, pmt, pv, [fv], [type], [guess])
     pub(crate) fn fn_rate(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(3..=5).contains(&arg_count) {
+        if !(3..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let nper = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pmt = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pv = match self.get_number(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // fv
-        let fv = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+        self.map_scalar_arguments(args, cell, |model, values| {
+            // The defaults survive only for arguments that are absent. An
+            // explicit blank guess is coerced to zero like any other value.
+            let mut numbers = [0.0, 0.0, 0.0, 0.0, 0.0, 0.1];
+            for (number, value) in numbers.iter_mut().zip(values) {
+                *number = match model.cast_to_number(value.clone(), cell) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
             }
-        } else {
-            0.0
-        };
-        let annuity_type = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => i32::from(f != 0.0),
-                Err(s) => return s,
+            let [nper, pmt, pv, fv, timing, guess] = numbers;
+            match compute_rate(pv, fv, nper, pmt, i32::from(timing != 0.0), guess) {
+                Ok(rate) => CalcResult::Number(rate),
+                Err((error, message)) => CalcResult::new_error(error, cell, message),
             }
-        } else {
-            // at the end of the period
-            0
-        };
-
-        let guess = if arg_count > 5 {
-            match self.get_number(&args[5], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.1
-        };
-
-        match compute_rate(pv, fv, nper, pmt, annuity_type, guess) {
-            Ok(f) => CalcResult::Number(f),
-            Err(error) => CalcResult::Error {
-                error: error.0,
-                origin: cell,
-                message: error.1,
-            },
-        }
+        })
     }
 
     // NPER(rate,pmt,pv,[fv],[type])
