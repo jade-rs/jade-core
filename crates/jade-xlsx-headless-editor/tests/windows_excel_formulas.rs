@@ -106,9 +106,24 @@ fn text_splits_and_case_matching_match_windows_excel() {
     ));
 }
 
+#[test]
+fn left_and_right_match_excel_compatibility_version_one() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-edges-v1.xlsx"
+    ));
+}
+
+#[test]
+fn left_and_right_match_excel_compatibility_version_two() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-edges-v2.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
+    let compatibility_version = workbook.workbook().compatibility_version;
     let rows = workbook.workbook().sheets[0].rows.len();
     let expected: Vec<_> = (2..=rows)
         .map(|row| {
@@ -137,28 +152,35 @@ fn compare_formulas(bytes: &[u8]) {
         .set_cells(SHEET, &edits)
         .expect("calculate formulas");
 
-    let mismatches: Vec<_> = expected
-        .iter()
-        .zip(&edits)
-        .filter_map(|(expected, (address, _))| {
-            let actual = workbook.cell(SHEET, address).unwrap();
+    let saved = workbook.export_bytes().expect("export calculated workbook");
+    let reopened = HeadlessWorkbook::open(&saved).expect("read exported formula caches");
+    assert_eq!(
+        reopened.workbook().compatibility_version,
+        compatibility_version
+    );
+    let mut mismatches = Vec::new();
+    for (stage, book) in [("calculated", &workbook), ("saved", &reopened)] {
+        for (expected, (address, _)) in expected.iter().zip(&edits) {
+            let actual = book.cell(SHEET, address).unwrap();
             let numbers_match = match (actual.number, expected.number) {
                 (Some(actual), Some(expected)) => {
                     (actual - expected).abs() <= 2e-14 * expected.abs()
                 }
                 (actual, expected) => actual == expected,
             };
-            (!numbers_match || actual.kind != expected.kind || actual.text != expected.text).then(
-                || {
-                    format!(
-                        "{}: JADE {:?}, Excel {:?}",
-                        expected.formula.as_deref().unwrap(),
-                        (actual.kind, actual.number, actual.text),
-                        (expected.kind, expected.number, &expected.text)
-                    )
-                },
-            )
-        })
-        .collect();
+            if !numbers_match
+                || actual.kind != expected.kind
+                || actual.text != expected.text
+                || actual.formula.is_none()
+            {
+                mismatches.push(format!(
+                    "{stage} {address} {}: JADE {:?}, Excel {:?}",
+                    expected.formula.as_deref().unwrap(),
+                    (actual.kind, actual.number, actual.text),
+                    (expected.kind, expected.number, &expected.text)
+                ));
+            }
+        }
+    }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
