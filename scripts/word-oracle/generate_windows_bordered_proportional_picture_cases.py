@@ -1023,11 +1023,14 @@ def fixed_picture_positional_tab_variants(reference):
         yield (name, seed, mode, 178), widths, (640, rule), tab
 
 
+PICTURE_POSITION_TAB_PROFILES = (
+    ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
+    ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
+)
+
+
 def picture_position_tab_break_variants(kind):
-    profiles = (
-        ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
-        ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
-    )
+    profiles = PICTURE_POSITION_TAB_PROFILES
     if kind == 'line-edge-crossed':
         exact, minimum = profiles
         profiles = ((*exact[:-1], minimum[-1]), (*minimum[:-1], exact[-1]))
@@ -1151,6 +1154,26 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
             opening_tab=True, opening_position_tab=tab,
             opening_position_tab_reference='margin' if short_page else 'indent',
             picture_side_indents=None if short_page else (240, 360), opening_tab_field_text=text,
+        )
+
+
+def picture_position_tab_flow_control_variants(kind):
+    break_type = {'column-trailing': 'column', 'page-trailing': 'page'}[kind]
+    for (rule, align, border, _, widths), (label, trailing), tab in product(
+            PICTURE_POSITION_TAB_PROFILES, (('plain', ''), ('spaces', '   ')), ('center', 'right')):
+        profile, reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
+        name = f'word-windows-pic-ptab-{kind}-{profile}-{reference}-{label}-{tab}'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        yield (name, seed, border, 178), widths, (640, rule), tab, reference, break_type, 'With pictures' + trailing
+
+
+def generate_picture_position_tab_flow_controls(output, kind):
+    for case, widths, spacing, tab, reference, break_type, text in picture_position_tab_flow_control_variants(kind):
+        yield from generate_bordered_pictures(
+            output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
+            column_break='between', column_break_kinds=(break_type,), keep_picture_next=True,
+            opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
+            picture_side_indents=(240, 360) if reference == 'indent' else None, opening_tab_field_text=text,
         )
 
 
