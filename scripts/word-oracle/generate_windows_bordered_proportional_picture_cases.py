@@ -1164,6 +1164,8 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 def picture_position_tab_flow_control_variants(kind):
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
     for rule, align, border, _, widths in profiles:
+        if kind in ('kept-flow-wide-last', 'kept-flow-wide-last-room'):
+            widths = (4440, 4560, 7440)
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
         if kind == 'kept-flow-equal':
@@ -1174,6 +1176,14 @@ def picture_position_tab_flow_control_variants(kind):
                     'left', 'margin', flow, 'With pictures   ', True, True,
                 )
             continue
+        if kind == 'kept-flow-wide-last-room':
+            for flow, height in product(('column', 'page'), (196, 205)):
+                name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
+                yield (
+                    (name, seed, border, height), widths, (640, rule), 'center',
+                    'margin', flow, 'With pictures   ', True, True,
+                )
+            continue
         if kind == 'left-breaks':
             variants = (
                 (f'{label}-{reference}-left', '', 'left', reference, break_type, False, False)
@@ -1181,7 +1191,7 @@ def picture_position_tab_flow_control_variants(kind):
                     (('line', 'textWrapping'), ('column', 'column')), ('margin', 'indent'),
                 )
             )
-        elif kind in ('kept-flow-breaks', 'kept-flow-linked', 'kept-flow-reversed'):
+        elif kind in ('kept-flow-breaks', 'kept-flow-linked', 'kept-flow-reversed', 'kept-flow-wide-last'):
             variants = (
                 (f'{flow}-{tab}', '   ', tab, 'margin', flow, True, True)
                 for flow, tab in product(('column', 'page'), ('left', 'center'))
@@ -1208,7 +1218,10 @@ def picture_position_tab_flow_control_variants(kind):
 
 
 def generate_picture_position_tab_flow_controls(output, kind):
-    keep_next = kind in ('column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked')
+    keep_next = kind in (
+        'column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked',
+        'kept-flow-wide-last', 'kept-flow-wide-last-room',
+    )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
         yield from generate_bordered_pictures(
