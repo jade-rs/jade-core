@@ -530,7 +530,13 @@ impl<'a> Model<'a> {
                     message: "Divide by 0".to_string(),
                 };
             }
-            let result = value - divisor * (value / divisor).floor();
+            let quotient = value / divisor;
+            // Excel limits the magnitude of the quotient before taking its floor.
+            if quotient.abs() >= 1_125_900_000_000.0 {
+                return CalcResult::new_error(Error::NUM, cell, "MOD quotient out of range".into());
+            }
+            // Keep the full product precision when it nearly cancels the dividend.
+            let result = (-divisor).mul_add(quotient.floor(), value);
             if value.is_finite() && divisor.is_finite() && result.is_finite() {
                 CalcResult::Number(result)
             } else {
@@ -919,7 +925,16 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_even, |f| Ok(f64::signum(f)
         * f64::ceil(f64::abs(f) / 2.0)
         * 2.0));
-    single_number_fn!(fn_int, |f| Ok(f64::floor(f)));
+    single_number_fn!(fn_int, |value: f64| {
+        // Excel rounds away calculation residue near small integers but
+        // preserves digits beyond the decimal precision at larger magnitudes.
+        let value = if value.abs() < 1e15 && value.fract() != 0.0 {
+            to_excel_precision(value, EXCEL_PRECISION)
+        } else {
+            value
+        };
+        Ok(value.floor())
+    });
 
     pub(crate) fn fn_pi(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !args.is_empty() {
