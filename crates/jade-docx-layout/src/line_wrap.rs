@@ -804,7 +804,11 @@ impl ParagraphStyle {
         style.leading_page_breaks = 0;
         style.first_line_indent = 0.0;
         style.resumes_after_automatic_wrap = !consumed.is_empty()
-            && !consumed.ends_with(['\n', PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]);
+            && !consumed.ends_with([
+                '\n',
+                jade_docx_reader::PAGE_BREAK_CHAR,
+                jade_docx_reader::COLUMN_BREAK_CHAR,
+            ]);
         style.first_line_available_adjustment = -style.continuation_available_adjustment;
         style.manual_break_columns.clear();
         style.automatic_column_widths = None;
