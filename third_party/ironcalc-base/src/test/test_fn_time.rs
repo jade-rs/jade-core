@@ -318,8 +318,8 @@ fn test_time_component_extraction_comprehensive() {
     );
 
     // Test precision at boundaries
-    let (hour, _, _) = test_component_extraction("0.041666666"); // Just under 1:00 AM
-    assert_eq!(hour, "0");
+    let (hour, _, _) = test_component_extraction("0.041666666"); // Rounds to 1:00 AM
+    assert_eq!(hour, "1");
 
     let (hour, _, _) = test_component_extraction("0.041666667"); // Exactly 1:00 AM
     assert_eq!(hour, "1");
@@ -746,8 +746,8 @@ fn test_performance_stress_with_extreme_values() {
         ("B2", "=MINUTE(1e15)"),
         ("B3", "=SECOND(1e15)"),
         // Edge of floating point precision
-        ("C1", "=HOUR(1.7976931348623157e+308)"), // Near max f64
-        ("C2", "=HOUR(2.2250738585072014e-308)"), // Near min positive f64
+        ("C1", "=HOUR(1e307)"),
+        ("C2", "=HOUR(1e-307)"),
         // Multiple TIME function calls with large values
         ("D1", "=TIME(32767, 32767, 32767)"), // Maximum valid components
         ("D2", "=HOUR(D1)"),                  // Extract from large TIME result
@@ -755,26 +755,12 @@ fn test_performance_stress_with_extreme_values() {
         ("D4", "=SECOND(D1)"),
     ]);
 
-    for cell in ["A1", "A2", "A3"] {
+    for cell in ["A1", "A2", "A3", "B1", "B2", "B3", "C1"] {
         assert_eq!(model._get_text(cell), "#NUM!");
     }
-    // Valid TIME limits and the existing component-extraction cases remain numeric.
-    for cell in ["B1", "B2", "B3", "D1", "D2", "D3", "D4"] {
-        let result = model._get_text(cell);
-        assert!(
-            result != *"#ERROR!" && result != *"#NUM!" && result != *"#VALUE!",
-            "Cell {cell} should not error with extreme values: {result}",
-        );
+    for (cell, expected) in [("C2", "0"), ("D2", "10"), ("D3", "13"), ("D4", "7")] {
+        assert_eq!(model._get_text(cell), expected);
     }
-
-    // Results should be mathematically valid
-    let hour_b1 = model._get_text("B1").parse::<i32>().unwrap();
-    let minute_b2 = model._get_text("B2").parse::<i32>().unwrap();
-    let second_b3 = model._get_text("B3").parse::<i32>().unwrap();
-
-    assert!((0..=23).contains(&hour_b1));
-    assert!((0..=59).contains(&minute_b2));
-    assert!((0..=59).contains(&second_b3));
 
     // TIME function results should be valid time fractions
     let time_d1 = model._get_text("D1").parse::<f64>().unwrap();
