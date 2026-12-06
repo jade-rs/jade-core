@@ -1753,6 +1753,18 @@ struct NestedTableLayout {
     line_height: f64,
 }
 
+/// A real table in a drawing's text story, prepared against its content box.
+pub(super) struct TextBoxTablePlan {
+    layout: NestedTableLayout,
+    numbering_after: NumberingCounter,
+}
+
+impl TextBoxTablePlan {
+    pub(super) fn height(&self) -> f64 {
+        self.layout.height
+    }
+}
+
 impl NestedTableLayout {
     fn uses_windows_inline_placement(&self) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
@@ -2944,6 +2956,141 @@ where
             }
         }
         Ok(())
+    }
+
+    pub(super) fn prepare_text_box_table(
+        &mut self,
+        table: &Table,
+        width: f64,
+        numbering_counter: &mut NumberingCounter,
+    ) -> Result<TextBoxTablePlan, JsValue> {
+        use jade_docx_layout::line_metrics::{
+            doc_grid_for_table_cells, doc_grid_line_unit_pitch_pt, word_layout_platform,
+            WordLayoutPlatform,
+        };
+        let grid = doc_grid_for_table_cells(
+            self.current_doc_grid.as_ref(),
+            self.document_adjust_line_height_in_table,
+        );
+        let section_grid = std::mem::replace(&mut self.current_doc_grid, grid.clone());
+        let metrics = self
+            .resolve_empty_paragraph_line_height_points()
+            .and_then(|height| {
+                Ok((
+                    points_to_px(height),
+                    self.collect_table_paragraph_line_heights(table)?,
+                ))
+            });
+        self.current_doc_grid = section_grid;
+        let (line_height, paragraph_line_heights) = metrics?;
+        let section_height =
+            ((self.page_height - self.margin_top - self.margin_bottom) * 0.75) as f32;
+        let options = self.last_options.as_ref();
+        let platform = word_layout_platform();
+        let mut config = LayoutConfig {
+            padding_x: table_default_horizontal_padding_px(table, platform),
+            padding_y: points_to_px(CELL_VERTICAL_PADDING_PT),
+            line_height,
+            paragraph_line_heights,
+            paragraph_east_asian_rules: self.collect_table_paragraph_east_asian_rules(table),
+            available_width: width,
+            render_changes: options.is_some_and(|options| options.render_changes),
+            render_original: options.is_some_and(|options| options.render_original),
+            note_markers: NoteMarkers::default(),
+            paragraph_numbering: FxHashMap::default(),
+            doc_grid: grid,
+            spacing_grid_pitch_pt: doc_grid_line_unit_pitch_pt(
+                self.current_doc_grid.as_ref(),
+                Some(section_height),
+                self.styles_part
+                    .as_ref()
+                    .and_then(|styles| styles.doc_default_font_size())
+                    .unwrap_or(10.5),
+            ),
+            styles_part: self.styles_part.clone(),
+            theme_part: self.theme_part.clone(),
+            document_snap_to_grid_default: self.document_snap_to_grid_default,
+            document_uses_east_asian_layout: self.document_east_asian_rules.use_east_asian_layout,
+            word_modern_border_insets: word_modern_nested_border_frame_enabled(
+                self.document_east_asian_rules.compatibility_mode,
+            ),
+            windows_legacy_spaced_text_margins: false,
+            word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
+            html_auto_spacing: self.document_html_auto_spacing,
+            override_table_style_font_size: self.document_override_table_style_font_size,
+            hyphenation: self.document_hyphenation,
+        };
+        if let Some(numbering) = self.last_numbering_part.clone() {
+            self.collect_cell_numbering(table, &numbering, numbering_counter, &mut config)?;
+        }
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        self.configure_table_context();
+        let mut context = if self.table_autofit_cache_enabled {
+            TableLineWrapContext::with_caches(
+                &painter,
+                Rc::clone(&self.table_text_measure_cache),
+                Rc::clone(&self.table_trailing_overhang_cache),
+            )
+        } else {
+            TableLineWrapContext::new(&painter)
+        };
+        if self.table_autofit_cache_enabled {
+            context.wrap_cache = Some(Rc::clone(&self.paragraph_wrap_cache));
+        }
+        context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
+        context.math = Some(TableMathContext {
+            family: Rc::clone(&self.math_family),
+            settings: self.math_settings,
+            section_content_height_pt: section_height,
+            #[cfg(feature = "opentype-math")]
+            fonts: Rc::clone(&self.math_fonts),
+        });
+        let layout = layout_nested_table(
+            &context,
+            table,
+            width,
+            &config,
+            &|field| self.resolve_run_field(field),
+            None,
+        )?;
+        Ok(TextBoxTablePlan {
+            layout,
+            numbering_after: numbering_counter.clone(),
+        })
+    }
+
+    pub(super) fn paint_text_box_table(
+        &mut self,
+        plan: &mut TextBoxTablePlan,
+        x: f64,
+        y: f64,
+        width: f64,
+        bottom: f64,
+        numbering_counter: &mut NumberingCounter,
+    ) -> Result<f64, JsValue> {
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        painter.begin_path();
+        painter.rect(x, y, width, (bottom - y).max(0.0));
+        painter.clip();
+        self.begin_structure_table();
+        let numbering = self.last_numbering_part.clone();
+        let result = self.render_nested_table(
+            &mut plan.layout,
+            numbering.as_deref(),
+            numbering_counter,
+            x,
+            y,
+            width,
+            TableProjectionClip {
+                vertical: Some((y, bottom)),
+                right: Some(x + width),
+            },
+        );
+        self.end_structure_table();
+        *numbering_counter = plan.numbering_after.clone();
+        result
     }
 
     pub(super) fn render_table_with_numbering(
