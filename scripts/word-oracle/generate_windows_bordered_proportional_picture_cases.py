@@ -1163,8 +1163,12 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 def picture_position_tab_flow_control_variants(kind):
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
+    blank_length_height = {
+        'kept-flow-wide-last-blank-length': 178,
+        'kept-flow-wide-last-room-blank-length': 196,
+    }.get(kind)
     for rule, align, border, _, widths in profiles:
-        if kind in ('kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-blank-length'):
+        if blank_length_height is not None or kind in ('kept-flow-wide-last', 'kept-flow-wide-last-room'):
             widths = (4440, 4560, 7440)
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
@@ -1184,11 +1188,11 @@ def picture_position_tab_flow_control_variants(kind):
                     'margin', flow, 'With pictures   ', True, True,
                 )
             continue
-        if kind == 'kept-flow-wide-last-blank-length':
+        if blank_length_height is not None:
             for flow, spaces in product(('column', 'page'), (0, 7)):
                 name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{spaces}'
                 yield (
-                    (name, seed, border, 178), widths, (640, rule), 'center',
+                    (name, seed, border, blank_length_height), widths, (640, rule), 'center',
                     'margin', flow, 'With pictures' + ' ' * spaces, True, True,
                 )
             continue
@@ -1229,6 +1233,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
     keep_next = kind in (
         'column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked',
         'kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-blank-length',
+        'kept-flow-wide-last-room-blank-length',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
