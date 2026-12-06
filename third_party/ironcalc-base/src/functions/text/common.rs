@@ -12,7 +12,7 @@ use crate::{
     },
     formatter::format::{format_number, parse_date, parse_formatted_number},
     functions::{
-        text::util::{match_delimiter, substitute},
+        text::util::{match_any_delimiter, substitute},
         util::wildcard_regex_pattern,
     },
     model::Model,
@@ -183,7 +183,7 @@ impl TextJoinResult {
                     Error::NIMPL,
                     cell,
                     "Unsupported TEXTJOIN value".into(),
-                ))
+                ));
             }
         }
         Ok(())
@@ -432,7 +432,7 @@ impl<'a> Model<'a> {
                 ArrayNode::Boolean(value) => {
                     return Ok(ArrayNode::String(
                         if *value { "TRUE" } else { "FALSE" }.into(),
-                    ))
+                    ));
                 }
                 ArrayNode::Error(error) => return Err(error.clone()),
             };
@@ -833,51 +833,84 @@ impl<'a> Model<'a> {
         if !(2..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let text = match self.get_string(&args[0], cell) {
-            Ok(text) => text,
-            Err(error) => return error,
+        let delimiter = match self.evaluate_node_in_context(&args[1], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
         };
-        let delimiter = match self.get_string(&args[1], cell) {
-            Ok(delimiter) => delimiter,
-            Err(error) => return error,
-        };
-        let instance_arg = args.get(2).filter(|arg| !matches!(arg, Node::EmptyArgKind));
+        let delimiter_is_list =
+            matches!(delimiter, CalcResult::Array(_) | CalcResult::Range { .. });
+        let delimiters = self.collect_text_delimiters(delimiter, cell);
+        let mut operands = vec![args[0].clone()];
+        operands.extend_from_slice(&args[2..]);
+        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values| {
+            model
+                .text_delimited_scalar(values, &delimiters, delimiter_is_list, cell, &part)
+                .unwrap_or_else(|error| error)
+        })
+    }
+
+    fn text_delimited_scalar(
+        &mut self,
+        values: &[CalcResult],
+        delimiters: &Result<Vec<String>, CalcResult>,
+        delimiter_is_list: bool,
+        cell: CellReferenceIndex,
+        part: &DelimitedPart,
+    ) -> Result<CalcResult, CalcResult> {
+        let text = self.cast_to_string(values[0].clone(), cell)?;
+        if !delimiter_is_list {
+            if let Err(error) = delimiters {
+                return Err(error.clone());
+            }
+        }
+        let instance_arg = values
+            .get(1)
+            .filter(|arg| !matches!(arg, CalcResult::EmptyArg));
         let instance = match instance_arg {
-            Some(arg) => match self.get_number(arg, cell) {
-                Ok(number) => number.floor(),
-                Err(error) => return error,
-            },
+            Some(value) => self.cast_to_number(value.clone(), cell)?.floor(),
             None => 1.0,
         };
-        let ignore_case = match self.text_delimiter_flag(args.get(3), cell) {
-            Ok(flag) => flag,
-            Err(error) => return error,
-        };
-        let match_end = match self.text_delimiter_flag(args.get(4), cell) {
-            Ok(flag) => flag,
-            Err(error) => return error,
-        };
+        let mut flags = [0.0; 2];
+        for (flag, value) in flags.iter_mut().zip(values.iter().skip(2)) {
+            *flag = self.cast_to_number(value.clone(), cell)?.trunc();
+        }
+        let delimiters = delimiters.as_ref().map_err(Clone::clone)?;
+        if flags.iter().any(|value| !matches!(value, 0.0 | 1.0)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Argument must be 0 or 1".into(),
+            ));
+        }
         if !instance.is_finite() || instance == 0.0 {
-            return CalcResult::new_error(
+            return Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
                 "instance_num must be a nonzero number".into(),
-            );
+            ));
         }
         let text_length = text.encode_utf16().count();
-        let delimiter_fits = delimiter.encode_utf16().count() <= text_length;
+        let delimiter_fits = delimiters
+            .iter()
+            .any(|delimiter| delimiter.encode_utf16().count() <= text_length);
         if instance_arg.is_some()
-            && !delimiter.is_empty()
+            && !delimiters.iter().any(String::is_empty)
             && (instance.abs() > text_length as f64 || !delimiter_fits)
         {
-            return CalcResult::new_error(
+            return Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
                 "instance_num or delimiter exceeds the length of the text".into(),
-            );
+            ));
         }
         let span = if delimiter_fits {
-            match_delimiter(&text, &delimiter, instance as isize, ignore_case, match_end)
+            match_any_delimiter(
+                &text,
+                delimiters,
+                instance as isize,
+                flags[0] == 1.0,
+                flags[1] == 1.0,
+            )
         } else {
             None
         };
@@ -886,43 +919,26 @@ impl<'a> Model<'a> {
                 DelimitedPart::Before => &text[..span.start],
                 DelimitedPart::After => &text[span.end..],
             };
-            return CalcResult::String(value.to_owned());
+            return Ok(CalcResult::String(value.to_owned()));
         }
-        if let Some(arg) = args.get(5) {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::EmptyArg => {}
-                CalcResult::EmptyCell => return CalcResult::String(String::new()),
-                result => return result,
-            }
-        }
-        CalcResult::new_error(Error::NA, cell, "Delimiter not found".into())
-    }
-
-    fn text_delimiter_flag(
-        &mut self,
-        arg: Option<&Node>,
-        cell: CellReferenceIndex,
-    ) -> Result<bool, CalcResult> {
-        let Some(arg) = arg else {
-            return Ok(false);
-        };
-        match self.get_number(arg, cell)?.trunc() {
-            0.0 => Ok(false),
-            1.0 => Ok(true),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
+        match values.get(4) {
+            None | Some(CalcResult::EmptyArg) => Err(CalcResult::new_error(
+                Error::NA,
                 cell,
-                "Argument must be 0 or 1".into(),
+                "Delimiter not found".into(),
             )),
+            Some(value) => self
+                .cast_to_string(value.clone(), cell)
+                .map(CalcResult::String),
         }
     }
 
-    fn textjoin_delimiters(
+    fn collect_text_delimiters(
         &mut self,
-        node: &Node,
+        value: CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<Vec<String>, CalcResult> {
-        let array = match self.evaluate_node_in_context(node, cell) {
+        let array = match value {
             CalcResult::Array(array) => array,
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
@@ -1021,7 +1037,8 @@ impl<'a> Model<'a> {
         if !(3..=254).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let delimiters = match self.textjoin_delimiters(&args[0], cell) {
+        let delimiter = self.evaluate_node_in_context(&args[0], cell);
+        let delimiters = match self.collect_text_delimiters(delimiter, cell) {
             Ok(s) => s,
             Err(error) => return error,
         };
