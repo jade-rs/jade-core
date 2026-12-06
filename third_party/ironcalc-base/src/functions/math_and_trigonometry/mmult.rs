@@ -1,3 +1,4 @@
+use super::matrix::matrix_number;
 use crate::{
     calc_result::CalcResult,
     expressions::{
@@ -22,20 +23,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // Omitted arguments (e.g. =MMULT(,)) are not valid matrices.
-        if matches!(args[0], Node::EmptyArgKind) || matches!(args[1], Node::EmptyArgKind) {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "MMULT requires non-empty arrays".to_string(),
-            );
-        }
-
-        let a = match self.eval_to_array(&args[0], cell) {
+        let a = match self.eval_matrix(&args[0], cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
-        let b = match self.eval_to_array(&args[1], cell) {
+        let b = match self.eval_matrix(&args[1], cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -61,26 +53,6 @@ impl<'a> Model<'a> {
             );
         }
 
-        // Coerce one ArrayNode into f64 (or return an early error).
-        // MMULT does not coerce booleans or empty cells — those yield #VALUE!.
-        fn coerce(node: &ArrayNode, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
-            match node {
-                ArrayNode::Number(v) => Ok(*v),
-                ArrayNode::Boolean(_) | ArrayNode::Empty | ArrayNode::String(_) => {
-                    Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "MMULT requires numeric values".to_string(),
-                    ))
-                }
-                ArrayNode::Error(e) => Err(CalcResult::new_error(
-                    e.clone(),
-                    cell,
-                    "MMULT received an error value".to_string(),
-                )),
-            }
-        }
-
         // Pre-coerce both matrices so we fail fast and avoid repeated work.
         let mut a_num = vec![vec![0.0f64; k]; m];
         for i in 0..m {
@@ -92,7 +64,7 @@ impl<'a> Model<'a> {
                 );
             }
             for j in 0..k {
-                match coerce(&a[i][j], cell) {
+                match matrix_number(&a[i][j], cell) {
                     Ok(v) => a_num[i][j] = v,
                     Err(e) => return e,
                 }
@@ -109,7 +81,7 @@ impl<'a> Model<'a> {
                 );
             }
             for j in 0..n {
-                match coerce(&b[i][j], cell) {
+                match matrix_number(&b[i][j], cell) {
                     Ok(v) => b_num[i][j] = v,
                     Err(e) => return e,
                 }

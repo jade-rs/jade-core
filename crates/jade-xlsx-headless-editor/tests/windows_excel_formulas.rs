@@ -225,6 +225,13 @@ fn fractional_powers_and_reciprocals_match_windows_excel() {
     ));
 }
 
+#[test]
+fn matrix_functions_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-matrix-functions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
