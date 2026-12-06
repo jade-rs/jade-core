@@ -1617,8 +1617,8 @@ impl XmlElement {
         let order = schema::schema_order(self, parent);
         let children = order
             .iter()
-            .flatten()
-            .map(|&index| &self.children[index])
+            .flat_map(schema::SchemaOrder::iter)
+            .map(|index| &self.children[index])
             .chain(
                 order
                     .is_none()

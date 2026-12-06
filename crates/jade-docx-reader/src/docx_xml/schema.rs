@@ -234,9 +234,33 @@ fn sequence(parent: &str, grandparent: Option<&str>) -> Option<&'static Sequence
     }
 }
 
+const INLINE_ORDER_LEN: usize = 8;
+
+pub(super) enum SchemaOrder {
+    Inline {
+        indices: [usize; INLINE_ORDER_LEN],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SchemaOrder {
+    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let indices = match self {
+            Self::Inline { indices, len } => &indices[..*len],
+            Self::Heap(indices) => indices.as_slice(),
+        };
+        indices.iter().copied()
+    }
+}
+
 /// The order to write `element`'s children in, or `None` when they are in
 /// schema order already (the common case, which allocates nothing).
-pub(super) fn schema_order(element: &XmlElement, parent: Option<&str>) -> Option<Vec<usize>> {
+pub(super) fn schema_order(element: &XmlElement, parent: Option<&str>) -> Option<SchemaOrder> {
+    let len = element.children.len();
+    if len < 2 {
+        return None;
+    }
     let sequence = sequence(&element.name, parent)?;
     // A child the table does not place sorts right after the sibling it
     // follows; one that leads the list sorts first.
@@ -253,10 +277,23 @@ pub(super) fn schema_order(element: &XmlElement, parent: Option<&str>) -> Option
     if keys.clone().is_sorted() {
         return None;
     }
-    let keys: Vec<u16> = keys.collect();
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by_key(|&index| keys[index]);
-    Some(order)
+    // The original index breaks ties, preserving choices and unlisted nodes
+    // in their previous order. Short lists such as run properties stay inline.
+    if len <= INLINE_ORDER_LEN {
+        let mut ranks = [0; INLINE_ORDER_LEN];
+        for (slot, key) in ranks.iter_mut().zip(keys) {
+            *slot = key;
+        }
+        let mut indices = std::array::from_fn(|index| index);
+        indices[..len].sort_unstable_by_key(|&index| (ranks[index], index));
+        Some(SchemaOrder::Inline { indices, len })
+    } else {
+        let mut ranks = Vec::with_capacity(len);
+        ranks.extend(keys);
+        let mut indices: Vec<_> = (0..len).collect();
+        indices.sort_unstable_by_key(|&index| (ranks[index], index));
+        Some(SchemaOrder::Heap(indices))
+    }
 }
 
 /// Namespaces an edit may introduce into a part that never declared them.
@@ -684,7 +721,10 @@ mod tests {
             if keys.windows(2).all(|pair| pair[0] <= pair[1]) {
                 prop_assert!(order.is_none(), "already ordered children must not allocate");
             }
-            let actual = order.unwrap_or_else(|| (0..keys.len()).collect());
+            let actual = order.map_or_else(
+                || (0..keys.len()).collect::<Vec<_>>(),
+                |order| order.iter().collect(),
+            );
             prop_assert_eq!(actual, expected);
         }
 
