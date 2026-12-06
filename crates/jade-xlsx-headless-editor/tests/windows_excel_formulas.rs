@@ -514,6 +514,13 @@ fn windows_excel_frequency_mode() {
     ));
 }
 
+#[test]
+fn windows_excel_pivotby_hierarchy_sort() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-hierarchy-sort.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
