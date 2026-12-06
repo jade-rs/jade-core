@@ -647,6 +647,23 @@ def opening_text_alignment_boundary_variants():
         yield (name, seed, 'join-after', 196), tuple(zip(('before-first-picture', 'between'), kinds)), spacing
 
 
+def small_exact_mixed_picture_break_variants():
+    rule = 'exact'
+    profiles = ((16,'center',8,'box'),(24,'top',8,'join-after'))
+    placements = (('leading','between','closing'),('before-first-picture','between','closing'))
+    layouts = (('equal',None,170),('wide-start',(7440,4440,4560),188))
+    space = 12
+    orders = (('column','page','column'), ('page','column','page'))
+    for (pitch,align,size,mode), where, (layout,widths,height), kinds in product(
+        profiles, placements, layouts, orders,
+    ):
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-{size}'
+        places = '-'.join('pre-pic' if mark == 'before-first-picture' else mark for mark in where)
+        label = 'min' if rule == 'atLeast' else rule
+        name = '-'.join(('word-windows-pic',label,str(pitch),align,str(size),mode,layout,places,*kinds,str(height)))
+        yield (name,seed,mode,height), widths, where, kinds, space, (pitch*20,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -670,7 +687,7 @@ def insert_picture_column_break(xml, where, count=1, kinds=None):
 def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
-    separated_breaks=(),
+    separated_breaks=(), picture_line_spacing=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -727,6 +744,16 @@ def generate_bordered_pictures(
             xml = insert_picture_column_break(xml, column_break, column_break_count, column_break_kinds)
         for where, kind in separated_breaks:
             xml = insert_picture_column_break(xml, where, kinds=(kind,))
+        if picture_line_spacing is not None:
+            pitch, rule = picture_line_spacing
+            text = xml.index('Paint order sample line 2')
+            start = xml.rindex('<w:pPr>', 0, text)
+            end = xml.index('</w:pPr>', start)
+            properties, count = re.subn(
+                r'w:line="\d+" w:lineRule="auto"', f'w:line="{pitch}" w:lineRule="{rule}"', xml[start:end],
+            )
+            assert count == 1, name
+            xml = xml[:start] + properties + xml[end:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
