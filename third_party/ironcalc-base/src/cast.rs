@@ -73,6 +73,21 @@ pub(crate) fn number_to_formula_text(value: f64) -> String {
     let exponent: i32 = exponent.parse().expect("decimal exponent");
     let coefficient = coefficient.trim_end_matches('0').trim_end_matches('.');
     let digits = coefficient.replace('.', "");
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    // Excel reserves space for a three-digit exponent when its exponent
+    // limit may be crossed. Round the 15 decimal digits before formatting.
+    if exponent.unsigned_abs() >= 99 && digits.len() == EXCEL_PRECISION {
+        let significant: u64 = digits.parse().expect("decimal coefficient digits");
+        let rounded = ((significant + 5) / 10).to_string();
+        let exponent = exponent + i32::from(rounded.len() == EXCEL_PRECISION);
+        let (first, rest) = rounded.split_at(1);
+        let rest = rest.trim_end_matches('0');
+        return if rest.is_empty() {
+            format!("{sign}{first}E{exponent:+03}")
+        } else {
+            format!("{sign}{first}.{rest}E{exponent:+03}")
+        };
+    }
     let point = exponent + 1;
     let width = if point <= 0 {
         2 + (-point) as usize + digits.len()
@@ -81,7 +96,6 @@ pub(crate) fn number_to_formula_text(value: f64) -> String {
     } else {
         point as usize
     };
-    let sign = if value.is_sign_negative() { "-" } else { "" };
     // Excel's fixed-form limit counts the decimal point and excludes the sign.
     if width > 20 {
         return format!("{sign}{coefficient}E{exponent:+03}");

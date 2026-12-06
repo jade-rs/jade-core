@@ -78,6 +78,13 @@ fn text_delimiter_arguments_match_windows_excel() {
     ));
 }
 
+#[test]
+fn scientific_text_coercion_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-scientific-coercion.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
