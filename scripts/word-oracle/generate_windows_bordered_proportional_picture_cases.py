@@ -268,6 +268,20 @@ def equal_column_alternating_picture_break_variants():
         yield (name, seed, mode, 188), layout, where, kinds
 
 
+def separated_picture_break_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    layouts = (
+        ('equal', 'three-columns', None),
+        ('stepped', None, LAST_WIDE_PICTURE_COLUMN_WIDTHS),
+    )
+    for (label, layout, widths), (positions, height), mode, kinds in product(
+        layouts, ((('leading', 'between'), 188), (('between', 'closing'), 168)),
+        ('box', 'join-before', 'join-after'), (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture', label, mode, *positions, *kinds, str(height)))
+        yield (name, seed, mode, height), layout, widths, tuple(zip(positions, kinds))
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -290,6 +304,7 @@ def insert_picture_column_break(xml, where, count=1, kinds=None):
 def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
+    separated_breaks=(),
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -341,6 +356,8 @@ def generate_bordered_pictures(
             xml = xml[:properties_end] + '<w:widowControl w:val="0"/>' + xml[properties_end:]
         if column_break is not None:
             xml = insert_picture_column_break(xml, column_break, column_break_count, column_break_kinds)
+        for where, kind in separated_breaks:
+            xml = insert_picture_column_break(xml, where, kinds=(kind,))
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
