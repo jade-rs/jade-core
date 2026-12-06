@@ -262,6 +262,13 @@ fn criteria_range_geometry_and_arrays_match_windows_excel() {
     ));
 }
 
+#[test]
+fn paired_statistics_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-paired-statistics.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
