@@ -888,6 +888,17 @@ def fixed_bordered_text_column_break_variants():
             yield (name.replace('word-windows-pic', 'word-windows-text'), seed, mode, height), widths, spacing
 
 
+def fixed_picture_combined_keep_variants():
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('stepped',(4440,4560,7440)), ('wide-start',(7440,4440,4560)))
+    orders = (('column','page'),('page','column'))
+    for (rule,align,mode),(layout,widths),kinds in product(profiles, layouts, orders):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,align,mode,layout,'both-keeps',*kinds,'188'))
+        yield (name,seed,mode,188), widths, (640,rule), kinds, True, None
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
