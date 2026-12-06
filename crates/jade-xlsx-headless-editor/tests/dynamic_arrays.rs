@@ -92,6 +92,81 @@ fn entered_scalar_aggregate_keeps_array_evaluation_beside_imported_normal_formul
     );
 }
 
+#[test]
+fn entering_nested_textsplit_and_xlookup_keeps_excel_array_evaluation() {
+    let mut workbook = book();
+    workbook
+        .set_cells(
+            SHEET,
+            &[
+                ("AA1".into(), CellInput::Number(10.0)),
+                ("AA2".into(), CellInput::Number(20.0)),
+                ("AA3".into(), CellInput::Text(":".into())),
+                ("AA4".into(), CellInput::Text("/".into())),
+                (
+                    "AB1".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT({"a:b";"c:d"},":"),1)"#.into()),
+                ),
+                (
+                    "AB2".into(),
+                    CellInput::Formula("ISREF(XLOOKUP({2},{1;2},AA1:AA2,-99))".into()),
+                ),
+                (
+                    "AB3".into(),
+                    CellInput::Formula("ARRAYTOTEXT(XLOOKUP(9,{1;2},{10;20},{90,91}),1)".into()),
+                ),
+                (
+                    "AB4".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",":"),1)"#.into()),
+                ),
+                (
+                    "AB5".into(),
+                    CellInput::Formula("ISREF(XLOOKUP(2,{1;2},AA1:AA2,-99))".into()),
+                ),
+                (
+                    "AB6".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",AA3:AA4),1)"#.into()),
+                ),
+                (
+                    "AB7".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",{":","/"}),1)"#.into()),
+                ),
+            ],
+        )
+        .unwrap();
+
+    let bytes = workbook.save_bytes().unwrap();
+    let saved = HeadlessWorkbook::open_for_editing(&bytes).unwrap();
+    let sheet = &saved.workbook().sheets[0];
+    for address in ["AB1", "AB2", "AB3", "AB6"] {
+        let at = CellRef::parse(address).unwrap();
+        assert!(sheet.array_formulas.iter().any(|formula| {
+            formula.anchor == at
+                && formula.range == range(address)
+                && formula.kind == jade_xlsx_reader::ArrayFormulaKind::Dynamic
+        }));
+    }
+    for address in ["AB4", "AB5", "AB7"] {
+        let at = CellRef::parse(address).unwrap();
+        assert!(!sheet
+            .array_formulas
+            .iter()
+            .any(|formula| formula.anchor == at));
+    }
+    assert_eq!(
+        column(&saved, &["AB1", "AB2", "AB3", "AB4", "AB5", "AB6", "AB7"]),
+        [
+            r#"{"a";"c"}"#,
+            "FALSE",
+            "{90,91}",
+            r#"{"a","b"}"#,
+            "TRUE",
+            r#"{"a","b"}"#,
+            r#"{"a","b"}"#,
+        ]
+    );
+}
+
 fn book() -> HeadlessWorkbook {
     HeadlessWorkbook::open_for_editing(include_bytes!(
         "../../../public/fixtures/grid-operations-workbook.xlsx"

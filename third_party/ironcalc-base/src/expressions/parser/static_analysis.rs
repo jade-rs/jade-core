@@ -266,6 +266,53 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
     };
 }
 
+/// Some Excel functions intersect their inputs when stored as an ordinary
+/// formula, even when the enclosing expression returns a scalar.
+pub(crate) fn needs_excel_array_persistence(node: &Node) -> bool {
+    match node {
+        Node::FunctionKind { kind, args } => {
+            let array_operand = |index: usize| {
+                args.get(index)
+                    .is_some_and(|arg| match run_static_analysis_on_node(arg) {
+                        StaticResult::Array(_, _) | StaticResult::Unknown => true,
+                        StaticResult::Range(rows, columns) => rows != 0 || columns != 0,
+                        StaticResult::Scalar => matches!(arg, Node::NamedVariableKind { .. }),
+                    })
+            };
+            let split_delimiter_reference = |index: usize| {
+                args.get(index).is_some_and(|arg| {
+                    matches!(
+                        run_static_analysis_on_node(arg),
+                        StaticResult::Range(_, _) | StaticResult::Unknown
+                    )
+                })
+            };
+            (matches!(kind, Function::Textsplit | Function::Xlookup)
+                && [0, 3, 4, 5].into_iter().any(array_operand))
+                || (*kind == Function::Textsplit
+                    && [1, 2].into_iter().any(split_delimiter_reference))
+                || args.iter().any(needs_excel_array_persistence)
+        }
+        Node::NamedFunctionKind { args, .. } => args.iter().any(needs_excel_array_persistence),
+        Node::LambdaCallKind { lambda, args } => {
+            needs_excel_array_persistence(lambda) || args.iter().any(needs_excel_array_persistence)
+        }
+        Node::UnaryKind { right, .. }
+        | Node::LambdaDefKind { body: right, .. }
+        | Node::ImplicitIntersection { child: right, .. }
+        | Node::SpillRangeOperator { child: right } => needs_excel_array_persistence(right),
+        Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right, .. }
+        | Node::CompareKind { left, right, .. }
+        | Node::OpRangeKind { left, right } => {
+            needs_excel_array_persistence(left) || needs_excel_array_persistence(right)
+        }
+        _ => false,
+    }
+}
+
 /// The result of the static analysis of a node
 pub enum StaticResult {
     // The result of the evaluation is a single value (number, string, boolean, error)
