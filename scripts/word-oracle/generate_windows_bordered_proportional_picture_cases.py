@@ -638,6 +638,15 @@ def mixed_picture_alignment_boundary_variants():
         yield (name, seed, mode, height), widths, tuple(zip(positions, kinds)), spacing
 
 
+def opening_text_alignment_boundary_variants():
+    for alignment, spacing, kinds in product(
+        ('bottom', 'center'), (27, 29, 30), (('column', 'page'), ('page', 'column')),
+    ):
+        seed = f'word-windows-inline-pair-auto-360-align-{alignment}-28'
+        name = '-'.join(('word-windows-pic-fit', '360', alignment, f'gap{spacing}', *kinds, '196'))
+        yield (name, seed, 'join-after', 196), tuple(zip(('before-first-picture', 'between'), kinds)), spacing
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')

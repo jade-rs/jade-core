@@ -70898,6 +70898,54 @@
     {
       "fixture": "word-windows-pic-360-bottom-28-stepped-join-after-gap31-pre-pic-between-page-column-196",
       "docx_sha256": "18c5032c7695b496dda3e52778a1cf8d86199b2a7589454ff3df090bde4c71d0"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap27-column-page-196",
+      "docx_sha256": "0474b350734ab7261c3ef028e3946ca95e037701501ed8e82fd909ce427c3082"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap27-page-column-196",
+      "docx_sha256": "90cbdb7701c73fe808c4ced26cb4efb1326d0b15ee4bd87690022b18f955217d"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap29-column-page-196",
+      "docx_sha256": "aa354c45c9b202bb6d9f8bb1d7254de588228c503d5c544183773844e7005124"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap29-page-column-196",
+      "docx_sha256": "1b78b807623dc9cc1d68863da4d845fa5bff1fe3264f14626d87999dd2c034ac"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap30-column-page-196",
+      "docx_sha256": "8b616db006bfbbae830ed418d8f6080e0ced38600be965da5966e9bfbffb8e8e"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-bottom-gap30-page-column-196",
+      "docx_sha256": "4780bcec95941e325d3101b90435800393d6baa19907d396f1ff9ac033118548"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap27-column-page-196",
+      "docx_sha256": "b735b16ce8325b0622e2387a8e045f037ed44297eabe5e27e0fc0158091886c0"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap27-page-column-196",
+      "docx_sha256": "4264dd3eb57135b44b46a3cf758632cb85d5c9f6427033e0fcc3b25e37c73c71"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap29-column-page-196",
+      "docx_sha256": "82016037b5dc3d9dcfa6e4db649598fbcc02c324fb2a0f919881bc01654685f4"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap29-page-column-196",
+      "docx_sha256": "024a528d470087e1374eee33fc21adfb2e9212f055afb5f72f730360679017e3"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap30-column-page-196",
+      "docx_sha256": "cc376f73c758d2446d4d1bd932cda1799792c294f799e270e9d9b7c59df043c5"
+    },
+    {
+      "fixture": "word-windows-pic-fit-360-center-gap30-page-column-196",
+      "docx_sha256": "c1b2c27b35570c1e9ede7179dde0ff3276c3fe3bfd7e7d7d8342fc91b36c44e9"
     }
   ]
 }
