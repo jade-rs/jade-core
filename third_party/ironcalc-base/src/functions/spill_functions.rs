@@ -151,6 +151,14 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> Result<Vec<Vec<ArrayNode>>, CalcResult> {
         let result = self.evaluate_node_in_context(node, cell);
+        self.array_from_result(result, cell)
+    }
+
+    pub(crate) fn array_from_result(
+        &mut self,
+        result: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<Vec<ArrayNode>>, CalcResult> {
         match result {
             CalcResult::Range { left, right } => Ok(self.evaluate_range(left, right)),
             CalcResult::Array(arr) => Ok(arr),
