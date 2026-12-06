@@ -81350,7 +81350,7 @@ mod tests {
     }
 
     #[test]
-    fn vertical_table_continues_in_the_lower_band_before_a_page_break() {
+    fn horizontal_table_in_vertical_section_keeps_rows_contiguous_across_bands() {
         let rows = (1..=12)
             .map(|number| {
                 format!(
@@ -81383,9 +81383,18 @@ mod tests {
         assert_eq!(renderer.current_page_number, 1);
         let rows = renderer.selection.paragraphs();
         let first = rows.iter().find(|row| row.text == "項目1").unwrap();
+        let second = rows.iter().find(|row| row.text == "項目2").unwrap();
+        let before_boundary = rows.iter().find(|row| row.text == "項目7").unwrap();
         let later = rows.iter().find(|row| row.text == "項目8").unwrap();
+        let last = rows.iter().find(|row| row.text == "項目12").unwrap();
         assert!((first.lines[0].start_x - later.lines[0].start_x).abs() < 0.5);
-        assert!(later.lines[0].top > renderer.page_height / 2.0);
+        assert!(last.lines[0].top > renderer.page_height / 2.0);
+        let row_pitch = second.lines[0].top - first.lines[0].top;
+        let boundary_pitch = later.lines[0].top - before_boundary.lines[0].top;
+        assert!(
+            (boundary_pitch - row_pitch).abs() < 0.5,
+            "row pitch {row_pitch}, across-band row pitch {boundary_pitch}"
+        );
     }
 
     #[test]
