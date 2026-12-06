@@ -33165,11 +33165,16 @@ where
                             self.ensure_space(fit_height + extent)?;
                         }
                         self.current_y += extent;
-                    } else if flexible_raster_line.is_some()
-                        && flow != (page_before_space, column_before_space)
+                    } else if flow != (page_before_space, column_before_space)
+                        && (flexible_raster_line.is_some()
+                            || authored_picture_break
+                                && mixed_picture_breaks
+                                && first_border_flow.is_none()
+                                && is_picture_break(break_kind)
+                                && line_has_visible_text)
                     {
-                        // An automatic advance resets the line position. Restore
-                        // the opening edge already reserved in the old flow.
+                        // The first visible band opens the box, even if a
+                        // break puts every picture in a later column.
                         if let Some(borders) = paragraph_borders.as_ref() {
                             self.current_y += borders.incoming_divider_extent();
                         }
