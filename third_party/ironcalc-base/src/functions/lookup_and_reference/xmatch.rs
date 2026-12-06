@@ -15,7 +15,7 @@ use crate::{
 use crate::functions::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 #[derive(PartialEq)]
-enum SearchMode {
+pub(in crate::functions) enum SearchMode {
     FirstToLast = 1,
     LastToFirst = -1,
     BinaryAscending = 2,
@@ -23,7 +23,7 @@ enum SearchMode {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum MatchMode {
+pub(in crate::functions) enum MatchMode {
     ExactMatchSmaller = -1,
     Exact = 0,
     ExactMatchLarger = 1,
@@ -66,16 +66,17 @@ impl Eq for MatchKey {}
 
 /// A one-dimensional lookup vector. Missing entries are true blank cells.
 /// The length still includes the physical worksheet end for whole-axis ranges.
-struct MatchVector {
+pub(in crate::functions) struct MatchVector {
     keys: Vec<(usize, MatchKey)>,
     length: usize,
 }
 
 impl MatchVector {
-    fn from_values(values: Vec<CalcResult>) -> Self {
+    pub(in crate::functions) fn from_values(
+        values: impl ExactSizeIterator<Item = CalcResult>,
+    ) -> Self {
         let length = values.len();
         let keys = values
-            .into_iter()
             .enumerate()
             .filter_map(|(index, value)| present_key(index, value))
             .collect();
@@ -256,25 +257,12 @@ impl<'a> Model<'a> {
                 return lookup_value.clone();
             }
 
-            let match_mode = match model.xmatch_mode(values.get(1), 0.0, cell) {
-                Ok(-1.0) => MatchMode::ExactMatchSmaller,
-                Ok(0.0) => MatchMode::Exact,
-                Ok(1.0) => MatchMode::ExactMatchLarger,
-                Ok(2.0) => MatchMode::Wildcard,
-                Ok(3.0) => MatchMode::Regex,
-                Ok(_) => {
-                    return CalcResult::new_error(Error::VALUE, cell, "Invalid match_mode".into())
-                }
+            let match_mode = match model.lookup_match_mode(values.get(1), cell) {
+                Ok(mode) => mode,
                 Err(error) => return error,
             };
-            let search_mode = match model.xmatch_mode(values.get(2), 1.0, cell) {
-                Ok(1.0) => SearchMode::FirstToLast,
-                Ok(-1.0) => SearchMode::LastToFirst,
-                Ok(2.0) => SearchMode::BinaryAscending,
-                Ok(-2.0) => SearchMode::BinaryDescending,
-                Ok(_) => {
-                    return CalcResult::new_error(Error::VALUE, cell, "Invalid search_mode".into())
-                }
+            let search_mode = match model.lookup_search_mode(values.get(2), cell) {
+                Ok(mode) => mode,
                 Err(error) => return error,
             };
 
@@ -284,17 +272,52 @@ impl<'a> Model<'a> {
                 Ok(array) => array,
                 Err(error) => return error.clone(),
             };
-            search(
-                &MatchKey(lookup_value.clone()),
-                array,
-                search_mode,
-                match_mode,
-                cell,
-            )
+            match find_match(lookup_value, array, search_mode, match_mode, cell) {
+                Ok(Some(index)) => CalcResult::Number(index as f64 + 1.0),
+                Ok(None) => CalcResult::new_error(Error::NA, cell, "Not found".into()),
+                Err(error) => error,
+            }
         })
     }
 
-    fn xmatch_mode(
+    pub(in crate::functions) fn lookup_match_mode(
+        &mut self,
+        value: Option<&CalcResult>,
+        cell: CellReferenceIndex,
+    ) -> Result<MatchMode, CalcResult> {
+        match self.lookup_mode(value, 0.0, cell)? {
+            -1.0 => Ok(MatchMode::ExactMatchSmaller),
+            0.0 => Ok(MatchMode::Exact),
+            1.0 => Ok(MatchMode::ExactMatchLarger),
+            2.0 => Ok(MatchMode::Wildcard),
+            3.0 => Ok(MatchMode::Regex),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Invalid match_mode".into(),
+            )),
+        }
+    }
+
+    pub(in crate::functions) fn lookup_search_mode(
+        &mut self,
+        value: Option<&CalcResult>,
+        cell: CellReferenceIndex,
+    ) -> Result<SearchMode, CalcResult> {
+        match self.lookup_mode(value, 1.0, cell)? {
+            1.0 => Ok(SearchMode::FirstToLast),
+            -1.0 => Ok(SearchMode::LastToFirst),
+            2.0 => Ok(SearchMode::BinaryAscending),
+            -2.0 => Ok(SearchMode::BinaryDescending),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Invalid search_mode".into(),
+            )),
+        }
+    }
+
+    fn lookup_mode(
         &mut self,
         value: Option<&CalcResult>,
         default: f64,
@@ -326,12 +349,7 @@ impl<'a> Model<'a> {
                     return Err(invalid_shape());
                 }
 
-                let whole_column = left.row == 1 && right.row == LAST_ROW;
-                let whole_row = left.column == 1 && right.column == LAST_COLUMN;
-                if whole_column || whole_row {
-                    return self.xmatch_whole_axis(left, whole_column, cell);
-                }
-                self.prepare_array(&left, &right, is_col_vec)
+                return self.lookup_match_range(left, right, cell);
             }
             CalcResult::Array(rows) => {
                 let columns = rows.first().map_or(0, Vec::len);
@@ -353,15 +371,21 @@ impl<'a> Model<'a> {
             error @ CalcResult::Error { .. } => return Err(error),
             _ => return Err(invalid_shape()),
         };
-        Ok(MatchVector::from_values(values))
+        Ok(MatchVector::from_values(values.into_iter()))
     }
 
-    fn xmatch_whole_axis(
+    pub(in crate::functions) fn lookup_match_range(
         &mut self,
         start: CellReferenceIndex,
-        column_axis: bool,
+        end: CellReferenceIndex,
         cell: CellReferenceIndex,
     ) -> Result<MatchVector, CalcResult> {
+        let whole_column = start.row == 1 && end.row == LAST_ROW;
+        let whole_row = start.column == 1 && end.column == LAST_COLUMN;
+        if !whole_column && !whole_row {
+            let values = self.prepare_array(&start, &end, start.column == end.column);
+            return Ok(MatchVector::from_values(values.into_iter()));
+        }
         let sheet = self.workbook.worksheet(start.sheet).map_err(|_| {
             CalcResult::new_error(
                 Error::ERROR,
@@ -369,7 +393,7 @@ impl<'a> Model<'a> {
                 format!("Invalid worksheet index: '{}'", start.sheet),
             )
         })?;
-        let (length, mut positions): (i32, Vec<i32>) = if column_axis {
+        let (length, mut positions): (i32, Vec<i32>) = if whole_column {
             let rows = sheet
                 .sheet_data
                 .iter()
@@ -390,7 +414,7 @@ impl<'a> Model<'a> {
             .into_iter()
             .filter_map(|position| {
                 let mut at = start;
-                if column_axis {
+                if whole_column {
                     at.row = position;
                 } else {
                     at.column = position;
@@ -442,47 +466,43 @@ fn binary_match(
     None
 }
 
-fn search(
-    lookup_value: &MatchKey,
+pub(in crate::functions) fn find_match(
+    lookup_value: &CalcResult,
     array: &MatchVector,
     search_mode: SearchMode,
     match_mode: MatchMode,
     cell: CellReferenceIndex,
-) -> CalcResult {
-    let index = match search_mode {
+) -> Result<Option<usize>, CalcResult> {
+    let key = MatchKey(lookup_value.clone());
+    match search_mode {
         SearchMode::FirstToLast | SearchMode::LastToFirst => {
             if match_mode == MatchMode::Regex {
-                if let CalcResult::String(ref pattern) = lookup_value.0 {
+                if let CalcResult::String(pattern) = lookup_value {
                     if Regex::new(pattern).is_err() {
-                        return CalcResult::new_error(
+                        return Err(CalcResult::new_error(
                             Error::VALUE,
                             cell,
                             "Invalid regular expression".into(),
-                        );
+                        ));
                     }
                 }
             }
-            linear_search(lookup_value, array, &search_mode, match_mode)
+            Ok(linear_search(&key, array, &search_mode, match_mode))
         }
         SearchMode::BinaryAscending | SearchMode::BinaryDescending => {
             if matches!(match_mode, MatchMode::Wildcard | MatchMode::Regex) {
-                return CalcResult::new_error(
+                return Err(CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "Wildcard/regex match cannot be used with binary search".into(),
-                );
+                ));
             }
-            binary_match(
-                lookup_value,
+            Ok(binary_match(
+                &key,
                 array,
                 search_mode == SearchMode::BinaryDescending,
                 match_mode,
-            )
+            ))
         }
-    };
-
-    match index {
-        Some(index) => CalcResult::Number(index as f64 + 1.0),
-        None => CalcResult::new_error(Error::NA, cell, "Not found".into()),
     }
 }
