@@ -32,11 +32,7 @@ fn sort_key_cmp(
             let key_a = array_node_to_calc_result(a, cell);
             let key_b = array_node_to_calc_result(b, cell);
             let cmp = compare_values(&key_a, &key_b);
-            if ascending {
-                cmp.cmp(&0)
-            } else {
-                0.cmp(&cmp)
-            }
+            if ascending { cmp.cmp(&0) } else { 0.cmp(&cmp) }
         }
     }
 }
@@ -123,23 +119,6 @@ fn row_key(row: &[ArrayNode]) -> Vec<CellKey> {
 
 fn col_key(data: &[Vec<ArrayNode>], j: usize) -> Vec<CellKey> {
     data.iter().map(|row| cell_key(&row[j])).collect()
-}
-
-// Extract a 1-D column key from a 2-D by_array.
-// Accepts column vectors (N×1), row vectors (1×N), or the first column of a multi-column array.
-fn extract_key_column(data: &[Vec<ArrayNode>], expected_len: usize) -> Option<Vec<ArrayNode>> {
-    if data.is_empty() {
-        return None;
-    }
-    if data.len() == expected_len && data[0].len() == 1 {
-        Some(data.iter().map(|row| row[0].clone()).collect())
-    } else if data.len() == 1 && data[0].len() == expected_len {
-        Some(data[0].clone())
-    } else if data.len() == expected_len {
-        Some(data.iter().map(|row| row[0].clone()).collect())
-    } else {
-        None
-    }
 }
 
 impl<'a> Model<'a> {
@@ -229,7 +208,7 @@ impl<'a> Model<'a> {
                             Error::VALUE,
                             cell,
                             "sort_order must be 1 or -1".to_string(),
-                        )
+                        );
                     }
                 },
                 Err(e) => return e,
@@ -292,10 +271,7 @@ impl<'a> Model<'a> {
 
     /// `=SORTBY(array, by_array1, [sort_order1], [by_array2, sort_order2], ...)`
     ///
-    /// Sorts array rows using one or more external key arrays.
-    ///   * sort_order values: 1 = ascending (default), -1 = descending
-    ///   * by_array must have the same number of rows as array
-    ///   * Valid argument counts: 2, 3, 5, 7, … (additional keys in pairs)
+    /// Sorts array rows by column-vector keys or columns by row-vector keys.
     pub(crate) fn fn_sortby(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let n = args.len();
         // Valid: 2, 3, 5, 7, ... (n==2 || n==3 || n>=5 with odd count)
@@ -312,87 +288,64 @@ impl<'a> Model<'a> {
             return CalcResult::Array(vec![]);
         }
 
-        let num_rows = data.len();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Axis {
+            Rows,
+            Columns,
+        }
 
-        // Collect sort keys: (flat key column, ascending)
+        let mut axis = None;
         let mut sort_keys: Vec<(Vec<ArrayNode>, bool)> = Vec::new();
-
-        // First key at args[1], optional order at args[2]
-        let key1 = match self.eval_to_array(&args[1], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-        let key1_flat = match extract_key_column(&key1, num_rows) {
-            Some(k) => k,
-            None => {
+        for pair in args[1..].chunks(2) {
+            let key = match self.eval_to_array(&pair[0], cell) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            let key_axis = if key.len() == data.len() && key.iter().all(|row| row.len() == 1) {
+                Axis::Rows
+            } else if key.len() == 1 && key[0].len() == data[0].len() {
+                Axis::Columns
+            } else {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
-                    "by_array1 must have the same number of rows as array".to_string(),
-                )
+                    "by_array must be a vector matching a dimension of array".to_string(),
+                );
+            };
+            if axis
+                .replace(key_axis)
+                .is_some_and(|previous| previous != key_axis)
+            {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "by_arrays must sort the same dimension".to_string(),
+                );
             }
-        };
-        let order1 = if n >= 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(v) => match v as i32 {
-                    1 => true,
-                    -1 => false,
-                    _ => {
+
+            let order = pair.get(1).map_or(CalcResult::EmptyArg, |arg| {
+                self.evaluate_node_in_context(arg, cell)
+            });
+            let ascending = match order {
+                CalcResult::EmptyArg => true,
+                value => match self.cast_to_number(value, cell).map(|n| n as i32) {
+                    Ok(1) => true,
+                    Ok(-1) => false,
+                    Ok(_) => {
                         return CalcResult::new_error(
                             Error::VALUE,
                             cell,
                             "sort_order must be 1 or -1".to_string(),
-                        )
+                        );
                     }
-                },
-                Err(e) => return e,
-            }
-        } else {
-            true
-        };
-        sort_keys.push((key1_flat, order1));
-
-        // Additional key/order pairs starting at args[3]
-        let mut i = 3;
-        while i < n {
-            let key = match self.eval_to_array(&args[i], cell) {
-                Ok(d) => d,
-                Err(e) => return e,
-            };
-            let key_flat = match extract_key_column(&key, num_rows) {
-                Some(k) => k,
-                None => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "by_array must have the same number of rows as array".to_string(),
-                    )
-                }
-            };
-            let ascending = if i + 1 < n {
-                match self.get_number(&args[i + 1], cell) {
-                    Ok(v) => match v as i32 {
-                        1 => true,
-                        -1 => false,
-                        _ => {
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "sort_order must be 1 or -1".to_string(),
-                            )
-                        }
-                    },
                     Err(e) => return e,
-                }
-            } else {
-                true
+                },
             };
-            sort_keys.push((key_flat, ascending));
-            i += 2;
+            sort_keys.push((key.into_iter().flatten().collect(), ascending));
         }
 
-        let mut row_indices: Vec<usize> = (0..num_rows).collect();
-        row_indices.sort_by(|&a, &b| {
+        let mut indices: Vec<usize> = (0..sort_keys[0].0.len()).collect();
+        indices.sort_by(|&a, &b| {
             for (keys, ascending) in &sort_keys {
                 let ord = sort_key_cmp(&keys[a], &keys[b], *ascending, cell);
                 if ord != Ordering::Equal {
@@ -402,7 +355,15 @@ impl<'a> Model<'a> {
             Ordering::Equal
         });
 
-        CalcResult::Array(row_indices.iter().map(|&r| data[r].clone()).collect())
+        if axis == Some(Axis::Columns) {
+            CalcResult::Array(
+                data.iter()
+                    .map(|row| indices.iter().map(|&c| row[c].clone()).collect())
+                    .collect(),
+            )
+        } else {
+            CalcResult::Array(indices.iter().map(|&r| data[r].clone()).collect())
+        }
     }
 
     // ── UNIQUE ────────────────────────────────────────────────────────────────
