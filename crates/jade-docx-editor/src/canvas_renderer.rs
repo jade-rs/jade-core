@@ -31139,7 +31139,11 @@ where
                 && lines.iter().any(|line| matches!(line.break_kind, LineBreakKind::Hard(_)))
         });
         let oversized_picture_break = manual_line_picture_borders
-            .filter(|_| widow_control_enabled && !first_line_positioned && first_border_flow.is_none())
+            .filter(|_| {
+                (widow_control_enabled || keep_lines_enabled)
+                    && !first_line_positioned
+                    && first_border_flow.is_none()
+            })
             .filter(|borders| {
                 let closing = borders
                     .outgoing
@@ -31181,13 +31185,18 @@ where
             && oversized_picture_break.is_none();
         let widow_control_enabled = widow_control_enabled && !before_content
             && oversized_picture_break.is_none();
+        let keep_lines_enabled = keep_lines_enabled && oversized_picture_break.is_none();
         let same_column_width = self
             .column_layout
             .widths
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
-        let keeps_fixed_bordered_prefix =
-            fixed_bordered_break && keep_lines_enabled && !after_leading_picture_break;
+        let manual_picture_fit = manual_line_picture_borders.is_some();
+        let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
+        // Use the destination-width fit for keepLines too. The generic
+        // keepLines advance measures the paragraph only at its current width.
+        let keeps_fixed_picture_bands =
+            fit_picture_borders && keep_lines_enabled && !after_leading_picture_break;
 
         // Keep the arena borrow independent of `self` while render helpers
         // continue mutating renderer state.
@@ -31454,7 +31463,7 @@ where
         let mut keep_lines_handled = first_line_positioned;
         if !keep_lines_handled
             && keep_lines_enabled
-            && !keeps_fixed_bordered_prefix
+            && !keeps_fixed_picture_bands
             && !self.pageless_mode
         {
             let bottom_limit = self.effective_body_bottom();
@@ -31551,15 +31560,13 @@ where
             && !keep_next_handled
             && force_break_before_line.is_none()
             && !self.pageless_mode
-            && (keeps_fixed_bordered_prefix
+            && (keeps_fixed_picture_bands
                 || single_fixed_bordered_prefix
                 || widow_control_enabled && widow_band_count > 1);
-        let manual_picture_fit = manual_line_picture_borders.is_some();
-        let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() > 1
             && rewrap_after_column_move
-            && (!keep_lines_enabled || keeps_fixed_bordered_prefix)
+            && (!keep_lines_enabled || keeps_fixed_picture_bands)
             && (!self.current_paragraph_keep_next || keep_next_stopped_by_break || manual_picture_fit)
             && !first_line_positioned
             && !reapply_facing_indent
@@ -31791,7 +31798,7 @@ where
             {
                 lines_fit += 1;
             }
-            let decision = if (keeps_fixed_bordered_prefix || single_fixed_bordered_prefix)
+            let decision = if (keeps_fixed_picture_bands || single_fixed_bordered_prefix)
                 && lines_fit < widow_band_count
             {
                 WidowOrphanDecision::MoveWholeParagraph

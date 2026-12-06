@@ -1039,18 +1039,20 @@ def picture_position_tab_break_variants(kind):
         )
     heights = {
         'line-edge-unequal': (179, 180), 'roomy-line': (245,),
+        'line-edge-keep-lines': (179, 180), 'line-edge-keep-lines-unkept': (178, 179),
         'line-edge-crossed': (179, 180),
         'line-edge-unequal-indent': (179, 180),
     }.get(kind, (178, 179) if equal_width_edge else (178,))
     references = {
         'line-edge': ('margin',), 'line-edge-indent': ('indent',),
         'line-edge-unequal': ('margin',), 'line-edge-unkept': ('margin',),
+        'line-edge-keep-lines': ('margin',), 'line-edge-keep-lines-unkept': ('margin',),
         'line-edge-crossed': ('margin',),
         'line-edge-unequal-indent': ('indent',),
     }.get(kind, ('margin', 'indent'))
     for (rule, align, mode, column, widths), reference, tab, height in product(
             profiles, references, ('center', 'right'), heights):
-        if equal_width_edge or kind in ('line-edge-unequal', 'line-edge-unequal-indent', 'line-edge-crossed'):
+        if equal_width_edge or kind in ('line-edge-unequal', 'line-edge-unequal-indent', 'line-edge-crossed', 'line-edge-keep-lines', 'line-edge-keep-lines-unkept'):
             profile = 'exact' if rule == 'exact' else 'minimum'
             name = f'word-windows-pic-ptab-{kind}-{profile}-{tab}-{height}'
             if equal_width_edge:
@@ -1070,6 +1072,8 @@ def generate_picture_position_tab_breaks(output, kind):
         'line-edge-indent': ('textWrapping', True),
         'line-edge-unkept': ('textWrapping', False),
         'line-edge-unequal': ('textWrapping', True),
+        'line-edge-keep-lines': ('textWrapping', True),
+        'line-edge-keep-lines-unkept': ('textWrapping', False),
         'line-edge-crossed': ('textWrapping', True),
         'line-edge-unequal-indent': ('textWrapping', True),
         'line-unkept': ('textWrapping', False),
@@ -1083,6 +1087,7 @@ def generate_picture_position_tab_breaks(output, kind):
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
             column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
+            keep_picture_lines=kind in ('line-edge-keep-lines', 'line-edge-keep-lines-unkept'),
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
             picture_side_indents=(240, 360) if reference == 'indent' else None,
             opening_tab_field_text='With pictures' if kind.endswith('-single') else 'With pictures ',
