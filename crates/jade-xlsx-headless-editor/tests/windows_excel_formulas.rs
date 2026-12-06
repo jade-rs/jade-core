@@ -1,0 +1,58 @@
+use jade_xlsx_headless_api::CellInput;
+use jade_xlsx_headless_editor::HeadlessWorkbook;
+
+#[test]
+fn rounding_arguments_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-formulas.xlsx"
+    ));
+}
+
+fn compare_formulas(bytes: &[u8]) {
+    const SHEET: &str = "Cases";
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
+    let rows = workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = (2..=rows)
+        .map(|row| workbook.cell(SHEET, &format!("B{row}")).unwrap())
+        .collect();
+    assert!(!expected.is_empty());
+
+    let edits: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            (
+                format!("C{}", index + 2),
+                CellInput::Formula(cell.formula.clone().expect("fixture formula")),
+            )
+        })
+        .collect();
+    workbook
+        .set_cells(SHEET, &edits)
+        .expect("calculate formulas");
+
+    let mismatches: Vec<_> = expected
+        .iter()
+        .zip(&edits)
+        .filter_map(|(expected, (address, _))| {
+            let actual = workbook.cell(SHEET, address).unwrap();
+            let numbers_match = match (actual.number, expected.number) {
+                (Some(actual), Some(expected)) => {
+                    (actual - expected).abs() <= 2e-14 * expected.abs().max(1.0)
+                }
+                (actual, expected) => actual == expected,
+            };
+            (!numbers_match || actual.kind != expected.kind || actual.text != expected.text).then(
+                || {
+                    format!(
+                        "{}: JADE {:?}, Excel {:?}",
+                        expected.formula.as_deref().unwrap(),
+                        (actual.kind, actual.number, actual.text),
+                        (expected.kind, expected.number, &expected.text)
+                    )
+                },
+            )
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
