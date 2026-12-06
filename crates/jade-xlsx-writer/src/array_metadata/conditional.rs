@@ -325,7 +325,7 @@ pub(super) fn append_dynamic(
         let Some(sheet) = package.part_str(&part)? else {
             return Ok(None);
         };
-        let Some(links) = worksheet_metadata_links(&sheet)? else {
+        let Some(links) = worksheet_metadata_links(&sheet, "cm")? else {
             return Ok(None);
         };
         if links

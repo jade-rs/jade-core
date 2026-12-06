@@ -67,11 +67,12 @@ impl<'a> Model<'a> {
         let text = DelimiterText::new(&text, ignore_case);
         let mut split = split_text(&text, columns, rows, ignore_empty, ignore_case);
         let Some(width) = split.iter().map(Vec::len).max() else {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "TEXTSPLIT produced no output".into(),
-            );
+            let error = if text.comparable().is_empty() {
+                Error::VALUE
+            } else {
+                Error::CALC
+            };
+            return CalcResult::new_error(error, cell, "TEXTSPLIT produced no output".into());
         };
         if let Some((error, message)) = check_array_size(split.len(), width) {
             return CalcResult::new_error(error, cell, message);
