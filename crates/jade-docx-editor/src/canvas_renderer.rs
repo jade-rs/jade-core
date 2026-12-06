@@ -31119,6 +31119,16 @@ where
             mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
         let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break;
         let widow_control_enabled = widow_control_enabled && !before_content;
+        let same_column_width = self
+            .column_layout
+            .widths
+            .windows(2)
+            .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
+        let fixed_picture_break = authored_picture_break
+            && auto_line_multiple.is_none()
+            && (mixed_picture_breaks || !same_column_width);
+        let keeps_fixed_picture_prefix =
+            fixed_picture_break && keep_lines_enabled && !after_leading_picture_break;
 
         // Keep the arena borrow independent of `self` while render helpers
         // continue mutating renderer state.
@@ -31383,7 +31393,11 @@ where
         // on one page. This is stronger than widow/orphan control, so when it
         // forces a page advance we skip the widow split logic below.
         let mut keep_lines_handled = first_line_positioned;
-        if !keep_lines_handled && keep_lines_enabled && !self.pageless_mode {
+        if !keep_lines_handled
+            && keep_lines_enabled
+            && !keeps_fixed_picture_prefix
+            && !self.pageless_mode
+        {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             let full_body_height = (bottom_limit - self.effective_body_top()).max(0.0);
@@ -31471,23 +31485,15 @@ where
                 }
             }
         }
-        let fixed_picture_break =
-            mixed_picture_breaks && authored_picture_break && auto_line_multiple.is_none();
         let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
-            && widow_control_enabled
             && !self.pageless_mode
-            && widow_band_count > 1;
-        let same_column_width = self
-            .column_layout
-            .widths
-            .windows(2)
-            .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
+            && (keeps_fixed_picture_prefix || widow_control_enabled && widow_band_count > 1);
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() > 1
             && rewrap_after_column_move
-            && !keep_lines_enabled
+            && (!keep_lines_enabled || keeps_fixed_picture_prefix)
             && (!self.current_paragraph_keep_next || keep_next_stopped_by_break)
             && !first_line_positioned
             && !reapply_facing_indent
@@ -31529,6 +31535,7 @@ where
                     || can_probe_unequal_columns
                         && widow_control_enabled
                         && lines.len() == 1)
+                    && !fixed_picture_break
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
                     && self.column_layout.count() > 1
@@ -31718,7 +31725,12 @@ where
             {
                 lines_fit += 1;
             }
-            match resolve_widow_orphan_decision(widow_band_count, lines_fit) {
+            let decision = if keeps_fixed_picture_prefix && lines_fit < widow_band_count {
+                WidowOrphanDecision::MoveWholeParagraph
+            } else {
+                resolve_widow_orphan_decision(widow_band_count, lines_fit)
+            };
+            match decision {
                 WidowOrphanDecision::MoveWholeParagraph => {
                     // If the next page cannot hold two lines, a move cannot
                     // prevent the orphan. Word starts on the current page.
