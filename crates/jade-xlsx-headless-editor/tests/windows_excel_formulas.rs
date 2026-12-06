@@ -486,6 +486,13 @@ fn windows_excel_rank_reference() {
     ));
 }
 
+#[test]
+fn windows_excel_pivotby_multivalue_sort() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-multivalue-sort.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
