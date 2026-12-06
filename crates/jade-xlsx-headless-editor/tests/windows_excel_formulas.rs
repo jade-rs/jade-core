@@ -535,6 +535,13 @@ fn windows_excel_pivotby_generated_headings() {
     ));
 }
 
+#[test]
+fn windows_excel_unique_canonical() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unique-canonical.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
