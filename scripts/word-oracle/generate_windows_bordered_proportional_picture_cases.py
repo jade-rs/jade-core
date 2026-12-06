@@ -1163,8 +1163,9 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 def picture_position_tab_flow_control_variants(kind):
     special_spaces = {
-        'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0'), ('en', '\u2002')),
-        'kept-flow-wide-last-typographic-spaces': (('em', '\u2003'), ('thin', '\u2009')),
+        'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0' * 3), ('en', '\u2002' * 3)),
+        'kept-flow-wide-last-typographic-spaces': (('em', '\u2003' * 3), ('thin', '\u2009' * 3)),
+        'kept-flow-space-controls': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
     }.get(kind)
     if special_spaces is not None:
         for flow, height, (label, blank) in product(('column', 'page'), (178, 196), special_spaces):
@@ -1172,7 +1173,7 @@ def picture_position_tab_flow_control_variants(kind):
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
                 (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
-                'center', 'margin', flow, 'With pictures' + blank * 3, True, True,
+                    'center', 'margin', flow, 'With pictures' + blank, True, True,
             )
         return
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
@@ -1251,6 +1252,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-blank-length',
         'kept-flow-wide-last-room-blank-length', 'kept-flow-wide-last-indent',
         'kept-flow-wide-last-unicode-spaces', 'kept-flow-wide-last-typographic-spaces',
+        'kept-flow-space-controls',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
