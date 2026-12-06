@@ -477,13 +477,8 @@ impl<'a> Model<'a> {
 
     /// `=FILTER(array, include, [if_empty])`
     ///
-    /// Returns only the rows of array where the corresponding include value is truthy.
-    ///   * include  – a column vector of booleans/numbers with the same height as array
-    ///   * if_empty – value returned when no rows pass the filter (default: #CALC! error)
-    ///
-    /// Note: include must be a range reference or inline array containing boolean/numeric
-    /// values. For comparison-based filtering (e.g. A1:A5>3) store the comparison result
-    /// in a helper column first.
+    /// A column mask selects rows and a row mask selects columns.
+    /// Returns if_empty, or #CALC! when omitted, if no entries match.
     pub(crate) fn fn_filter(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() < 2 || args.len() > 3 {
             return CalcResult::new_args_number_error(cell);
@@ -501,68 +496,39 @@ impl<'a> Model<'a> {
         let num_rows = data.len();
         let num_cols = data[0].len();
 
-        let include = match self.eval_to_array(&args[1], cell) {
+        let include = self.evaluate_node_in_context(&args[1], cell);
+        if matches!(include, CalcResult::EmptyArg) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "FILTER requires an include argument".to_string(),
+            );
+        }
+        let include = match self.array_from_result(include, cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
 
-        // Strings and errors are invalid as include mask elements.
-        // Strings → #VALUE!; errors → propagate the error.
-        for row in &include {
-            for node in row {
-                match node {
-                    ArrayNode::Boolean(_) | ArrayNode::Number(_) | ArrayNode::Empty => {}
-                    ArrayNode::String(_) => {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "include array must contain numbers or booleans".to_string(),
-                        );
-                    }
-                    ArrayNode::Error(e) => {
-                        return CalcResult::new_error(
-                            e.clone(),
-                            cell,
-                            "include array contains an error".to_string(),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Determine whether we are filtering rows or columns
-        let include_flat: Vec<bool>;
-        let filter_rows: bool;
-
-        if include.len() == num_rows && include[0].len() == 1 {
-            // Column vector — filter rows
-            include_flat = include
-                .iter()
-                .map(|row| array_node_is_truthy(&row[0]))
-                .collect();
-            filter_rows = true;
-        } else if include.len() == 1 && include[0].len() == num_rows {
-            // Row vector with length == num_rows — also filter rows
-            include_flat = include[0].iter().map(array_node_is_truthy).collect();
-            filter_rows = true;
-        } else if include.len() == 1 && include[0].len() == num_cols {
-            // Row vector — filter columns
-            include_flat = include[0].iter().map(array_node_is_truthy).collect();
-            filter_rows = false;
-        } else if include.len() == num_cols && include[0].len() == 1 {
-            // Column vector with length == num_cols — filter columns
-            include_flat = include
-                .iter()
-                .map(|row| array_node_is_truthy(&row[0]))
-                .collect();
-            filter_rows = false;
+        let filter_rows = if include.len() == num_rows && include.iter().all(|row| row.len() == 1) {
+            true
+        } else if matches!(include.as_slice(), [row] if row.len() == num_cols) {
+            false
         } else {
             return CalcResult::new_error(
                 Error::VALUE,
                 cell,
                 "include array dimensions must match array rows or columns".to_string(),
             );
-        }
+        };
+        let include_flat = match include
+            .iter()
+            .flatten()
+            .map(|node| self.cast_to_bool(array_node_to_calc_result(node, cell), cell))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(mask) => mask,
+            Err(error) => return error,
+        };
 
         let filtered: Vec<Vec<ArrayNode>> = if filter_rows {
             data.into_iter()
@@ -583,18 +549,40 @@ impl<'a> Model<'a> {
         let is_empty_result = filtered.is_empty() || filtered.first().is_none_or(|r| r.is_empty());
 
         if is_empty_result {
-            if args.len() >= 3 {
-                let empty_val = self.evaluate_node_in_context(&args[2], cell);
-                match empty_val {
-                    CalcResult::EmptyArg => CalcResult::new_error(
-                        Error::CALC,
+            let mut value = args.get(2).map_or(CalcResult::EmptyArg, |fallback| {
+                self.evaluate_node_in_context(fallback, cell)
+            });
+            if matches!(value, CalcResult::EmptyArg) {
+                return CalcResult::new_error(
+                    Error::CALC,
+                    cell,
+                    "No data returned by FILTER".to_string(),
+                );
+            }
+            if let CalcResult::Range { left, right } = value {
+                if left.sheet != right.sheet {
+                    return CalcResult::new_error(
+                        Error::VALUE,
                         cell,
-                        "No data returned by FILTER".to_string(),
-                    ),
-                    v => CalcResult::Array(vec![vec![calc_result_to_array_node(v)]]),
+                        "FILTER if_empty must refer to a single sheet".to_string(),
+                    );
                 }
+                if left == right {
+                    value = self.evaluate_cell(left);
+                } else {
+                    let rows = (i64::from(right.row) - i64::from(left.row) + 1).max(0) as usize;
+                    let cols =
+                        (i64::from(right.column) - i64::from(left.column) + 1).max(0) as usize;
+                    if let Some((error, message)) = super::check_array_size(rows, cols) {
+                        return CalcResult::new_error(error, cell, message);
+                    }
+                    return CalcResult::Array(self.evaluate_range(left, right));
+                }
+            }
+            if matches!(value, CalcResult::EmptyCell) {
+                CalcResult::Number(0.0)
             } else {
-                CalcResult::new_error(Error::CALC, cell, "No data returned by FILTER".to_string())
+                value
             }
         } else {
             CalcResult::Array(filtered)
