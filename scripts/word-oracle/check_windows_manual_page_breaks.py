@@ -2025,6 +2025,7 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-line',
         'ptab-roomy-line',
         'ptab-page',
+        'ptab-page-unkept', 'ptab-page-single',
     )
 )
 
@@ -2183,6 +2184,10 @@ def check_bordered_proportional_pictures(
          (case for case, *_ in picture_position_tab_break_variants('roomy-line'))),
         ('proportional-picture-border-mix-ptab-page', '5258acd8f8b3280787f71e894481754875dbaaefce723598dbe6a886bfb377d6',
          (case for case, *_ in picture_position_tab_break_variants('page'))),
+        ('proportional-picture-border-mix-ptab-page-single', '53ce4af18f65fa28e994f7b038545b9ae9ba28eeb068f7b750fc47585d785301',
+         (case for case, *_ in picture_position_tab_break_variants('page-single'))),
+        ('proportional-picture-border-mix-ptab-page-unkept', '022c5f32994dd79a8306c31b551e46aed8a6b78238fa0895b6e650a3338cc9d5',
+         (case for case, *_ in picture_position_tab_break_variants('page-unkept'))),
         ("proportional-picture-border-mix-spaced-tab-text", "1eca747c4eac36382abf96d10edc6006a7a97e459d0e031b55bd27b8767b7782",
          (case for case, *_ in fixed_picture_spaced_tab_variants())),
         ("proportional-picture-border-mix-signed-picture", "95a2f0356f2916cf81b809b19cec9645a947a18470d3de0d753c4b1205cd4f08",
