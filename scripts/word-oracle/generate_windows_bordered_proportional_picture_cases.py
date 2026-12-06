@@ -1192,15 +1192,21 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-space-controls': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
         'kept-flow-center-indent': (('en-nbsp', '\u2002\u00a0\u2002'), ('nbsp-en', '\u00a0\u2002\u00a0')),
         'kept-flow-center-ascii-mix': (('en-space', ' \u2002 '), ('thin-nbsp', ' \u2009\u00a0')),
+        'kept-flow-left-space-mix': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
+        'kept-flow-right-ascii-mix': (('en-space', ' \u2002 '), ('thin-nbsp', ' \u2009\u00a0')),
     }.get(kind)
     if special_spaces is not None:
         reference = 'indent' if kind == 'kept-flow-center-indent' else 'margin'
+        tab = {
+            'kept-flow-left-space-mix': 'left',
+            'kept-flow-right-ascii-mix': 'right',
+        }.get(kind, 'center')
         for flow, height, (label, blank) in product(('column', 'page'), (178, 196), special_spaces):
             name = f'word-windows-pic-ptab-{kind}-{flow}-{height}-{label}'
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
                 (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
-                'center', reference, flow, 'With pictures' + blank, True, True,
+                tab, reference, flow, 'With pictures' + blank, True, True,
             )
         return
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
@@ -1280,6 +1286,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-wide-last-room-blank-length', 'kept-flow-wide-last-indent',
         'kept-flow-wide-last-unicode-spaces', 'kept-flow-wide-last-typographic-spaces',
         'kept-flow-space-controls', 'kept-flow-center-indent', 'kept-flow-center-ascii-mix',
+        'kept-flow-left-space-mix', 'kept-flow-right-ascii-mix',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
