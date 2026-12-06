@@ -845,6 +845,19 @@ def no_widow_fixed_picture_break_variants():
         yield (name,seed,mode,height), widths, (640,rule), (), kinds, True
 
 
+def repeated_fixed_picture_column_break_variants():
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('stepped',(4440,4560,7440)), ('wide-equal',(7440,7440,7440)))
+    for (rule,align,mode), (layout,widths), height, placement in product(
+        profiles, layouts, (160,178), ('adjacent','separated'),
+    ):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,'32',align,'28',mode,layout,placement,'repeat-column',str(height)))
+        separated = (('leading','column'),('between','column'),('closing','column')) if placement=='separated' else ()
+        yield (name,seed,mode,height), widths, (640,rule), separated, None if separated else ('column',)*3, False
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
