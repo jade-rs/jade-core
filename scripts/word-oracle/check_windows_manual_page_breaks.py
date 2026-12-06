@@ -2028,6 +2028,7 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
         consecutive_equal_picture_column_border_variants,
         alternating_picture_break_variants, mixed_picture_break_variants, small_picture_border_variants,
         separated_picture_break_variants,
+        fixed_bordered_text_column_break_variants,
         keep_next_fixed_picture_break_position_variants,
         keep_next_fixed_picture_break_variants,
         repeated_fixed_picture_column_break_variants,
@@ -2242,15 +2243,27 @@ def check_bordered_proportional_pictures(output_dir, native_executable, system_f
             independent_print_layout=True, compare_vector_shapes=compare_bordered_picture_bounds,
         )
 
+    check_capture(
+        CAPTURE_ROOT / 'proportional-picture-border-mix-plain-keep-next' / f'word-{WORD_VERSION}.zip',
+        '5cfc526e434bce8331026b1266d45543902e9d81f3ae2a472d576a8493c75561',
+        {case[0] for case, *_ in fixed_bordered_text_column_break_variants()}, output_dir, native_executable,
+        system_fonts, ('--without-page-image',), page_size_tolerance=.05,
+        independent_print_layout=True, compare_vector_shapes=compare_bordered_paragraph_rules,
+    )
+
 
 def compare_bordered_picture_bounds(word_pdf, native_pdf, fixture):
-    from compare_windows_borders import compare as compare_border_geometry
-    from generate_windows_bordered_proportional_picture_cases import BORDER_INK
-
     compare_facing_picture_bounds(
         word_pdf, native_pdf, fixture, raster_grid=True, pictures_per_page=None,
         total_pictures=2, allow_transparent_padding=True, grid_edge_tolerance=.06,
     )
+    compare_bordered_paragraph_rules(word_pdf, native_pdf, fixture)
+
+
+def compare_bordered_paragraph_rules(word_pdf, native_pdf, fixture):
+    from compare_windows_borders import compare as compare_border_geometry
+    from generate_windows_bordered_proportional_picture_cases import BORDER_INK
+
     pages = compare_border_geometry(
         word_pdf, native_pdf, ink=tuple(channel / 255 for channel in bytes.fromhex(BORDER_INK)),
         allow_raster=True,
