@@ -157,114 +157,200 @@ impl<'a> Model<'a> {
     // ── SORT ──────────────────────────────────────────────────────────────────
 
     /// `=SORT(array, [sort_index], [sort_order], [by_col])`
-    ///
-    /// Returns the array sorted by the given column (or row when by_col=TRUE).
-    ///   * sort_index – 1-based column/row index to sort by (default 1)
-    ///   * sort_order – 1 = ascending, -1 = descending (default 1)
-    ///   * by_col     – FALSE = sort rows, TRUE = sort columns (default FALSE)
     pub(crate) fn fn_sort(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() || args.len() > 4 {
             return CalcResult::new_args_number_error(cell);
         }
+        self.sort_array(args, cell).unwrap_or_else(|error| error)
+    }
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
+    fn sort_array(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<CalcResult, CalcResult> {
+        let source = self.evaluate_node_in_context(&args[0], cell);
+        let data = match source {
+            CalcResult::EmptyCell => vec![vec![ArrayNode::Empty]],
+            source => self.array_from_result(source, cell)?,
         };
-
         if data.is_empty() || data[0].is_empty() {
-            return CalcResult::Array(vec![]);
+            return Ok(CalcResult::Array(vec![]));
         }
 
-        let num_rows = data.len();
-        let num_cols = data[0].len();
+        let indices = self.sort_option_values(args.get(1), cell)?;
+        let orders = self.sort_option_values(args.get(2), cell)?;
+        if orders.len() != 1 && orders.len() != indices.len() {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "SORT needs one order or an order for each sort index".to_string(),
+            ));
+        }
+        let sort_orders = orders
+            .into_iter()
+            .map(|order| match order.floor() as i32 {
+                1 => Ok(true),
+                -1 => Ok(false),
+                _ => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "SORT order must be 1 or -1".to_string(),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let sort_index: usize = if args.len() >= 2 {
-            match self.get_number(&args[1], cell) {
-                Ok(n) => {
-                    let n = n as i64;
-                    if n < 1 {
-                        return CalcResult::new_error(
+        let sort_keys = indices
+            .into_iter()
+            .zip(sort_orders.into_iter().cycle())
+            .map(|(index, ascending)| {
+                (index as usize)
+                    .checked_sub(1)
+                    .map(|index| (index, ascending))
+                    .ok_or_else(|| {
+                        CalcResult::new_error(
                             Error::VALUE,
                             cell,
-                            "sort_index must be >= 1".to_string(),
-                        );
+                            "SORT index is outside the array".to_string(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let last_key = sort_keys.iter().map(|&(index, _)| index).max().unwrap_or(0);
+        let sort_positions = |by_col| {
+            let (item_count, key_count) = if by_col {
+                (data[0].len(), data.len())
+            } else {
+                (data.len(), data[0].len())
+            };
+            if last_key >= key_count {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "SORT index is outside the array".to_string(),
+                ));
+            }
+            let mut positions = (0..item_count).collect::<Vec<_>>();
+            positions.sort_by(|&a, &b| {
+                for &(key, ascending) in &sort_keys {
+                    let (first, second) = if by_col {
+                        (&data[key][a], &data[key][b])
+                    } else {
+                        (&data[a][key], &data[b][key])
+                    };
+                    let order = sort_key_cmp(first, second, ascending, cell);
+                    if order != Ordering::Equal {
+                        return order;
                     }
-                    n as usize
                 }
-                Err(e) => return e,
-            }
-        } else {
-            1
-        };
-
-        let ascending: bool = if args.len() >= 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(n) => match n as i32 {
-                    1 => true,
-                    -1 => false,
-                    _ => {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "sort_order must be 1 or -1".to_string(),
-                        );
-                    }
-                },
-                Err(e) => return e,
-            }
-        } else {
-            true
-        };
-
-        let by_col: bool = if args.len() >= 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(b) => b,
-                Err(e) => return e,
-            }
-        } else {
-            false
-        };
-
-        if !by_col {
-            // Sort rows by column sort_index
-            if sort_index > num_cols {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "sort_index exceeds array width".to_string(),
-                );
-            }
-            let key_col = sort_index - 1;
-
-            let mut row_indices: Vec<usize> = (0..num_rows).collect();
-            row_indices.sort_by(|&a, &b| {
-                sort_key_cmp(&data[a][key_col], &data[b][key_col], ascending, cell)
+                Ordering::Equal
             });
+            Ok(positions)
+        };
 
-            CalcResult::Array(row_indices.iter().map(|&r| data[r].clone()).collect())
-        } else {
-            // Sort columns by row sort_index
-            if sort_index > num_rows {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "sort_index exceeds array height".to_string(),
-                );
+        let by_col = self.evaluate_sort_argument(args.get(3), cell);
+        let by_col = match by_col {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            CalcResult::Range { left, right } => {
+                let rows = (right.row - left.row + 1) as usize;
+                let columns = (right.column - left.column + 1) as usize;
+                if let Some((error, message)) = super::check_array_size(rows, columns) {
+                    return Err(CalcResult::new_error(error, cell, message));
+                }
+                CalcResult::Array(self.evaluate_range(left, right))
             }
-            let key_row = sort_index - 1;
-
-            let mut col_indices: Vec<usize> = (0..num_cols).collect();
-            col_indices.sort_by(|&a, &b| {
-                sort_key_cmp(&data[key_row][a], &data[key_row][b], ascending, cell)
-            });
-
-            CalcResult::Array(
-                data.iter()
-                    .map(|row| col_indices.iter().map(|&c| row[c].clone()).collect())
-                    .collect(),
-            )
+            value => value,
+        };
+        if let CalcResult::Array(controls) = by_col {
+            // Excel retains control errors and returns the top-left sorted value in the
+            // first successful position. Other positions have no nested array result.
+            let mut returned_value = false;
+            let result = controls
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|control| {
+                            let control = array_node_to_calc_result(control, cell);
+                            let by_col = match self.cast_to_bool(control, cell) {
+                                Ok(by_col) if !returned_value => by_col,
+                                Ok(_) => return ArrayNode::Error(Error::VALUE),
+                                Err(error) => return calc_result_to_array_node(error),
+                            };
+                            match sort_positions(by_col) {
+                                Ok(positions) => {
+                                    returned_value = true;
+                                    if by_col {
+                                        data[0][positions[0]].clone()
+                                    } else {
+                                        data[positions[0]][0].clone()
+                                    }
+                                }
+                                Err(error) => calc_result_to_array_node(error),
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            return Ok(CalcResult::Array(result));
         }
+
+        let by_col = self.cast_to_bool(by_col, cell)?;
+        let positions = sort_positions(by_col)?;
+        let sorted = if by_col {
+            data.iter()
+                .map(|row| positions.iter().map(|&index| row[index].clone()).collect())
+                .collect()
+        } else {
+            positions.iter().map(|&index| data[index].clone()).collect()
+        };
+        Ok(CalcResult::Array(sorted))
+    }
+
+    fn evaluate_sort_argument(
+        &mut self,
+        arg: Option<&Node>,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        arg.map_or(CalcResult::EmptyArg, |node| {
+            self.evaluate_node_in_context(node, cell)
+        })
+    }
+
+    fn sort_option_values(
+        &mut self,
+        arg: Option<&Node>,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<f64>, CalcResult> {
+        let value = self.evaluate_sort_argument(arg, cell);
+        if matches!(value, CalcResult::EmptyArg) {
+            return Ok(vec![1.0]);
+        }
+        let shape_error = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "SORT index and order must be scalars or one-dimensional vectors".to_string(),
+            )
+        };
+        if let CalcResult::Range { left, right } = &value {
+            if left.sheet != right.sheet || left.row != right.row && left.column != right.column {
+                return Err(shape_error());
+            }
+            let rows = (right.row - left.row + 1) as usize;
+            let columns = (right.column - left.column + 1) as usize;
+            if let Some((error, message)) = super::check_array_size(rows, columns) {
+                return Err(CalcResult::new_error(error, cell, message));
+            }
+        }
+        let array = self.array_from_result(value, cell)?;
+        if array.first().is_none_or(Vec::is_empty) || array.len() > 1 && array[0].len() > 1 {
+            return Err(shape_error());
+        }
+        array
+            .iter()
+            .flatten()
+            .map(|node| self.cast_to_number(array_node_to_calc_result(node, cell), cell))
+            .collect()
     }
 
     // ── SORTBY ────────────────────────────────────────────────────────────────
