@@ -870,6 +870,18 @@ def keep_next_fixed_picture_break_variants():
         yield (name,seed,mode,height), widths, (640,rule), kinds
 
 
+def keep_next_fixed_picture_break_position_variants():
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('stepped',(4440,4560,7440)), ('wide-start',(7440,4440,4560)))
+    for (rule,align,mode), (layout,widths), height, position in product(
+        profiles, layouts, (166,184), ('before-first-picture','closing'),
+    ):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,'32',align,'28',mode,layout,'keep-next-edge',('pre-pic' if position=='before-first-picture' else position),'column',str(height)))
+        yield (name,seed,mode,height), widths, (640,rule), position
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
