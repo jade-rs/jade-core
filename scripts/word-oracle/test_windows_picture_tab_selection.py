@@ -33,6 +33,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'positional-picture', 'positional-indent',
             'ptab-column-spaces', 'ptab-column-unkept',
             'ptab-line',
+            'ptab-line-edge',
             'ptab-line-unkept', 'ptab-line-single',
             'ptab-roomy-line',
             'ptab-page',

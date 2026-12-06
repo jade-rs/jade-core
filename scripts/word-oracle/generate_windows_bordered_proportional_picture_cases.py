@@ -1028,15 +1028,20 @@ def picture_position_tab_break_variants(kind):
         ('exact', 'top', 'box', 'start', (7440, 4440, 4560)),
         ('atLeast', 'center', 'join-after', 'middle', (4440, 7440, 4560)),
     )
-    if kind == 'roomy-line':
+    if kind in ('roomy-line', 'line-edge'):
         profiles = (
             ('exact', 'top', 'box', 'exact', (7440, 4440, 4560)),
             ('atLeast', 'center', 'join-after', 'minimum', (7440, 4440, 4560)),
         )
-    height = 245 if kind == 'roomy-line' else 178
-    for (rule, align, mode, column, widths), reference, tab in product(
-            profiles, ('margin', 'indent'), ('center', 'right')):
-        name = f'word-windows-pic-ptab-{kind}-{column}-{reference}-{tab}'
+    heights = {'roomy-line': (245,), 'line-edge': (178, 179)}.get(kind, (178,))
+    references = ('margin',) if kind == 'line-edge' else ('margin', 'indent')
+    for (rule, align, mode, column, widths), reference, tab, height in product(
+            profiles, references, ('center', 'right'), heights):
+        if kind == 'line-edge':
+            name = f'word-windows-pic-ptab-{kind}-{column}-{tab}-{height}'
+            widths = (7440, 7440, 7440)
+        else:
+            name = f'word-windows-pic-ptab-{kind}-{column}-{reference}-{tab}'
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
         yield (name, seed, mode, height), widths, (640, rule), reference, tab
 
@@ -1046,6 +1051,7 @@ def generate_picture_position_tab_breaks(output, kind):
         'column-spaces': ('column', True),
         'column-unkept': ('column', False),
         'line': ('textWrapping', True),
+        'line-edge': ('textWrapping', True),
         'line-unkept': ('textWrapping', False),
         'line-single': ('textWrapping', True),
         'roomy-line': ('textWrapping', True),
