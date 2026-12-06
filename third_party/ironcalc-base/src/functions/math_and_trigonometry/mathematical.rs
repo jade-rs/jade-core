@@ -333,6 +333,7 @@ impl<'a> Model<'a> {
     /// - **Node::ReferenceKind args**: Similar to ranges, conversions are not performed on the evaulated value of the
     ///   referenced cell and errors are propagated.
     /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
+    ///
     /// Arrays follow the same non-numeric and error rules as ranges.
     pub(crate) fn fn_product(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
