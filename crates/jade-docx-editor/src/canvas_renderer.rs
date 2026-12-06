@@ -31124,9 +31124,7 @@ where
             .widths
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
-        let fixed_picture_break = authored_picture_break
-            && auto_line_multiple.is_none()
-            && (mixed_picture_breaks || !same_column_width);
+        let fixed_picture_break = authored_picture_break && auto_line_multiple.is_none();
         let keeps_fixed_picture_prefix =
             fixed_picture_break && keep_lines_enabled && !after_leading_picture_break;
 
