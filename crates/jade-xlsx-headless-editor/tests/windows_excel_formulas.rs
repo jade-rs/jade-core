@@ -197,6 +197,13 @@ fn rounding_at_numeric_boundaries_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn integer_division_boundaries_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
