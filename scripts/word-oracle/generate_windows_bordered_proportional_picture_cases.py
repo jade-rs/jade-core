@@ -244,6 +244,18 @@ def alternating_picture_break_variants():
             yield (name, seed, mode, 188), where, kinds
 
 
+def equal_column_mixed_picture_break_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for (count, layout), where, mode, height, kinds in product(
+        ((2, 'wide-columns'), (3, 'three-columns')),
+        ('leading', 'between', 'closing'), ('box', 'join-before', 'join-after'),
+        (168, 205), (('column', 'page'), ('page', 'column')),
+    ):
+        order = '-'.join(kinds)
+        name = f'word-windows-picture-equal-{count}-{mode}-{where}-{order}-{height}'
+        yield (name, seed, mode, height), layout, where, kinds
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
