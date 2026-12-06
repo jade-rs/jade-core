@@ -296,6 +296,44 @@ fn a_spill_error_uses_its_own_rich_metadata_and_clears_it_when_replaced() {
 }
 
 #[test]
+fn a_missing_spill_record_is_added_after_the_existing_native_calc_record() {
+    let original = include_bytes!("../../../public/fixtures/windows-excel-textsplit.xlsx");
+    let calc_metadata = |bytes: &[u8]| {
+        jade_xlsx_reader::rich_value_error::value_error_metadata(
+            &OpcPackage::open(bytes).expect("open"),
+            "xl/workbook.xml",
+        )
+        .expect("read error metadata")
+    };
+    assert_eq!(
+        calc_metadata(original).into_iter().collect::<Vec<_>>(),
+        [(1, "#CALC!")]
+    );
+
+    let written = write_cached_values(
+        original,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![update("B2", CachedValue::Error("#SPILL!".into()))],
+        }],
+        false,
+    )
+    .expect("refresh");
+    assert_eq!(
+        calc_metadata(&written).into_iter().collect::<Vec<_>>(),
+        [(1, "#CALC!"), (2, "#SPILL!")]
+    );
+    let workbook = read_xlsx(&written).expect("read both cached errors");
+    for (address, error) in [("B2", "#SPILL!"), ("B79", "#CALC!")] {
+        let cell = workbook.sheets[0]
+            .cell_at(CellRef::parse(address).unwrap())
+            .unwrap();
+        assert!(cell.formula.is_some());
+        assert_eq!(cell.value, CellValue::Error(error.into()));
+    }
+}
+
+#[test]
 fn cells_without_formulas_and_untouched_cells_do_not_move() {
     let (original, written) = write(vec![
         // A1 has no formula: refreshing a cached value must not touch it.
