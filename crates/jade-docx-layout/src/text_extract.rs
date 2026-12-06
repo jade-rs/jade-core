@@ -270,13 +270,8 @@ impl SectionLayoutGeometry {
         let content_bottom_y =
             (page_height - points_to_px(margin_bottom_pt)).max(content_top_y + 1.0);
         let columns = section
-            .and_then(|properties| properties.columns.as_ref())
-            .or_else(|| {
-                document
-                    .default_section
-                    .as_ref()
-                    .and_then(|properties| properties.columns.as_ref())
-            });
+            .or(document.default_section.as_ref())
+            .and_then(|properties| properties.columns.as_ref());
 
         Self {
             page_width,
@@ -5821,6 +5816,28 @@ mod tests {
             .map(|line| (line.page, line.text.as_str()))
             .collect();
         assert_eq!(lines, [(1, "AB"), (2, "天"), (2, "地")]);
+    }
+
+    #[test]
+    fn omitted_section_columns_do_not_take_columns_from_the_final_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Final</w:t></w:r></w:p>
+                <w:sectPr><w:cols w:num="2"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let first = SectionLayoutGeometry::resolve(
+            &document,
+            document.sections[0].properties.as_ref(),
+            1,
+        );
+        let final_section =
+            SectionLayoutGeometry::resolve(&document, document.default_section.as_ref(), 2);
+        assert_eq!(first.column_layout.len(), 1);
+        assert_eq!(final_section.column_layout.len(), 2);
     }
 
     #[test]

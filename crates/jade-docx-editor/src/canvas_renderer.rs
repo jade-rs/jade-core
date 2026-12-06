@@ -22580,13 +22580,8 @@ where
         document: &'a Document,
     ) -> Option<&'a SectionColumns> {
         section_props
+            .or(document.default_section.as_ref())
             .and_then(|props| props.columns.as_ref())
-            .or_else(|| {
-                document
-                    .default_section
-                    .as_ref()
-                    .and_then(|props| props.columns.as_ref())
-            })
     }
 
     fn resolve_section_doc_grid<'a>(
@@ -81022,6 +81017,30 @@ mod tests {
         assert!(!first.lines[0].vertical);
         assert_eq!(last.lines.len(), 2);
         assert!(last.lines.iter().all(|line| line.vertical));
+    }
+
+    #[test]
+    fn omitted_section_columns_do_not_take_columns_from_the_final_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:textDirection w:val="tbRl"/></w:sectPr></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>
+                <w:p><w:r><w:t>乙</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/><w:cols w:num="2"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
+
+        let painted = painted_at(&painter.ops(), &["甲"]);
+        assert_eq!(painted.len(), 1);
+        let right_margin = renderer.page_width - renderer.margin_right;
+        assert!(painted[0].1 > right_margin - points_to_px(24.0), "{painted:?}");
+        assert_eq!(renderer.column_layout.count(), 2);
     }
 
     #[test]
