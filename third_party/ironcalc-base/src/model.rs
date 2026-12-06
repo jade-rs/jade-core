@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
 
 use crate::expressions::parser::static_analysis::{
-    add_implicit_intersection, run_static_analysis_on_node,
+    add_implicit_intersection, needs_excel_array_persistence, run_static_analysis_on_node,
 };
 use crate::{
     calc_result::{CalcResult, Range},
@@ -2716,6 +2716,9 @@ impl<'a> Model<'a> {
         };
         let formula = self.formula_without_prefix(formula).unwrap_or(formula);
         let node = self.parser.parse(formula, &context);
+        if needs_excel_array_persistence(&node) {
+            return Ok(true);
+        }
         let mut intersected = node.clone();
         add_implicit_intersection(&mut intersected, true);
         if !matches!(
