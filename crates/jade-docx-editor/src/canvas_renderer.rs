@@ -34712,15 +34712,15 @@ where
                         {
                             return None;
                         }
-                        let scale = crate::draw_command::executor::windows_pdf_text::inline_picture_advance_scale(
+                        let origins = crate::draw_command::executor::windows_pdf_text::inline_picture_print_origins(
                             &context,
                             text,
                             &text_style,
+                            steps.iter().map(|step| step.x_offset),
                         )?;
-                        let first = steps.first()?.x_offset;
                         let mut print_steps = steps.to_vec();
-                        for step in &mut print_steps {
-                            step.x_offset = first + (step.x_offset - first) * scale;
+                        for (step, x) in print_steps.iter_mut().zip(origins) {
+                            step.x_offset = x;
                         }
                         Some(print_steps)
                     });
