@@ -204,6 +204,13 @@ fn integer_division_boundaries_match_windows_excel() {
     ));
 }
 
+#[test]
+fn arithmetic_and_power_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arithmetic.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
