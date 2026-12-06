@@ -1,4 +1,90 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
+
+fn excel_lowercase_chars(text: &str) -> impl Iterator<Item = (usize, char, char)> + '_ {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (offset, original) = chars.next()?;
+        let lower = match original {
+            'Σ' if chars.peek().is_none_or(|(_, next)| {
+                matches!(
+                    *next,
+                    '\t' | '\n' | '\r'
+                        | ' '..='\''
+                        | '+'..='/'
+                        | ':'..='@'
+                        | '['..=']'
+                        | '_'
+                        | '{'..='}'
+                )
+            }) =>
+            {
+                'ς'
+            }
+            'K' | 'ẞ' => original,
+            other => other.to_lowercase().next().unwrap_or(other),
+        };
+        Some((offset, original, lower))
+    })
+}
+
+pub(super) fn excel_lowercase(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    excel_lowercase_chars(text)
+        .map(|(_, _, lower)| lower)
+        .collect()
+}
+
+/// Comparison text retains offsets to its source when case conversion changes
+/// a character's UTF-8 width.
+pub(super) struct DelimiterText<'a> {
+    source: &'a str,
+    comparable: Cow<'a, str>,
+    offsets: Vec<(usize, usize)>,
+}
+
+impl<'a> DelimiterText<'a> {
+    pub(super) fn new(source: &'a str, ignore_case: bool) -> Self {
+        let mut offsets = Vec::new();
+        let comparable = if !ignore_case {
+            Cow::Borrowed(source)
+        } else if source.is_ascii() {
+            Cow::Owned(source.to_ascii_lowercase())
+        } else {
+            let mut folded = String::with_capacity(source.len());
+            for (at, original, lower) in excel_lowercase_chars(source) {
+                folded.push(lower);
+                if original.len_utf8() != lower.len_utf8() {
+                    offsets.push((folded.len(), at + original.len_utf8()));
+                }
+            }
+            Cow::Owned(folded)
+        };
+        Self {
+            source,
+            comparable,
+            offsets,
+        }
+    }
+
+    pub(super) fn comparable(&self) -> &str {
+        &self.comparable
+    }
+
+    fn source_offset(&self, at: usize) -> usize {
+        let count = self.offsets.partition_point(|(folded, _)| *folded <= at);
+        let Some(index) = count.checked_sub(1) else {
+            return at;
+        };
+        let (folded, source) = self.offsets[index];
+        source + (at - folded)
+    }
+
+    pub(super) fn source_slice(&self, range: Range<usize>) -> &'a str {
+        &self.source[self.source_offset(range.start)..self.source_offset(range.end)]
+    }
+}
 
 /// Locates a literal delimiter in the original string, in the order of search.
 pub(super) fn match_delimiter(
@@ -15,10 +101,10 @@ pub(super) fn match_delimiter(
         return Some(boundary..boundary);
     }
     if ignore_case {
-        let folded = text.to_lowercase();
-        let delimiter = delimiter.to_lowercase();
-        let span = delimiter_span(&folded, &delimiter, forward, index, match_end)?;
-        return Some(original_span(text, span));
+        let text = DelimiterText::new(text, true);
+        let delimiter = excel_lowercase(delimiter);
+        let span = delimiter_span(text.comparable(), &delimiter, forward, index, match_end)?;
+        return Some(text.source_offset(span.start)..text.source_offset(span.end));
     }
     delimiter_span(text, delimiter, forward, index, match_end)
 }
@@ -42,28 +128,6 @@ fn delimiter_span(
             .chain(match_end.then_some(0..0))
             .nth(index)
     }
-}
-
-fn original_span(text: &str, folded: Range<usize>) -> Range<usize> {
-    if folded.is_empty() {
-        let boundary = if folded.start == 0 { 0 } else { text.len() };
-        return boundary..boundary;
-    }
-    // A lowercased character may take a different number of bytes. Project the
-    // match back onto whole characters before it can be used to slice the source.
-    let mut offset = 0;
-    let mut start = 0;
-    for (index, ch) in text.char_indices() {
-        let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if (offset..next).contains(&folded.start) {
-            start = index;
-        }
-        if folded.end <= next {
-            return start..index + ch.len_utf8();
-        }
-        offset = next;
-    }
-    start..text.len()
 }
 
 pub(crate) fn substitute(

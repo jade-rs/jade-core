@@ -614,7 +614,7 @@ impl<'a> Model<'a> {
         })
     }
     pub(crate) fn fn_lower(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.apply_text_unary(args, cell, |s| s.to_lowercase())
+        self.apply_text_unary(args, cell, super::util::excel_lowercase)
     }
 
     /// Applies a single-argument string transform element-wise.
