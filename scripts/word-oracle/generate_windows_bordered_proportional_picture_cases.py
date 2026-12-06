@@ -1046,6 +1046,8 @@ def generate_picture_position_tab_breaks(output, kind):
         'column-spaces': ('column', True),
         'column-unkept': ('column', False),
         'line': ('textWrapping', True),
+        'line-unkept': ('textWrapping', False),
+        'line-single': ('textWrapping', True),
         'roomy-line': ('textWrapping', True),
         'page': ('page', True),
         'page-unkept': ('page', False),
