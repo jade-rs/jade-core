@@ -498,6 +498,23 @@ def mixed_picture_maximum_padding_variants():
         yield (name, seed, mode, height), widths, tuple(zip(where, kinds))
 
 
+def mixed_picture_padding_transition_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (
+        ('equal-between', base, 'join-after', ('between', 'closing'), None, 188),
+        ('kept-between', base + '-keep-lines-page-153', 'box', ('between', 'closing'),
+         LAST_WIDE_PICTURE_COLUMN_WIDTHS, 206),
+        ('kept-leading', base + '-keep-lines-page-153', 'box', ('leading', 'closing'),
+         LAST_WIDE_PICTURE_COLUMN_WIDTHS, 206),
+    )
+    gaps = ((14, 'all'), (18, 'all'), (22, 'all'), (26, 'all'), (29, 'all'), (31, 'top'), (31, 'bottom'))
+    for (profile, seed, mode, where, widths, height), (gap, edges) in product(profiles, gaps):
+        name = f'word-windows-gap-probe-{profile}-{gap}-{edges}'
+        padding = gap if edges == 'all' else {edges: gap}
+        breaks = tuple(zip(where, ('column', 'page')))
+        yield (name, seed, mode, height), widths, breaks, padding
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -533,7 +550,10 @@ def generate_bordered_pictures(
         assert all(f'Paint order sample line {i}' in p[0] for i, p in enumerate(paragraphs, 1))
         targets = {'bottom': (1,), 'box': (1,), 'join-before': (0, 1), 'join-after': (1, 2)}
         edges = ('bottom',) if mode == 'bottom' else ('top', 'left', 'bottom', 'right', 'between')
-        borders = '<w:pBdr>' + ''.join(BORDER.format(edge, space, BORDER_INK) for edge in edges) + '</w:pBdr>'
+        edge_spacing = space if isinstance(space, dict) else dict.fromkeys(edges, space)
+        borders = '<w:pBdr>' + ''.join(
+            BORDER.format(edge, edge_spacing.get(edge, 0), BORDER_INK) for edge in edges
+        ) + '</w:pBdr>'
         for index in reversed(targets[mode]):
             paragraph = paragraphs[index]
             anchor = next(
