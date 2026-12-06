@@ -31119,6 +31119,53 @@ where
         let before_content =
             section_break_without_content || placed_leading_column_break || leading_picture_break || opening_split;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
+        let manual_line_picture_borders = paragraph_borders.as_ref().filter(|_| {
+            auto_line_multiple.is_none()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !text.contains([jade_docx_reader::COLUMN_BREAK_CHAR, PAGE_BREAK_CHAR])
+                && !self.pageless_mode
+                && !self.measuring_keep_next
+                && !self.rendering_header_footer_story
+                && !self.rendering_note_story
+                && !self.rendering_page_footnotes
+                && self.column_layout.count() > 1
+                && rewrap_after_column_move
+                && !reapply_facing_indent
+                && self.paragraph_frame_column.is_none()
+                && paragraph_style.float_line_segments.is_empty()
+                && inline_images.len() > 1
+                && lines.iter().any(|line| matches!(line.break_kind, LineBreakKind::Hard(_)))
+        });
+        let oversized_picture_break = manual_line_picture_borders
+            .filter(|_| widow_control_enabled && !first_line_positioned && first_border_flow.is_none())
+            .filter(|borders| {
+                let closing = borders
+                    .outgoing
+                    .and_then(ParagraphBorderAfter::divider_fit_extent)
+                    .or_else(|| borders.closing_edge_extent())
+                    .unwrap_or(0.0);
+                let minimum = line_height * 2.0 + borders.incoming_divider_extent() + closing;
+                minimum > self.effective_body_bottom() - self.effective_body_top()
+                    + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+            });
+        if let Some(borders) = oversized_picture_break {
+            let opening = borders.incoming_divider_extent();
+            let at_page_start = self.column_index == 0
+                && self.current_y <= self.current_column_top() + opening + spacing_before
+                    + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+            // No column can hold both fixed bands and their borders. Word
+            // starts the paragraph on a fresh page before splitting it.
+            if !at_page_start {
+                self.force_page_break()?;
+                self.current_y += opening;
+                self.band_redraw_in_edited_paragraph = saved_band_in_edited;
+                return Ok(Some(ColumnWrapRestart {
+                    offset: base_offset,
+                    first_line_positioned: false,
+                }));
+            }
+        }
         // A keepNext link does not pull the bands before an authored break
         // into the same column as the following paragraph.
         let fixed_bordered_break = auto_line_multiple.is_none()
@@ -31129,8 +31176,10 @@ where
                     && !text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR));
         let keep_next_stopped_by_break = fixed_bordered_break
             || mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
-        let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break;
-        let widow_control_enabled = widow_control_enabled && !before_content;
+        let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break
+            && oversized_picture_break.is_none();
+        let widow_control_enabled = widow_control_enabled && !before_content
+            && oversized_picture_break.is_none();
         let same_column_width = self
             .column_layout
             .widths
@@ -33241,6 +33290,7 @@ where
                                     .closing_edge_extent()
                                     .filter(|_| {
                                         borders.incoming.is_some() || flexible_fit_line.is_some()
+                                            || manual_line_picture_borders.is_some()
                                     })
                                     .map(|extent| {
                                         // Reserve the closing edge with the fitting
@@ -33265,6 +33315,11 @@ where
                     } else {
                         picture_break_padding
                     }
+                } else if manual_line_picture_borders.is_some()
+                    && matches!(break_kind, LineBreakKind::Hard(_))
+                    && (line_has_visible_text || has_inline_object)
+                {
+                    picture_break_extent()
                 } else {
                     0.0
                 };

@@ -896,9 +896,14 @@ impl ParagraphStyle {
 
     fn has_aligned_tab_fields(&self) -> bool {
         self.positional_tabs.as_deref().is_some_and(|stops| {
-            stops.iter().any(|stop| matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right))
+            stops
+                .iter()
+                .any(|stop| matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right))
         }) || self.tab_stops.iter().any(|stop| {
-            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
+            matches!(
+                stop.alignment,
+                TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal
+            )
         })
     }
 
@@ -12842,7 +12847,10 @@ fn measure_tab_segment<C: LineWrapContext>(
             continue;
         }
 
-        if let Some(object) = run.inline_object.filter(|_| measures_objects && cursor_rel < text.len()) {
+        if let Some(object) = run
+            .inline_object
+            .filter(|_| measures_objects && cursor_rel < text.len())
+        {
             // The aligned field begins at the picture, so its advance also
             // determines where the text following the picture will start.
             width += object.width.max(1.0);
@@ -12958,7 +12966,10 @@ fn measure_tab_segment<C: LineWrapContext>(
                         || measured_object
                             && ((prefix.trims_space_at_line_break && grapheme == "\n")
                                 || (prefix.trims_space_at_flow_break
-                                    && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)))
+                                    && matches!(
+                                        grapheme,
+                                        PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR
+                                    )))
                     {
                         prefix.trailing_space_before_tab = trailing_space;
                     }
