@@ -434,6 +434,7 @@ struct WordOracleLineXOffsets {
 struct FootnoteHeightPlan {
     height: f64,
     line_bottoms: NoteLineBottoms,
+    vertical_width: f64,
 }
 
 #[derive(Default)]
@@ -495,6 +496,14 @@ impl MeasuredNoteLineBottoms {
 struct FootnoteAreaMeasurement {
     height: f64,
     fitting_content_height: Option<f64>,
+    vertical_width: f64,
+}
+
+struct VerticalFootnoteBand {
+    notes: std::ops::Range<usize>,
+    top: f64,
+    bottom: f64,
+    width: f64,
 }
 
 impl WordOracleLineXOffsets {
@@ -5895,9 +5904,10 @@ where
     /// Heights of footnotes measured for page footnote areas in this render
     /// pass, keyed by note, displayed number and continuation resume point;
     /// valid for `footnote_height_geometry` (page width, side margins,
-    /// section), since a note's height depends on its width.
+    /// section, column width and vertical writing extent), since those
+    /// distances determine where a note wraps.
     footnote_height_cache: HashMap<(String, usize, Option<FootnoteCarry>), FootnoteHeightPlan>,
-    footnote_height_geometry: Option<(u64, u64, u64, usize, u64)>,
+    footnote_height_geometry: Option<(u64, u64, u64, usize, u64, u64)>,
     windows_footnote_separator_height: Option<f64>,
     measured_note_line_bottoms: Option<MeasuredNoteLineBottoms>,
     /// Set while notes are laid out off-page only to measure them.
@@ -6023,6 +6033,7 @@ where
     /// In a vertical section (縦書き), the page and the x the next column is
     /// put to the left of: paragraphs follow one another right to left.
     vertical_flow: Option<(usize, f64)>,
+    vertical_footnote_extent: Option<(f64, f64)>,
     dark_mode_text: bool,
     /// The formatting marks shown by kind in the current render.
     mark_kinds: crate::FormattingMarkKinds,
@@ -9435,8 +9446,21 @@ where
             }
             self.current_y += spacing;
         }
+        let section = document
+            .sections
+            .get(self.active_section_index)
+            .and_then(|section| section.properties.as_ref());
+        let section_direction = Self::resolve_section_text_direction(section, document);
+        let vertical_notes = if page_footnotes
+            && self.note_resume.is_none()
+            && section_direction == Some(TextDirection::TbRl)
+        {
+            self.layout_vertical_footnote_bands(document, &order_ids, start_index)?
+        } else {
+            Vec::new()
+        };
         let mut continuation_notice_height = 0.0;
-        if page_footnotes {
+        if page_footnotes && vertical_notes.is_empty() {
             let separator_height = self.page_footnote_separator_height(document);
             let continuing = self.note_resume.is_some();
             // The same per-note heights the page reserved its area with.
@@ -9550,13 +9574,9 @@ where
             self.note_area_lines = 0;
         }
         let previous_direction = self.current_text_direction;
-        self.current_text_direction = document
-            .sections
-            .get(self.active_section_index)
-            .and_then(|section| section.properties.as_ref())
-            .or(document.default_section.as_ref())
-            .and_then(|props| props.text_direction)
-            .map(word_section_text_direction);
+        self.current_text_direction = section_direction;
+        let saved_vertical_flow = self.vertical_flow;
+        let saved_vertical_footnote_extent = self.vertical_footnote_extent;
 
         // Endnotes use indices after the body even when drawn between sections.
         // Restore the body counter for the next section, but retain the note
@@ -9568,18 +9588,47 @@ where
         if !is_footnote {
             self.paragraph_counter = note_paragraph_index;
         }
-        let result = self.render_notes_content_from(
-            document,
-            options,
-            numbering_part,
-            numbering_counter,
-            is_footnote,
-            start_index,
-            note_paragraph_index,
-            &order_ids,
-            selected_endnotes,
-        );
-        if page_footnotes {
+        let result = if vertical_notes.is_empty() {
+            self.render_notes_content_from(
+                document,
+                options,
+                numbering_part,
+                numbering_counter,
+                is_footnote,
+                start_index,
+                note_paragraph_index,
+                &order_ids,
+                selected_endnotes,
+            )
+        } else {
+            vertical_notes.iter().enumerate().try_fold(
+                note_paragraph_index,
+                |paragraph_index, (index, band)| {
+                    let right = self.margin_left + band.width;
+                    self.vertical_footnote_extent = Some((band.top, band.bottom));
+                    self.vertical_flow = Some((self.current_page_number, right));
+                    if index == 0 {
+                        self.paint_vertical_footnote_separator(document, band.top, right);
+                    }
+                    self.render_notes_content_from(
+                        document,
+                        options,
+                        numbering_part,
+                        numbering_counter,
+                        true,
+                        band.notes.start,
+                        paragraph_index,
+                        &order_ids[..band.notes.end],
+                        None,
+                    )
+                },
+            )
+        };
+        if !vertical_notes.is_empty() {
+            self.vertical_flow = saved_vertical_flow;
+            self.vertical_footnote_extent = saved_vertical_footnote_extent;
+        }
+        if page_footnotes && vertical_notes.is_empty() {
             self.note_area_bottom = None;
             // A note continuing on the next page ends this page's area with
             // the `w:continuationNotice` story, when the document has one.
@@ -9611,7 +9660,120 @@ where
         Ok(())
     }
 
-    /// Lays `order_ids[start_index..]` out off-page and returns their height.
+    fn paint_vertical_footnote_separator(&self, document: &Document, top: f64, right: f64) {
+        if self.render_skip_draw || !self.should_draw_current_page_for_render() {
+            return;
+        }
+        let show_rule = document
+            .footnotes
+            .values()
+            .find(|note| note.note_type.as_deref() == Some("separator"))
+            .is_none_or(|note| {
+                note.body
+                    .iter()
+                    .filter_map(BodyElement::as_paragraph)
+                    .flat_map(|paragraph| paragraph.runs.iter())
+                    .any(|run| run.note_separator.is_some())
+            });
+        if show_rule {
+            let painter = self.host.painter();
+            painter.save();
+            let x = right + points_to_px(5.4);
+            let bottom = (top + points_to_px(144.0)).min(self.effective_body_bottom());
+            painter.set_stroke_style_str("#000000");
+            painter.set_line_width(points_to_px(0.5));
+            painter.begin_path();
+            painter.move_to(x, top);
+            painter.line_to(x, bottom);
+            painter.stroke();
+            painter.restore();
+        }
+    }
+
+    fn vertical_footnote_band_geometry(&self, document: &Document) -> ColumnLayout {
+        let top = self.vertical_body_line_top();
+        let height = (self.effective_body_bottom() - top).max(1.0);
+        let section = document
+            .sections
+            .get(self.active_section_index)
+            .and_then(|section| section.properties.as_ref());
+        if self.column_layout.count() > 1 {
+            if let Some(columns) = Self::resolve_section_columns(section, document) {
+                return ColumnLayout::from_section(columns, height, top);
+            }
+        }
+        ColumnLayout::single(height, top)
+    }
+
+    fn layout_vertical_footnote_bands(
+        &mut self,
+        document: &Document,
+        order_ids: &[String],
+        start_index: usize,
+    ) -> Result<Vec<VerticalFootnoteBand>, JsValue> {
+        let measurement = self.measure_footnote_area_with_fragment(None, start_index, None)?;
+        if measurement.vertical_width <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let geometry = self.vertical_footnote_band_geometry(document);
+        if (1..geometry.count())
+            .any(|index| (geometry.width(index) - geometry.width(0)).abs() > 0.01)
+        {
+            return Ok(Vec::new());
+        }
+        let notes = order_ids
+            .iter()
+            .enumerate()
+            .skip(start_index)
+            .filter(|(_, id)| !self.is_unplaced_footnote(id))
+            .map(|(index, id)| {
+                let number = self.footnote_display_map.get(id).copied().unwrap_or(0);
+                self.footnote_height_cache
+                    .get(&(id.clone(), number, None))
+                    .map(|plan| (index, plan.vertical_width))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(notes) = notes else {
+            return Ok(Vec::new());
+        };
+        let count = geometry.count().min(notes.len());
+        let page_width = self.page_width - self.margin_left - self.margin_right;
+        let mut total = measurement.vertical_width;
+        let mut start = 0;
+        let mut result = Vec::with_capacity(count);
+        // Keep whole notes together when balancing their widths across the
+        // section's bands. Each starts at the left edge of the page.
+        for index in 0..count {
+            let remaining = count - index;
+            let target = total / remaining as f64;
+            let mut width = notes[start].1;
+            let mut end = start + 1;
+            while end <= notes.len() - remaining {
+                let next_width = notes[end].1;
+                if remaining > 1 && (width + next_width - target).abs() > (width - target).abs() {
+                    break;
+                }
+                width += next_width;
+                end += 1;
+            }
+            if width >= page_width {
+                return Ok(Vec::new());
+            }
+            let top = geometry.start_x(index);
+            result.push(VerticalFootnoteBand {
+                notes: notes[start].0..notes[end - 1].0 + 1,
+                top,
+                bottom: top + geometry.width(index),
+                width,
+            });
+            total -= width;
+            start = end;
+        }
+        Ok(result)
+    }
+
+    /// Lays `order_ids[start_index..]` out off-page and returns their height
+    /// and their occupied width in right-to-left vertical sections.
     #[allow(clippy::too_many_arguments)]
     fn measure_note_ids_height(
         &mut self,
@@ -9623,12 +9785,13 @@ where
         order_ids: &[String],
         start_index: usize,
         note_paragraph_index: usize,
-    ) -> Result<f64, JsValue> {
+    ) -> Result<(f64, f64), JsValue> {
         let saved_current_y = self.current_y;
         let saved_last_line_baseline = self.last_line_baseline;
         let saved_trailing_spacing_after = self.trailing_spacing_after.take();
         let saved_current_text_direction = self.current_text_direction;
         let saved_vertical_flow = self.vertical_flow.take();
+        let saved_vertical_footnote_extent = self.vertical_footnote_extent.take();
         let saved_render_skip_draw = self.render_skip_draw;
         let saved_paragraph_counter = self.paragraph_counter;
         let saved_frozen = self.selection.is_frozen();
@@ -9642,11 +9805,23 @@ where
         self.selection.freeze();
         self.current_y = 0.0;
         self.last_line_baseline = 0.0;
-        self.current_text_direction = document
-            .default_section
-            .as_ref()
-            .and_then(|props| props.text_direction)
-            .map(word_section_text_direction);
+        let section = document
+            .sections
+            .get(self.active_section_index)
+            .and_then(|section| section.properties.as_ref());
+        self.current_text_direction = Self::resolve_section_text_direction(section, document);
+        let measure_vertical_width = is_footnote
+            && self.current_text_direction == Some(TextDirection::TbRl)
+            && order_ids.iter().skip(start_index).all(|id| {
+                document.footnotes.get(id).is_some_and(|note| {
+                    note.body.iter().all(|element| matches!(element, BodyElement::Paragraph(_)))
+                })
+            });
+        if measure_vertical_width {
+            let bands = self.vertical_footnote_band_geometry(document);
+            let top = bands.start_x(0);
+            self.vertical_footnote_extent = Some((top, top + bands.width(0)));
+        }
 
         let result = self.render_notes_content_from(
             document,
@@ -9659,7 +9834,18 @@ where
             order_ids,
             None,
         );
-        let measured_height = self.current_y.max(0.0);
+        let measured_height = if measure_vertical_width {
+            self.effective_body_top() + self.current_page_valign_offset()
+        } else {
+            self.current_y.max(0.0)
+        };
+        let measured_width = if measure_vertical_width {
+            self.vertical_flow.map_or(0.0, |(_, edge)| {
+                (self.current_column_x() + self.current_column_width() - edge).max(0.0)
+            })
+        } else {
+            0.0
+        };
 
         if !saved_frozen {
             self.selection.unfreeze();
@@ -9672,9 +9858,10 @@ where
         self.trailing_spacing_after = saved_trailing_spacing_after;
         self.current_text_direction = saved_current_text_direction;
         self.vertical_flow = saved_vertical_flow;
+        self.vertical_footnote_extent = saved_vertical_footnote_extent;
         self.paragraph_counter = saved_paragraph_counter;
 
-        result.map(|_| measured_height)
+        result.map(|_| (measured_height, measured_width))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10196,6 +10383,7 @@ where
             return Ok(FootnoteAreaMeasurement {
                 height: 0.0,
                 fitting_content_height: None,
+                vertical_width: 0.0,
             });
         }
         let len = self.footnote_order.len();
@@ -10210,6 +10398,7 @@ where
             return Ok(FootnoteAreaMeasurement {
                 height: 0.0,
                 fitting_content_height: None,
+                vertical_width: 0.0,
             });
         }
         let (Some(document), Some(options)) = (
@@ -10219,12 +10408,14 @@ where
             return Ok(FootnoteAreaMeasurement {
                 height: 0.0,
                 fitting_content_height: None,
+                vertical_width: 0.0,
             });
         };
         if !options.render_footnotes {
             return Ok(FootnoteAreaMeasurement {
                 height: 0.0,
                 fitting_content_height: None,
+                vertical_width: 0.0,
             });
         }
         let geometry = (
@@ -10233,6 +10424,13 @@ where
             self.margin_right.to_bits(),
             self.active_section_index,
             self.current_column_width().to_bits(),
+            if self.current_text_direction == Some(TextDirection::TbRl)
+                && self.column_layout.count() == 1
+            {
+                self.vertical_body_line_top().to_bits()
+            } else {
+                0
+            },
         );
         if self.footnote_height_geometry != Some(geometry) {
             self.footnote_height_geometry = Some(geometry);
@@ -10261,6 +10459,7 @@ where
         // page geometry (note width) and reused: re-measuring every pending
         // note for every reference line made layout O(references × notes).
         let mut measured: Result<f64, JsValue> = Ok(0.0);
+        let mut vertical_width = Some(0.0);
         let mut fitting_content_height = available_for_fragment.map(|_| 0.0);
         // Word for Windows carries a complete line to the next page when it
         // overflows even fractionally; the legacy 0.5px allowance can otherwise
@@ -10294,9 +10493,10 @@ where
                 .then_some(available_for_fragment.zip(fitting_content_height))
                 .flatten()
                 .map(|(available, fitting)| available - fitting);
-            let (height, prefix) = match self.footnote_height_cache.get(&key) {
+            let (height, note_vertical_width, prefix) = match self.footnote_height_cache.get(&key) {
                 Some(plan) => (
                     plan.height,
+                    plan.vertical_width,
                     remaining.and_then(|available| {
                         fitting_note_prefix_height(
                             plan.height,
@@ -10339,7 +10539,7 @@ where
                         .unwrap_or_default();
                     self.measured_note_line_bottoms = saved_line_bottoms;
                     match height {
-                        Ok(height) => {
+                        Ok((height, note_vertical_width)) => {
                             let prefix = remaining.and_then(|available| {
                                 fitting_note_prefix_height(
                                     height,
@@ -10352,9 +10552,10 @@ where
                                 FootnoteHeightPlan {
                                     height,
                                     line_bottoms,
+                                    vertical_width: note_vertical_width,
                                 },
                             );
-                            (height, prefix)
+                            (height, note_vertical_width, prefix)
                         }
                         Err(error) => {
                             measured = Err(error);
@@ -10379,6 +10580,9 @@ where
             if let Ok(total) = measured.as_mut() {
                 *total += height;
             }
+            vertical_width = vertical_width
+                .filter(|_| note_vertical_width > 0.0)
+                .map(|width| width + note_vertical_width);
         }
         self.note_resume = saved_resume;
         self.rendering_page_footnotes = saved_rendering;
@@ -10390,6 +10594,7 @@ where
         Ok(FootnoteAreaMeasurement {
             height: measured? + self.page_footnote_separator_height(&document),
             fitting_content_height,
+            vertical_width: vertical_width.unwrap_or(0.0),
         })
     }
 
@@ -12072,6 +12277,7 @@ where
             current_doc_grid_char_spacing_px: None,
             current_text_direction: None,
             vertical_flow: None,
+            vertical_footnote_extent: None,
             dark_mode_text: false,
             mark_kinds: crate::FormattingMarkKinds::default(),
             view_geometry: None,
@@ -42066,8 +42272,7 @@ where
         pending_numbering: Option<&PendingNumberingRender>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
-        // A vertical page's columns run from the body's top to its bottom.
-        let body_top = self.effective_body_top() + self.current_page_valign_offset();
+        let body_top = self.vertical_line_top(direction);
         let (leading_indent, trailing_indent) = if direction == TextDirection::TbRl {
             (
                 base_x - self.current_column_x(),
@@ -42077,8 +42282,10 @@ where
             (0.0, 0.0)
         };
         let column_top = body_top + leading_indent;
-        let column_length =
-            (self.effective_body_bottom() - trailing_indent - column_top).max(line_height);
+        let column_bottom = self
+            .vertical_footnote_extent
+            .map_or_else(|| self.effective_body_bottom(), |(_, bottom)| bottom);
+        let column_length = (column_bottom - trailing_indent - column_top).max(line_height);
         if text.is_empty() {
             // An empty paragraph still takes a column, as an empty line does.
             if !self.measuring_keep_next {
@@ -42175,8 +42382,7 @@ where
             }
             let part =
                 paragraph_layout.with_vertical_columns(drawn..drawn + count, pitch, exact_pitch);
-            let top =
-                self.effective_body_top() + self.current_page_valign_offset() + leading_indent;
+            let top = self.vertical_line_top(direction) + leading_indent;
             self.render_vertical_paragraph(
                 &part,
                 paragraph_index,
@@ -42194,7 +42400,7 @@ where
             )?;
             drawn += count;
         }
-        self.current_y = body_top;
+        self.current_y = self.vertical_line_top(direction);
         self.last_line_baseline = self.current_y;
         Ok(())
     }
@@ -42210,6 +42416,41 @@ where
             .and_then(|grid| grid.line_pitch)
             .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
             .map(points_to_px)
+    }
+
+    fn vertical_body_line_top(&self) -> f64 {
+        let top = self.effective_body_top() + self.current_page_valign_offset();
+        if self.pageless_mode || self.column_layout.count() != 1 {
+            return top;
+        }
+        // A horizontal table extending across the vertical text area starts
+        // a new band for the body and footnotes below its bottom edge.
+        self.table_row_handles
+            .iter()
+            .rev()
+            .take_while(|handle| handle.y >= self.page_offset_y)
+            .find(|handle| {
+                handle.kind == TableRowResizeHandleKind::TableBottomEdge
+                    && handle.left < self.margin_left
+                    && handle.right >= self.page_width - self.margin_right - 1.0
+                    && handle.y < self.page_offset_y + self.page_height
+            })
+            .map_or(top, |handle| (handle.y - self.page_offset_y).max(top))
+    }
+
+    fn vertical_line_top(&self, direction: TextDirection) -> f64 {
+        if direction == TextDirection::TbRl {
+            if let Some((top, _)) = self.vertical_footnote_extent {
+                return top;
+            }
+            if !self.rendering_note_story
+                && !self.rendering_header_footer_story
+                && !self.measuring_keep_next
+            {
+                return self.vertical_body_line_top();
+            }
+        }
+        self.effective_body_top() + self.current_page_valign_offset()
     }
 
     /// Space after a top-to-bottom paragraph lies between right-to-left columns.
@@ -42252,7 +42493,9 @@ where
             let fits = ((room + EPS) / pitch).floor().max(0.0) as usize;
             // A page with nothing on it takes a column however narrow it is.
             let fresh = (edge - if right_to_left { right } else { left }).abs() < EPS;
-            let count = if fits == 0 && fresh {
+            let count = if self.measuring_notes && self.vertical_footnote_extent.is_some() {
+                wanted
+            } else if fits == 0 && fresh {
                 1
             } else {
                 fits.min(wanted)
@@ -80838,6 +81081,92 @@ mod tests {
             assert_eq!(renderer.vertical_flow, Some(body_flow));
             assert_eq!(renderer.current_page_number, body_flow.0);
         }
+    }
+
+    #[test]
+    fn vertical_footnotes_use_columns_at_the_left_of_the_page() {
+        let parser = jade_docx_reader::DocumentParser::new();
+        let mut document = parser
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body>
+                        <w:p><w:r><w:t>本</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+                        <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+                    </w:body>
+                </w:document>"#,
+            )
+            .unwrap();
+        let note = parser
+            .parse_notes_xml(
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:footnote w:id="1">
+                        <w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>脚</w:t></w:r></w:p>
+                        <w:p><w:r><w:t>注</w:t></w:r></w:p>
+                    </w:footnote>
+                </w:footnotes>"#,
+                b"w:footnote",
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        document.footnotes.insert(note.id.clone(), note);
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        let mut options = options_for_seek_tests();
+        options.render_footnotes = true;
+        renderer.render(&document, &options).unwrap();
+
+        let painted = painted_at(&painter.ops(), &["本", "脚", "注"]);
+        let glyph_x = |text: &str| {
+            painted
+                .iter()
+                .find(|(glyph, _, _)| glyph == text)
+                .unwrap_or_else(|| panic!("missing {text}: {painted:?}"))
+                .1
+        };
+        assert_eq!(renderer.current_page_number, 1);
+        assert!(glyph_x("本") > renderer.page_width * 0.5);
+        assert!(glyph_x("注") < glyph_x("脚"));
+        assert!(glyph_x("脚") < renderer.margin_left + points_to_px(48.0));
+    }
+
+    #[test]
+    fn vertical_section_balances_footnotes_between_bands() {
+        let parser = jade_docx_reader::DocumentParser::new();
+        let mut document = parser
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body>
+                        <w:p><w:r><w:t>本</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+                        <w:p><w:r><w:t>文</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p>
+                        <w:sectPr><w:cols w:num="2"/><w:textDirection w:val="tbRl"/></w:sectPr>
+                    </w:body>
+                </w:document>"#,
+            )
+            .unwrap();
+        document.footnotes = parser
+            .parse_notes_xml(
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>脚</w:t></w:r></w:p></w:footnote>
+                    <w:footnote w:id="2"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>注</w:t></w:r></w:p></w:footnote>
+                </w:footnotes>"#,
+                b"w:footnote",
+            )
+            .unwrap()
+            .into_iter()
+            .map(|note| (note.id.clone(), note))
+            .collect();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        let mut options = options_for_seek_tests();
+        options.render_footnotes = true;
+        renderer.render(&document, &options).unwrap();
+
+        let painted = painted_at(&painter.ops(), &["脚", "注"]);
+        assert_eq!(renderer.current_page_number, 1);
+        assert_eq!(painted.len(), 2, "{painted:?}");
+        assert!((painted[0].1 - painted[1].1).abs() < 0.5, "{painted:?}");
+        assert!(painted[1].2 - painted[0].2 > renderer.page_height * 0.3);
     }
 
     #[test]
