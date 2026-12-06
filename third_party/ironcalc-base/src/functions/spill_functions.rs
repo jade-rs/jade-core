@@ -1050,24 +1050,30 @@ fn distinct_keys(fields: &[Vec<ArrayNode>], rows: &[usize]) -> Vec<(Vec<ArrayNod
     keys
 }
 
-fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellReferenceIndex) {
-    if order == 0 {
-        return;
-    }
+fn pivot_key_cmp(
+    left: &[ArrayNode],
+    right: &[ArrayNode],
+    order: i64,
+    cell: CellReferenceIndex,
+) -> Ordering {
     let direction_field = order.unsigned_abs();
-    keys.sort_by(|a, b| {
-        let descending_field = (direction_field <= a.0.len() as u64).then_some(direction_field);
-        a.0.iter()
-            .zip(&b.0)
-            .enumerate()
-            .map(|(index, (x, y))| {
-                let ascending =
-                    order > 0 || descending_field.is_some_and(|field| field != index as u64 + 1);
-                sort_key_cmp(x, y, ascending, cell)
-            })
-            .find(|ordering| *ordering != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
-    });
+    let descending_field = (direction_field <= left.len() as u64).then_some(direction_field);
+    left.iter()
+        .zip(right)
+        .enumerate()
+        .map(|(index, (x, y))| {
+            let ascending =
+                order > 0 || descending_field.is_some_and(|field| field != index as u64 + 1);
+            sort_key_cmp(x, y, ascending, cell)
+        })
+        .find(|ordering| *ordering != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
+fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellReferenceIndex) {
+    if order != 0 {
+        keys.sort_by(|a, b| pivot_key_cmp(&a.0, &b.0, order, cell));
+    }
 }
 
 struct PivotAxisGroup<'a> {
@@ -1439,7 +1445,18 @@ impl<'a> Model<'a> {
         } else {
             sort_keys(&mut row_keys, row_sort, cell);
         }
-        if col_sort_field == depth as u64 + 1 {
+        let sort_by_col_value = col_sort_field == depth as u64 + 1;
+        // A value sort moves the column legend with the first field-sorted
+        // leaf. A field sort draws it above the first leaf in that order.
+        let legend_row = if headers == 3 && sort_by_col_value {
+            col_keys
+                .iter()
+                .min_by(|a, b| pivot_key_cmp(&a.0, &b.0, 1, cell))
+                .map(|(_, rows)| rows[0])
+        } else {
+            None
+        };
+        if sort_by_col_value {
             // A column hierarchy is ranked by its first measure. Parent
             // groups use their values only when the subtotal is displayed.
             sort_keys_by_total(
@@ -1468,11 +1485,13 @@ impl<'a> Model<'a> {
                 Ok(names) => ArrayNode::String(names.join(", ")),
                 Err(error) => ArrayNode::Error(error),
             };
-            let preceding_totals = across
+            let legend_group = across
                 .iter()
-                .take_while(|column| column.depth < depth)
-                .count();
-            let mut row = vec![blank(); key_width + preceding_totals * value_width];
+                .position(|column| {
+                    column.depth == depth && legend_row.is_none_or(|row| row == column.rows[0])
+                })
+                .unwrap_or(0);
+            let mut row = vec![blank(); key_width + legend_group * value_width];
             row.push(title);
             row.resize(key_width + across.len() * value_width, blank());
             out.push(row);
