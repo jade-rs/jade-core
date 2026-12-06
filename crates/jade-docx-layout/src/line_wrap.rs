@@ -10605,10 +10605,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // Paint the retained spaces at the same widths so their
                 // following text and pictures keep the measured origins.
                 picture_tab_space_advances.clear();
-                if let Some(prefix) = fitting_prefix
-                    .as_ref()
-                    .filter(|prefix| complete_picture_field)
-                {
+                if let Some(prefix) = fitting_prefix.as_ref().filter(|_| complete_picture_field) {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
                 }
