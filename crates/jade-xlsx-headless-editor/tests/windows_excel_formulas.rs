@@ -43,6 +43,13 @@ fn unicode_slices_match_excel_compatibility_version_two() {
     ));
 }
 
+#[test]
+fn numeric_text_coercion_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-number-coercion.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

@@ -4,7 +4,7 @@ use regex_lite as regex;
 use crate::{
     arithmetic::bcast_idx,
     calc_result::CalcResult,
-    cast::{array_node_to_string, calc_result_to_array_node},
+    cast::{array_node_to_string, calc_result_to_array_node, number_to_formula_text},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -161,7 +161,7 @@ impl TextJoinResult {
 
     fn value(&mut self, value: CalcResult, cell: CellReferenceIndex) -> Result<(), CalcResult> {
         match value {
-            CalcResult::Number(n) => self.push(&format!("{n}")),
+            CalcResult::Number(n) => self.push(&number_to_formula_text(n)),
             CalcResult::String(s) => self.push(&s),
             CalcResult::Boolean(b) => self.push(if b { "TRUE" } else { "FALSE" }),
             CalcResult::EmptyCell => self.blanks(1),
@@ -575,26 +575,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let utf16_positions = self.calculation.utf16_text_indices;
-        self.map_scalar_values(&args[0], cell, |_, value| {
-            let s = match value {
-                CalcResult::Number(v) => format!("{v}"),
-                CalcResult::String(v) => v,
-                CalcResult::Boolean(b) => {
-                    if b {
-                        "TRUE".to_string()
-                    } else {
-                        "FALSE".to_string()
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                CalcResult::EmptyCell | CalcResult::EmptyArg => "".to_string(),
-                CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                    return CalcResult::Error {
-                        error: Error::NIMPL,
-                        origin: cell,
-                        message: "Arrays not supported yet".to_string(),
-                    }
-                }
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            let s = match model.cast_to_string(value, cell) {
+                Ok(text) => text,
+                Err(error) => return error,
             };
             let length = if utf16_positions {
                 s.encode_utf16().count()
