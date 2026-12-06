@@ -64,6 +64,13 @@ fn unicode_in_composed_formulas_matches_excel_compatibility_version_two() {
     ));
 }
 
+#[test]
+fn numbervalue_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numbervalue.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
@@ -102,7 +109,7 @@ fn compare_formulas(bytes: &[u8]) {
             let actual = workbook.cell(SHEET, address).unwrap();
             let numbers_match = match (actual.number, expected.number) {
                 (Some(actual), Some(expected)) => {
-                    (actual - expected).abs() <= 2e-14 * expected.abs().max(1.0)
+                    (actual - expected).abs() <= 2e-14 * expected.abs()
                 }
                 (actual, expected) => actual == expected,
             };
