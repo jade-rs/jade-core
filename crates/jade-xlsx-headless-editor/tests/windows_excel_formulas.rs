@@ -507,6 +507,13 @@ fn windows_excel_if_references() {
     ));
 }
 
+#[test]
+fn windows_excel_frequency_mode() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-frequency-mode.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
