@@ -34,7 +34,7 @@ pub(super) fn group_end(
         if paragraph
             .runs
             .iter()
-            .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+            .any(|run| run.text.contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]))
         {
             return if index > start { Some(index - 1) } else { None };
         }
