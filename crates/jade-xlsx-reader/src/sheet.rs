@@ -1,7 +1,7 @@
 //! `xl/worksheets/sheetN.xml` — the grid itself: column widths, rows, cells and
 //! merged ranges.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -72,7 +72,7 @@ pub fn parse_sheet_with_relationships(
         shared_strings,
         relationships,
         None,
-        &BTreeSet::new(),
+        &BTreeMap::new(),
     )
     .map(|(sheet, _)| sheet)
 }
@@ -86,7 +86,7 @@ pub(crate) fn parse_sheet_noting_order(
     shared_strings: &[String],
     relationships: &Relationships,
     array_flags: Option<&[Option<bool>]>,
-    calc_errors: &BTreeSet<usize>,
+    rich_errors: &BTreeMap<usize, &'static str>,
 ) -> Result<(Sheet, bool)> {
     let (grid, in_order) = crate::cell_content::worksheet_noting_order(xml)?;
     let mut protection_seen = false;
@@ -143,7 +143,7 @@ pub(crate) fn parse_sheet_noting_order(
     let mut cell: Option<Cell> = None;
     let mut array_kind = ArrayFormulaKind::Unknown;
     let mut cell_type = CellType::Number;
-    let mut rich_calc_error = false;
+    let mut rich_error = None;
     let mut raw_value: Option<String> = None;
     let mut in_value = false;
     let mut in_formula = false;
@@ -353,11 +353,13 @@ pub(crate) fn parse_sheet_noting_order(
                         cell_type = attribute_value(element, b"t")?
                             .map(|value| CellType::parse(&value))
                             .unwrap_or(CellType::Number);
-                        rich_calc_error = cell_type == CellType::Error
-                            && !calc_errors.is_empty()
-                            && attribute_value(element, b"vm")?
+                        rich_error = if cell_type == CellType::Error && !rich_errors.is_empty() {
+                            attribute_value(element, b"vm")?
                                 .and_then(|value| value.trim().parse::<usize>().ok())
-                                .is_some_and(|index| calc_errors.contains(&index));
+                                .and_then(|index| rich_errors.get(&index).copied())
+                        } else {
+                            None
+                        };
                         raw_value = None;
                         formula.clear();
                         shared_formula_index = None;
@@ -523,8 +525,8 @@ pub(crate) fn parse_sheet_noting_order(
                 }
                 b"c" => {
                     if let Some(mut parsed) = cell.take() {
-                        let value = if rich_calc_error && raw_value.as_deref() == Some("#VALUE!") {
-                            Some("#CALC!")
+                        let value = if raw_value.as_deref() == Some("#VALUE!") {
+                            rich_error.or(raw_value.as_deref())
                         } else {
                             raw_value.as_deref()
                         };
@@ -1142,7 +1144,7 @@ mod tests {
                 &[],
                 &Relationships::default(),
                 flags,
-                &std::collections::BTreeSet::new(),
+                &std::collections::BTreeMap::new(),
             )
             .unwrap();
             assert_eq!(sheet.array_formulas[0].kind, expected, "{attribute}");

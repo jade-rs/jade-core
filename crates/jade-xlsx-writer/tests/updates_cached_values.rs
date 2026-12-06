@@ -251,6 +251,51 @@ fn an_ineligible_calc_cache_does_not_create_metadata() {
 }
 
 #[test]
+fn a_spill_error_uses_its_own_rich_metadata_and_clears_it_when_replaced() {
+    let (_, written) = write(vec![
+        update("C1", CachedValue::Error("#SPILL!".into())),
+        update("C2", CachedValue::Error("#CALC!".into())),
+    ]);
+    let xml = sheet_xml(&written);
+    assert!(!xml.contains("<v>#SPILL!</v>"), "{xml}");
+    assert_eq!(xml.matches("<v>#VALUE!</v>").count(), 2, "{xml}");
+    let workbook = read_xlsx(&written).expect("read both rich errors");
+    assert_eq!(
+        workbook.sheets[0]
+            .cell_at(CellRef::parse("C1").unwrap())
+            .unwrap()
+            .value,
+        CellValue::Error("#SPILL!".into())
+    );
+    assert_eq!(
+        workbook.sheets[0]
+            .cell_at(CellRef::parse("C2").unwrap())
+            .unwrap()
+            .value,
+        CellValue::Error("#CALC!".into())
+    );
+
+    let changed = write_cached_values(
+        &written,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![
+                update("C1", CachedValue::Number(5.0)),
+                update("C2", CachedValue::Error("#CALC!".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("refresh");
+    let xml = sheet_xml(&changed);
+    assert!(
+        xml.contains(r#"<c r="C1" s="2"><f>SUM(A1:B1)</f><v>5</v></c>"#),
+        "{xml}"
+    );
+    assert_eq!(xml.matches(" vm=").count(), 1, "{xml}");
+}
+
+#[test]
 fn cells_without_formulas_and_untouched_cells_do_not_move() {
     let (original, written) = write(vec![
         // A1 has no formula: refreshing a cached value must not touch it.

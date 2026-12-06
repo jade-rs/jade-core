@@ -177,8 +177,8 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
         }
         None => Vec::new(),
     };
-    let calc_errors =
-        rich_value_error::calc_error_metadata(package, &workbook_part, &workbook_rels);
+    let rich_errors =
+        rich_value_error::rich_error_metadata(package, &workbook_part, &workbook_rels);
     let mut shared_runs = Vec::new();
     let shared_strings = match workbook_rels.target_by_type_suffix(SHARED_STRINGS) {
         Some(target) => {
@@ -250,7 +250,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
             &shared_strings,
             &relationships,
             Some(&array_flags),
-            &calc_errors,
+            &rich_errors,
         )?;
         if ordered {
             in_order.push(target.clone());
@@ -291,7 +291,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
                     &shared_strings,
                     &relationships,
                     Some(&array_flags),
-                    &calc_errors,
+                    &rich_errors,
                 )?;
                 if ordered {
                     in_order.push(part.clone());

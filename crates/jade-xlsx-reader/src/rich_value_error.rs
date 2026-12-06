@@ -1,5 +1,5 @@
 //! Resolves Excel's rich error values without editing any package part.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use jade_opc::{OpcPackage, Relationships};
 use quick_xml::{events::Event, name::ResolveResult, NsReader};
@@ -18,29 +18,71 @@ const RICH_TYPE: &str = "XLRICHVALUE";
 /// The one-based value metadata indexes that encode the modern `#CALC!` error.
 /// An unsupported or ambiguous rich value part yields an empty list.
 pub fn calc_value_metadata(package: &OpcPackage, workbook: &str) -> crate::Result<Vec<u32>> {
+    Ok(value_error_metadata(package, workbook)?
+        .into_iter()
+        .filter_map(|(index, error)| (error == "#CALC!").then_some(index))
+        .collect())
+}
+
+/// The stored spreadsheet errors indexed by their one-based value metadata.
+pub fn value_error_metadata(
+    package: &OpcPackage,
+    workbook: &str,
+) -> crate::Result<BTreeMap<u32, &'static str>> {
+    Ok(workbook_error_metadata(package, workbook)?
+        .into_iter()
+        .filter_map(|(index, error)| Some((u32::try_from(index).ok()?, error.token)))
+        .collect())
+}
+
+/// A spill error that describes a sheet boundary without a blocking-cell offset.
+pub fn reusable_spill_value_metadata(
+    package: &OpcPackage,
+    workbook: &str,
+) -> crate::Result<Option<u32>> {
+    Ok(workbook_error_metadata(package, workbook)?
+        .into_iter()
+        .find_map(|(index, error)| {
+            error
+                .reusable_spill
+                .then(|| u32::try_from(index).ok())
+                .flatten()
+        }))
+}
+
+fn workbook_error_metadata(
+    package: &OpcPackage,
+    workbook: &str,
+) -> crate::Result<BTreeMap<usize, RichError>> {
     let workbook_links = match package.part_text(&jade_opc::rels_part_name(workbook))? {
         Some(xml) => jade_opc::parse_relationships(xml)?,
         None => Relationships::default(),
     };
-    Ok(calc_error_metadata(package, workbook, &workbook_links)
+    Ok(read_rich_error_metadata(package, workbook, &workbook_links).unwrap_or_default())
+}
+
+struct RichError {
+    token: &'static str,
+    reusable_spill: bool,
+}
+
+pub(crate) fn rich_error_metadata(
+    package: &OpcPackage,
+    workbook: &str,
+    workbook_links: &Relationships,
+) -> BTreeMap<usize, &'static str> {
+    read_rich_error_metadata(package, workbook, workbook_links)
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|index| u32::try_from(index).ok())
-        .collect())
+        .map(|(index, error)| (index, error.token))
+        .collect()
 }
 
-pub(crate) fn calc_error_metadata(
+fn read_rich_error_metadata(
     package: &OpcPackage,
     workbook: &str,
     workbook_links: &Relationships,
-) -> BTreeSet<usize> {
-    read_calc_error_metadata(package, workbook, workbook_links).unwrap_or_default()
-}
-
-fn read_calc_error_metadata(
-    package: &OpcPackage,
-    workbook: &str,
-    workbook_links: &Relationships,
-) -> Option<BTreeSet<usize>> {
+) -> Option<BTreeMap<usize, RichError>> {
     let metadata = related_part(
         &[(workbook, workbook_links)],
         &[SHEET_METADATA, STRICT_SHEET_METADATA],
@@ -58,7 +100,7 @@ fn read_calc_error_metadata(
         &[STRUCTURE_REL],
     )?;
     let structure_xml = package.part_text(&structures).ok()??;
-    let error_keys = calc_error_keys(&Xml::parse(structure_xml)?)?;
+    let error_keys = rich_error_keys(&Xml::parse(structure_xml)?)?;
     if error_keys.iter().all(Option::is_none) {
         return None;
     }
@@ -75,13 +117,35 @@ fn read_calc_error_metadata(
             .enumerate()
             .filter_map(|(vm, rich_index)| {
                 let rich_value = values.get(rich_index?)?;
-                let (key_count, error_key) = error_keys.get(rich_value.index("s")?)?.as_ref()?;
+                let keys = error_keys.get(rich_value.index("s")?)?.as_ref()?;
                 let record = rich_values.ordered_children(rich_value, "v", true)?;
-                let value = record.get(*error_key)?;
-                (record.len() == *key_count
-                    && value.children.is_empty()
-                    && value.text.trim().parse::<u32>().ok() == Some(13))
-                .then_some(vm + 1)
+                if record.len() != keys.count {
+                    return None;
+                }
+                let read = |index: usize| {
+                    let value = record.get(index)?;
+                    if !value.children.is_empty() {
+                        return None;
+                    }
+                    value.text.trim().parse::<u32>().ok()
+                };
+                let token = match read(keys.error_type)? {
+                    8 => "#SPILL!",
+                    13 => "#CALC!",
+                    _ => return None,
+                };
+                let reusable_spill = token == "#SPILL!"
+                    && keys.count == 4
+                    && keys.spill_fields.is_some_and(|[column, row, subtype]| {
+                        read(column) == Some(0) && read(row) == Some(0) && read(subtype) == Some(3)
+                    });
+                Some((
+                    vm + 1,
+                    RichError {
+                        token,
+                        reusable_spill,
+                    },
+                ))
             })
             .collect(),
     )
@@ -115,7 +179,13 @@ fn related_part(owners: &[(&str, &Relationships)], types: &[&str]) -> Option<Str
     part
 }
 
-fn calc_error_keys(xml: &Xml) -> Option<Vec<Option<(usize, usize)>>> {
+struct RichErrorKeys {
+    count: usize,
+    error_type: usize,
+    spill_fields: Option<[usize; 3]>,
+}
+
+fn rich_error_keys(xml: &Xml) -> Option<Vec<Option<RichErrorKeys>>> {
     let root = xml.root("rvStructures", &[RICH])?;
     Some(
         xml.ordered_children(root, "s", true)?
@@ -125,12 +195,26 @@ fn calc_error_keys(xml: &Xml) -> Option<Vec<Option<(usize, usize)>>> {
                     return None;
                 }
                 let keys = xml.ordered_children(structure, "k", true)?;
-                let (index, key) = unique(
-                    keys.iter()
-                        .enumerate()
-                        .filter(|(_, key)| key.attribute("n") == Some("errorType")),
-                )?;
-                (key.attribute("t") == Some("i")).then_some((keys.len(), index))
+                let integer_key = |name: &str| {
+                    let (index, key) = unique(
+                        keys.iter()
+                            .enumerate()
+                            .filter(|(_, key)| key.attribute("n") == Some(name)),
+                    )?;
+                    (key.attribute("t") == Some("i")).then_some(index)
+                };
+                let spill_fields = || {
+                    Some([
+                        integer_key("colOffset")?,
+                        integer_key("rwOffset")?,
+                        integer_key("subType")?,
+                    ])
+                };
+                Some(RichErrorKeys {
+                    count: keys.len(),
+                    error_type: integer_key("errorType")?,
+                    spill_fields: spill_fields(),
+                })
             })
             .collect(),
     )
