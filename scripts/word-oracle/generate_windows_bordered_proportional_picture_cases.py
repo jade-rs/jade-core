@@ -1113,6 +1113,29 @@ def generate_picture_position_tab_breaks(output, kind):
         )
 
 
+def picture_position_tab_line_space_variants():
+    profiles = (
+        ('exact', 'exact', 'top', 'box'),
+        ('minimum', 'atLeast', 'center', 'join-after'),
+    )
+    for (profile, rule, align, border), (label, trailing), tab in product(
+            profiles, (('plain', ''), ('spaces', '   ')), ('center', 'right')):
+        name = f'word-windows-pic-ptab-roomy-line-spaces-{profile}-{label}-{tab}'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        yield (name, seed, border, 245), (640, rule), tab, 'With pictures' + trailing
+
+
+def generate_picture_position_tab_line_spaces(output):
+    for case, spacing, tab, text in picture_position_tab_line_space_variants():
+        yield from generate_bordered_pictures(
+            output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
+            picture_line_spacing=spacing, column_break='between',
+            column_break_kinds=('textWrapping',), keep_picture_next=True,
+            opening_tab=True, opening_position_tab=tab, opening_position_tab_reference='indent',
+            picture_side_indents=(240, 360), opening_tab_field_text=text,
+        )
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')

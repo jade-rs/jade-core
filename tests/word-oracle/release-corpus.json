@@ -73218,6 +73218,38 @@
     {
       "fixture": "word-windows-pic-ptab-line-edge-keep-lines-no-widow-kept-minimum-right-179",
       "docx_sha256": "6dfda5f18ef3df02025dcfaf2d88786d598974d682e6627af783755eb1b58514"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-exact-plain-center",
+      "docx_sha256": "80797e261dfe99731580501aa359e6a93c45704ad8890cf4a88bbb353f9d7a33"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-exact-plain-right",
+      "docx_sha256": "0cacc1f64ecbb3957ec8ba8459314d389df7c012ef4079716212162c2eadc2a8"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-exact-spaces-center",
+      "docx_sha256": "d48d5741dc267c90b6edde000b81392ea57e75f215919d6e62737a78f3c6798b"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-exact-spaces-right",
+      "docx_sha256": "18d6ca115e63b62e69290ba8e08060b6518c355fc6b3b742a3d5abe1fc16412e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-minimum-plain-center",
+      "docx_sha256": "99908e345bd48e834ffcd577edb7951a7c40966c6417c4e21e367c5fdaca5b07"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-minimum-plain-right",
+      "docx_sha256": "cae820ac5e7558a47ee21dc3eba5818a0e047b8f1fa7cb036020c453d4aeab64"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-minimum-spaces-center",
+      "docx_sha256": "f138fc613841ae1826743d9677f752caaaaaf8d6ef2216fdef10bef0b4414b4c"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-roomy-line-spaces-minimum-spaces-right",
+      "docx_sha256": "def75928732508ad037772c45147f053de5a44e225560fe8ba0bd56431e1d582"
     }
   ]
 }
