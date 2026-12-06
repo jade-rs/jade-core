@@ -2186,21 +2186,37 @@ fn layout_table_lines<C: LineWrapContext>(
                                 };
                                 let column_x = base_x + effective_column as f64 * column_width;
                                 let column = &vertical_layout.lines[range.clone()];
-                                let column_height = column
-                                    .iter()
-                                    .map(|line| {
-                                        line.clusters
-                                            .iter()
-                                            .map(|cluster| {
-                                                ((cluster.width * 2.0) - 0.5)
-                                                    .max(cluster.width)
-                                                    .max(1.0)
-                                            })
-                                            .fold(0.0_f64, f64::max)
-                                            .max(1.0)
-                                    })
-                                    .sum::<f64>();
-                                for (line_index, line) in column.iter().enumerate() {
+                                let bottom_up = matches!(
+                                    text_direction,
+                                    TextDirection::BtLr | TextDirection::BtLrV
+                                );
+                                let column_height = if bottom_up {
+                                    column
+                                        .iter()
+                                        .map(|line| {
+                                            let width = line
+                                                .clusters
+                                                .iter()
+                                                .map(|cluster| cluster.width)
+                                                .fold(0.0_f64, f64::max);
+                                            ((width * 2.0) - 0.5).max(width).max(1.0)
+                                        })
+                                        .sum::<f64>()
+                                } else {
+                                    0.0
+                                };
+                                let mut consumed = 0.0;
+                                for line in column {
+                                    let line_width = line
+                                        .clusters
+                                        .iter()
+                                        .map(|cluster| cluster.width)
+                                        .fold(0.0_f64, f64::max);
+                                    let vertical_advance =
+                                        ((line_width * 2.0) - 0.5).max(line_width).max(1.0);
+                                    let consumed_before = consumed;
+                                    // Unpainted lines still contribute to later offsets.
+                                    consumed += vertical_advance;
                                     let line_text = line
                                         .segments
                                         .iter()
@@ -2223,30 +2239,10 @@ fn layout_table_lines<C: LineWrapContext>(
                                         .map(|segment| segment.end)
                                         .or_else(|| line.break_range.map(|(_, end)| end))
                                         .unwrap_or(line_start);
-                                    let line_width = line
-                                        .clusters
-                                        .iter()
-                                        .map(|cluster| cluster.width)
-                                        .fold(0.0_f64, f64::max);
-                                    let vertical_advance =
-                                        ((line_width * 2.0) - 0.5).max(line_width).max(1.0);
-                                    let consumed_before = column
-                                        .iter()
-                                        .take(line_index)
-                                        .map(|prior| {
-                                            let prior_width = prior
-                                                .clusters
-                                                .iter()
-                                                .map(|cluster| cluster.width)
-                                                .fold(0.0_f64, f64::max);
-                                            ((prior_width * 2.0) - 0.5).max(prior_width).max(1.0)
-                                        })
-                                        .sum::<f64>();
-                                    let y = match text_direction {
-                                        TextDirection::BtLr | TextDirection::BtLrV => {
-                                            paragraph_top + column_height - consumed_before
-                                        }
-                                        _ => paragraph_top + consumed_before,
+                                    let y = if bottom_up {
+                                        paragraph_top + column_height - consumed_before
+                                    } else {
+                                        paragraph_top + consumed_before
                                     };
                                     lines.push(LineInfo {
                                         index: lines.len(),
