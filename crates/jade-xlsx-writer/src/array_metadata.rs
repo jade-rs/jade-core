@@ -7,7 +7,10 @@ use jade_opc::OpcPackage;
 use quick_xml::{events::Event, name::ResolveResult, NsReader, Reader};
 mod conditional;
 mod value;
-pub(crate) use value::append_rich_errors;
+pub(crate) use value::{append_existing_rich_errors, append_rich_errors, RICH_NAMESPACE};
+
+// Excel expects this extension URI in lowercase when reopening written metadata.
+const DYNAMIC_ARRAY_EXTENSION: &str = "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}";
 
 #[derive(Default)]
 struct Node {
@@ -157,9 +160,9 @@ pub(crate) fn conditional_indexes(xml: &str) -> Result<bool> {
                 || node.name == "extLst"
                     && next.namespace == node.namespace
                     && next.name == "ext"
-                    && next.attr("uri").is_some_and(|uri| {
-                        uri.eq_ignore_ascii_case("{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}")
-                    })
+                    && next
+                        .attr("uri")
+                        .is_some_and(|uri| uri.eq_ignore_ascii_case(DYNAMIC_ARRAY_EXTENSION))
             {
                 pending.push(child);
             }
@@ -399,7 +402,7 @@ pub(crate) fn append_dynamic(
         return Ok(None);
     };
     let xmlns = format!(" xmlns=\"{}\"", escape(ns));
-    let record = format!("<bk{xmlns}><extLst><ext uri=\"{{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
+    let record = format!("<bk{xmlns}><extLst><ext uri=\"{DYNAMIC_ARRAY_EXTENSION}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
     let cell = format!(
         "<bk{xmlns}><rc t=\"{type_index}\" v=\"{}\"/></bk>",
         records.len()
