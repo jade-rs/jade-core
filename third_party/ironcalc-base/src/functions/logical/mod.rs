@@ -109,6 +109,15 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_if(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.evaluate_if(args, cell, false)
+    }
+
+    pub(crate) fn evaluate_if(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
         if args.len() != 2 && args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -127,12 +136,17 @@ impl<'a> Model<'a> {
                     Ok(b) => b,
                     Err(e) => return e,
                 };
-                return if b {
-                    self.evaluate_node_in_context(&args[1], cell)
+                let branch = if b {
+                    &args[1]
                 } else if has_else {
-                    self.evaluate_node_in_context(&args[2], cell)
+                    &args[2]
                 } else {
-                    CalcResult::Boolean(false)
+                    return CalcResult::Boolean(false);
+                };
+                return if preserve_reference {
+                    self.evaluate_node_with_reference(branch, cell)
+                } else {
+                    self.evaluate_node_in_context(branch, cell)
                 };
             }
         };
