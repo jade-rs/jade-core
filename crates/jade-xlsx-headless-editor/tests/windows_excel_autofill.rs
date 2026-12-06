@@ -45,7 +45,23 @@ fn mixed_series_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn calendar_series_matches_windows_excel_in_both_date_systems() {
+    // Excel's date-time fills can store a fraction slightly below or above
+    // the displayed time. Allow 0.0864 seconds when comparing the serials.
+    for bytes in [
+        include_bytes!("../../../public/fixtures/windows-excel-calendar-fill.xlsx").as_slice(),
+        include_bytes!("../../../public/fixtures/windows-excel-calendar-1904-fill.xlsx").as_slice(),
+    ] {
+        compare_autofill_with_tolerance(bytes, 1e-6);
+    }
+}
+
 fn compare_autofill(bytes: &[u8]) {
+    compare_autofill_with_tolerance(bytes, 0.0);
+}
+
+fn compare_autofill_with_tolerance(bytes: &[u8], serial_tolerance: f64) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let mut mismatches = Vec::new();
@@ -67,7 +83,8 @@ fn compare_autofill(bytes: &[u8]) {
             let expected = workbook.cell(EXCEL, &address).unwrap();
             let numbers_match = match (actual.number, expected.number) {
                 (Some(actual), Some(expected)) => {
-                    (actual - expected).abs() <= 2e-14 * expected.abs().max(1.0)
+                    (actual - expected).abs()
+                        <= serial_tolerance.max(2e-14 * expected.abs().max(1.0))
                 }
                 (actual, expected) => actual == expected,
             };
