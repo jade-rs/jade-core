@@ -9,16 +9,16 @@ use crate::{
     model::Model,
 };
 
-fn coerce_to_f64(node: &ArrayNode, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+pub(super) fn matrix_number(node: &ArrayNode, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
     match node {
         ArrayNode::Number(v) => Ok(*v),
-        ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        ArrayNode::Empty => Ok(0.0),
-        ArrayNode::String(_) => Err(CalcResult::new_error(
-            Error::VALUE,
-            cell,
-            "matrix requires numeric values".to_string(),
-        )),
+        ArrayNode::Boolean(_) | ArrayNode::Empty | ArrayNode::String(_) => {
+            Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "matrix requires numeric values".to_string(),
+            ))
+        }
         ArrayNode::Error(e) => Err(CalcResult::new_error(
             e.clone(),
             cell,
@@ -53,7 +53,7 @@ fn to_square_matrix(
     let mut mat = vec![0.0f64; n * n];
     for (i, row) in arr.iter().enumerate() {
         for (j, node) in row.iter().enumerate() {
-            mat[i * n + j] = coerce_to_f64(node, cell)?;
+            mat[i * n + j] = matrix_number(node, cell)?;
         }
     }
     Ok((n, mat))
@@ -76,7 +76,7 @@ fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
                 max_row = row;
             }
         }
-        if max_val < f64::EPSILON {
+        if max_val == 0.0 {
             return Err(());
         }
         swaps[col] = max_row;
@@ -99,6 +99,24 @@ fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
 }
 
 impl<'a> Model<'a> {
+    pub(super) fn eval_matrix(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<Vec<ArrayNode>>, CalcResult> {
+        match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::Range { left, right } => Ok(self.evaluate_range(left, right)),
+            CalcResult::Array(array) => Ok(array),
+            CalcResult::Number(number) => Ok(vec![vec![ArrayNode::Number(number)]]),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "matrix requires numeric values".to_string(),
+            )),
+        }
+    }
+
     // ── MDETERM ───────────────────────────────────────────────────────────────
 
     /// `=MDETERM(array)`
@@ -109,7 +127,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let arr = match self.eval_to_array(&args[0], cell) {
+        let arr = match self.eval_matrix(&args[0], cell) {
             Ok(a) => a,
             Err(e) => return e,
         };
@@ -125,7 +143,7 @@ impl<'a> Model<'a> {
                 for i in 0..n {
                     det *= mat[i * n + i];
                 }
-                CalcResult::Number(det)
+                CalcResult::from_number(det, cell)
             }
         }
     }
@@ -135,12 +153,12 @@ impl<'a> Model<'a> {
     /// `=MINVERSE(array)`
     ///
     /// Returns the inverse of a square matrix via LU decomposition.
-    /// Returns `#VALUE!` for a singular matrix.
+    /// Returns `#NUM!` for a singular matrix.
     pub(crate) fn fn_minverse(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let arr = match self.eval_to_array(&args[0], cell) {
+        let arr = match self.eval_matrix(&args[0], cell) {
             Ok(a) => a,
             Err(e) => return e,
         };
@@ -184,8 +202,17 @@ impl<'a> Model<'a> {
             }
         }
 
-        let result: Vec<Vec<ArrayNode>> = (0..n)
-            .map(|i| (0..n).map(|j| ArrayNode::Number(inv[i * n + j])).collect())
+        let result = inv
+            .chunks_exact(n)
+            .map(|row| {
+                row.iter()
+                    .map(|&number| {
+                        crate::cast::calc_result_to_array_node(CalcResult::from_number(
+                            number, cell,
+                        ))
+                    })
+                    .collect()
+            })
             .collect();
         CalcResult::Array(result)
     }
