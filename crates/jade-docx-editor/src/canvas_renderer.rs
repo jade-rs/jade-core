@@ -31072,14 +31072,14 @@ where
         let is_picture_break = |kind| {
             kind == LineBreakKind::Column || mixed_picture_breaks && kind == LineBreakKind::Page
         };
-        let authored_picture_break = plan_break_columns
+        let authored_bordered_break = plan_break_columns
             && rewrap_after_column_move
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_borders.is_some()
-            && !inline_images.is_empty()
             && (text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.contains(jade_docx_reader::PAGE_BREAK_CHAR));
+        let authored_picture_break = authored_bordered_break && !inline_images.is_empty();
         // The space above the closing rule participates in a mixed break's
         // fit, even when that boundary paints only the sides of the box.
         let picture_break_padding = paragraph_borders
@@ -31115,8 +31115,13 @@ where
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         // A keepNext link does not pull the bands before an authored break
         // into the same column as the following paragraph.
-        let fixed_picture_break = authored_picture_break && auto_line_multiple.is_none();
-        let keep_next_stopped_by_break = fixed_picture_break
+        let fixed_bordered_break = auto_line_multiple.is_none()
+            && (authored_picture_break
+                || authored_bordered_break
+                    && self.current_paragraph_keep_next
+                    && !mixed_picture_breaks
+                    && !text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR));
+        let keep_next_stopped_by_break = fixed_bordered_break
             || mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
         let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break;
         let widow_control_enabled = widow_control_enabled && !before_content;
@@ -31125,8 +31130,8 @@ where
             .widths
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
-        let keeps_fixed_picture_prefix =
-            fixed_picture_break && keep_lines_enabled && !after_leading_picture_break;
+        let keeps_fixed_bordered_prefix =
+            fixed_bordered_break && keep_lines_enabled && !after_leading_picture_break;
 
         // Keep the arena borrow independent of `self` while render helpers
         // continue mutating renderer state.
@@ -31268,7 +31273,7 @@ where
                 heights[start..end].iter().copied().fold(0.0, f64::max)
             })
         };
-        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break {
+        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
             lines
                 .iter()
                 .position(|line| matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
@@ -31393,7 +31398,7 @@ where
         let mut keep_lines_handled = first_line_positioned;
         if !keep_lines_handled
             && keep_lines_enabled
-            && !keeps_fixed_picture_prefix
+            && !keeps_fixed_bordered_prefix
             && !self.pageless_mode
         {
             let bottom_limit = self.effective_body_bottom();
@@ -31483,20 +31488,20 @@ where
                 }
             }
         }
-        let single_fixed_picture_prefix =
-            fixed_picture_break && widow_band_count == 1 && !before_content;
-        let mut first_picture_band_starts_fresh_page = false;
+        let single_fixed_bordered_prefix =
+            fixed_bordered_break && widow_band_count == 1 && !before_content;
+        let mut first_bordered_band_starts_fresh_page = false;
         let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
             && !self.pageless_mode
-            && (keeps_fixed_picture_prefix
-                || single_fixed_picture_prefix
+            && (keeps_fixed_bordered_prefix
+                || single_fixed_bordered_prefix
                 || widow_control_enabled && widow_band_count > 1);
         let can_probe_unequal_columns = !same_column_width
             && self.column_layout.count() > 1
             && rewrap_after_column_move
-            && (!keep_lines_enabled || keeps_fixed_picture_prefix)
+            && (!keep_lines_enabled || keeps_fixed_bordered_prefix)
             && (!self.current_paragraph_keep_next || keep_next_stopped_by_break)
             && !first_line_positioned
             && !reapply_facing_indent
@@ -31538,7 +31543,7 @@ where
                     || can_probe_unequal_columns
                         && widow_control_enabled
                         && lines.len() == 1)
-                    && !fixed_picture_break
+                    && !fixed_bordered_break
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
                     && self.column_layout.count() > 1
@@ -31637,12 +31642,12 @@ where
                     }));
                 }
             }
-        } else if needs_widow_control && !(fixed_picture_break && after_leading_picture_break) {
+        } else if needs_widow_control && !(fixed_bordered_break && after_leading_picture_break) {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
             // Exact and minimum-spaced picture bands use the normal widow
             // plan. Its last band still reserves the authored break's padding.
-            let prefix_padding = if fixed_picture_break {
+            let prefix_padding = if fixed_bordered_break {
                 picture_break_extent()
             } else {
                 0.0
@@ -31728,7 +31733,7 @@ where
             {
                 lines_fit += 1;
             }
-            let decision = if (keeps_fixed_picture_prefix || single_fixed_picture_prefix)
+            let decision = if (keeps_fixed_bordered_prefix || single_fixed_bordered_prefix)
                 && lines_fit < widow_band_count
             {
                 WidowOrphanDecision::MoveWholeParagraph
@@ -31753,16 +31758,16 @@ where
                         let opening = paragraph_borders
                             .as_ref()
                             .filter(|borders| borders.incoming.is_none())
-                            .filter(|_| fixed_picture_break && first_border_flow.is_none())
+                            .filter(|_| fixed_bordered_break && first_border_flow.is_none())
                             .map_or(0.0, |borders| borders.incoming_divider_extent());
                         let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
-                        first_picture_band_starts_fresh_page = single_fixed_picture_prefix
+                        first_bordered_band_starts_fresh_page = single_fixed_bordered_prefix
                             && flow.1 == 0
                             && self.current_y <= self.current_column_top() + opening + epsilon;
-                        if !first_picture_band_starts_fresh_page {
+                        if !first_bordered_band_starts_fresh_page {
                             self.ensure_space(required)?;
                         }
-                        if fixed_picture_break && flow != (self.current_page_number, self.column_index) {
+                        if fixed_bordered_break && flow != (self.current_page_number, self.column_index) {
                             // Rewrap the bands through the authored break at the
                             // successor's width before committing the move.
                             // A new page can split a prefix taller than a column.
@@ -31808,8 +31813,8 @@ where
                                 }
                             }
                             self.current_y += opening;
-                            first_picture_band_starts_fresh_page =
-                                single_fixed_picture_prefix && self.current_page_number != flow.0;
+                            first_bordered_band_starts_fresh_page =
+                                single_fixed_bordered_prefix && self.current_page_number != flow.0;
                         }
                     }
                 }
@@ -33242,7 +33247,7 @@ where
                 let break_padding = if is_picture_break(break_kind)
                     && (line_has_visible_text || has_inline_object)
                 {
-                    if fixed_picture_break
+                    if fixed_bordered_break
                         || authored_picture_break
                             && mixed_picture_breaks
                             && first_border_flow.is_none()
@@ -33266,10 +33271,10 @@ where
                 {
                     closing_fit_height = Some(fit_height);
                 }
-                // An oversized first picture band can start on a fresh page,
+                // An oversized bordered band can start on a fresh page,
                 // even when its border and full line pitch exceed the body.
                 if !(keeps_fixed_anchor_line
-                    || line_index == 0 && first_picture_band_starts_fresh_page)
+                    || line_index == 0 && first_bordered_band_starts_fresh_page)
                 {
                     self.ensure_space(fit_height)?;
                 }
