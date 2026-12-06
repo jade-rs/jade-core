@@ -2037,7 +2037,7 @@ fn layout_table_lines<C: LineWrapContext>(
         && row_page_break_before(header_row_count)
     {
         if let Some(flow) = vertical_flow.as_mut() {
-            flow.advance(current_page_0, current_y, true);
+            flow.advance_page(current_page_0, current_y, bounds.content_top_y);
         } else {
             *current_page_0 += 1;
             *current_y = bounds.content_top_y;
@@ -2054,7 +2054,7 @@ fn layout_table_lines<C: LineWrapContext>(
         let mut vertical_break = false;
         if row_page_break_before(row_index) && starts_inside_page(*current_page_0, *current_y) {
             if let Some(flow) = vertical_flow.as_mut() {
-                flow.advance(current_page_0, current_y, true);
+                flow.advance_page(current_page_0, current_y, bounds.content_top_y);
                 vertical_break = true;
             } else {
                 *current_page_0 += 1;
@@ -2404,9 +2404,12 @@ fn layout_table_lines<C: LineWrapContext>(
                         .max(row_content_height)
                         .max(1.0)
                 };
-            let band = flow.bands.frame(*flow.band);
-            if *current_y > band.left + EPS && *current_y + height > band.right() + EPS {
-                flow.advance(current_page_0, current_y, false);
+            // An inline horizontal table can cross a vertical text band's end.
+            // Its rows and repeated headers follow the physical page margins.
+            if *current_y > bounds.content_top_y + EPS
+                && *current_y + height > bounds.content_bottom_y + EPS
+            {
+                flow.advance_page(current_page_0, current_y, bounds.content_top_y);
                 vertical_break = true;
             }
             let page = *current_page_0 + 1;
@@ -2416,7 +2419,8 @@ fn layout_table_lines<C: LineWrapContext>(
                 if let Some(header) = vertical_header.as_ref().filter(|header| {
                     row_index >= header_row_count
                         && header.heights.len() == header_row_count
-                        && header_height + height <= flow.bands.frame(*flow.band).width + EPS
+                        && header_height + height
+                            <= bounds.content_bottom_y - bounds.content_top_y + EPS
                 }) {
                     let row_lines = lines.split_off(row_start);
                     flow.repeat_header(header, lines, page, x, current_y, &column_widths);
@@ -2438,7 +2442,6 @@ fn layout_table_lines<C: LineWrapContext>(
                 if row_index == 0 {
                     vertical_header = Some(VerticalTableHeader {
                         page,
-                        band: *flow.band,
                         x,
                         y: *current_y,
                         lines: placed_row_start..lines.len(),
@@ -2446,7 +2449,7 @@ fn layout_table_lines<C: LineWrapContext>(
                     });
                 } else if let Some(header) = vertical_header
                     .as_mut()
-                    .filter(|header| header.page == page && header.band == *flow.band)
+                    .filter(|header| header.page == page)
                 {
                     header.lines.end = lines.len();
                     header.heights.push(height);
@@ -2684,7 +2687,6 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             }
                             vertical_flow = VerticalSectionFlow::default();
                             VerticalTableFlow {
-                                bands,
                                 band: &mut current_column,
                                 body_index: element_index,
                                 opening_right: right,
@@ -6104,7 +6106,7 @@ mod tests {
     }
 
     #[test]
-    fn vertical_section_table_measures_rows_and_repeats_the_header_in_the_next_band() {
+    fn vertical_section_table_measures_rows_without_breaking_at_a_band_boundary() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:body>
                 <w:tbl>
@@ -6125,10 +6127,26 @@ mod tests {
         let document = DocumentParser::new().parse_document_xml(xml).unwrap();
         let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
         let fragments = layout.vertical_tables();
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].page, 1);
+        assert_eq!(fragments[0].row_heights.len(), 3);
+        assert!(fragments[0].row_heights[1] > fragments[0].row_heights[0] * 4.0);
+        assert!(fragments[0].y + fragments[0].row_heights.iter().sum::<f64>() > points_to_px(105.0));
+        assert_eq!(
+            layout.get_lines().filter(|line| line.text == "Header").count(),
+            1
+        );
+
+        // A shorter sheet still repeats the heading on the next physical page.
+        let shorter = xml.replace("w:h=\"4000\"", "w:h=\"2800\"");
+        let document = DocumentParser::new().parse_document_xml(&shorter).unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let fragments = layout.vertical_tables();
         assert_eq!(fragments.len(), 2);
-        assert!(fragments.iter().all(|fragment| fragment.page == 1));
+        assert_eq!(fragments[0].page, 1);
+        assert_eq!(fragments[1].page, 2);
         assert!((fragments[0].x - fragments[1].x).abs() < EPS);
-        assert!((fragments[1].y - points_to_px(105.0)).abs() < EPS);
+        assert!((fragments[1].y - fragments[0].y).abs() < EPS);
         assert_eq!(fragments[0].row_heights, fragments[1].row_heights);
         assert!(fragments[0].row_heights[1] > fragments[0].row_heights[0] * 4.0);
         let headings: Vec<_> = layout
