@@ -9782,6 +9782,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_leaders: Vec<TabLeaderSegment> = Vec::new();
     let mut current_line_clusters: Vec<InlineCluster> = Vec::new();
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
+    let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut pending_leading_width = 0.0;
     let mut arabic_span = ArabicWrapSpan::default();
     let mut snap_to_chars_cell_width_cache: FxHashMap<SnapToCharsCacheKey, f64> =
@@ -10215,6 +10216,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         trailing_space_before_tab: 0.0,
                         picture_break_trailing_space: 0.0,
                         includes_inline_object: false,
+                        en_space_advances: smallvec::SmallVec::new(),
+                        retained_en_spaces: 0,
                         right_position_tab,
                         aligns_trimmed_picture_field: centered_position_tab
                             || indented_right_position_tab,
@@ -10553,6 +10556,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     current_line_leaders.push(leader);
                 }
 
+                // The complete field is aligned using these space widths.
+                // Paint the retained spaces at the same widths so their
+                // following text and pictures keep the measured origins.
+                picture_tab_space_advances.clear();
+                if let Some(prefix) = fitting_prefix.as_ref().filter(|prefix| {
+                    right_position_tab_with_negative_indent && segment_width <= capacity
+                }) {
+                    picture_tab_space_advances
+                        .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
+                }
                 current_line_tab_stops.push(TabStopSegment {
                     start_offset: grapheme_start_abs,
                     end_offset: grapheme_end_abs,
@@ -10715,8 +10728,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     None
                 };
+                let picture_tab_space_advance = if current_line_tab_stops.is_empty() {
+                    0.0
+                } else {
+                    picture_tab_space_advances
+                        .iter()
+                        .find_map(|&(offset, advance)| {
+                            (offset == grapheme_start_abs).then_some(advance)
+                        })
+                        .unwrap_or(0.0)
+                };
                 let isolated_width = marker_gap
                     + computed.advance.total_advance
+                    + picture_tab_space_advance
                     + fitted_gap
                     + ruby_leading
                     + ruby_trailing
@@ -12744,6 +12768,8 @@ struct TabFieldPrefix {
     trailing_space_before_tab: f64,
     picture_break_trailing_space: f64,
     includes_inline_object: bool,
+    en_space_advances: smallvec::SmallVec<[(usize, f64); 4]>,
+    retained_en_spaces: usize,
     right_position_tab: bool,
     aligns_trimmed_picture_field: bool,
     trims_space_at_flow_break: bool,
@@ -12918,6 +12944,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             measured_object = true;
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
                 prefix.includes_inline_object = true;
+                prefix.retained_en_spaces = prefix.en_space_advances.len();
                 if width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = width;
                 }
@@ -13113,8 +13140,15 @@ fn measure_tab_segment<C: LineWrapContext>(
             {
                 let digit_advance =
                     ctx.measure_text_with_font_key("0", font_desc, font_desc_hash, font_desc_id)?;
-                advance += adjusted_glyph_advance_width(script, digit_advance, text_scale_x)
+                let extra = adjusted_glyph_advance_width(script, digit_advance, text_scale_x)
                     - computed.advance.glyph_width;
+                advance += extra;
+                if let Some(prefix) = fitting_prefix
+                    .as_deref_mut()
+                    .filter(|prefix| prefix.trims_space_at_paragraph_end)
+                {
+                    prefix.en_space_advances.push((grapheme_start_abs, extra));
+                }
             }
             if shape_arabic
                 && script == ScriptCategory::Complex
@@ -13158,6 +13192,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                     trailing_space += advance + fitted_gap;
                 } else {
                     trailing_space = 0.0;
+                }
+                if !grapheme.chars().all(char::is_whitespace) {
+                    prefix.retained_en_spaces = prefix.en_space_advances.len();
                 }
                 if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = end;
