@@ -1039,8 +1039,8 @@ impl<'a> Model<'a> {
     ///   * filter_array         – TRUE for the rows to take
     ///   * relative_to          – what a function of two arguments (as
     ///     PERCENTOF) measures against: 0 the column total (default), 1 the
-    ///     row total, 2 the grand total; 3 and 4, the parent totals, are the
-    ///     grand total with one level of fields
+    ///     row total, 2 the grand total, 3 the parent column total, and 4
+    ///     the parent row total
     pub(crate) fn fn_pivotby(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() < 4 || args.len() > 11 {
             return CalcResult::new_args_number_error(cell);
@@ -1091,15 +1091,23 @@ impl<'a> Model<'a> {
         };
         let relative_to = if args.len() > 10 {
             match self.evaluate_node_in_context(&args[10], cell) {
-                CalcResult::EmptyArg | CalcResult::EmptyCell => 0,
+                CalcResult::EmptyArg | CalcResult::EmptyCell => 0.0,
                 _ => match self.get_number(&args[10], cell) {
-                    Ok(n) => n.trunc() as i64,
+                    Ok(n) => n,
                     Err(error) => return error,
                 },
             }
         } else {
-            0
+            0.0
         };
+        if relative_to.fract() != 0.0 || !(0.0..=4.0).contains(&relative_to) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "relative_to must be an integer between 0 and 4".to_string(),
+            );
+        }
+        let relative_to = relative_to as i64;
         let taken: Vec<usize> = (first..fields.len())
             .filter(|row| filter.as_ref().is_none_or(|keep| keep[*row]))
             .collect();
@@ -1137,6 +1145,24 @@ impl<'a> Model<'a> {
         let both = |a: &[usize], b: &[usize]| -> Vec<usize> {
             a.iter().copied().filter(|row| b.contains(row)).collect()
         };
+        let parent_key = |fields: &[Vec<ArrayNode>], row: usize| {
+            let key = &fields[row];
+            row_key(&key[..key.len().saturating_sub(1)])
+        };
+        let parent_fields = match relative_to {
+            3 => Some(&columns),
+            4 => Some(&fields),
+            _ => None,
+        };
+        let mut parent_groups = HashMap::<_, Vec<usize>>::new();
+        if let Some(parent_fields) = parent_fields {
+            for &row in &taken {
+                parent_groups
+                    .entry(parent_key(parent_fields, row))
+                    .or_default()
+                    .push(row);
+            }
+        }
         // The columns across: each column key (and the total) times each
         // value column.
         let mut across: Vec<Option<&[usize]>> =
@@ -1176,19 +1202,28 @@ impl<'a> Model<'a> {
             out.push(row);
         }
         let mut body: Vec<Vec<ArrayNode>> = Vec::new();
-        let line = |model: &mut Self, label: Vec<ArrayNode>, rows: &[usize]| -> Vec<ArrayNode> {
+        let line = |model: &mut Self, label: Vec<ArrayNode>, group: Option<&[usize]>| {
+            let rows = group.unwrap_or(&taken);
             let mut row = label;
             for column in &across {
                 let cells = match column {
                     Some(column_rows) => both(rows, column_rows),
                     None => rows.to_vec(),
                 };
-                // What a function of two arguments measures against:
-                // the column's total (0), the row's (1), or in all (2, and
-                // with one level of fields, the parent totals 3 and 4).
                 let relative = match (relative_to, column) {
                     (0, Some(column_rows)) => column_rows.to_vec(),
                     (1, _) => rows.to_vec(),
+                    (3, Some(column_rows)) => {
+                        let parent = &parent_groups[&parent_key(&columns, column_rows[0])];
+                        both(rows, parent)
+                    }
+                    (3, None) => rows.to_vec(),
+                    (4, column) => {
+                        let parent = group.map_or(taken.as_slice(), |rows| {
+                            parent_groups[&parent_key(&fields, rows[0])].as_slice()
+                        });
+                        column.map_or_else(|| parent.to_vec(), |column| both(parent, column))
+                    }
                     _ => taken.clone(),
                 };
                 row.extend(aggregate(model, &cells, &relative));
@@ -1196,12 +1231,12 @@ impl<'a> Model<'a> {
             row
         };
         for (key, rows) in &row_keys {
-            body.push(line(self, key.clone(), rows));
+            body.push(line(self, key.clone(), Some(rows)));
         }
         if row_total != 0 {
             let mut label = vec![ArrayNode::String("Total".to_string())];
             label.extend(std::iter::repeat_n(blank(), key_width - 1));
-            let total = line(self, label, &taken);
+            let total = line(self, label, None);
             if row_total < 0 {
                 body.insert(0, total);
             } else {

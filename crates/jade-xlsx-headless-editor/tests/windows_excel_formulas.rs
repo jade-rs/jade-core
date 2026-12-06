@@ -374,6 +374,13 @@ fn group_and_pivot_filters_match_windows_excel() {
     ));
 }
 
+#[test]
+fn pivotby_relative_modes_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-relative.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
