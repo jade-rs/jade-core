@@ -444,6 +444,13 @@ fn windows_excel_order_statistics() {
     ));
 }
 
+#[test]
+fn windows_excel_percentile_ranks() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-percentile-ranks.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

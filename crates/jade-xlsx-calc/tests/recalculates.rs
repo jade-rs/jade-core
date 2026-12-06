@@ -1201,7 +1201,7 @@ fn rank_functions_broadcast_numbers_and_order_and_preserve_ties() {
 }
 
 #[test]
-fn percentrank_broadcasts_values_and_precision_without_scale_overflow() {
+fn percentrank_broadcasts_values_and_reports_overflow() {
     assert_formulas(
         &[
             "ARRAYTOTEXT(PERCENTRANK.INC({0,10,20,30},{0;5;15;30},{1,3}),1)",
@@ -1223,20 +1223,20 @@ fn percentrank_broadcasts_values_and_precision_without_scale_overflow() {
             CellValue::Text("{#N/A,1}".into()),
             CellValue::Text("{#NUM!,0.5}".into()),
             CellValue::Text("{#N/A,#N/A}".into()),
-            CellValue::Number(0.5),
-            CellValue::Number(0.5),
-            CellValue::Number(0.5),
+            CellValue::Error("#DIV/0!".into()),
+            CellValue::Error("#DIV/0!".into()),
+            CellValue::Error("#DIV/0!".into()),
             CellValue::Number(0.333),
             CellValue::Number(64.0),
-            CellValue::Error("#NUM!".into()),
-            CellValue::Error("#NUM!".into()),
+            CellValue::Error("#N/A".into()),
+            CellValue::Error("#N/A".into()),
         ],
         false,
     );
 }
 
 #[test]
-fn percentile_interpolation_avoids_overflow_for_finite_endpoints() {
+fn percentile_interpolation_preserves_endpoints_and_reports_overflow() {
     assert_formulas(&[
         "PERCENTILE.INC({-9E307,9E307},0)",
         "PERCENTILE.INC({-9E307,9E307},0.5)",
@@ -1250,9 +1250,9 @@ fn percentile_interpolation_avoids_overflow_for_finite_endpoints() {
         "SUM(ABS(PERCENTILE.INC({-9E307,9E307},{0,0.25,0.5,0.75,1})/9E307-{-1,-0.5,0,0.5,1}))<1E-12",
         "ABS(PERCENTILE.INC({8E307,9E307},0.5)/1E307-8.5)<1E-12",
     ], &[
-        CellValue::Number(-9E307),CellValue::Number(0.0),CellValue::Number(-9E307),CellValue::Number(9E307),CellValue::Number(0.0),
-        CellValue::Number(0.0),CellValue::Number(0.0),CellValue::Number(0.0),
-        CellValue::Number(0.0),CellValue::Bool(true),CellValue::Bool(true),
+        CellValue::Number(-9E307),CellValue::Error("#NUM!".into()),CellValue::Number(-9E307),CellValue::Number(9E307),CellValue::Error("#NUM!".into()),
+        CellValue::Error("#NUM!".into()),CellValue::Error("#NUM!".into()),CellValue::Error("#NUM!".into()),
+        CellValue::Error("#NUM!".into()),CellValue::Error("#NUM!".into()),CellValue::Bool(true),
     ], false);
 }
 
