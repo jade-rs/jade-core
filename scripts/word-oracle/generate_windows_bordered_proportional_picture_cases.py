@@ -1168,7 +1168,9 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-wide-last-room-blank-length': 196,
     }.get(kind)
     for rule, align, border, _, widths in profiles:
-        if blank_length_height is not None or kind in ('kept-flow-wide-last', 'kept-flow-wide-last-room'):
+        if blank_length_height is not None or kind in (
+            'kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-indent',
+        ):
             widths = (4440, 4560, 7440)
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
@@ -1180,12 +1182,13 @@ def picture_position_tab_flow_control_variants(kind):
                     'left', 'margin', flow, 'With pictures   ', True, True,
                 )
             continue
-        if kind == 'kept-flow-wide-last-room':
-            for flow, height in product(('column', 'page'), (196, 205)):
+        if kind in ('kept-flow-wide-last-room', 'kept-flow-wide-last-indent'):
+            heights, reference = ((196, 205), 'margin') if kind.endswith('-room') else ((178, 196), 'indent')
+            for flow, height in product(('column', 'page'), heights):
                 name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
                 yield (
                     (name, seed, border, height), widths, (640, rule), 'center',
-                    'margin', flow, 'With pictures   ', True, True,
+                    reference, flow, 'With pictures   ', True, True,
                 )
             continue
         if blank_length_height is not None:
@@ -1233,7 +1236,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
     keep_next = kind in (
         'column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked',
         'kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-blank-length',
-        'kept-flow-wide-last-room-blank-length',
+        'kept-flow-wide-last-room-blank-length', 'kept-flow-wide-last-indent',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
