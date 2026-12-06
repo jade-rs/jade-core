@@ -1202,6 +1202,7 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-right-single-indent': (('left', '\u2002\u2003\u2002'), ('right', '\u2002\u2003\u2002')),
         'kept-flow-right-margin-indented': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
         'kept-flow-right-margin-ascii': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
+        'kept-flow-right-margin-uneven': (('small', ' \u2002 '), ('reversed', '\u2002\u2009\u2002')),
         'kept-flow-right-thin-figure': (('en-thin', '\u2002\u2009\u2002'), ('figure', '\u2007' * 3)),
         'kept-line-right-indent': (
             ('plain', ''), ('ascii', '   '),
@@ -1226,6 +1227,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-single-indent': 'right',
             'kept-flow-right-margin-indented': 'right',
             'kept-flow-right-margin-ascii': 'right',
+            'kept-flow-right-margin-uneven': 'right',
             'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
@@ -1236,7 +1238,10 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent', 'kept-flow-left-uneven-indent',
         ):
             default_indents = (360, 240)
-        indents_by_label = {'left': (240, 0), 'right': (0, 360)} if kind == 'kept-flow-right-single-indent' else {}
+        indents_by_label = {
+            'kept-flow-right-single-indent': {'left': (240, 0), 'right': (0, 360)},
+            'kept-flow-right-margin-uneven': {'small': (120, 200), 'reversed': (360, 240)},
+        }.get(kind, {})
         for flow, height, (label, blank) in product(breaks, (178, 196), special_spaces):
             flow_name = 'line' if flow == 'textWrapping' else flow
             name = f'word-windows-pic-ptab-{kind}-{flow_name}-{height}-{label}'
@@ -1328,6 +1333,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
         'kept-flow-left-uneven-indent', 'kept-flow-right-single-indent',
         'kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii', 'kept-flow-right-thin-figure',
+        'kept-flow-right-margin-uneven',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
