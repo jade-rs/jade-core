@@ -10,9 +10,8 @@
 
 use std::borrow::Cow;
 use unicode_normalization::{
-    UnicodeNormalization,
     char::{canonical_combining_class, decompose_canonical},
-    is_nfc,
+    is_nfc, UnicodeNormalization,
 };
 use unicode_script::{Script, UnicodeScript};
 
@@ -140,43 +139,80 @@ pub(crate) fn to_halfwidth(text: &str) -> String {
     out
 }
 
-// These starter scripts have equivalent composed and decomposed spellings in Excel.
-fn normalizes_unique_starter(c: char) -> bool {
+// Excel equates canonical spellings for these starters.
+fn unique_canonical_starter(c: char) -> Option<char> {
     let mut starter = None;
     decompose_canonical(c, |part| {
         starter.get_or_insert(part);
     });
-    starter.is_some_and(|part| {
+    starter.filter(|part| {
+        // Bengali Rra/Rha match Excel's Dda/Ddha plus nukta.
         matches!(
             part.script(),
-            Script::Latin | Script::Greek | Script::Cyrillic | Script::Hiragana | Script::Katakana
-        )
+            Script::Latin
+                | Script::Greek
+                | Script::Cyrillic
+                | Script::Hebrew
+                | Script::Devanagari
+                | Script::Tibetan
+                | Script::Hiragana
+                | Script::Katakana
+        ) || matches!(*part, '\u{09a1}' | '\u{09a2}')
+            || matches!(c, '\u{037e}' | '\u{0387}')
     })
 }
 
-fn normalize_unique_text(text: &str) -> Cow<'_, str> {
-    if is_nfc(text) {
+fn append_unique_accents(result: &mut String, segment: &str, script: Script) {
+    // These above marks compare alike in either order within a Latin or Greek letter.
+    let reorderable = |mark| match script {
+        Script::Latin => matches!(mark, '\u{0300}' | '\u{0301}' | '\u{0302}' | '\u{0308}'),
+        Script::Greek => matches!(mark, '\u{0301}' | '\u{0313}'),
+        _ => false,
+    };
+
+    let mut accents = Vec::new();
+    for c in segment.nfd() {
+        if reorderable(c) {
+            accents.push(c);
+        } else {
+            accents.sort_unstable();
+            result.extend(accents.drain(..));
+            result.push(c);
+        }
+    }
+    accents.sort_unstable();
+    result.extend(accents);
+}
+
+fn normalize_unique_text(text: &str, order_accents: bool) -> Cow<'_, str> {
+    if text.is_ascii() || (!order_accents && is_nfc(text)) {
         return Cow::Borrowed(text);
     }
     let mut result = String::with_capacity(text.len());
-    let append = |result: &mut String, segment: &str, normalize: bool| {
-        if normalize {
-            result.extend(segment.nfc());
-        } else {
+    let append = |result: &mut String, segment: &str, starter: Option<char>| {
+        if segment.is_ascii() {
             result.push_str(segment);
+            return;
+        }
+        match starter.map(|c| c.script()) {
+            Some(script @ (Script::Latin | Script::Greek)) if order_accents => {
+                append_unique_accents(result, segment, script);
+            }
+            Some(_) => result.extend(segment.nfc()),
+            None => result.push_str(segment),
         }
     };
 
     let mut start = 0;
-    let mut normalize = false;
+    let mut starter = None;
     for (offset, c) in text.char_indices() {
         if canonical_combining_class(c) == 0 {
-            append(&mut result, &text[start..offset], normalize);
+            append(&mut result, &text[start..offset], starter);
             start = offset;
-            normalize = normalizes_unique_starter(c);
+            starter = unique_canonical_starter(c);
         }
     }
-    append(&mut result, &text[start..], normalize);
+    append(&mut result, &text[start..], starter);
     Cow::Owned(result)
 }
 
@@ -186,7 +222,7 @@ pub(super) fn unique_text_key(text: &str) -> String {
         return text.to_ascii_uppercase();
     }
 
-    let text = normalize_unique_text(text);
+    let text = normalize_unique_text(text, false);
     let mut key = String::with_capacity(text.len());
     for c in text.chars().flat_map(char::to_uppercase) {
         match c {
@@ -200,7 +236,7 @@ pub(super) fn unique_text_key(text: &str) -> String {
         }
     }
     // Width folding can bring a Latin letter next to a combining mark.
-    match normalize_unique_text(&key) {
+    match normalize_unique_text(&key, true) {
         Cow::Borrowed(_) => key,
         Cow::Owned(normalized) => normalized,
     }
