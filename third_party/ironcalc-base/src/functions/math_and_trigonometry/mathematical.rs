@@ -1033,47 +1033,10 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            if !x.is_finite() || !y.is_finite() {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid arguments for POWER".into(),
-                );
+            match crate::arithmetic::checked_power(x, y) {
+                Ok(value) => CalcResult::from_number(value, cell),
+                Err(error) => CalcResult::new_error(error, cell, "Invalid POWER result".into()),
             }
-            if x == 0.0 && y < 0.0 {
-                return CalcResult::new_error(
-                    Error::DIV,
-                    cell,
-                    "Zero raised to a negative power".into(),
-                );
-            }
-            if x == 0.0 && y == 0.0 {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Arguments can't be both zero".to_string(),
-                };
-            }
-            if y == 0.0 {
-                return CalcResult::Number(1.0);
-            }
-            let result = x.powf(y);
-            if result.is_infinite() {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "POWER returned infinity".to_string(),
-                };
-            }
-            if result.is_nan() {
-                // This might happen for some combinations of negative base and exponent
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid arguments for POWER".to_string(),
-                };
-            }
-            CalcResult::Number(result)
         })
     }
 

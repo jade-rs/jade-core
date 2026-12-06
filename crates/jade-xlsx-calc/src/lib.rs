@@ -1334,7 +1334,11 @@ fn read_cell_value(model: &Model<'_>, sheet: u32, row: i32, column: i32) -> Resu
 fn to_cell_value(value: EngineValue, error: bool) -> CellValue {
     match value {
         EngineValue::None => CellValue::Empty,
-        EngineValue::Number(number) => CellValue::Number(number),
+        // Excel's sheet values and XLSX caches show zero for subnormals.
+        // Keep the original engine value for formulas that depend on it.
+        EngineValue::Number(number) => {
+            CellValue::Number(if number.is_subnormal() { 0.0 } else { number })
+        }
         EngineValue::Boolean(flag) => CellValue::Bool(flag),
         EngineValue::String(text) => {
             if error && is_excel_error(&text) {

@@ -58,7 +58,7 @@ pub(crate) fn array_node_to_string(node: &ArrayNode) -> Result<String, Error> {
 }
 
 pub(crate) fn number_to_formula_text(value: f64) -> String {
-    if value == 0.0 {
+    if value == 0.0 || value.is_subnormal() {
         return "0".to_owned();
     }
     let magnitude = value.abs();

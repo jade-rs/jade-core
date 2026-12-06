@@ -8,7 +8,40 @@ use crate::{
     },
     functions::util::compare_values,
     model::Model,
+    number_format::to_excel_precision,
 };
+
+pub(crate) fn checked_power(base: f64, exponent: f64) -> Result<f64, Error> {
+    if !base.is_finite() || !exponent.is_finite() {
+        return Err(Error::NUM);
+    }
+    if base == 0.0 && exponent <= 0.0 {
+        return Err(if exponent == 0.0 {
+            Error::NUM
+        } else {
+            Error::DIV
+        });
+    }
+    let result = if base < 0.0 && exponent.fract() != 0.0 {
+        // Excel accepts unit fractions with an odd signed 32-bit denominator.
+        let denominator = to_excel_precision(exponent.abs().recip(), 15);
+        if denominator >= f64::from(i32::MAX) || denominator % 2.0 != 1.0 {
+            return Err(Error::NUM);
+        }
+        -base.abs().powf(exponent)
+    } else {
+        base.powf(exponent)
+    };
+    checked_arithmetic_result(result)
+}
+
+fn checked_arithmetic_result(value: f64) -> Result<f64, Error> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Error::NUM)
+    }
+}
 
 /// Maps an output index `i` back to the source array index, applying Excel's
 /// size-1 broadcasting rule: a length-1 dimension repeats its only element, an
@@ -46,6 +79,11 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         op: &dyn Fn(f64, f64) -> Result<f64, Error>,
     ) -> CalcResult {
+        let evaluate = |left, right| op(left, right).and_then(checked_arithmetic_result);
+        let to_node = |value| match value {
+            Ok(value) => ArrayNode::Number(value),
+            Err(error) => ArrayNode::Error(error),
+        };
         let l = match self.get_number_or_array(left, cell) {
             Ok(f) => f,
             Err(s) => {
@@ -62,7 +100,7 @@ impl<'a> Model<'a> {
             // -----------------------------------------------------
             // Case 1: Both are numbers
             // -----------------------------------------------------
-            (NumberOrArray::Number(f1), NumberOrArray::Number(f2)) => match op(f1, f2) {
+            (NumberOrArray::Number(f1), NumberOrArray::Number(f2)) => match evaluate(f1, f2) {
                 Ok(x) => CalcResult::Number(x),
                 Err(Error::DIV) => CalcResult::Error {
                     error: Error::DIV,
@@ -89,15 +127,7 @@ impl<'a> Model<'a> {
                 for row in a2 {
                     let mut data_row = Vec::new();
                     for node in row {
-                        match to_f64(&node) {
-                            Ok(f2) => match op(f1, f2) {
-                                Ok(x) => data_row.push(ArrayNode::Number(x)),
-                                Err(Error::DIV) => data_row.push(ArrayNode::Error(Error::DIV)),
-                                Err(Error::VALUE) => data_row.push(ArrayNode::Error(Error::VALUE)),
-                                Err(e) => data_row.push(ArrayNode::Error(e)),
-                            },
-                            Err(err) => data_row.push(ArrayNode::Error(err)),
-                        }
+                        data_row.push(to_node(to_f64(&node).and_then(|f2| evaluate(f1, f2))));
                     }
                     array.push(data_row);
                 }
@@ -112,15 +142,7 @@ impl<'a> Model<'a> {
                 for row in a1 {
                     let mut data_row = Vec::new();
                     for node in row {
-                        match to_f64(&node) {
-                            Ok(f1) => match op(f1, f2) {
-                                Ok(x) => data_row.push(ArrayNode::Number(x)),
-                                Err(Error::DIV) => data_row.push(ArrayNode::Error(Error::DIV)),
-                                Err(Error::VALUE) => data_row.push(ArrayNode::Error(Error::VALUE)),
-                                Err(e) => data_row.push(ArrayNode::Error(e)),
-                            },
-                            Err(err) => data_row.push(ArrayNode::Error(err)),
-                        }
+                        data_row.push(to_node(to_f64(&node).and_then(|f1| evaluate(f1, f2))));
                     }
                     array.push(data_row);
                 }
@@ -148,21 +170,13 @@ impl<'a> Model<'a> {
                         let val1 = row1.and_then(|r| bcast_idx(m1, j).and_then(|cj| r.get(cj)));
                         let val2 = row2.and_then(|r| bcast_idx(m2, j).and_then(|cj| r.get(cj)));
 
-                        match (val1, val2) {
-                            (Some(v1), Some(v2)) => match (to_f64(v1), to_f64(v2)) {
-                                (Ok(f1), Ok(f2)) => match op(f1, f2) {
-                                    Ok(x) => data_row.push(ArrayNode::Number(x)),
-                                    Err(Error::DIV) => data_row.push(ArrayNode::Error(Error::DIV)),
-                                    Err(Error::VALUE) => {
-                                        data_row.push(ArrayNode::Error(Error::VALUE))
-                                    }
-                                    Err(e) => data_row.push(ArrayNode::Error(e)),
-                                },
-                                (Err(e), _) | (_, Err(e)) => data_row.push(ArrayNode::Error(e)),
-                            },
-                            // Mismatched dimensions => #VALUE!
-                            _ => data_row.push(ArrayNode::Error(Error::VALUE)),
-                        }
+                        let result = match (val1, val2) {
+                            (Some(v1), Some(v2)) => {
+                                to_f64(v1).and_then(|f1| evaluate(f1, to_f64(v2)?))
+                            }
+                            _ => Err(Error::NA),
+                        };
+                        data_row.push(to_node(result));
                     }
                     array.push(data_row);
                 }
@@ -236,7 +250,7 @@ impl<'a> Model<'a> {
                         let v2 = row2.and_then(|r| bcast_idx(m2, ci).and_then(|j| r.get(j)));
                         let node = match (v1, v2) {
                             (Some(v1), Some(v2)) => concat_nodes(v1, v2),
-                            _ => ArrayNode::Error(Error::VALUE),
+                            _ => ArrayNode::Error(Error::NA),
                         };
                         data_row.push(node);
                     }
@@ -291,6 +305,12 @@ impl<'a> Model<'a> {
                 ArrayNode::Empty => CalcResult::EmptyCell,
             }
         };
+        let compare_elements = |left, right| match (&left, &right) {
+            (CalcResult::Error { error, .. }, _) | (_, CalcResult::Error { error, .. }) => {
+                ArrayNode::Error(error.clone())
+            }
+            _ => ArrayNode::Boolean(apply(&left, &right)),
+        };
 
         match (l, r) {
             (ValueOrArray::Value(lv), ValueOrArray::Value(rv)) => {
@@ -300,7 +320,7 @@ impl<'a> Model<'a> {
                 la.iter()
                     .map(|row| {
                         row.iter()
-                            .map(|n| ArrayNode::Boolean(apply(&node_to_calc(n), &rv)))
+                            .map(|n| compare_elements(node_to_calc(n), rv.clone()))
                             .collect()
                     })
                     .collect(),
@@ -309,7 +329,7 @@ impl<'a> Model<'a> {
                 ra.iter()
                     .map(|row| {
                         row.iter()
-                            .map(|n| ArrayNode::Boolean(apply(&lv, &node_to_calc(n))))
+                            .map(|n| compare_elements(lv.clone(), node_to_calc(n)))
                             .collect()
                     })
                     .collect(),
@@ -334,8 +354,8 @@ impl<'a> Model<'a> {
                             .and_then(|r| bcast_idx(m2, ci).and_then(|j| r.get(j)))
                             .map(node_to_calc);
                         let node = match (lv, rv) {
-                            (Some(lv), Some(rv)) => ArrayNode::Boolean(apply(&lv, &rv)),
-                            _ => ArrayNode::Error(Error::VALUE),
+                            (Some(lv), Some(rv)) => compare_elements(lv, rv),
+                            _ => ArrayNode::Error(Error::NA),
                         };
                         data_row.push(node);
                     }

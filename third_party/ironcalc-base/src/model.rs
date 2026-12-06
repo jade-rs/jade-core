@@ -868,19 +868,28 @@ impl<'a> Model<'a> {
             }
             OpConcatenateKind { left, right } => self.handle_concatenate(left, right, cell),
             OpProductKind { kind, left, right } => match kind {
-                OpProduct::Times => {
-                    self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 * f2))
-                }
+                OpProduct::Times => self.handle_arithmetic(left, right, cell, &|f1, f2| {
+                    let value = f1 * f2;
+                    Ok(if value.is_subnormal() { 0.0 } else { value })
+                }),
                 OpProduct::Divide => self.handle_arithmetic(left, right, cell, &|f1, f2| {
-                    if f2 == 0.0 {
+                    if f2 == 0.0 || f2.is_subnormal() {
                         Err(Error::DIV)
                     } else {
-                        Ok(f1 / f2)
+                        let value = f1 / f2;
+                        Ok(if value.is_subnormal() { 0.0 } else { value })
                     }
                 }),
             },
             OpPowerKind { left, right } => {
-                self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1.powf(f2)))
+                self.handle_arithmetic(left, right, cell, &|base, exponent| {
+                    let value = crate::arithmetic::checked_power(base, exponent)?;
+                    Ok(if exponent < 0.0 && value.is_subnormal() {
+                        0.0
+                    } else {
+                        value
+                    })
+                })
             }
             FunctionKind { kind, args } => {
                 if args
