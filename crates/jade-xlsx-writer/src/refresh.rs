@@ -6,7 +6,7 @@
 //! formula itself — a shared master's `ref`, a follower's `si` — and any
 //! other child the cell carries survive byte for byte.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -66,13 +66,13 @@ fn value_text(value: &CachedValue) -> String {
 /// not write) is ignored: there is no cached result there to refresh, and
 /// replacing a stored value is [`crate::patch_sheet`]'s job.
 pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
-    refresh_sheet_with_metadata(xml, edits, &[])
+    refresh_sheet_with_metadata(xml, edits, &BTreeMap::new())
 }
 
 pub(crate) fn refresh_sheet_with_metadata(
     xml: &str,
     edits: &[CachedValueEdit],
-    calc_error_indexes: &[u32],
+    rich_errors: &BTreeMap<u32, &'static str>,
 ) -> Result<String> {
     for edit in edits {
         if matches!(edit.value, CachedValue::Number(number) if !number.is_finite()) {
@@ -111,9 +111,15 @@ pub(crate) fn refresh_sheet_with_metadata(
             continue;
         };
         let wanted = type_attribute(value);
-        let clear_vm = attribute(element, b"vm")?
+        let value_metadata = attribute(element, b"vm")?;
+        let existing_error = value_metadata
+            .as_deref()
             .and_then(|index| index.parse().ok())
-            .is_some_and(|index| calc_error_indexes.contains(&index));
+            .and_then(|index| rich_errors.get(&index).copied());
+        let preserve_vm = matches!((existing_error, value), (Some(existing), CachedValue::Error(error)) if existing == error);
+        let new_rich_error = matches!(value, CachedValue::Error(error) if matches!(error.as_str(), "#SPILL!" | "#CALC!"));
+        let clear_vm = !preserve_vm
+            && (existing_error.is_some() || (value_metadata.is_some() && new_rich_error));
         if attribute(element, b"t")?.as_deref() != wanted || clear_vm {
             let mut head = format!("<{}", qualified_name(element.name().as_ref()));
             for a in element.attributes() {
@@ -136,7 +142,11 @@ pub(crate) fn refresh_sheet_with_metadata(
                 text: head,
             });
         }
-        let encoded = value_text(value);
+        let encoded = if preserve_vm {
+            "#VALUE!".to_owned()
+        } else {
+            value_text(value)
+        };
         let preserve_space = matches!(value, CachedValue::Text(text) if preserve_text_space(text));
         let space = if preserve_space {
             " xml:space=\"preserve\""

@@ -4,13 +4,13 @@ use super::{
 };
 use std::collections::BTreeMap;
 
-/// Adds an error value without changing the meaning of existing metadata indexes.
-pub(crate) fn append_calc_error(
+/// Adds CALC and generic SPILL values after the existing metadata indexes.
+pub(crate) fn append_rich_errors(
     xml: &str,
     package: &OpcPackage,
     workbook: &str,
     relationships: &jade_opc::Relationships,
-) -> Result<Option<(String, u32)>> {
+) -> Result<Option<(String, [u32; 2])>> {
     if conditional_indexes(xml)? {
         return Ok(None);
     }
@@ -86,15 +86,21 @@ pub(crate) fn append_calc_error(
             return Ok(None);
         }
     }
-    let Some(vm) = u32::try_from(blocks.len() + 1).ok() else {
+    let new_count = blocks.len() + 2;
+    let Ok(spill_vm) = u32::try_from(new_count) else {
         return Ok(None);
     };
+    let indexes = [spill_vm - 1, spill_vm];
     let xmlns = format!(" xmlns=\"{}\"", escape(namespace));
     let metadata_type = format!("<metadataType{xmlns} name=\"XLRICHVALUE\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\"/>");
-    let future = format!("<futureMetadata{xmlns} name=\"XLRICHVALUE\" count=\"1\"><bk><extLst><ext uri=\"{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}\"><rvb xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata\" i=\"0\"/></ext></extLst></bk></futureMetadata>");
+    let future_blocks = [0, 1].map(|index| format!("<bk><extLst><ext uri=\"{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}\"><rvb xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata\" i=\"{index}\"/></ext></extLst></bk>"));
+    let future = format!(
+        "<futureMetadata{xmlns} name=\"XLRICHVALUE\" count=\"2\">{}</futureMetadata>",
+        future_blocks.concat()
+    );
+    let rich_type = type_entries.len() + 1;
     let value = format!(
-        "<bk{xmlns}><rc t=\"{}\" v=\"0\"/></bk>",
-        type_entries.len() + 1
+        "<bk{xmlns}><rc t=\"{rich_type}\" v=\"0\"/></bk><bk{xmlns}><rc t=\"{rich_type}\" v=\"1\"/></bk>"
     );
     if tree[root].empty {
         let mut reader = quick_xml::Reader::from_str(&xml[tree[root].start..tree[root].head_end]);
@@ -102,7 +108,7 @@ pub(crate) fn append_calc_error(
             return Ok(None);
         };
         let head = crate::patch::element_head(&head)?;
-        let text = format!("{head}<metadataTypes{xmlns} count=\"1\">{metadata_type}</metadataTypes>{future}<valueMetadata{xmlns} count=\"1\">{value}</valueMetadata></{}>", tree[root].qualified);
+        let text = format!("{head}<metadataTypes{xmlns} count=\"1\">{metadata_type}</metadataTypes>{future}<valueMetadata{xmlns} count=\"2\">{value}</valueMetadata></{}>", tree[root].qualified);
         return Ok(Some((
             apply(
                 xml,
@@ -112,7 +118,7 @@ pub(crate) fn append_calc_error(
                     text,
                 }],
             ),
-            vm,
+            indexes,
         )));
     }
     let mut splices = Vec::new();
@@ -146,13 +152,13 @@ pub(crate) fn append_calc_error(
         .or_default()
         .push_str(&future);
     if let Some(&index) = values.first() {
-        append(xml, &tree[index], blocks.len() + 1, &value, &mut splices)?;
+        append(xml, &tree[index], new_count, &value, &mut splices)?;
     } else {
         inserts
             .entry(before(&["extLst"]))
             .or_default()
             .push_str(&format!(
-                "<valueMetadata{xmlns} count=\"1\">{value}</valueMetadata>"
+                "<valueMetadata{xmlns} count=\"2\">{value}</valueMetadata>"
             ));
     }
     splices.extend(inserts.into_iter().map(|(start, text)| Splice {
@@ -160,5 +166,5 @@ pub(crate) fn append_calc_error(
         end: start,
         text,
     }));
-    Ok(Some((apply(xml, splices), vm)))
+    Ok(Some((apply(xml, splices), indexes)))
 }

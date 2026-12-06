@@ -7,7 +7,7 @@ use jade_opc::OpcPackage;
 use quick_xml::{events::Event, name::ResolveResult, NsReader, Reader};
 mod conditional;
 mod value;
-pub(crate) use value::append_calc_error;
+pub(crate) use value::append_rich_errors;
 
 #[derive(Default)]
 struct Node {

@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use jade_opc::{parse_relationships, rels_part_name, resolve_target, OpcPackage};
-use jade_xlsx_reader::{rich_value_error::calc_value_metadata, CellRef, CellValue};
+use jade_xlsx_reader::{
+    rich_value_error::{calc_value_metadata, reusable_spill_value_metadata},
+    CellRef, CellValue,
+};
 use quick_xml::{events::Event, Reader};
 
 use crate::{
@@ -23,14 +26,57 @@ const DATA_TYPE: &str = "application/vnd.ms-excel.rdRichValue+xml";
 const STRUCTURE_TYPE: &str = "application/vnd.ms-excel.rdRichValueStructure+xml";
 const EMPTY_METADATA: &str =
     r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
-const DATA: &str = r#"<rvData xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" count="1"><rv s="0"><v>13</v><v>3</v></rv></rvData>"#;
-const STRUCTURE: &str = r#"<rvStructures xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" count="1"><s t="_error"><k n="errorType" t="i"/><k n="subType" t="i"/></s></rvStructures>"#;
+const DATA: &str = concat!(
+    r#"<rvData xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" count="2">"#,
+    r#"<rv s="0"><v>13</v><v>3</v></rv><rv s="1"><v>0</v><v>8</v><v>0</v><v>3</v></rv>"#,
+    "</rvData>",
+);
+const STRUCTURE: &str = concat!(
+    r#"<rvStructures xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" count="2">"#,
+    r#"<s t="_error"><k n="errorType" t="i"/><k n="subType" t="i"/></s>"#,
+    r#"<s t="_error"><k n="colOffset" t="i"/><k n="errorType" t="i"/><k n="rwOffset" t="i"/><k n="subType" t="i"/></s>"#,
+    "</rvStructures>",
+);
 
-pub(crate) fn existing_indexes(package: &OpcPackage) -> Result<Vec<u32>> {
-    Ok(calc_value_metadata(package, &workbook_part_name(package)?)?)
+#[derive(Clone, Copy)]
+enum RichError {
+    Calc,
+    Spill,
 }
 
-/// XLSX uses a legacy #VALUE! cache plus a rich-error vm index for #CALC!.
+impl RichError {
+    fn from_token(token: &[u8]) -> Option<Self> {
+        match token {
+            b"#CALC!" => Some(Self::Calc),
+            b"#SPILL!" => Some(Self::Spill),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ErrorIndexes {
+    calc: Option<u32>,
+    spill: Option<u32>,
+}
+
+impl ErrorIndexes {
+    fn get(self, error: RichError) -> Option<u32> {
+        match error {
+            RichError::Calc => self.calc,
+            RichError::Spill => self.spill,
+        }
+    }
+}
+
+pub(crate) fn existing_errors(package: &OpcPackage) -> Result<BTreeMap<u32, &'static str>> {
+    Ok(jade_xlsx_reader::rich_value_error::value_error_metadata(
+        package,
+        &workbook_part_name(package)?,
+    )?)
+}
+
+/// XLSX uses a legacy #VALUE! cache plus a rich-error vm index for modern errors.
 pub(crate) fn encode(
     package: &mut OpcPackage,
     edits: &[SheetEdits],
@@ -42,7 +88,7 @@ pub(crate) fn encode(
             if matches!(
                 &edit.value,
                 NewValue::Error(error) | NewValue::FormulaCached { cached: CellValue::Error(error), .. }
-                if error == "#CALC!"
+                if RichError::from_token(error.as_bytes()).is_some()
             ) {
                 references
                     .entry(&sheet.part_name)
@@ -53,7 +99,9 @@ pub(crate) fn encode(
     }
     for sheet in caches {
         for cell in &sheet.cells {
-            if matches!(&cell.value, CachedValue::Error(error) if error == "#CALC!") {
+            if matches!(&cell.value, CachedValue::Error(error)
+                if RichError::from_token(error.as_bytes()).is_some())
+            {
                 references
                     .entry(&sheet.part_name)
                     .or_default()
@@ -64,21 +112,26 @@ pub(crate) fn encode(
     if references.is_empty() {
         return Ok(());
     }
-    let mut index = None;
+    let mut indexes = None;
     for (part, references) in references {
         let xml = package
             .part_str(part)?
             .ok_or_else(|| WriteError::MissingPart(part.into()))?;
         let encoded = encode_sheet(&xml, &references, || {
-            if let Some(index) = index {
-                return Ok(index);
+            if let Some(indexes) = indexes {
+                return Ok(indexes);
             }
             let workbook = workbook_part_name(package)?;
-            let resolved = match calc_value_metadata(package, &workbook)?.first() {
-                Some(&index) => Some(index),
-                None => install_calc_error(package, &workbook)?,
+            let existing = ErrorIndexes {
+                calc: calc_value_metadata(package, &workbook)?.first().copied(),
+                spill: reusable_spill_value_metadata(package, &workbook)?,
             };
-            index = Some(resolved);
+            let resolved = if existing.calc.is_none() && existing.spill.is_none() {
+                install_rich_errors(package, &workbook)?.unwrap_or_default()
+            } else {
+                existing
+            };
+            indexes = Some(resolved);
             Ok(resolved)
         })?;
         if encoded != xml {
@@ -88,7 +141,7 @@ pub(crate) fn encode(
     Ok(())
 }
 
-fn install_calc_error(package: &mut OpcPackage, workbook: &str) -> Result<Option<u32>> {
+fn install_rich_errors(package: &mut OpcPackage, workbook: &str) -> Result<Option<ErrorIndexes>> {
     let rels_part = rels_part_name(workbook);
     let original = package.part_str(&rels_part)?;
     let relationships = original
@@ -131,8 +184,8 @@ fn install_calc_error(package: &mut OpcPackage, workbook: &str) -> Result<Option
         }
         _ => return Ok(None),
     };
-    let Some((metadata, index)) =
-        crate::array_metadata::append_calc_error(&source, package, workbook, &relationships)?
+    let Some((metadata, [calc, spill])) =
+        crate::array_metadata::append_rich_errors(&source, package, workbook, &relationships)?
     else {
         return Ok(None);
     };
@@ -144,9 +197,9 @@ fn install_calc_error(package: &mut OpcPackage, workbook: &str) -> Result<Option
         ensure_override(package, &meta, META_TYPE)?;
     }
     for (name, content, content_type, relationship) in [
-        ("richData/jadeCalcValues", DATA, DATA_TYPE, DATA_REL),
+        ("richData/jadeErrorValues", DATA, DATA_TYPE, DATA_REL),
         (
-            "richData/jadeCalcStructure",
+            "richData/jadeErrorStructure",
             STRUCTURE,
             STRUCTURE_TYPE,
             STRUCTURE_REL,
@@ -166,13 +219,16 @@ fn install_calc_error(package: &mut OpcPackage, workbook: &str) -> Result<Option
     if let Some(rels) = rels {
         package.replace(&rels_part, rels.into_bytes());
     }
-    Ok(Some(index))
+    Ok(Some(ErrorIndexes {
+        calc: Some(calc),
+        spill: Some(spill),
+    }))
 }
 
 fn encode_sheet(
     xml: &str,
     references: &HashSet<CellRef>,
-    metadata_index: impl FnOnce() -> Result<Option<u32>>,
+    metadata_indexes: impl FnOnce() -> Result<ErrorIndexes>,
 ) -> Result<String> {
     let mut splices = Vec::new();
     let mut heads = Vec::new();
@@ -187,15 +243,18 @@ fn encode_sheet(
         if cell_attribute(&element, b"t")?.as_deref() != Some("e") {
             continue;
         }
-        let mut needs_metadata = false;
+        let mut rich_error = None;
         for span in cell.values {
             let mut reader = Reader::from_str(&xml[span.clone()]);
             let Event::Start(value) = reader.read_event()? else {
                 continue;
             };
-            if !matches!(reader.read_event()?, Event::Text(text) if &text[..] == b"#CALC!") {
+            let Event::Text(text) = reader.read_event()? else {
                 continue;
-            }
+            };
+            let Some(error) = RichError::from_token(&text[..]) else {
+                continue;
+            };
             let head = element_head(&value)?;
             let name = qualified_name(value.name().as_ref());
             splices.push(Splice {
@@ -203,22 +262,24 @@ fn encode_sheet(
                 end: span.end,
                 text: format!("{head}#VALUE!</{name}>"),
             });
-            needs_metadata = true;
+            rich_error = Some(error);
         }
-        if needs_metadata {
-            heads.push((cell.range.start, cell.head_end, element));
+        if let Some(error) = rich_error {
+            heads.push((cell.range.start, cell.head_end, element, error));
         }
     }
     if !heads.is_empty() {
-        if let Some(index) = metadata_index()? {
-            for (start, end, element) in heads {
-                let head = element_head_with_attribute(&element, b"vm", &index.to_string(), false)?;
-                splices.push(Splice {
-                    start,
-                    end,
-                    text: head,
-                });
-            }
+        let indexes = metadata_indexes()?;
+        for (start, end, element, error) in heads {
+            let Some(index) = indexes.get(error) else {
+                continue;
+            };
+            let head = element_head_with_attribute(&element, b"vm", &index.to_string(), false)?;
+            splices.push(Splice {
+                start,
+                end,
+                text: head,
+            });
         }
     }
     Ok(apply(xml, splices))

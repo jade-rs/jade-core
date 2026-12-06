@@ -511,7 +511,7 @@ pub fn write_cached_values_verified(
 ) -> Result<Vec<u8>> {
     let mut package = OpcPackage::open_preserving(original)?;
     let mut fresh = verified.clone();
-    let mut calc_error_indexes = None;
+    let mut rich_errors = None;
     for sheet in sheets {
         if sheet.cells.is_empty() {
             continue;
@@ -519,13 +519,13 @@ pub fn write_cached_values_verified(
         let xml = package
             .part_str(&sheet.part_name)?
             .ok_or_else(|| WriteError::MissingPart(sheet.part_name.clone()))?;
-        if calc_error_indexes.is_none() && xml.contains("vm") {
-            calc_error_indexes = Some(rich_error_cache::existing_indexes(&package)?);
+        if rich_errors.is_none() && xml.contains("vm") {
+            rich_errors = Some(rich_error_cache::existing_errors(&package)?);
         }
         let refreshed = refresh::refresh_sheet_with_metadata(
             &xml,
             &sheet.cells,
-            calc_error_indexes.as_deref().unwrap_or_default(),
+            rich_errors.as_ref().unwrap_or(&Default::default()),
         )?;
         fresh
             .entry(sheet.part_name.clone())
@@ -581,7 +581,7 @@ pub fn write_edits_with_cached_values(
         parts.push((sheet.part_name.clone(), patched));
     }
     let mut fresh = verified.clone();
-    let mut calc_error_indexes = None;
+    let mut rich_errors = None;
     for sheet in cached.iter().filter(|sheet| !sheet.cells.is_empty()) {
         let position = match parts.iter().position(|(name, _)| *name == sheet.part_name) {
             Some(position) => position,
@@ -593,13 +593,13 @@ pub fn write_edits_with_cached_values(
                 parts.len() - 1
             }
         };
-        if calc_error_indexes.is_none() && parts[position].1.contains("vm") {
-            calc_error_indexes = Some(rich_error_cache::existing_indexes(&package)?);
+        if rich_errors.is_none() && parts[position].1.contains("vm") {
+            rich_errors = Some(rich_error_cache::existing_errors(&package)?);
         }
         parts[position].1 = refresh::refresh_sheet_with_metadata(
             &parts[position].1,
             &sheet.cells,
-            calc_error_indexes.as_deref().unwrap_or_default(),
+            rich_errors.as_ref().unwrap_or(&Default::default()),
         )?;
         fresh
             .entry(sheet.part_name.clone())
