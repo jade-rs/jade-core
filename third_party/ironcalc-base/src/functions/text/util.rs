@@ -134,7 +134,7 @@ pub(crate) fn substitute(
     text: &str,
     old_text: &str,
     new_text: &str,
-    instance: Option<f64>,
+    instance: Option<usize>,
 ) -> Result<String, crate::expressions::token::Error> {
     use crate::expressions::token::Error;
     let mut result = String::new();
@@ -149,16 +149,25 @@ pub(crate) fn substitute(
     };
     let mut cursor = 0;
     if !old_text.is_empty() {
-        // Occurrences do not overlap, for both all-instance and nth-instance
-        // replacement. Appending in bounded pieces avoids expansion blowups.
-        for (index, (start, matched)) in text.match_indices(old_text).enumerate() {
-            if instance.is_none_or(|n| n == (index + 1) as f64) {
-                append(&text[cursor..start])?;
-                append(new_text)?;
-                cursor = start + matched.len();
-                if instance.is_some() {
-                    break;
-                }
+        let mut replace_at = |start| -> Result<(), Error> {
+            append(&text[cursor..start])?;
+            append(new_text)?;
+            cursor = start + old_text.len();
+            Ok(())
+        };
+        if let Some(instance) = instance {
+            // A requested occurrence counts every matching start, including
+            // overlaps. Replacing all matches consumes each match in turn.
+            if let Some((start, _)) = text
+                .char_indices()
+                .filter(|(start, _)| text[*start..].starts_with(old_text))
+                .nth(instance - 1)
+            {
+                replace_at(start)?;
+            }
+        } else {
+            for (start, _) in text.match_indices(old_text) {
+                replace_at(start)?;
             }
         }
     }

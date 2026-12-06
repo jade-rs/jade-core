@@ -3255,7 +3255,7 @@ fn find_preserves_unicode_positions_case_and_literal_wildcards() {
 }
 
 #[test]
-fn substitute_broadcasts_occurrence_selection_and_counts_nonoverlapping_matches() {
+fn substitute_broadcasts_and_counts_overlaps_for_a_selected_occurrence() {
     assert_formulas(
         &[
             "SUBSTITUTE(\"aaaa\",\"aa\",\"X\",2)",
@@ -3267,9 +3267,9 @@ fn substitute_broadcasts_occurrence_selection_and_counts_nonoverlapping_matches(
             "ROWS(A6#)",
         ],
         &[
-            CellValue::Text("aaX".into()),
+            CellValue::Text("aXa".into()),
             CellValue::Text("XX".into()),
-            CellValue::Text("aaaa".into()),
+            CellValue::Text("aaX".into()),
             CellValue::Text("{\"X-X\",\"b-b\";\"a-a\",\"X-X\"}".into()),
             CellValue::Text("{\"X-a-a\",\"a-X-a\",\"a-a-X\",\"a-a-a\",#VALUE!,#N/A}".into()),
             CellValue::Error("#N/A".into()),
@@ -3293,7 +3293,7 @@ fn substitute_enforces_output_limits_and_handles_empty_search() {
         ],
         &[
             CellValue::Text("abc".into()),
-            CellValue::Text("abc".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(32767.0),
             CellValue::Text("日".repeat(32767)),
