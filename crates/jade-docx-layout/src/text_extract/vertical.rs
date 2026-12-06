@@ -188,7 +188,6 @@ impl VerticalSectionFlow {
 }
 
 pub(super) struct VerticalTableFlow<'a> {
-    pub(super) bands: &'a TextColumnLayout,
     pub(super) band: &'a mut usize,
     pub(super) body_index: usize,
     pub(super) opening_right: Option<f64>,
@@ -198,7 +197,6 @@ pub(super) struct VerticalTableFlow<'a> {
 
 pub(super) struct VerticalTableHeader {
     pub(super) page: usize,
-    pub(super) band: usize,
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) lines: std::ops::Range<usize>,
@@ -206,8 +204,10 @@ pub(super) struct VerticalTableHeader {
 }
 
 impl VerticalTableFlow<'_> {
-    pub(super) fn advance(&mut self, page: &mut usize, y: &mut f64, force_page: bool) {
-        advance_band(self.bands, force_page, page, self.band, y);
+    pub(super) fn advance_page(&mut self, page: &mut usize, y: &mut f64, page_top: f64) {
+        *page += 1;
+        *self.band = 0;
+        *y = page_top;
     }
 
     pub(super) fn record_row(&mut self, page: usize, x: f64, y: f64, widths: &[f64], height: f64) {
