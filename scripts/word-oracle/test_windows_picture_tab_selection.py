@@ -39,6 +39,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'ptab-line-edge-keep-lines', 'ptab-line-edge-keep-lines-unkept',
             'ptab-line-edge-keep-lines-no-widow',
             'ptab-line-edge-keep-lines-no-widow-kept',
+            'ptab-left-breaks',
             'ptab-page-trailing',
             'ptab-column-trailing',
             'ptab-line-edge-narrow-keep-lines',
