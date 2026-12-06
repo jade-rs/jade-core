@@ -31091,6 +31091,16 @@ where
                     ParagraphBorderAfter::divider_padding,
                 )
             });
+        let picture_break_extent = || {
+            paragraph_borders
+                .as_ref()
+                .and_then(|borders| {
+                    borders.outgoing
+                        .and_then(ParagraphBorderAfter::divider_fit_extent)
+                        .or_else(|| borders.closing_edge_extent())
+                })
+                .unwrap_or(picture_break_padding)
+        };
         let leading_picture_break = authored_picture_break
             && (text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.starts_with(jade_docx_reader::PAGE_BREAK_CHAR));
@@ -31458,6 +31468,8 @@ where
                 }
             }
         }
+        let fixed_picture_break =
+            mixed_picture_breaks && authored_picture_break && auto_line_multiple.is_none();
         let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
@@ -31612,9 +31624,19 @@ where
                     }));
                 }
             }
-        } else if needs_widow_control {
+        } else if needs_widow_control && !(fixed_picture_break && after_leading_picture_break) {
             let bottom_limit = self.effective_body_bottom();
             let remaining = (bottom_limit - self.current_y).max(0.0);
+            // Exact and minimum-spaced picture bands use the normal widow
+            // plan. Its last band still reserves the authored break's padding.
+            let prefix_padding = if fixed_picture_break {
+                picture_break_extent()
+            } else {
+                0.0
+            };
+            let band_break_padding = |band| {
+                if band + 1 == widow_band_count { prefix_padding } else { 0.0 }
+            };
             // Count what the placement below keeps on this page: a line whose
             // padding alone crosses the foot stays. Otherwise a paragraph that
             // leaves one line for the next page is seen as leaving two, and
@@ -31669,11 +31691,15 @@ where
                     .map_or(visible, |multiple| (height / multiple).max(visible))
                     .min(height)
             };
-            let (mut lines_fit, occupied) = if line_heights.is_some() {
+            let (mut lines_fit, occupied) = if line_heights.is_some() || prefix_padding > 0.0 {
                 let mut occupied = 0.0;
                 let mut fit = 0;
-                while fit < widow_band_count && occupied + band_height(fit) <= remaining + 1e-6 {
-                    occupied += band_height(fit);
+                while fit < widow_band_count {
+                    let next = occupied + band_height(fit) + band_break_padding(fit);
+                    if next > remaining + 1e-6 {
+                        break;
+                    }
+                    occupied = next;
                     fit += 1;
                 }
                 (fit, occupied)
@@ -31684,7 +31710,8 @@ where
             // A constant-height plan can also keep one more band if only
             // the leading below its text crosses the page foot.
             if lines_fit < widow_band_count
-                && occupied + band_fit_height(lines_fit) <= remaining + 1e-6
+                && occupied + band_fit_height(lines_fit) + band_break_padding(lines_fit)
+                    <= remaining + 1e-6
             {
                 lines_fit += 1;
             }
@@ -31701,7 +31728,26 @@ where
                         } else {
                             (0..widow_band_count).map(band_height).sum()
                         };
-                        self.ensure_space(height)?;
+                        let flow = (self.current_page_number, self.column_index);
+                        let required = height + prefix_padding;
+                        let opening = paragraph_borders
+                            .as_ref()
+                            .filter(|borders| borders.incoming.is_none())
+                            .filter(|_| fixed_picture_break && first_border_flow.is_none())
+                            .map_or(0.0, |borders| borders.incoming_divider_extent());
+                        self.ensure_space(required)?;
+                        if fixed_picture_break && flow != (self.current_page_number, self.column_index) {
+                            // Equal-width successors can use the measured fit.
+                            // A new page can split a prefix taller than a column.
+                            while same_column_width && self.current_page_number == flow.0 {
+                                let column = self.column_index;
+                                self.ensure_space(required + opening)?;
+                                if self.column_index == column {
+                                    break;
+                                }
+                            }
+                            self.current_y += opening;
+                        }
                     }
                 }
                 WidowOrphanDecision::BreakBeforeLine(band_index) => {
@@ -33133,21 +33179,15 @@ where
                 let break_padding = if is_picture_break(break_kind)
                     && (line_has_visible_text || has_inline_object)
                 {
-                    if authored_picture_break
-                        && mixed_picture_breaks
-                        && first_border_flow.is_none()
-                        && !has_inline_object
+                    if fixed_picture_break
+                        || authored_picture_break
+                            && mixed_picture_breaks
+                            && first_border_flow.is_none()
+                            && !has_inline_object
                     {
-                        // The opening text band must clear the closing stroke
-                        // as well as its spacing before the first picture.
-                        paragraph_borders
-                            .as_ref()
-                            .and_then(|borders| {
-                                borders.outgoing
-                                    .and_then(ParagraphBorderAfter::divider_fit_extent)
-                                    .or_else(|| borders.closing_edge_extent())
-                            })
-                            .unwrap_or(picture_break_padding)
+                        // Fixed bands and the opening text band reserve the
+                        // closing stroke as well as its spacing.
+                        picture_break_extent()
                     } else {
                         picture_break_padding
                     }
