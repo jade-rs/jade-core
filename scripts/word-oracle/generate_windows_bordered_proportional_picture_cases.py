@@ -282,6 +282,16 @@ def separated_picture_break_variants():
         yield (name, seed, mode, height), layout, widths, tuple(zip(positions, kinds))
 
 
+def mixed_picture_widow_off_variants():
+    seed = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    for mode, where, height, kinds in product(
+        ('box', 'join-after'), ('leading', 'between', 'closing'), (168, 205),
+        (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture-stepped-widow-off', mode, where, *kinds, str(height)))
+        yield (name, seed, mode, height), where, kinds
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
