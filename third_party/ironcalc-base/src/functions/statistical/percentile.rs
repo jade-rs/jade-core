@@ -4,40 +4,43 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
-    pub(crate) fn collect_sorted_values(
+    pub(super) fn sorted_values_source(
         &mut self,
         arg: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<Vec<f64>, CalcResult> {
-        let raw = match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } => {
-                if left.sheet != right.sheet {
-                    return Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".into(),
-                    ));
-                }
-                let v = self.values_from_range(left, right)?;
-                v.into_iter().flatten().collect::<Vec<_>>()
+    ) -> Result<CalcResult, CalcResult> {
+        match self.evaluate_node_with_reference(arg, cell) {
+            value @ (CalcResult::Boolean(_) | CalcResult::String(_) | CalcResult::EmptyArg) => {
+                self.cast_to_number(value, cell).map(CalcResult::Number)
             }
-            CalcResult::Array(arr) => match self.values_from_array(arr) {
-                Ok(v) => v.into_iter().flatten().collect::<Vec<_>>(),
-                Err(e) => return Err(CalcResult::new_error(e, cell, "Error in data array".into())),
-            },
-            CalcResult::Number(n) => vec![n],
-            CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
-            error @ CalcResult::Error { .. } => return Err(error),
+            error @ CalcResult::Error { .. } => Err(error),
+            source => Ok(source),
+        }
+    }
+
+    pub(crate) fn collect_sorted_values(
+        &mut self,
+        source: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<f64>, CalcResult> {
+        let values = match source {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                self.values_from_range(left, right)?
+            }
+            CalcResult::Array(array) => self.values_from_array(array).map_err(|error| {
+                CalcResult::new_error(error, cell, "Error in data array".into())
+            })?,
+            CalcResult::Number(number) => vec![Some(number)],
+            CalcResult::EmptyCell => vec![],
             _ => {
                 return Err(CalcResult::new_error(
                     Error::VALUE,
                     cell,
-                    "Expected numeric range".to_string(),
-                ))
+                    "Expected numeric range".into(),
+                ));
             }
         };
-
-        let mut sorted = raw;
+        let mut sorted: Vec<_> = values.into_iter().flatten().collect();
         if sorted.iter().any(|number| !number.is_finite()) {
             return Err(CalcResult::new_error(
                 Error::NUM,
@@ -45,7 +48,7 @@ impl<'a> Model<'a> {
                 "Invalid data number".into(),
             ));
         }
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(f64::total_cmp);
         Ok(sorted)
     }
 
@@ -75,7 +78,9 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let sorted = self.collect_sorted_values(&args[0], cell);
+        let sorted = self
+            .sorted_values_source(&args[0], cell)
+            .and_then(|source| self.collect_sorted_values(source, cell));
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -160,7 +165,9 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let sorted = self.collect_sorted_values(&args[0], cell);
+        let sorted = self
+            .sorted_values_source(&args[0], cell)
+            .and_then(|source| self.collect_sorted_values(source, cell));
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
