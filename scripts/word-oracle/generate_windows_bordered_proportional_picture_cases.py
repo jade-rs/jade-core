@@ -1029,11 +1029,15 @@ PICTURE_POSITION_TAB_PROFILES = (
 )
 
 
+def picture_position_tab_profiles(crossed=False):
+    if not crossed:
+        return PICTURE_POSITION_TAB_PROFILES
+    exact, minimum = PICTURE_POSITION_TAB_PROFILES
+    return (*exact[:-1], minimum[-1]), (*minimum[:-1], exact[-1])
+
+
 def picture_position_tab_break_variants(kind):
-    profiles = PICTURE_POSITION_TAB_PROFILES
-    if kind == 'line-edge-crossed':
-        exact, minimum = profiles
-        profiles = ((*exact[:-1], minimum[-1]), (*minimum[:-1], exact[-1]))
+    profiles = picture_position_tab_profiles(crossed=kind == 'line-edge-crossed')
     equal_width_edge = kind in ('line-edge', 'line-edge-indent', 'line-edge-unkept')
     if kind == 'roomy-line' or equal_width_edge:
         profiles = (
@@ -1158,7 +1162,8 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 
 def picture_position_tab_flow_control_variants(kind):
-    for rule, align, border, _, widths in PICTURE_POSITION_TAB_PROFILES:
+    profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
+    for rule, align, border, _, widths in profiles:
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
         if kind == 'kept-flow-equal':
@@ -1176,7 +1181,7 @@ def picture_position_tab_flow_control_variants(kind):
                     (('line', 'textWrapping'), ('column', 'column')), ('margin', 'indent'),
                 )
             )
-        elif kind in ('kept-flow-breaks', 'kept-flow-linked'):
+        elif kind in ('kept-flow-breaks', 'kept-flow-linked', 'kept-flow-reversed'):
             variants = (
                 (f'{flow}-{tab}', '   ', tab, 'margin', flow, True, True)
                 for flow, tab in product(('column', 'page'), ('left', 'center'))
