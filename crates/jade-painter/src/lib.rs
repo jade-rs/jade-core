@@ -260,8 +260,8 @@ pub trait Painter {
     /// that need the width of what is about to be drawn.
     fn measure_text_width(&self, text: &str) -> Result<f64, Self::Error>;
 
-    /// Source-face ASCII advances at a 1000-pixel GDI em for physical Windows text.
-    /// Backends without exact source-font metrics retain their existing drawing path.
+    /// Source-face ASCII advances at a 1000-pixel em for physical Windows text.
+    /// Backends can use GDI or the selected font's nominal advances when appropriate.
     fn measure_windows_pdf_ascii_widths(
         &self,
         _text: &str,
