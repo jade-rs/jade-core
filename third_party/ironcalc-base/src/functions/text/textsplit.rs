@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use crate::{
     calc_result::CalcResult,
     cast::{array_node_to_string, calc_result_to_array_node},
@@ -18,80 +20,102 @@ impl<'a> Model<'a> {
         if !(2..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let text = match self.get_string(&args[0], cell) {
-            Ok(text) => text,
-            Err(error) => return error,
-        };
-        let columns = match self.extract_delimiters(Some(&args[1]), cell) {
-            Ok(delimiters) => delimiters,
-            Err(error) => return error,
-        };
-        let rows = match self.extract_delimiters(args.get(2), cell) {
-            Ok(delimiters) => delimiters,
-            Err(error) => return error,
-        };
-        if columns.is_empty() && rows.is_empty() {
-            return invalid_delimiter(cell);
-        }
-        let ignore_empty = match args.get(3).map(|arg| self.get_boolean(arg, cell)) {
-            Some(Ok(value)) => value,
-            Some(Err(error)) => return error,
-            None => false,
-        };
-        let ignore_case = if let Some(arg) = args.get(4) {
-            match self.get_number(arg, cell).map(f64::trunc) {
-                Ok(0.0) => false,
-                Ok(1.0) => true,
-                Ok(_) => {
-                    return CalcResult::new_error(Error::VALUE, cell, "Invalid match mode".into())
-                }
-                Err(error) => return error,
+
+        let columns = self.textsplit_argument(args.get(1), cell);
+        let rows = self.textsplit_argument(args.get(2), cell);
+        let scalar_delimiter_error = [&columns, &rows]
+            .into_iter()
+            .find(|value| value.is_error())
+            .cloned();
+        let delimiters = self.extract_delimiters(columns, cell).and_then(|columns| {
+            let rows = self.extract_delimiters(rows, cell)?;
+            if columns.is_empty() && rows.is_empty() {
+                return Err(invalid_delimiter(cell));
             }
-        } else {
-            false
-        };
-        let pad = match args
-            .get(5)
-            .map(|arg| self.evaluate_node_in_context(arg, cell))
-        {
-            Some(
-                value @ (CalcResult::String(_)
-                | CalcResult::Number(_)
-                | CalcResult::Boolean(_)
-                | CalcResult::EmptyCell
-                | CalcResult::Error { .. }),
-            ) => calc_result_to_array_node(value),
-            _ => ArrayNode::Error(Error::NA),
+            Ok([columns, rows])
+        });
+        let folded_delimiters = OnceCell::new();
+        let pad = match self.textsplit_argument(args.get(5), cell) {
+            CalcResult::Array(_) | CalcResult::Range { .. } | CalcResult::Lambda(_) => {
+                Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "TEXTSPLIT padding must be a scalar".into(),
+                ))
+            }
+            CalcResult::EmptyArg => Ok(None),
+            scalar => Ok(Some(calc_result_to_array_node(scalar))),
         };
 
-        let text = DelimiterText::new(&text, ignore_case);
-        let mut split = split_text(&text, columns, rows, ignore_empty, ignore_case);
-        let Some(width) = split.iter().map(Vec::len).max() else {
-            let error = if text.comparable().is_empty() {
-                Error::VALUE
-            } else {
-                Error::CALC
-            };
-            return CalcResult::new_error(error, cell, "TEXTSPLIT produced no output".into());
+        let mut operands = vec![args[0].clone()];
+        operands.extend(args.iter().skip(3).take(2).cloned());
+        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, lifted| {
+            let result = (|| {
+                let text = model.cast_to_string(values[0].clone(), cell)?;
+                if let Some(error) = &scalar_delimiter_error {
+                    return Err(error.clone());
+                }
+
+                let ignore_empty = values
+                    .get(1)
+                    .map(|value| model.cast_to_bool(value.clone(), cell))
+                    .transpose()?
+                    .unwrap_or(false);
+                let mode = values
+                    .get(2)
+                    .map(|value| model.cast_to_number(value.clone(), cell))
+                    .transpose()?
+                    .unwrap_or(0.0)
+                    .trunc();
+                let delimiters = delimiters.as_ref().map_err(Clone::clone)?;
+                if !matches!(mode, 0.0 | 1.0) {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Invalid match mode".into(),
+                    ));
+                }
+                let pad = pad.as_ref().map_err(Clone::clone)?.as_ref();
+                let ignore_case = mode == 1.0;
+                let delimiters = if ignore_case {
+                    folded_delimiters.get_or_init(|| {
+                        delimiters
+                            .each_ref()
+                            .map(|axis| axis.iter().map(|value| excel_lowercase(value)).collect())
+                    })
+                } else {
+                    delimiters
+                };
+                Ok(split_text(
+                    &text,
+                    delimiters,
+                    ignore_empty,
+                    ignore_case,
+                    pad,
+                    lifted,
+                    cell,
+                ))
+            })();
+            result.unwrap_or_else(|error| error)
+        })
+    }
+
+    fn textsplit_argument(&mut self, node: Option<&Node>, cell: CellReferenceIndex) -> CalcResult {
+        let Some(node) = node else {
+            return CalcResult::EmptyArg;
         };
-        if let Some((error, message)) = check_array_size(split.len(), width) {
-            return CalcResult::new_error(error, cell, message);
+        match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
         }
-        for row in &mut split {
-            row.resize(width, pad.clone());
-        }
-        CalcResult::Array(split)
     }
 
     fn extract_delimiters(
         &mut self,
-        node: Option<&Node>,
+        value: CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<Vec<String>, CalcResult> {
-        let Some(node) = node else {
-            return Ok(Vec::new());
-        };
-        let values = match self.evaluate_node_in_context(node, cell) {
+        let values = match value {
             CalcResult::EmptyArg => return Ok(Vec::new()),
             CalcResult::Array(values) => values,
             CalcResult::Range { left, right } => {
@@ -114,9 +138,14 @@ impl<'a> Model<'a> {
         values
             .iter()
             .flatten()
-            .map(|value| match array_node_to_string(value) {
-                Ok(delimiter) if !delimiter.is_empty() => Ok(delimiter),
-                _ => Err(invalid_delimiter(cell)),
+            .map(|value| {
+                let delimiter = array_node_to_string(value)
+                    .map_err(|error| CalcResult::new_error(error, cell, String::new()))?;
+                if delimiter.is_empty() {
+                    Err(invalid_delimiter(cell))
+                } else {
+                    Ok(delimiter)
+                }
             })
             .collect()
     }
@@ -131,51 +160,91 @@ fn invalid_delimiter(cell: CellReferenceIndex) -> CalcResult {
 }
 
 fn split_text(
-    text: &DelimiterText<'_>,
-    mut columns: Vec<String>,
-    mut rows: Vec<String>,
+    source: &str,
+    delimiters: &[Vec<String>; 2],
     ignore_empty: bool,
     ignore_case: bool,
-) -> Vec<Vec<ArrayNode>> {
-    let comparable = text.comparable();
-    if comparable.is_empty() {
-        return Vec::new();
+    pad: Option<&ArrayNode>,
+    lifted: bool,
+    cell: CellReferenceIndex,
+) -> CalcResult {
+    let text = DelimiterText::new(source, ignore_case);
+    let empty_error = || {
+        let error = if text.comparable().is_empty() {
+            Error::VALUE
+        } else {
+            Error::CALC
+        };
+        CalcResult::new_error(error, cell, "TEXTSPLIT produced no output".into())
+    };
+
+    let [columns, rows] = delimiters;
+    let mut fields = split_fields(&text, columns, rows);
+    if lifted {
+        // Each lifted position can return only its first split cell.
+        return fields
+            .find(|(field, _)| !ignore_empty || !field.is_empty())
+            .map_or_else(empty_error, |(field, _)| {
+                CalcResult::String(field.to_owned())
+            });
     }
-    if ignore_case {
-        for delimiter in columns.iter_mut().chain(&mut rows) {
-            *delimiter = excel_lowercase(delimiter);
-        }
-    }
+
     let mut output = Vec::new();
     let mut row = Vec::new();
-    let mut start = 0;
-    for (at, _) in comparable.char_indices() {
-        if at < start {
-            continue;
+    for (field, new_row) in fields {
+        if !ignore_empty || !field.is_empty() {
+            row.push(ArrayNode::String(field.to_owned()));
         }
-        let tail = &comparable[at..];
-        // When both axes match here, Excel uses the column delimiter.
-        let delimiter = longest_delimiter(tail, &columns)
-            .map(|len| (len, false))
-            .or_else(|| longest_delimiter(tail, &rows).map(|len| (len, true)));
-        let Some((len, new_row)) = delimiter else {
-            continue;
-        };
-        push_field(&mut row, text.source_slice(start..at), ignore_empty);
         if new_row && !row.is_empty() {
             output.push(std::mem::take(&mut row));
         }
-        start = at + len;
     }
-    push_field(
-        &mut row,
-        text.source_slice(start..comparable.len()),
-        ignore_empty,
-    );
     if !row.is_empty() {
         output.push(row);
     }
-    output
+
+    let Some(width) = output.iter().map(Vec::len).max() else {
+        return empty_error();
+    };
+    if let Some((error, message)) = check_array_size(output.len(), width) {
+        return CalcResult::new_error(error, cell, message);
+    }
+    let default_pad = ArrayNode::Error(Error::NA);
+    let pad = pad.unwrap_or(&default_pad);
+    for row in &mut output {
+        row.resize(width, pad.clone());
+    }
+    CalcResult::Array(output)
+}
+
+fn split_fields<'a>(
+    text: &'a DelimiterText<'a>,
+    columns: &'a [String],
+    rows: &'a [String],
+) -> impl Iterator<Item = (&'a str, bool)> + 'a {
+    let comparable = text.comparable();
+    let mut chars = comparable.char_indices();
+    let mut start = 0;
+    let mut has_final_field = !comparable.is_empty();
+    std::iter::from_fn(move || {
+        for (at, _) in chars.by_ref() {
+            if at < start {
+                continue;
+            }
+            let tail = &comparable[at..];
+            // When both axes match here, Excel uses the column delimiter.
+            let delimiter = longest_delimiter(tail, columns)
+                .map(|len| (len, false))
+                .or_else(|| longest_delimiter(tail, rows).map(|len| (len, true)));
+            if let Some((len, new_row)) = delimiter {
+                let field = text.source_slice(start..at);
+                start = at + len;
+                return Some((field, new_row));
+            }
+        }
+        std::mem::take(&mut has_final_field)
+            .then(|| (text.source_slice(start..comparable.len()), false))
+    })
 }
 
 fn longest_delimiter(text: &str, delimiters: &[String]) -> Option<usize> {
@@ -184,10 +253,4 @@ fn longest_delimiter(text: &str, delimiters: &[String]) -> Option<usize> {
         .filter(|delimiter| text.starts_with(delimiter.as_str()))
         .map(String::len)
         .max()
-}
-
-fn push_field(row: &mut Vec<ArrayNode>, field: &str, ignore_empty: bool) {
-    if !ignore_empty || !field.is_empty() {
-        row.push(ArrayNode::String(field.to_owned()));
-    }
 }

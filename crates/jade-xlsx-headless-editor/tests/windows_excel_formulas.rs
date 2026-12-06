@@ -430,6 +430,13 @@ fn xlookup_reference_context_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn textsplit_array_inputs_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-textsplit-arrays.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

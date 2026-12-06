@@ -756,13 +756,7 @@ fn args_signature_textsplit(arg_count: usize) -> Vec<Signature> {
     if !(2..=6).contains(&arg_count) {
         return vec![Signature::Error; arg_count];
     }
-    // col_delimiter (index 1) and row_delimiter (index 2) can be arrays
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[1] = Signature::Vector;
-    if arg_count >= 3 {
-        result[2] = Signature::Vector;
-    }
-    result
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_textafter(arg_count: usize) -> Vec<Signature> {
