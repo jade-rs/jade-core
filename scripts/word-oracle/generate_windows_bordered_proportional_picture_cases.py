@@ -858,6 +858,18 @@ def repeated_fixed_picture_column_break_variants():
         yield (name,seed,mode,height), widths, (640,rule), separated, None if separated else ('column',)*3, False
 
 
+def keep_next_fixed_picture_break_variants():
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('stepped',(4440,4560,7440)), ('wide-start',(7440,4440,4560)))
+    for (rule,align,mode), (layout,widths), height, kinds in product(
+        profiles, layouts, (160,178), (('column',),('column','page')),
+    ):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,'32',align,'28',mode,layout,'keep-next',*kinds,str(height)))
+        yield (name,seed,mode,height), widths, (640,rule), kinds
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -882,7 +894,7 @@ def generate_bordered_pictures(
     output, fixtures=FIXTURES, *, cases=None, space=2, column_layout=None, column_widths=None,
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
     separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
-    uniform_columns=False,
+    uniform_columns=False, keep_picture_next=False,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -952,10 +964,12 @@ def generate_bordered_pictures(
             )
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
-        if keep_picture_lines:
+        if keep_picture_next or keep_picture_lines:
             text = xml.index('Paint order sample line 2')
             start = xml.rindex('<w:pPr>', 0, text) + len('<w:pPr>')
-            xml = xml[:start] + '<w:keepLines/>' + xml[start:]
+            keep = ('<w:keepNext/>' if keep_picture_next else '')
+            keep += '<w:keepLines/>' if keep_picture_lines else ''
+            xml = xml[:start] + keep + xml[start:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
