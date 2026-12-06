@@ -2531,6 +2531,7 @@ struct TextBoxBlockLayout {
     height: f64,
     line_count: usize,
     math_plans: Vec<TextBoxMathPlan>,
+    table_plans: Vec<table::TextBoxTablePlan>,
 }
 
 struct TextBoxMathPlan {
@@ -2650,6 +2651,9 @@ impl TextBatchScratch {
 pub struct TableLayoutInfo {
     pub index: usize,
     pub order: usize,
+    /// Identifies repeated paint fragments of the same table within a pass.
+    #[serde(skip)]
+    paint_order: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<u32>,
     pub column_widths: Vec<f64>,
@@ -2666,6 +2670,7 @@ impl Clone for TableLayoutInfo {
         Self {
             index: self.index,
             order: self.order,
+            paint_order: self.paint_order,
             node_id: self.node_id,
             column_widths: self.column_widths.clone(),
             resize_geometry: self.resize_geometry.clone(),
@@ -2677,6 +2682,7 @@ impl Clone for TableLayoutInfo {
     fn clone_from(&mut self, source: &Self) {
         self.index = source.index;
         self.order = source.order;
+        self.paint_order = source.paint_order;
         self.node_id = source.node_id;
         self.column_widths.clone_from(&source.column_widths);
         self.resize_geometry.clone_from(&source.resize_geometry);
@@ -5958,6 +5964,7 @@ where
     table_handles: Vec<TableResizeHandle>,
     table_row_handles: Vec<TableRowResizeHandle>,
     table_counter: usize,
+    body_has_boxed_table: bool,
     /// Top-level floating table rectangles seen during the current layout pass.
     /// Used only for Word's pairwise `w:tblOverlap` collision policy.
     floating_table_frames: Vec<table::FloatingTableFrame>,
@@ -12033,6 +12040,7 @@ where
             table_handles: Vec::new(),
             table_row_handles: Vec::new(),
             table_counter: 0,
+            body_has_boxed_table: false,
             floating_table_frames: Vec::new(),
             active_float_exclusions: Vec::new(),
             floating_table_wrap: None,
@@ -18711,6 +18719,7 @@ where
         let preserve_pixel_pagination = self.preserve_pagination_for_pixel_rerender;
         let preserve_stable_edit_pagination = self.preserve_completed_pagination_on_stable_edit;
         let previous_table_counter = self.table_counter;
+        let previous_body_has_boxed_table = self.body_has_boxed_table;
         self.last_completed_pagination_edit_candidate = preserve_stable_edit_pagination;
         self.last_completed_pagination_edit_preserved = false;
         let snapshot_authoritative_pagination =
@@ -19337,6 +19346,9 @@ where
         // Neither skipped nor replayed from cache: every table and header
         // this pass reaches records itself again.
         let walks_from_start = seek_snapshot.is_none() && self.prefix_replay_until.is_none();
+        if walks_from_start {
+            self.body_has_boxed_table = false;
+        }
         self.record_pass += 1;
         if !preserve_pixel_pagination {
             let mut regions = self.object_debug_regions.borrow_mut();
@@ -20364,6 +20376,9 @@ where
             self.table_handles = handles;
             self.table_row_handles = row_handles;
             self.table_counter = previous_table_counter;
+            self.body_has_boxed_table = previous_body_has_boxed_table;
+        } else if self.body_has_boxed_table {
+            self.align_table_orders_with_body(document);
         }
         // The Rc is already owned by the caller (edit path) or created in render_with_numbering.
         self.last_document = Some(document_rc);
@@ -38860,20 +38875,17 @@ where
         };
         // Word does not display note references inside a text-box story.
         // Keep their authored data and model surfaces without reserving notes.
-        let TextBoxBlockLayout {
-            height: content_height,
-            line_count,
-            math_plans,
-        } = self.measure_text_box_blocks(
+        let mut block_layout = self.measure_text_box_blocks(
             &text_box.blocks,
             content_left,
             content_right,
             &mut NumberingCounter::new(),
         )?;
+        let line_count = block_layout.line_count;
         let content_height = if mac_layout {
-            content_height
+            block_layout.height
         } else {
-            content_height.max(TEXT_BOX_LINE_HEIGHT)
+            block_layout.height.max(TEXT_BOX_LINE_HEIGHT)
         };
         let available_height = (box_bottom - content_top).max(0.0);
         let vertical_layout = text_box_vertical_layout(
@@ -38974,7 +38986,7 @@ where
                 &mut NumberingCounter::new(),
                 vertical_layout.line_gap,
                 &mut remaining_line_gaps,
-                &mut math_plans.iter(),
+                &mut block_layout,
             )?
         };
 
@@ -39277,16 +39289,14 @@ where
         content_top: f64,
         box_bottom: f64,
     ) -> Result<(), JsValue> {
-        let TextBoxBlockLayout {
-            height,
-            line_count,
-            math_plans,
-        } = self.measure_text_box_blocks(
+        let mut block_layout = self.measure_text_box_blocks(
             &story.blocks,
             content_left,
             content_right,
             &mut NumberingCounter::new(),
         )?;
+        let height = block_layout.height;
+        let line_count = block_layout.line_count;
         let line_height = height / line_count.max(1) as f64;
         if line_height <= 0.0 {
             return Ok(());
@@ -39300,6 +39310,10 @@ where
         // Isolated: the story's paragraphs are the first box's surfaces.
         let saved_counter = self.paragraph_counter;
         let saved_selection = std::mem::take(&mut self.selection);
+        let saved_table_counter = self.table_counter;
+        let saved_tables = std::mem::take(&mut self.table_layouts);
+        let saved_table_handles = self.table_handles.len();
+        let saved_table_row_handles = self.table_row_handles.len();
         let saved_hyperlinks = self.hyperlink_regions.len();
         let saved_comments = self.comment_annotations.entries.len();
         let saved_images = self.image_debug_regions.borrow().len();
@@ -39322,10 +39336,14 @@ where
             &mut NumberingCounter::new(),
             0.0,
             &mut remaining_gaps,
-            &mut math_plans.iter(),
+            &mut block_layout,
         );
         self.paragraph_counter = saved_counter;
         self.selection = saved_selection;
+        self.table_counter = saved_table_counter;
+        self.table_layouts = saved_tables;
+        self.table_handles.truncate(saved_table_handles);
+        self.table_row_handles.truncate(saved_table_row_handles);
         self.hyperlink_regions.truncate(saved_hyperlinks);
         self.comment_annotations.truncate(saved_comments);
         self.image_debug_regions.borrow_mut().truncate(saved_images);
@@ -39642,6 +39660,7 @@ where
         let mut preceding_after = 0.0;
         let mut line_count = 0;
         let mut math_plans = Vec::new();
+        let mut table_plans = Vec::new();
         let math_family = Rc::clone(&self.math_family);
         for element in blocks {
             match element {
@@ -39664,19 +39683,16 @@ where
                 }
                 BodyElement::Table(table) => {
                     preceding_after = 0.0;
-                    for row in &table.rows {
-                        for cell in &row.cells {
-                            let child_layout = self.measure_text_box_blocks(
-                                &cell.blocks,
-                                content_left,
-                                content_right,
-                                numbering_counter,
-                            )?;
-                            height += child_layout.height;
-                            line_count += child_layout.line_count;
-                            math_plans.extend(child_layout.math_plans);
-                        }
-                    }
+                    self.body_has_boxed_table |=
+                        !self.rendering_header_footer_story && !self.rendering_note_story;
+                    let plan = self.prepare_text_box_table(
+                        table,
+                        (content_right - content_left).max(1.0),
+                        numbering_counter,
+                    )?;
+                    height += plan.height();
+                    line_count += 1;
+                    table_plans.push(plan);
                 }
                 BodyElement::Math(math) => {
                     let text_family = self.display_math_style().math_text_family(
@@ -39712,6 +39728,7 @@ where
             height,
             line_count,
             math_plans,
+            table_plans,
         })
     }
 
@@ -39962,10 +39979,12 @@ where
         numbering_counter: &mut NumberingCounter,
         line_gap: f64,
         remaining_line_gaps: &mut usize,
-        math_plans: &mut std::slice::Iter<'_, TextBoxMathPlan>,
+        block_layout: &mut TextBoxBlockLayout,
     ) -> Result<bool, JsValue> {
         let mut rendered = false;
         let mut preceding_after = 0.0;
+        let mut math_plans = block_layout.math_plans.iter();
+        let mut table_plans = block_layout.table_plans.iter_mut();
         for element in blocks {
             match element {
                 BodyElement::Paragraph(paragraph) => {
@@ -39990,25 +40009,23 @@ where
                         remaining_line_gaps,
                     )?;
                 }
-                BodyElement::Table(table) => {
+                BodyElement::Table(_) => {
+                    rendered = true;
                     preceding_after = 0.0;
-                    for row in &table.rows {
-                        for cell in &row.cells {
-                            if self.render_text_box_blocks(
-                                &cell.blocks,
-                                content_left,
-                                content_right,
-                                cursor_y,
-                                box_bottom,
-                                line_admission,
-                                numbering_counter,
-                                line_gap,
-                                remaining_line_gaps,
-                                math_plans,
-                            )? {
-                                rendered = true;
-                            }
-                        }
+                    let plan = table_plans
+                        .next()
+                        .ok_or_else(|| JsValue::from_str("Missing text-box table plan"))?;
+                    *cursor_y += self.paint_text_box_table(
+                        plan,
+                        content_left,
+                        *cursor_y,
+                        (content_right - content_left).max(1.0),
+                        box_bottom,
+                        numbering_counter,
+                    )?;
+                    if *remaining_line_gaps > 0 {
+                        *cursor_y += line_gap;
+                        *remaining_line_gaps -= 1;
                     }
                 }
                 BodyElement::Math(math) => {
@@ -52904,6 +52921,29 @@ where
         self.table_layouts.get(table_id).map(|info| info.order)
     }
 
+    fn align_table_orders_with_body(&mut self, document: &Document) {
+        let Some(body) = document.body.as_ref() else {
+            return;
+        };
+        // Nested tables reserve their paint slots before a cell's drawings
+        // are placed. The table commands use the order of the source blocks.
+        let mut orders = rustc_hash::FxHashMap::default();
+        let mut order = 0;
+        let _: std::ops::ControlFlow<()> =
+            WordDocument::visit_tables_in_elements(&body.elements, &mut |table| {
+                if let Some(id) = table.node_id {
+                    orders.insert(id.raw(), order);
+                }
+                order += 1;
+                std::ops::ControlFlow::Continue(())
+            });
+        for layout in &mut self.table_layouts {
+            if let Some(order) = layout.node_id.and_then(|id| orders.get(&id)) {
+                layout.order = *order;
+            }
+        }
+    }
+
     pub fn nested_column_resize_geometry(
         &self,
         order: usize,
@@ -54633,6 +54673,7 @@ mod tests {
             .map(|i| TableLayoutInfo {
                 index: i + usize::from(phase),
                 order: count - i,
+                paint_order: i,
                 resize_geometry: None,
                 save_resolved_grid: false,
                 node_id: phase
@@ -54750,6 +54791,7 @@ mod tests {
         let source = TableLayoutInfo {
             index: 3,
             order: 7,
+            paint_order: 5,
             resize_geometry: None,
             save_resolved_grid: false,
             node_id: Some(42),
@@ -62083,7 +62125,7 @@ mod tests {
         let blocks = document.body.unwrap().elements;
         for width in [400.0, 70.0] {
             let (mut renderer, painter) = recording_renderer();
-            let measured = renderer
+            let mut measured = renderer
                 .measure_text_box_blocks(&blocks, 10.0, 10.0 + width, &mut NumberingCounter::new())
                 .unwrap();
             let mut y = 100.0;
@@ -62099,7 +62141,7 @@ mod tests {
                     &mut NumberingCounter::new(),
                     0.0,
                     &mut 0,
-                    &mut measured.math_plans.iter(),
+                    &mut measured,
                 )
                 .unwrap();
             assert_eq!(
@@ -62171,7 +62213,7 @@ mod tests {
             };
             let blocks = [BodyElement::Paragraph(Box::new(paragraph))];
             let (mut renderer, _) = recording_renderer();
-            let measured = renderer
+            let mut measured = renderer
                 .measure_text_box_blocks(&blocks, 10.0, 410.0, &mut NumberingCounter::new())
                 .unwrap();
             assert_eq!(measured.line_count, 1);
@@ -62189,7 +62231,7 @@ mod tests {
                         &mut NumberingCounter::new(),
                         0.0,
                         &mut 0,
-                        &mut measured.math_plans.iter(),
+                        &mut measured,
                     )
                     .unwrap();
                 assert_eq!(renderer.math_zones.len(), 1);
@@ -62216,7 +62258,7 @@ mod tests {
         ).unwrap();
         let (mut renderer, painter) = recording_renderer();
         let blocks = [BodyElement::Math(Box::new(math))];
-        let measured = renderer
+        let mut measured = renderer
             .measure_text_box_blocks(&blocks, 10.0, 250.0, &mut NumberingCounter::new())
             .unwrap();
         let height = measured.height;
@@ -62234,7 +62276,7 @@ mod tests {
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
-                &mut measured.math_plans.iter(),
+                &mut measured,
             )
             .unwrap();
         assert_eq!(
@@ -62803,7 +62845,7 @@ mod tests {
             default_justification: Some("left".to_string()),
             ..Default::default()
         });
-        let narrow = renderer
+        let mut narrow = renderer
             .measure_text_box_blocks(&blocks, 10.0, 410.0, &mut NumberingCounter::new())
             .unwrap();
         assert_eq!(wide.math_plans[0].plan.lines.len(), 1);
@@ -62822,7 +62864,7 @@ mod tests {
                 &mut NumberingCounter::new(),
                 0.0,
                 &mut 0,
-                &mut narrow.math_plans.iter(),
+                &mut narrow,
             )
             .unwrap();
         let drawn_x = painter
@@ -64258,6 +64300,185 @@ mod tests {
             })],
             ..RunTextBox::default()
         }
+    }
+
+    #[test]
+    fn text_box_table_keeps_cell_grid_and_explicit_vertical_text() {
+        use jade_docx_reader::document::{TableCell, TableRow, TableRowHeightRule};
+
+        let cell = |text, text_direction| TableCell {
+            blocks: vec![BodyElement::from_paragraph(band_test_paragraph(vec![
+                text_box_run(text, None),
+            ]))],
+            text_direction,
+            ..Default::default()
+        };
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![BodyElement::Table(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![cell("甲乙", Some(TextDirection::TbRl)), cell("丙", None)],
+                height: Some(65.0),
+                height_rule: Some(TableRowHeightRule::Exact),
+                ..TableRow::default()
+            }],
+            ..Table::default()
+        }))];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![host]))],
+            }),
+            ..Document::default()
+        };
+        let (mut renderer, painter) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let painted = painted_at(&painter.ops(), &["甲", "乙", "丙"]);
+        assert_eq!(painted.len(), 3, "{painted:?}");
+        // The painter can draw through a cell-local transform. Hit-test
+        // geometry gives the positions in the containing page's axes.
+        let lines = renderer.layout_debug_lines();
+        let line = |text| lines.iter().find(|line| line.text == text).unwrap();
+        let first = line("甲");
+        let second = line("乙");
+        let other_cell = line("丙");
+        assert!((first.start_x - second.start_x).abs() < 0.5, "{lines:?}");
+        assert!(first.top < second.top, "{lines:?}");
+        assert!(other_cell.start_x > first.start_x, "{lines:?}");
+        assert_eq!(renderer.table_layouts.len(), 1);
+    }
+
+    #[test]
+    fn text_box_table_cell_resolves_to_the_model_table() {
+        use jade_docx_reader::document::{TableCell, TableRow};
+
+        let table = |id, blocks| {
+            BodyElement::Table(Box::new(Table {
+                node_id: Some(XmlNodeId::new(id)),
+                rows: vec![TableRow {
+                    cells: vec![TableCell {
+                        blocks,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+        };
+        let paragraph =
+            |text| BodyElement::from_paragraph(band_test_paragraph(vec![text_box_run(text, None)]));
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![table(2, vec![paragraph("Boxed")])];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![
+                    table(
+                        1,
+                        vec![
+                            BodyElement::from_paragraph(band_test_paragraph(vec![host])),
+                            table(3, vec![paragraph("Nested")]),
+                            paragraph("Outer"),
+                        ],
+                    ),
+                    table(4, vec![paragraph("Following")]),
+                ],
+            }),
+            ..Default::default()
+        };
+        let mut model = WordDocument::from_document(document.clone());
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+        let table_order_at = |text| {
+            let line = lines.iter().find(|line| line.text == text).unwrap();
+            let cell = renderer.cell_id_for_paragraph(line.paragraph).unwrap();
+            let layout = renderer.cell_layout(cell).unwrap();
+            renderer.table_order_for(layout.table_id).unwrap()
+        };
+        for (text, id) in [("Boxed", 2), ("Nested", 3), ("Outer", 1), ("Following", 4)] {
+            let order = table_order_at(text);
+            assert_eq!(
+                model.table_by_order(order).unwrap().node_id,
+                Some(XmlNodeId::new(id)),
+                "{text} selected table {order}"
+            );
+        }
+        let boxed_order = table_order_at("Boxed");
+        let nested_order = table_order_at("Nested");
+        model.insert_table_row(boxed_order, 1, None).unwrap();
+        assert_eq!(model.table_by_order(boxed_order).unwrap().rows.len(), 2);
+        assert_eq!(model.table_by_order(nested_order).unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn text_box_vertical_table_cell_keeps_ruby_beside_its_base() {
+        use jade_docx_reader::document::{RubyAnnotation, TableCell, TableRow};
+
+        let annotated = [("漢", false), ("字", true)]
+            .into_iter()
+            .map(|(text, continuation)| {
+                let mut run = text_box_run(text, None);
+                run.properties = Some(RunProperties {
+                    font_size: Some(12.0),
+                    bold: Some(continuation),
+                    ruby: Some(Box::new(RubyAnnotation {
+                        text: "かんじ".into(),
+                        size_pt: Some(6.0),
+                        align: Some("center".into()),
+                        continuation,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                run
+            });
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![BodyElement::Table(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![BodyElement::from_paragraph(band_test_paragraph(
+                        annotated.collect(),
+                    ))],
+                    text_direction: Some(TextDirection::TbRl),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![host]))],
+            }),
+            ..Default::default()
+        };
+        let (mut renderer, painter) = recording_renderer();
+        renderer.set_auxiliary_story_capture_enabled(true);
+        renderer.render(&document, &Options::default()).unwrap();
+        let painted = painted_at(&painter.ops(), &["か", "ん", "じ"]);
+        let lines = renderer.layout_debug_lines();
+        let base = lines.iter().find(|line| line.text == "漢").unwrap();
+        assert_eq!(painted.len(), 3, "{painted:?}");
+        for (_, x, _) in &painted {
+            assert!(*x > base.start_x, "{painted:?}, {base:?}");
+        }
+        assert!(painted.windows(2).all(|pair| pair[0].2 < pair[1].2));
+        let guides: Vec<_> = renderer
+            .auxiliary_story_debug_lines()
+            .iter()
+            .filter(|record| record.story == "ruby")
+            .collect();
+        assert_eq!(guides.len(), 1);
+        assert_eq!(guides[0].line.text, "かんじ");
+        assert!(guides[0].line.vertical);
+        assert_eq!(guides[0].line.paragraph, base.paragraph);
     }
 
     /// The last `rect` traced before the last stroke: the text box frame.

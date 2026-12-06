@@ -7092,7 +7092,7 @@ impl WordDocument {
         Self::visit_tables_in_elements(&body.elements, &mut visit)
     }
 
-    fn visit_tables_in_elements<'a, B>(
+    pub(crate) fn visit_tables_in_elements<'a, B>(
         elements: &'a [BodyElement],
         visit: &mut impl FnMut(&'a Table) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
