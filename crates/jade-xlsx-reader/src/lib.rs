@@ -347,6 +347,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
         structure_protected: part.structure_protected,
         defined_names: part.defined_names,
         date_system: part.date_system,
+        compatibility_version: part.compatibility_version,
         active_sheet_index: part.active_sheet_index,
         full_calculation_on_load: part.full_calculation_on_load,
         calculation_mode: part.calculation_mode,

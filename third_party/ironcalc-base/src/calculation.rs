@@ -9,6 +9,8 @@ pub type NumberFormats = Box<dyn Fn(u32, i32, i32) -> Option<String>>;
 /// How the model calculates.
 #[derive(Default)]
 pub struct Calculation {
+    /// Compatibility version 1 counts UTF-16 units in affected text functions.
+    pub(crate) utf16_text_indices: bool,
     /// Iterative calculation: at most this many passes, stopping once no
     /// value changes by more than the second number.
     pub iteration: Option<(u32, f64)>,

@@ -950,6 +950,7 @@ fn project_with_epoch<'a>(
 fn project_structure<'a>(workbook: &Workbook, time_zone: &'a str) -> Result<Model<'a>> {
     let mut model =
         Model::new_empty("workbook", "en", time_zone, "en").map_err(CalcError::Engine)?;
+    model.set_text_compatibility_version(workbook.compatibility_version.unwrap_or(1));
 
     for (index, sheet) in workbook.sheets.iter().enumerate() {
         if index == 0 {

@@ -281,6 +281,11 @@ pub struct CellIndex {
 }
 
 impl<'a> Model<'a> {
+    /// Sets which Excel workbook compatibility version governs text positions.
+    pub fn set_text_compatibility_version(&mut self, version: u32) {
+        self.calculation.utf16_text_indices = version < 2;
+    }
+
     /// Sets original display formula text for information functions, including
     /// parsed formulas and values a host holds as literals. Clear on replacement.
     pub fn set_source_formula(
