@@ -74946,6 +74946,102 @@
     {
       "fixture": "word-windows-pic-ptab-kept-flow-right-hang-tight-first-page-196-margin",
       "docx_sha256": "d1dbc9fd43fd260cb56a8fe1fe348959ece4c3fb9e7f091a0fd98f92f68757e1"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-column-178-indent",
+      "docx_sha256": "f1029c642839c8bd8dda5fa4d9b4a7ab88a78982043c0887ef9a2692d825dd11"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-column-178-margin",
+      "docx_sha256": "45ac804e748acc788d992b1f6be5deee3b6dfe5914c1e1782c56f37ee9bc88b4"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-column-196-indent",
+      "docx_sha256": "8fa6482635c23273482cf6e8c347363c2f587259bbbb4bad096fa57e448e0df9"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-column-196-margin",
+      "docx_sha256": "bbaa91564721cc8b5ac67d1155d5fe43fd4f0ed18ab6daa90a2dbd9601a33264"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-page-178-indent",
+      "docx_sha256": "6ae60f3cdd6eb4f38a7a8d456d528fffa2bcb20266c172c4509949158060d082"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-page-178-margin",
+      "docx_sha256": "545caa61b488fd5ebed404a63e8c42c7272fd0ad5c7699f2313cf4e3a006cf21"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-page-196-indent",
+      "docx_sha256": "3a442f51c49a171dd35567b855ee3f977f1c1cc0fd47f01bd31f52cd9aee8aa2"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-right-hang-wide-mid-page-196-margin",
+      "docx_sha256": "4c4d74b4bf7fb1c57a5a7ed822f23e1d642d80b163a4e2f1fa170b25fd431e4f"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-226-deep",
+      "docx_sha256": "6b670c92eb1405dbe2956caa8fbe3cecd60ce15f883042f984f6d2470b02031c"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-226-flush",
+      "docx_sha256": "13e1ac068371380175eaf1679329e5d88e5f2f385830db8c2a00585024ed45af"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-226-right-far",
+      "docx_sha256": "30f6fd6db12adb26e7c29938769bc22612a2a983e6961d0ac5dc540785f9bb28"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-226-shallow",
+      "docx_sha256": "560cb690d6dca211268eec3fcc10e3233f60daa817dd520863f956016d8d0531"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-252-deep",
+      "docx_sha256": "1d8eb393ce2f4591faecec54d34b8c8d80f62b6805169d961f1208fd8fcc0b36"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-252-flush",
+      "docx_sha256": "edcd89482957062bfb04415a24010dc6266e53d4ffa3b6b260062d29979c4319"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-252-right-far",
+      "docx_sha256": "0ba6c5615b776dd5d86da8fd679b68e30c876cc3a92ccaeadd40c9eb3d629ace"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-margin-room-252-shallow",
+      "docx_sha256": "be59118871990518c0f7709259213fb449a1a5eaca08056fae8428eebca78828"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-226-deep",
+      "docx_sha256": "7600a1592b5b67b670271feaa98da6a31dcd439d3a0345feb33d013e64241272"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-226-flush",
+      "docx_sha256": "00494a6464441a48175f544c4452a885a7c92d7df7c78abf7ae5ed018641963f"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-226-right-far",
+      "docx_sha256": "2ccf198a3771a08c1dca1c631d4950f749c0c32389cc6adb3e34751e265088e6"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-226-shallow",
+      "docx_sha256": "653c20694713285b10b6ffd1e9ce28495ac5a8b57c798901ebcd20ef4a4b5a92"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-252-deep",
+      "docx_sha256": "7b61777a898a6844cb37ecf4e7f61e3fb5e4043625d166f1764b7343f8a4aa4b"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-252-flush",
+      "docx_sha256": "6c4cf749bc8a6bc3a1d3aee137e4cb6d0dee4ce450b34a89f609190bcccbae83"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-252-right-far",
+      "docx_sha256": "9a30852d18cf169fdbbb8935c0bedaef97546c81668184075d5af1f8080ffdcb"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-room-right-hang-indent-room-252-shallow",
+      "docx_sha256": "30c5eef4394678741cddbe94362ab41d617c48a18233b4253357bc5e1220691e"
     }
   ]
 }

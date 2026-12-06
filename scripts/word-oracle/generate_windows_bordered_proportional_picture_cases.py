@@ -1203,10 +1203,18 @@ def picture_position_tab_flow_control_variants(kind):
     hanging_control_spaces = (('right', '\u2002\u2003\u2002'), ('left', '\u2002\u2009\u2002'))
     hanging_flow_widths = {
         'kept-flow-right-hang-tight-mid': (4440, 4320, 7440),
+        'kept-flow-right-hang-wide-mid': (4440, 7440, 4560),
         'kept-flow-right-hang-tight-first': (4320, 4440, 7440),
     }
     hanging_flow_spaces = (('margin', '\u2002\u2003\u2002'), ('indent', '\u2002\u2009\u2002'))
+    roomy_hanging_spaces = (
+        ('shallow', '\u2002\u2003\u2002'), ('flush', '\u2002\u2003\u2002'),
+        ('deep', '\u2002\u2009\u2002'), ('right-far', '\u2002\u2009\u2002'),
+    )
     special_spaces = {
+        'kept-room-right-hang-margin': roomy_hanging_spaces,
+        'kept-room-right-hang-indent': roomy_hanging_spaces,
+        'kept-flow-right-hang-wide-mid': hanging_flow_spaces,
         'kept-flow-right-hang-tight-mid': hanging_flow_spaces,
         'kept-flow-right-hang-tight-first': hanging_flow_spaces,
         'kept-flow-center-hang': hanging_control_spaces,
@@ -1254,7 +1262,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-thin-figure', 'kept-flow-right-indent-signed',
             'kept-flow-right-indent-first-line', 'kept-flow-right-indent-cross-indent',
             'kept-flow-right-indent-mixed-lines',
-            'kept-line-right-indent', 'kept-line-right-hang-indent',
+            'kept-line-right-indent', 'kept-line-right-hang-indent', 'kept-room-right-hang-indent',
         ) else 'margin'
         tab = {
             'kept-flow-left-space-mix': 'left',
@@ -1264,6 +1272,9 @@ def picture_position_tab_flow_control_variants(kind):
             'loose-flow-right-hang': 'right',
             'kept-flow-right-hang-tight-mid': 'right',
             'kept-flow-right-hang-tight-first': 'right',
+            'kept-flow-right-hang-wide-mid': 'right',
+            'kept-room-right-hang-margin': 'right',
+            'kept-room-right-hang-indent': 'right',
             'kept-flow-right-ascii-mix': 'right',
             'kept-flow-right-indent': 'right',
             'kept-flow-right-indent-blanks': 'right',
@@ -1291,7 +1302,8 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-line-right-hang-indent', 'loose-line-right-hang',
         )
         keep_lines = kind not in ('loose-line-right-hang', 'loose-flow-right-hang')
-        breaks = ('textWrapping',) if line_break else ('column', 'page')
+        roomy_hanging = kind in ('kept-room-right-hang-margin', 'kept-room-right-hang-indent')
+        breaks = (None,) if roomy_hanging else ('textWrapping',) if line_break else ('column', 'page')
         indented_margin = kind in ('kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii')
         default_indents = (240, 360) if reference == 'indent' or indented_margin else None
         if kind in (
@@ -1308,6 +1320,9 @@ def picture_position_tab_flow_control_variants(kind):
         indents_by_label = {
             'kept-flow-right-hang-tight-mid': hanging_flow_indents,
             'kept-flow-right-hang-tight-first': hanging_flow_indents,
+            'kept-flow-right-hang-wide-mid': hanging_flow_indents,
+            'kept-room-right-hang-margin': hanging_depths,
+            'kept-room-right-hang-indent': hanging_depths,
             'kept-flow-center-hang': hanging_controls,
             'kept-flow-left-hang': hanging_controls,
             'loose-line-right-hang': hanging_line_indents,
@@ -1328,9 +1343,12 @@ def picture_position_tab_flow_control_variants(kind):
         }.get(kind, {})
         heights = (178,) if kind == 'kept-flow-right-margin-hang-depth' else (178, 196)
         widths = hanging_flow_widths.get(kind, (4440, 4560, 7440))
+        if roomy_hanging:
+            heights = (226, 252)
+            widths = (7440, 4440, 4560)
         for flow, height, (label, blank) in product(breaks, heights, special_spaces):
             stop_reference = label if kind in hanging_flow_widths else reference
-            flow_name = 'line' if flow == 'textWrapping' else flow
+            flow_name = 'line' if flow == 'textWrapping' else flow or 'room'
             name = f'word-windows-pic-ptab-{kind}-{flow_name}-{height}-{label}'
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
             yield (
@@ -1431,13 +1449,16 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
         'kept-flow-center-hang', 'kept-flow-left-hang',
         'kept-flow-right-hang-tight-mid', 'kept-flow-right-hang-tight-first',
+        'kept-flow-right-hang-wide-mid', 'kept-room-right-hang-margin', 'kept-room-right-hang-indent',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow, side_indents = variant
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
             uniform_columns=kind == 'kept-flow-equal',
-            column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
+            column_break='between' if break_type else None,
+            column_break_kinds=(break_type,) if break_type else None,
+            keep_picture_next=keep_next,
             keep_picture_lines=keep_lines, disable_widow_control=no_widow,
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
             picture_side_indents=side_indents, opening_tab_field_text=text,

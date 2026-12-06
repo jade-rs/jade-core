@@ -10174,10 +10174,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     )
                     && fits_stop_in_frame(target_x, line_origin + current_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
+                let hanging_right_position_tab = right_position_tab
+                    && current_line_indent < -f64::EPSILON
+                    && paragraph_style.right_indent < -f64::EPSILON;
                 // With both sides indented, Word measures a margin-relative right
                 // picture tab the same way as an indent-relative right picture tab.
                 let indented_right_position_tab = right_position_tab
                     && (positional.is_some_and(|stop| stop.relative_to_indent)
+                        || hanging_right_position_tab
                         || (paragraph_style.tab_origin_offset < -f64::EPSILON
                             && paragraph_style.right_indent > f64::EPSILON));
                 let centered_position_tab =
@@ -10215,6 +10219,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             && alignment == TabAlignment::Center)
                             || trims_position_tab_at_break,
                         trims_space_at_line_break: trims_position_tab_at_break,
+                        trims_space_at_paragraph_end: hanging_right_position_tab,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -10259,13 +10264,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     .filter(|(width, _)| *width > 0.0);
                 let move_tab_and_field = fitting_width == Some(0.0)
                     && (alignment != TabAlignment::Decimal || continuation.is_some());
-                // Word lets the negative right indent contribute to fitting
-                // words beside the picture on a hanging first line, but aligns
-                // that fitting prefix to the column edge.
-                if right_position_tab
-                    && current_line_indent < -f64::EPSILON
-                    && paragraph_style.right_indent < -f64::EPSILON
-                    && fitting_width.is_some_and(|width| width > 0.0)
+                // Word uses the negative right indent to fit words on the
+                // hanging line, then aligns the fitted picture field to the
+                // column edge, including when the entire field fits.
+                if hanging_right_position_tab
+                    && (segment_width <= capacity || fitting_width.is_some_and(|width| width > 0.0))
                     && fitting_prefix
                         .as_ref()
                         .is_some_and(|prefix| prefix.includes_inline_object)
@@ -12740,6 +12743,7 @@ struct TabFieldPrefix {
     aligns_trimmed_picture_field: bool,
     trims_space_at_flow_break: bool,
     trims_space_at_line_break: bool,
+    trims_space_at_paragraph_end: bool,
     continuation: Option<TabFieldLine>,
 }
 
@@ -13204,6 +13208,11 @@ fn measure_tab_segment<C: LineWrapContext>(
         run_index += 1;
     }
 
+    if let Some(prefix) =
+        fitting_prefix.filter(|prefix| measured_object && prefix.trims_space_at_paragraph_end)
+    {
+        prefix.trailing_space_before_tab = trailing_space;
+    }
     let total = width + character_border_extent_px(previous_border);
     let implicit_prefix = if windows {
         Some(total)
