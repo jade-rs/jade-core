@@ -31868,6 +31868,16 @@ where
                                         .sum::<f64>();
                                     height + prefix_padding
                                 };
+                                // With widow control disabled, a kept picture prefix
+                                // that is too tall for this column can split here.
+                                if authored_picture_break
+                                    && keeps_fixed_picture_bands
+                                    && !widow_control_enabled
+                                    && self.current_y + required + opening
+                                        > self.effective_body_bottom() + epsilon
+                                {
+                                    break;
+                                }
                                 let column = self.column_index;
                                 self.ensure_space(required + opening)?;
                                 if self.column_index == column {

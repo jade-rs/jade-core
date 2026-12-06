@@ -1161,32 +1161,56 @@ def picture_position_tab_flow_control_variants(kind):
     for rule, align, border, _, widths in PICTURE_POSITION_TAB_PROFILES:
         profile, default_reference = ('exact', 'margin') if rule == 'exact' else ('minimum', 'indent')
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        if kind == 'kept-flow-equal':
+            for flow, height in product(('column', 'page'), (178, 196)):
+                name = f'word-windows-pic-ptab-{kind}-{profile}-{flow}-{height}'
+                yield (
+                    (name, seed, border, height), (4440, 4440, 4440), (640, rule),
+                    'left', 'margin', flow, 'With pictures   ', True, True,
+                )
+            continue
         if kind == 'left-breaks':
             variants = (
-                (f'{label}-{reference}', '', 'left', reference, break_type)
+                (f'{label}-{reference}-left', '', 'left', reference, break_type, False, False)
                 for (label, break_type), reference in product(
                     (('line', 'textWrapping'), ('column', 'column')), ('margin', 'indent'),
+                )
+            )
+        elif kind == 'kept-flow-breaks':
+            variants = (
+                (f'{flow}-{tab}', '   ', tab, 'margin', flow, True, True)
+                for flow, tab in product(('column', 'page'), ('left', 'center'))
+            )
+        elif kind == 'left-flow-keep-widow':
+            variants = (
+                (f'{flow}-{label}', '   ', 'left', 'margin', flow, keep_lines, no_widow)
+                for flow, (label, keep_lines, no_widow) in product(
+                    ('column', 'page'), (('widow', True, False), ('unkept', False, True)),
                 )
             )
         else:
             flow_break = {'column-trailing': 'column', 'page-trailing': 'page'}[kind]
             variants = (
-                (f'{default_reference}-{label}', trailing, tab, default_reference, flow_break)
+                (f'{default_reference}-{label}-{tab}', trailing, tab, default_reference, flow_break, False, False)
                 for (label, trailing), tab in product((('plain', ''), ('spaces', '   ')), ('center', 'right'))
             )
-        for label, trailing, tab, reference, break_type in variants:
-            name = f'word-windows-pic-ptab-{kind}-{profile}-{label}-{tab}'
+        for label, trailing, tab, reference, break_type, keep_lines, no_widow in variants:
+            name = f'word-windows-pic-ptab-{kind}-{profile}-{label}'
             yield (
                 (name, seed, border, 178), widths, (640, rule), tab, reference,
-                break_type, 'With pictures' + trailing,
+                break_type, 'With pictures' + trailing, keep_lines, no_widow,
             )
 
 
 def generate_picture_position_tab_flow_controls(output, kind):
-    for case, widths, spacing, tab, reference, break_type, text in picture_position_tab_flow_control_variants(kind):
+    keep_next = kind in ('column-trailing', 'page-trailing', 'left-breaks')
+    for variant in picture_position_tab_flow_control_variants(kind):
+        case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
-            column_break='between', column_break_kinds=(break_type,), keep_picture_next=True,
+            uniform_columns=kind == 'kept-flow-equal',
+            column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
+            keep_picture_lines=keep_lines, disable_widow_control=no_widow,
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
             picture_side_indents=(240, 360) if reference == 'indent' else None, opening_tab_field_text=text,
         )
