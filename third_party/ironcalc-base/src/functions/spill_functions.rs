@@ -723,7 +723,7 @@ impl<'a> Model<'a> {
     }
 
     /// `=GROUPBY(row_fields, values, function, [field_headers], [total_depth],
-    /// [sort_order], [filter_array])`
+    /// [sort_order], [filter_array], [field_relationship])`
     ///
     /// One row per distinct value of `row_fields`, each with `function`
     /// applied to that group's `values`, column by column; a grand total.
@@ -735,6 +735,8 @@ impl<'a> Model<'a> {
     ///   * sort_order    – the column sorted by, 1 the first (default);
     ///     negative descending
     ///   * filter_array  – TRUE for the rows to group
+    ///   * field_relationship – 0 hierarchy (default), 1 table with grand
+    ///     totals but without subtotals
     pub(crate) fn fn_groupby(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() < 3 || args.len() > 8 {
             return CalcResult::new_args_number_error(cell);
@@ -754,6 +756,8 @@ impl<'a> Model<'a> {
                 "row_fields and values must have as many rows".to_string(),
             );
         }
+        let key_width = fields[0].len();
+        let value_width = values[0].len();
         // Excel detects a header only when the first value is text and the
         // second value is numeric. Explicit field_headers still takes priority.
         let automatic_headers = if matches!(
@@ -764,44 +768,70 @@ impl<'a> Model<'a> {
             Some(ArrayNode::Number(_))
         ) {
             if fields[0].len() > 1 || values[0].len() > 1 {
-                3
+                3.0
             } else {
-                1
+                1.0
             }
         } else {
-            0
+            0.0
         };
-        let mut option = |index: usize, default: i64| -> Result<i64, CalcResult> {
+        let mut option = |index: usize, default: f64| -> Result<f64, CalcResult> {
             if index >= args.len() {
                 return Ok(default);
             }
             match self.evaluate_node_in_context(&args[index], cell) {
                 CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(default),
-                _ => self
-                    .get_number(&args[index], cell)
-                    .map(|n| n.trunc() as i64),
+                _ => self.get_number(&args[index], cell),
             }
         };
         let headers = match option(3, automatic_headers) {
+            Ok(n) => n.trunc() as i64,
+            Err(error) => return error,
+        };
+        let total = match option(4, 1.0) {
             Ok(n) => n,
             Err(error) => return error,
         };
-        let total = match option(4, 1) {
+        let sort = match option(5, 1.0) {
             Ok(n) => n,
             Err(error) => return error,
         };
-        let sort = match option(5, 1) {
+        let relationship = match option(7, 0.0) {
             Ok(n) => n,
             Err(error) => return error,
         };
+        if relationship != 0.0 && relationship != 1.0 {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "field_relationship must be 0 or 1".to_string(),
+            );
+        }
+        if total.fract() != 0.0
+            || total.abs() > key_width as f64
+            || relationship == 1.0 && total.abs() > 1.0
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "total_depth is not valid for these fields".to_string(),
+            );
+        }
+        if sort.fract() != 0.0 || !(1.0..=(key_width + value_width) as f64).contains(&sort.abs()) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort_order must identify a field or value column".to_string(),
+            );
+        }
+        let total = total as i64;
+        let sort = sort as i64;
         let has_headers = headers == 1 || headers == 3;
         let first = usize::from(has_headers);
         let filter = match self.report_filter(args.get(6), fields.len(), first, cell) {
             Ok(mask) => mask,
             Err(error) => return error,
         };
-        let key_width = fields[0].len();
-        let value_width = values[0].len();
 
         // The groups, in the order they first come.
         let mut index: HashMap<Vec<CellKey>, usize> = HashMap::new();
