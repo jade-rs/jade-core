@@ -73698,6 +73698,38 @@
     {
       "fixture": "word-windows-pic-ptab-kept-flow-wide-last-room-blank-length-minimum-page-7",
       "docx_sha256": "fd4bfeebdc87ca480482367e962f814bc45c42eba238b85ddafeb348c7765aca"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-exact-column-178",
+      "docx_sha256": "d36283be603c1aff11699529eab5ff685a3f4701d65080382a6c59234eee26b5"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-exact-column-196",
+      "docx_sha256": "377bfad05c506fbe7dfbcfc8fcc0a18b4f14dd0f996a2bf99746e0e685660d7a"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-exact-page-178",
+      "docx_sha256": "a3958b5e12f6b2be9222752bb39f2b37c54bd9341a3511838e8595e30e5185a4"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-exact-page-196",
+      "docx_sha256": "2e927a3a3bc136c728eee00e798ac36c21d3d27eaa7aad7a96b0561909813729"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-minimum-column-178",
+      "docx_sha256": "5269f0643c8cc5d7f5f831f63d5b04e39d44753ea22ac7cd0d8614c81413cc4f"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-minimum-column-196",
+      "docx_sha256": "229c09ee78c376ca9bc8a2dbcc5d644923e44c5582154a51a44d10645d2f2cb4"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-minimum-page-178",
+      "docx_sha256": "47550f5cb7e78644326c955e6fa7a0b952e8d8fc2990cd49779ee2e38a9f25a7"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-minimum-page-196",
+      "docx_sha256": "50e9868d23e7baf14cd5ddf17f4a064cb664d458503dca613c8b46c8ae0f8d58"
     }
   ]
 }
