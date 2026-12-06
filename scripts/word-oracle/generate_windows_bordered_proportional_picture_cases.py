@@ -1036,14 +1036,16 @@ def picture_position_tab_break_variants(kind):
         )
     heights = {
         'line-edge-unequal': (179, 180), 'roomy-line': (245,),
+        'line-edge-unequal-indent': (179, 180),
     }.get(kind, (178, 179) if equal_width_edge else (178,))
     references = {
         'line-edge': ('margin',), 'line-edge-indent': ('indent',),
         'line-edge-unequal': ('margin',), 'line-edge-unkept': ('margin',),
+        'line-edge-unequal-indent': ('indent',),
     }.get(kind, ('margin', 'indent'))
     for (rule, align, mode, column, widths), reference, tab, height in product(
             profiles, references, ('center', 'right'), heights):
-        if equal_width_edge or kind == 'line-edge-unequal':
+        if equal_width_edge or kind in ('line-edge-unequal', 'line-edge-unequal-indent'):
             profile = 'exact' if rule == 'exact' else 'minimum'
             name = f'word-windows-pic-ptab-{kind}-{profile}-{tab}-{height}'
             if equal_width_edge:
@@ -1063,6 +1065,7 @@ def generate_picture_position_tab_breaks(output, kind):
         'line-edge-indent': ('textWrapping', True),
         'line-edge-unkept': ('textWrapping', False),
         'line-edge-unequal': ('textWrapping', True),
+        'line-edge-unequal-indent': ('textWrapping', True),
         'line-unkept': ('textWrapping', False),
         'line-single': ('textWrapping', True),
         'roomy-line': ('textWrapping', True),
