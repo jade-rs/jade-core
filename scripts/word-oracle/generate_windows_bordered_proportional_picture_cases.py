@@ -909,6 +909,16 @@ def fixed_picture_tall_successor_variants():
         yield (name,seed,mode,height), widths, (640,rule), ('column',), False, 840
 
 
+def fixed_picture_before_successor_variants():
+    profiles = (('exact','top','join-before'), ('atLeast','center','join-after'))
+    layouts = (('equal',(4560,4560,4560)), ('wide-middle',(4440,7440,4560)))
+    for (rule,align,mode),(layout,widths),height in product(profiles, layouts, (178,194,212)):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,align,mode,layout,'pre-pic-tall-next',str(height)))
+        yield (name,seed,mode,height), widths, (640,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
