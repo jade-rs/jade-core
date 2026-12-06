@@ -28,7 +28,11 @@ class PictureTabSelectionTests(unittest.TestCase):
         self.assertFalse(set(focused) & set(remaining))
         self.assertEqual(full, {**focused, **remaining})
 
-        for name in ('decimal-picture', 'integer-picture', 'tab-words', 'aligned-tabs', 'indented-tabs'):
+        required = (
+            'decimal-picture', 'integer-picture', 'tab-words', 'aligned-tabs', 'indented-tabs',
+            'positional-picture', 'positional-indent',
+        )
+        for name in required:
             group = f'proportional-picture-border-mix-{name}'
             args, kwargs = focused[group]
             self.assertTrue(args[2], group)

@@ -10177,7 +10177,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         with_space: 0.0,
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
-                        trims_space_at_flow_break: authored_stop && alignment == TabAlignment::Center,
+                        trims_space_at_flow_break: (authored_stop
+                            && alignment == TabAlignment::Center)
+                            || (windows_position_tab && alignment == TabAlignment::Right),
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -12947,8 +12949,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             {
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
-                    // Word centers the visible field when an authored flow
-                    // break follows the picture and its trailing blank.
+                    // A flow break after a picture field can leave its final
+                    // blanks outside the width used for tab alignment.
                     if grapheme == "\t"
                         || measured_object && prefix.trims_space_at_flow_break
                             && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)
