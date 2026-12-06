@@ -465,21 +465,21 @@ fn listed(source: &[&str], count: u32) -> Vec<String> {
 }
 
 #[test]
-fn list_names_step_wrap_and_keep_their_capitals() {
+fn list_names_step_wrap_and_use_the_lists_capitals() {
     assert_eq!(listed(&["Mon", "Wed"], 3), ["Fri", "Sun", "Tue"]);
     // The step is counted round the list.
     assert_eq!(listed(&["Sat", "Sun"], 2), ["Mon", "Tue"]);
-    assert_eq!(listed(&["JAN"], 2), ["FEB", "MAR"]);
-    assert_eq!(listed(&["dec"], 2), ["jan", "feb"]);
+    assert_eq!(listed(&["JAN"], 2), ["Feb", "Mar"]);
+    assert_eq!(listed(&["dec"], 2), ["Jan", "Feb"]);
     // May alone is a short month; with June, a long one.
     assert_eq!(listed(&["May"], 1), ["Jun"]);
     assert_eq!(listed(&["May", "June"], 1), ["July"]);
     assert_eq!(listed(&["月", "水"], 2), ["金", "日"]);
     assert_eq!(listed(&["師走"], 1), ["睦月"]);
     assert_eq!(listed(&["亥"], 1), ["子"]);
-    // Uneven steps, mixed capitals or a stranger in the run: a pattern.
+    // Uneven steps or a stranger in the run keep the source pattern.
     assert_eq!(listed(&["Mon", "Tue", "Thu"], 3), ["Mon", "Tue", "Thu"]);
-    assert_eq!(listed(&["Jan", "FEB"], 2), ["Jan", "FEB"]);
+    assert_eq!(listed(&["Jan", "FEB"], 2), ["Mar", "Apr"]);
     assert_eq!(listed(&["Mon", "Lunch"], 2), ["Mon", "Lunch"]);
     // A name that is not a list entry counts on as before.
     assert_eq!(listed(&["Week 52"], 1), ["Week 53"]);
@@ -600,7 +600,7 @@ proptest! {
             if ordinal {
                 return format!("{}{}", ending(value), &suffix[2..]);
             }
-            suffix.clone()
+            suffix.trim_end_matches(' ').to_owned()
         };
         // One cell continues by one; a run continues by its step.
         let step = if count == 1 { 1 } else { step };

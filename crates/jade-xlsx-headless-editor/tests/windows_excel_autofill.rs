@@ -31,6 +31,13 @@ fn clock_series_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn text_series_matches_windows_excel() {
+    compare_autofill(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-fill.xlsx"
+    ));
+}
+
 fn compare_autofill(bytes: &[u8]) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();

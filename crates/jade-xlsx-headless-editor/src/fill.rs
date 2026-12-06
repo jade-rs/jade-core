@@ -161,16 +161,17 @@ enum Series {
         /// `1st`, `2nd`, `3rd`: the suffix starts with the number's ordinal
         /// ending, which follows the number.
         ordinal: bool,
+        full_width: bool,
         intercept: f64,
         slope: f64,
     },
     /// Names from one of Excel's built-in lists, going round it `step`
-    /// entries at a time from `start`, in the source's capitals.
+    /// entries at a time from `start`.
     List {
         list: &'static [&'static str],
         start: usize,
         step: i64,
-        case: Case,
+        leading_spaces: usize,
     },
     Quarter {
         prefix: String,
@@ -181,15 +182,6 @@ enum Series {
     },
     /// The source repeated with its own period.
     Repeat,
-}
-
-/// How a list name was capitalised: Excel continues `JAN` as `FEB` and
-/// `jan` as `feb`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Case {
-    AsListed,
-    Upper,
-    Lower,
 }
 
 /// Excel's built-in custom lists (File ▸ Options ▸ Advanced ▸ Edit Custom
@@ -257,27 +249,14 @@ pub const BUILT_IN_LISTS: &[&[&str]] = &[
     &["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"],
 ];
 
-/// Where `text` sits in `list`, and in what capitals.
-fn list_entry(list: &[&str], text: &str) -> Option<(usize, Case)> {
-    let index = list
-        .iter()
-        .position(|entry| entry.eq_ignore_ascii_case(text))?;
-    let entry = list[index];
-    let case = if entry == text {
-        Case::AsListed
-    } else if text == entry.to_ascii_uppercase() {
-        Case::Upper
-    } else if text == entry.to_ascii_lowercase() {
-        Case::Lower
-    } else {
-        // `mAY`: not a way Excel recognises.
-        return None;
-    };
-    Some((index, case))
+fn list_entry(list: &[&str], text: &str) -> Option<usize> {
+    let text = text.trim_matches(' ');
+    list.iter()
+        .position(|entry| entry.eq_ignore_ascii_case(text))
 }
 
 /// The run going round `list`, when every text is an entry of it in the
-/// same capitals and each step is the same counted round the list: `Sat,
+/// same list and each step is the same counted round the list: `Sat,
 /// Sun` steps one, `Mon, Wed, Fri` two. `May` alone is taken as the short
 /// month it is first listed as; `May, June` as the long months.
 fn list_series(list: &'static [&'static str], texts: &[&str]) -> Option<Series> {
@@ -285,15 +264,12 @@ fn list_series(list: &'static [&'static str], texts: &[&str]) -> Option<Series> 
         .iter()
         .map(|text| list_entry(list, text))
         .collect::<Option<Vec<_>>>()?;
-    let (start, case) = *entries.first()?;
-    if entries.iter().any(|&(_, other)| other != case) {
-        return None;
-    }
+    let first = texts.first()?;
     Some(Series::List {
         list,
-        start,
-        step: cyclic_step(entries.iter().map(|&(index, _)| index), list.len())?,
-        case,
+        start: entries[0],
+        step: cyclic_step(entries.into_iter(), list.len())?,
+        leading_spaces: first.len() - first.trim_start_matches(' ').len(),
     })
 }
 
@@ -468,67 +444,15 @@ impl Series {
             })
             .collect::<Option<Vec<_>>>()
         {
-            if let Some(series) = quarter_series(&texts).or_else(|| {
-                BUILT_IN_LISTS
-                    .iter()
-                    .find_map(|list| list_series(list, &texts))
-            }) {
-                return series;
-            }
-        }
-
-        if let Some(counted) = run
-            .iter()
-            .map(|cell| match cell {
-                Some(Cell {
-                    value: CellValue::Text(text),
-                    formula: None,
-                    ..
-                }) => {
-                    let (prefix, digits, suffix) = split_trailing_number(text)?;
-                    let ordinal_rest = if prefix.is_empty() {
-                        ordinal_rest(digits, suffix)
-                    } else {
-                        None
-                    };
-                    Some((
-                        prefix,
-                        digits,
-                        ordinal_rest.unwrap_or(suffix),
-                        ordinal_rest.is_some(),
-                    ))
-                }
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-        {
-            let (prefix, digits, suffix, ordinal) = counted[0];
-            if counted
-                .iter()
-                .all(|&(other_prefix, _, other_suffix, other_ordinal)| {
-                    (other_prefix, other_suffix, other_ordinal) == (prefix, suffix, ordinal)
+            if let Some(series) = quarter_series(&texts)
+                .or_else(|| {
+                    BUILT_IN_LISTS
+                        .iter()
+                        .find_map(|list| list_series(list, &texts))
                 })
+                .or_else(|| counting_series(&texts))
             {
-                let numbers = counted
-                    .iter()
-                    .map(|(_, digits, _, _)| digits.parse::<f64>().unwrap_or_default())
-                    .collect::<Vec<_>>();
-                let (intercept, slope) = match numbers.as_slice() {
-                    [only] => (*only, 1.0),
-                    _ => least_squares(&numbers),
-                };
-                return Series::Counting {
-                    prefix: prefix.to_owned(),
-                    suffix: suffix.to_owned(),
-                    ordinal,
-                    width: if !ordinal && digits.starts_with('0') && digits.len() > 1 {
-                        digits.len()
-                    } else {
-                        0
-                    },
-                    intercept,
-                    slope,
-                };
+                return series;
             }
         }
 
@@ -560,6 +484,7 @@ impl Series {
                 suffix,
                 width,
                 ordinal,
+                full_width,
                 intercept,
                 slope,
             } => {
@@ -567,24 +492,33 @@ impl Series {
                 // the minus sign out of `Item 1`, `Item 0`, `Item 1`.
                 let number = (intercept + slope * position as f64).round().abs() as u64;
                 let ending = if *ordinal { ordinal_ending(number) } else { "" };
-                CellInput::Text(format!(
-                    "{prefix}{number:0width$}{ending}{suffix}",
-                    width = *width
-                ))
+                if *full_width {
+                    let mut text = prefix.clone();
+                    text.extend(
+                        format!("{number:0width$}{ending}", width = *width)
+                            .chars()
+                            .map(|c| {
+                                char::from_u32(c as u32 + 0xFEE0).expect("ASCII digit or ending")
+                            }),
+                    );
+                    text.push_str(suffix);
+                    CellInput::Text(text)
+                } else {
+                    CellInput::Text(format!(
+                        "{prefix}{number:0width$}{ending}{suffix}",
+                        width = *width
+                    ))
+                }
             }
             Series::List {
                 list,
                 start,
                 step,
-                case,
+                leading_spaces,
             } => {
                 let index = (*start as i64 + step * position).rem_euclid(list.len() as i64);
                 let entry = list[index as usize];
-                CellInput::Text(match case {
-                    Case::AsListed => entry.to_string(),
-                    Case::Upper => entry.to_ascii_uppercase(),
-                    Case::Lower => entry.to_ascii_lowercase(),
-                })
+                CellInput::Text(format!("{:width$}{entry}", "", width = *leading_spaces))
             }
             Series::Quarter {
                 prefix,
@@ -642,11 +576,14 @@ fn clock_series(numbers: &[f64]) -> Series {
     }
 }
 
-fn ordinal_rest<'a>(digits: &str, suffix: &'a str) -> Option<&'a str> {
-    let ending = suffix.get(..2)?;
-    let rest = &suffix[2..];
-    let number = digits.parse().ok()?;
-    (ending.eq_ignore_ascii_case(ordinal_ending(number))
+fn ordinal_rest(number: u64, suffix: &str) -> Option<&str> {
+    let mut chars = suffix.chars();
+    let ending = [chars.next()?, chars.next()?];
+    let rest = chars.as_str();
+    (ending
+        .into_iter()
+        .map(|c| narrow_ascii(c).to_ascii_lowercase())
+        .eq(ordinal_ending(number).chars())
         && (rest.is_empty() || rest.starts_with(' ')))
     .then_some(rest)
 }
@@ -692,19 +629,102 @@ fn round_to_15_digits(value: f64) -> f64 {
     format!("{value:.14e}").parse().unwrap_or(value)
 }
 
-/// `Item 12` → `("Item ", "12", "")`, splitting at the last run of ASCII
-/// digits; `None` when there is no number to count.
-fn split_trailing_number(text: &str) -> Option<(&str, &str, &str)> {
-    let end = text.rfind(|c: char| c.is_ascii_digit())? + 1;
-    // The character before the digits may be several bytes wide (`第3回`).
+fn narrow_ascii(c: char) -> char {
+    if matches!(c, '！'..='～') {
+        char::from_u32(c as u32 - 0xFEE0).expect("full-width ASCII")
+    } else {
+        c
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CounterSeed<'a> {
+    prefix: &'a str,
+    suffix: &'a str,
+    ordinal: bool,
+    full_width: bool,
+    value: u64,
+    width: usize,
+}
+
+impl CounterSeed<'_> {
+    fn same_pattern(&self, other: &Self) -> bool {
+        self.ordinal == other.ordinal
+            && self
+                .prefix
+                .trim_matches(' ')
+                .eq_ignore_ascii_case(other.prefix.trim_matches(' '))
+            && self
+                .suffix
+                .trim_matches(' ')
+                .eq_ignore_ascii_case(other.suffix.trim_matches(' '))
+    }
+}
+
+fn counter_seed(text: &str) -> Option<CounterSeed<'_>> {
+    let is_digit = |c| narrow_ascii(c).is_ascii_digit();
+    let (index, digit) = text.char_indices().rfind(|&(_, c)| is_digit(c))?;
+    let end = index + digit.len_utf8();
     let start = text[..end]
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map_or(0, |index| {
-            index + text[index..].chars().next().map_or(1, char::len_utf8)
-        });
-    // A number too long to count is a serial, not a counter.
-    if end - start > 15 {
+        .char_indices()
+        .rfind(|&(_, c)| !is_digit(c))
+        .map_or(0, |(index, c)| index + c.len_utf8());
+    let digits = &text[start..end];
+    let digit_count = digits.chars().count();
+    if digit_count > 15 {
         return None;
     }
-    Some((&text[..start], &text[start..end], &text[end..]))
+    let value = digits.chars().fold(0, |value, digit| {
+        value * 10 + u64::from(narrow_ascii(digit) as u32 - '0' as u32)
+    });
+    let prefix = &text[..start];
+    let suffix = &text[end..];
+    let ordinal_rest = if prefix.is_empty() {
+        ordinal_rest(value, suffix)
+    } else {
+        None
+    };
+    let first_digit = digits.chars().next()?;
+    let ordinal = ordinal_rest.is_some();
+    Some(CounterSeed {
+        prefix,
+        suffix: ordinal_rest.unwrap_or_else(|| suffix.trim_end_matches(' ')),
+        ordinal,
+        full_width: !first_digit.is_ascii_digit(),
+        value,
+        width: if !ordinal && narrow_ascii(first_digit) == '0' {
+            digit_count
+        } else {
+            0
+        },
+    })
+}
+
+fn counting_series(texts: &[&str]) -> Option<Series> {
+    let seeds = texts
+        .iter()
+        .map(|text| counter_seed(text))
+        .collect::<Option<Vec<_>>>()?;
+    let first = seeds.first()?;
+    if !seeds.iter().all(|seed| first.same_pattern(seed)) {
+        return None;
+    }
+    let step = seeds
+        .get(1)
+        .map_or(1, |next| next.value as i64 - first.value as i64);
+    if seeds
+        .windows(2)
+        .any(|pair| pair[1].value as i64 - pair[0].value as i64 != step)
+    {
+        return Some(Series::Repeat);
+    }
+    Some(Series::Counting {
+        prefix: first.prefix.to_owned(),
+        suffix: first.suffix.to_owned(),
+        ordinal: first.ordinal,
+        full_width: first.full_width,
+        width: first.width,
+        intercept: first.value as f64,
+        slope: step as f64,
+    })
 }
