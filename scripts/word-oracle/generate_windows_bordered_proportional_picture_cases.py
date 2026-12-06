@@ -943,6 +943,19 @@ def fixed_picture_left_tab_edge_variants():
     return fixed_picture_varied_tab_variants((('left', 3240, 162), ('left', 3840, 180)))
 
 
+def fixed_picture_aligned_tab_variants():
+    return fixed_picture_varied_tab_variants((
+        ('center', 4320, 160), ('center', 4320, 178),
+        ('right', 5160, 160), ('right', 5160, 178),
+    ))
+
+
+def fixed_picture_indented_tab_variants():
+    return fixed_picture_varied_tab_variants(
+        (('left', 3600, 162), ('left', 3600, 180)), name_prefix='indent-',
+    )
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -969,6 +982,8 @@ def generate_bordered_pictures(
     separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
     uniform_columns=False, keep_picture_next=False, omit_inline_pictures=False,
     successor_exact_line_pitch=None, opening_tab=False, opening_tab_stop=None,
+    picture_side_indents=None,
+    opening_tab_alignment="left",
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1066,8 +1081,20 @@ def generate_bordered_pictures(
                 text = xml.index('Paint order sample line 2')
                 start = xml.rindex('<w:pPr>', 0, text)
                 spacing = xml.index('<w:spacing ', start)
-                tabs = f'<w:tabs><w:tab w:val="left" w:pos="{opening_tab_stop}"/></w:tabs>'
+                tabs = f'<w:tabs><w:tab w:val="{opening_tab_alignment}" w:pos="{opening_tab_stop}"/></w:tabs>'
                 xml = xml[:spacing] + tabs + xml[spacing:]
+        if picture_side_indents is not None:
+            left, right = picture_side_indents
+            text = xml.index('Paint order sample line 2')
+            start = xml.rindex('<w:pPr>', 0, text)
+            end = xml.index('</w:pPr>', start)
+            properties = xml[start:end]
+            assert '<w:ind ' not in properties, name
+            properties, count = re.subn(
+                r'(<w:spacing[^/>]*/>)', rf'\1<w:ind w:left="{left}" w:right="{right}"/>', properties,
+            )
+            assert count == 1, name
+            xml = xml[:start] + properties + xml[end:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
