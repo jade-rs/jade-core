@@ -1,31 +1,69 @@
-pub(crate) enum Case {
-    Sensitive,
-    Insensitive,
-}
+use std::ops::Range;
 
-/// Finds the text after the occurrence instance of 'search_for' in text
-pub(crate) fn text_after(
+/// Locates a literal delimiter in the original string, in the order of search.
+pub(super) fn match_delimiter(
     text: &str,
     delimiter: &str,
-    instance_num: i32,
-    match_mode: Case,
-) -> Option<String> {
-    if let Some((_, right)) = match_text(text, delimiter, instance_num, match_mode) {
-        return Some(text[right..].to_string());
-    };
-    None
+    instance: isize,
+    ignore_case: bool,
+    match_end: bool,
+) -> Option<Range<usize>> {
+    let forward = instance > 0;
+    let index = instance.unsigned_abs() - 1;
+    if delimiter.is_empty() {
+        let boundary = if forward { 0 } else { text.len() };
+        return Some(boundary..boundary);
+    }
+    if ignore_case {
+        let folded = text.to_lowercase();
+        let delimiter = delimiter.to_lowercase();
+        let span = delimiter_span(&folded, &delimiter, forward, index, match_end)?;
+        return Some(original_span(text, span));
+    }
+    delimiter_span(text, delimiter, forward, index, match_end)
 }
 
-pub(crate) fn text_before(
+fn delimiter_span(
     text: &str,
     delimiter: &str,
-    instance_num: i32,
-    match_mode: Case,
-) -> Option<String> {
-    if let Some((left, _)) = match_text(text, delimiter, instance_num, match_mode) {
-        return Some(text[..left].to_string());
-    };
-    None
+    forward: bool,
+    index: usize,
+    match_end: bool,
+) -> Option<Range<usize>> {
+    let match_span = |(start, found): (usize, &str)| start..start + found.len();
+    if forward {
+        text.match_indices(delimiter)
+            .map(match_span)
+            .chain(match_end.then_some(text.len()..text.len()))
+            .nth(index)
+    } else {
+        text.rmatch_indices(delimiter)
+            .map(match_span)
+            .chain(match_end.then_some(0..0))
+            .nth(index)
+    }
+}
+
+fn original_span(text: &str, folded: Range<usize>) -> Range<usize> {
+    if folded.is_empty() {
+        let boundary = if folded.start == 0 { 0 } else { text.len() };
+        return boundary..boundary;
+    }
+    // A lowercased character may take a different number of bytes. Project the
+    // match back onto whole characters before it can be used to slice the source.
+    let mut offset = 0;
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if (offset..next).contains(&folded.start) {
+            start = index;
+        }
+        if folded.end <= next {
+            return start..index + ch.len_utf8();
+        }
+        offset = next;
+    }
+    start..text.len()
 }
 
 pub(crate) fn substitute(
@@ -64,83 +102,38 @@ pub(crate) fn substitute(
     Ok(result)
 }
 
-fn match_text(
-    text: &str,
-    delimiter: &str,
-    instance_num: i32,
-    match_mode: Case,
-) -> Option<(usize, usize)> {
-    match match_mode {
-        Case::Sensitive => {
-            if instance_num > 0 {
-                text_sensitive(text, delimiter, instance_num)
-            } else {
-                text_sensitive_reverse(text, delimiter, -instance_num)
-            }
-        }
-        Case::Insensitive => {
-            if instance_num > 0 {
-                text_sensitive(
-                    &text.to_lowercase(),
-                    &delimiter.to_lowercase(),
-                    instance_num,
-                )
-            } else {
-                text_sensitive_reverse(
-                    &text.to_lowercase(),
-                    &delimiter.to_lowercase(),
-                    -instance_num,
-                )
-            }
-        }
-    }
-}
-
-fn text_sensitive(text: &str, delimiter: &str, instance_num: i32) -> Option<(usize, usize)> {
-    let mut byte_index = 0;
-    let mut local_index = 1;
-    // delimiter length in bytes
-    let delimiter_len = delimiter.len();
-    for c in text.chars() {
-        if text[byte_index..].starts_with(delimiter) {
-            if local_index == instance_num {
-                return Some((byte_index, byte_index + delimiter_len));
-            } else {
-                local_index += 1;
-            }
-        }
-        byte_index += c.len_utf8();
-    }
-    None
-}
-
-fn text_sensitive_reverse(
-    text: &str,
-    delimiter: &str,
-    instance_num: i32,
-) -> Option<(usize, usize)> {
-    let text_len = text.len();
-    let mut byte_index = text_len;
-    let mut local_index = 1;
-    let delimiter_len = delimiter.len();
-    for c in text.chars().rev() {
-        if text[byte_index..].starts_with(delimiter) {
-            if local_index == instance_num {
-                return Some((byte_index, byte_index + delimiter_len));
-            } else {
-                local_index += 1;
-            }
-        }
-
-        byte_index -= c.len_utf8();
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
 
-    use super::{text_after, text_before, Case};
+    use super::match_delimiter;
+
+    enum Case {
+        Sensitive,
+        Insensitive,
+    }
+
+    fn text_after(text: &str, delimiter: &str, instance: isize, case: Case) -> Option<String> {
+        let span = match_delimiter(
+            text,
+            delimiter,
+            instance,
+            matches!(case, Case::Insensitive),
+            false,
+        )?;
+        Some(text[span.end..].to_owned())
+    }
+
+    fn text_before(text: &str, delimiter: &str, instance: isize, case: Case) -> Option<String> {
+        let span = match_delimiter(
+            text,
+            delimiter,
+            instance,
+            matches!(case, Case::Insensitive),
+            false,
+        )?;
+        Some(text[..span.start].to_owned())
+    }
+
     #[test]
     fn test_text_after_sensitive() {
         assert_eq!(

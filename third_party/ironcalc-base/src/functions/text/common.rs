@@ -12,12 +12,17 @@ use crate::{
     },
     formatter::format::{format_number, parse_date, parse_formatted_number},
     functions::{
-        text::util::{substitute, text_after, text_before, Case},
+        text::util::{match_delimiter, substitute},
         util::wildcard_regex_pattern,
     },
     model::Model,
     number_format::to_precision,
 };
+
+enum DelimitedPart {
+    Before,
+    After,
+}
 
 /// A text-function argument: a single scalar value or a 2-D array of values.
 /// When any argument is an array (e.g. a SEQUENCE or a multi-cell range) the
@@ -813,212 +818,103 @@ impl<'a> Model<'a> {
 
     // TEXTAFTER(text, delimiter, [instance_num], [match_mode], [match_end], [if_not_found])
     pub(crate) fn fn_textafter(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(2..=6).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let text = match self.get_string(&args[0], cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        let delimiter = match self.get_string(&args[1], cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        let instance_num = if arg_count > 2 {
-            match self.get_number(&args[2], cell) {
-                Ok(f) => f.floor() as i32,
-                Err(s) => return s,
-            }
-        } else {
-            1
-        };
-        let match_mode = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
-                Ok(f) => {
-                    if f == 0.0 {
-                        Case::Sensitive
-                    } else {
-                        Case::Insensitive
-                    }
-                }
-                Err(s) => return s,
-            }
-        } else {
-            Case::Sensitive
-        };
-
-        let match_end = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            // disabled by default
-            // the delimiter is specified in the formula
-            0.0
-        };
-        if instance_num == 0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "instance_num must be <> 0".to_string(),
-            };
-        }
-        if delimiter.len() > text.len() {
-            // so this is fun(!)
-            // if the function was provided with two arguments is a #VALUE!
-            // if it had more is a #N/A (irrespective of their values)
-            if arg_count > 2 {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "The delimiter is longer than the text is trying to match".to_string(),
-                };
-            } else {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "The delimiter is longer than the text is trying to match".to_string(),
-                };
-            }
-        }
-        if match_end != 0.0 && match_end != 1.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "argument must be 0 or 1".to_string(),
-            };
-        };
-        match text_after(&text, &delimiter, instance_num, match_mode) {
-            Some(s) => CalcResult::String(s),
-            None => {
-                if match_end == 1.0 {
-                    if instance_num == 1 {
-                        return CalcResult::String("".to_string());
-                    } else if instance_num == -1 {
-                        return CalcResult::String(text);
-                    }
-                }
-                if arg_count == 6 {
-                    // An empty cell is converted to empty string (not 0)
-                    match self.evaluate_node_in_context(&args[5], cell) {
-                        CalcResult::EmptyCell => CalcResult::String("".to_string()),
-                        result => result,
-                    }
-                } else {
-                    CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Value not found".to_string(),
-                    }
-                }
-            }
-        }
+        self.text_delimited(args, cell, DelimitedPart::After)
     }
 
     pub(crate) fn fn_textbefore(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(2..=6).contains(&arg_count) {
+        self.text_delimited(args, cell, DelimitedPart::Before)
+    }
+
+    fn text_delimited(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        part: DelimitedPart,
+    ) -> CalcResult {
+        if !(2..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
         let text = match self.get_string(&args[0], cell) {
-            Ok(s) => s,
+            Ok(text) => text,
             Err(error) => return error,
         };
         let delimiter = match self.get_string(&args[1], cell) {
-            Ok(s) => s,
+            Ok(delimiter) => delimiter,
             Err(error) => return error,
         };
-        let instance_num = if arg_count > 2 {
-            match self.get_number(&args[2], cell) {
-                Ok(f) => f.floor() as i32,
-                Err(s) => return s,
-            }
-        } else {
-            1
+        let instance_arg = args.get(2).filter(|arg| !matches!(arg, Node::EmptyArgKind));
+        let instance = match instance_arg {
+            Some(arg) => match self.get_number(arg, cell) {
+                Ok(number) => number.floor(),
+                Err(error) => return error,
+            },
+            None => 1.0,
         };
-        let match_mode = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
-                Ok(f) => {
-                    if f == 0.0 {
-                        Case::Sensitive
-                    } else {
-                        Case::Insensitive
-                    }
-                }
-                Err(s) => return s,
-            }
-        } else {
-            Case::Sensitive
+        let ignore_case = match self.text_delimiter_flag(args.get(3), cell) {
+            Ok(flag) => flag,
+            Err(error) => return error,
         };
+        let match_end = match self.text_delimiter_flag(args.get(4), cell) {
+            Ok(flag) => flag,
+            Err(error) => return error,
+        };
+        if !instance.is_finite() || instance == 0.0 {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "instance_num must be a nonzero number".into(),
+            );
+        }
+        let text_length = text.encode_utf16().count();
+        let delimiter_fits = delimiter.encode_utf16().count() <= text_length;
+        if instance_arg.is_some()
+            && !delimiter.is_empty()
+            && (instance.abs() > text_length as f64 || !delimiter_fits)
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "instance_num or delimiter exceeds the length of the text".into(),
+            );
+        }
+        let span = if delimiter_fits {
+            match_delimiter(&text, &delimiter, instance as isize, ignore_case, match_end)
+        } else {
+            None
+        };
+        if let Some(span) = span {
+            let value = match part {
+                DelimitedPart::Before => &text[..span.start],
+                DelimitedPart::After => &text[span.end..],
+            };
+            return CalcResult::String(value.to_owned());
+        }
+        if let Some(arg) = args.get(5) {
+            match self.evaluate_node_in_context(arg, cell) {
+                CalcResult::EmptyArg => {}
+                CalcResult::EmptyCell => return CalcResult::String(String::new()),
+                result => return result,
+            }
+        }
+        CalcResult::new_error(Error::NA, cell, "Delimiter not found".into())
+    }
 
-        let match_end = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            // disabled by default
-            // the delimiter is specified in the formula
-            0.0
+    fn text_delimiter_flag(
+        &mut self,
+        arg: Option<&Node>,
+        cell: CellReferenceIndex,
+    ) -> Result<bool, CalcResult> {
+        let Some(arg) = arg else {
+            return Ok(false);
         };
-        if instance_num == 0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "instance_num must be <> 0".to_string(),
-            };
-        }
-        if delimiter.len() > text.len() {
-            // so this is fun(!)
-            // if the function was provided with two arguments is a #VALUE!
-            // if it had more is a #N/A (irrespective of their values)
-            if arg_count > 2 {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "The delimiter is longer than the text is trying to match".to_string(),
-                };
-            } else {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "The delimiter is longer than the text is trying to match".to_string(),
-                };
-            }
-        }
-        if match_end != 0.0 && match_end != 1.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "argument must be 0 or 1".to_string(),
-            };
-        };
-        match text_before(&text, &delimiter, instance_num, match_mode) {
-            Some(s) => CalcResult::String(s),
-            None => {
-                if match_end == 1.0 {
-                    if instance_num == -1 {
-                        return CalcResult::String("".to_string());
-                    } else if instance_num == 1 {
-                        return CalcResult::String(text);
-                    }
-                }
-                if arg_count == 6 {
-                    // An empty cell is converted to empty string (not 0)
-                    match self.evaluate_node_in_context(&args[5], cell) {
-                        CalcResult::EmptyCell => CalcResult::String("".to_string()),
-                        result => result,
-                    }
-                } else {
-                    CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Value not found".to_string(),
-                    }
-                }
-            }
+        match self.get_number(arg, cell)?.trunc() {
+            0.0 => Ok(false),
+            1.0 => Ok(true),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Argument must be 0 or 1".into(),
+            )),
         }
     }
 
