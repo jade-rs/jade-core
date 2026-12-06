@@ -139,7 +139,7 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
     let mut changes = Vec::new();
     let mut declarations = HashSet::new();
     let mut root_name_end = None;
-    let mut drawing_alias_markers = Vec::new();
+    let mut drawing_aliases = Vec::<memchr::memmem::Finder<'static>>::new();
     let mut skip_unaliased_events = false;
     loop {
         let event = match reader.read_event() {
@@ -157,9 +157,8 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
             _ => continue,
         };
         if skip_unaliased_events
-            && drawing_alias_markers.iter().all(|marker: &Vec<u8>| {
-                !name.as_ref().starts_with(marker)
-                    && memchr::memmem::find(attributes, marker).is_none()
+            && drawing_aliases.iter().all(|alias| {
+                !name.as_ref().starts_with(alias.needle()) && alias.find(attributes).is_none()
             })
         {
             continue;
@@ -217,7 +216,8 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                             {
                                 let mut marker = alias.to_vec();
                                 marker.push(b':');
-                                drawing_alias_markers.push(marker);
+                                drawing_aliases
+                                    .push(memchr::memmem::Finder::new(&marker).into_owned());
                             } else {
                                 only_explicit_drawing_aliases = false;
                             }
