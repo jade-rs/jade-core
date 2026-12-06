@@ -359,27 +359,28 @@ pub(super) fn broadcast_text(
     CalcResult::Array(result)
 }
 
-/// Finds the first instance of 'search_for' in text starting at char index start
-fn find(search_for: &str, text: &str, start: usize) -> Option<i32> {
-    let ch = text.chars();
-    let mut byte_index = 0;
-    for (char_index, c) in ch.enumerate() {
-        if char_index + 1 >= start && text[byte_index..].starts_with(search_for) {
-            return Some((char_index + 1) as i32);
-        }
-        byte_index += c.len_utf8();
+const SURROGATE_MARKER_START: u32 = 0xF0000;
+
+/// Encode each UTF-16 surrogate as a private-use scalar so regex wildcards
+/// can consume one code unit. Source supplementary scalars all become pairs.
+fn utf16_search_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().all(|c| c.len_utf16() == 1) {
+        return std::borrow::Cow::Borrowed(text);
     }
-    None
+    let encoded: String = text
+        .encode_utf16()
+        .map(|unit| {
+            let code = u32::from(unit);
+            char::from_u32(code).unwrap_or_else(|| {
+                char::from_u32(SURROGATE_MARKER_START + code - 0xD800).expect("surrogate marker")
+            })
+        })
+        .collect();
+    std::borrow::Cow::Owned(encoded)
 }
 
-/// You can use the wildcard characters — the question mark (?) and asterisk (*) — in the find_text argument.
-/// * A question mark matches any single character.
-/// * An asterisk matches any sequence of characters.
-/// * If you want to find an actual question mark or asterisk, type a tilde (~) before the character.
-fn search(re: &regex::Regex, text: &str, start: usize) -> Option<i32> {
-    let byte_index = text.char_indices().nth(start.checked_sub(1)?)?.0;
-    let matched = re.find(&text[byte_index..])?;
-    Some(text[..byte_index + matched.start()].chars().count() as i32 + 1)
+fn low_surrogate_marker(c: char) -> bool {
+    (SURROGATE_MARKER_START + 0x400..SURROGATE_MARKER_START + 0x800).contains(&(c as u32))
 }
 
 impl<'a> Model<'a> {
@@ -473,6 +474,7 @@ impl<'a> Model<'a> {
             }
         }
         let refs: Vec<_> = operands.iter().collect();
+        let utf16_positions = self.calculation.utf16_text_indices;
         // Reuse common patterns within one formula evaluation. Keep the cache
         // bounded when the search argument itself contains many distinct texts.
         let mut patterns = std::collections::HashMap::<String, Option<regex::Regex>>::new();
@@ -500,33 +502,69 @@ impl<'a> Model<'a> {
                 1.0
             };
             let empty_find = !wildcard && needle.is_empty();
-            let last_start = text.chars().count() + usize::from(empty_find);
+            let len = if utf16_positions {
+                text.encode_utf16().count()
+            } else {
+                text.chars().count()
+            };
+            let last_start = len + usize::from(empty_find);
             if !start.is_finite() || start < 1.0 || start > last_start as f64 {
                 return Err(Error::VALUE);
             }
             if empty_find {
                 return Ok(ArrayNode::Number(start));
             }
-            let position = if wildcard {
+            let indexed = if wildcard || utf16_positions {
+                utf16_search_text(&text)
+            } else {
+                std::borrow::Cow::Borrowed(text.as_str())
+            };
+            let position_boundary = |c| utf16_positions || !wildcard || !low_surrogate_marker(c);
+            let byte_start = indexed
+                .char_indices()
+                .filter(|&(_, c)| position_boundary(c))
+                .nth(start as usize - 1)
+                .ok_or(Error::VALUE)?
+                .0;
+            let matched = if wildcard {
                 if patterns.len() >= 8 && !patterns.contains_key(&needle) {
                     patterns.clear();
                 }
                 let regex = patterns.entry(needle.clone()).or_insert_with(|| {
-                    regex::RegexBuilder::new(&wildcard_regex_pattern(&needle, false))
-                        .case_insensitive(true)
-                        .dot_matches_new_line(true)
-                        .build()
-                        .ok()
+                    regex::RegexBuilder::new(&wildcard_regex_pattern(
+                        &utf16_search_text(&needle),
+                        false,
+                    ))
+                    .case_insensitive(true)
+                    .dot_matches_new_line(true)
+                    .build()
+                    .ok()
                 });
-                regex
-                    .as_ref()
-                    .and_then(|regex| search(regex, &text, start as usize))
+                let regex = regex.as_ref().ok_or(Error::VALUE)?;
+                let mut next = byte_start;
+                loop {
+                    let offset = regex.find_at(&indexed, next).ok_or(Error::VALUE)?.start();
+                    match indexed[offset..].chars().next() {
+                        Some(c) if !position_boundary(c) => next = offset + c.len_utf8(),
+                        _ => break offset,
+                    }
+                }
             } else {
-                find(&needle, &text, start as usize)
+                let needle = if utf16_positions {
+                    utf16_search_text(&needle)
+                } else {
+                    std::borrow::Cow::Borrowed(needle.as_str())
+                };
+                byte_start
+                    + indexed[byte_start..]
+                        .find(needle.as_ref())
+                        .ok_or(Error::VALUE)?
             };
-            position
-                .map(|position| ArrayNode::Number(position as f64))
-                .ok_or(Error::VALUE)
+            let position = indexed[..matched]
+                .chars()
+                .filter(|&c| position_boundary(c))
+                .count();
+            Ok(ArrayNode::Number((position + 1) as f64))
         })
     }
     /// Same API as FIND but:
@@ -541,6 +579,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
+        let utf16_positions = self.calculation.utf16_text_indices;
         self.map_scalar_values(&args[0], cell, |_, value| {
             let s = match value {
                 CalcResult::Number(v) => format!("{v}"),
@@ -562,7 +601,12 @@ impl<'a> Model<'a> {
                     }
                 }
             };
-            CalcResult::Number(s.chars().count() as f64)
+            let length = if utf16_positions {
+                s.encode_utf16().count()
+            } else {
+                s.chars().count()
+            };
+            CalcResult::Number(length as f64)
         })
     }
 

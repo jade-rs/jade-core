@@ -15,6 +15,20 @@ fn search_boundaries_match_windows_excel() {
     ));
 }
 
+#[test]
+fn unicode_search_matches_excel_compatibility_version_one() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-search-v1.xlsx"
+    ));
+}
+
+#[test]
+fn unicode_search_matches_excel_compatibility_version_two() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-search-v2.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
