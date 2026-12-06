@@ -10178,6 +10178,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         with_space: 0.0,
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
+                        trims_space_at_flow_break: authored_stop && alignment == TabAlignment::Center,
                         continuation: Some(TabFieldLine {
                             capacity: paragraph_style
                                 .available_width_for_line(frame_available, lines.len() + 1)
@@ -12677,6 +12678,7 @@ struct TabFieldPrefix {
     with_space: f64,
     glyph_width: f64,
     trailing_space_before_tab: f64,
+    trims_space_at_flow_break: bool,
     continuation: Option<TabFieldLine>,
 }
 
@@ -12810,6 +12812,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut numeric_prefix_width = None;
     let mut numeric_prefix_ended = false;
     let mut trailing_space = 0.0;
+    let mut measured_object = false;
     let mut run_index = start_run_index;
     let mut cursor_rel = start_abs_offset.saturating_sub(base_offset);
     // The actual text walk resets context after every tab. Lookahead must use
@@ -12841,6 +12844,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             // The aligned field begins at the picture, so its advance also
             // determines where the text following the picture will start.
             width += object.width.max(1.0);
+            measured_object = true;
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
                 if width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = width;
@@ -12945,8 +12949,13 @@ fn measure_tab_segment<C: LineWrapContext>(
                 || grapheme == "\t"
             {
                 let total = width + character_border_extent_px(previous_border);
-                if grapheme == "\t" {
-                    if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                    // Word centers the visible field when an authored flow
+                    // break follows the picture and its trailing blank.
+                    if grapheme == "\t"
+                        || measured_object && prefix.trims_space_at_flow_break
+                            && matches!(grapheme, PAGE_BREAK_STR | jade_docx_reader::COLUMN_BREAK_STR)
+                    {
                         prefix.trailing_space_before_tab = trailing_space;
                     }
                 }
