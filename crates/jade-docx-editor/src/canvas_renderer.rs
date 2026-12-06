@@ -2651,6 +2651,9 @@ impl TextBatchScratch {
 pub struct TableLayoutInfo {
     pub index: usize,
     pub order: usize,
+    /// Identifies repeated paint fragments of the same table within a pass.
+    #[serde(skip)]
+    paint_order: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<u32>,
     pub column_widths: Vec<f64>,
@@ -2667,6 +2670,7 @@ impl Clone for TableLayoutInfo {
         Self {
             index: self.index,
             order: self.order,
+            paint_order: self.paint_order,
             node_id: self.node_id,
             column_widths: self.column_widths.clone(),
             resize_geometry: self.resize_geometry.clone(),
@@ -2678,6 +2682,7 @@ impl Clone for TableLayoutInfo {
     fn clone_from(&mut self, source: &Self) {
         self.index = source.index;
         self.order = source.order;
+        self.paint_order = source.paint_order;
         self.node_id = source.node_id;
         self.column_widths.clone_from(&source.column_widths);
         self.resize_geometry.clone_from(&source.resize_geometry);
@@ -5959,6 +5964,7 @@ where
     table_handles: Vec<TableResizeHandle>,
     table_row_handles: Vec<TableRowResizeHandle>,
     table_counter: usize,
+    body_has_boxed_table: bool,
     /// Top-level floating table rectangles seen during the current layout pass.
     /// Used only for Word's pairwise `w:tblOverlap` collision policy.
     floating_table_frames: Vec<table::FloatingTableFrame>,
@@ -12034,6 +12040,7 @@ where
             table_handles: Vec::new(),
             table_row_handles: Vec::new(),
             table_counter: 0,
+            body_has_boxed_table: false,
             floating_table_frames: Vec::new(),
             active_float_exclusions: Vec::new(),
             floating_table_wrap: None,
@@ -18712,6 +18719,7 @@ where
         let preserve_pixel_pagination = self.preserve_pagination_for_pixel_rerender;
         let preserve_stable_edit_pagination = self.preserve_completed_pagination_on_stable_edit;
         let previous_table_counter = self.table_counter;
+        let previous_body_has_boxed_table = self.body_has_boxed_table;
         self.last_completed_pagination_edit_candidate = preserve_stable_edit_pagination;
         self.last_completed_pagination_edit_preserved = false;
         let snapshot_authoritative_pagination =
@@ -19338,6 +19346,9 @@ where
         // Neither skipped nor replayed from cache: every table and header
         // this pass reaches records itself again.
         let walks_from_start = seek_snapshot.is_none() && self.prefix_replay_until.is_none();
+        if walks_from_start {
+            self.body_has_boxed_table = false;
+        }
         self.record_pass += 1;
         if !preserve_pixel_pagination {
             let mut regions = self.object_debug_regions.borrow_mut();
@@ -20365,6 +20376,9 @@ where
             self.table_handles = handles;
             self.table_row_handles = row_handles;
             self.table_counter = previous_table_counter;
+            self.body_has_boxed_table = previous_body_has_boxed_table;
+        } else if self.body_has_boxed_table {
+            self.align_table_orders_with_body(document);
         }
         // The Rc is already owned by the caller (edit path) or created in render_with_numbering.
         self.last_document = Some(document_rc);
@@ -39669,6 +39683,8 @@ where
                 }
                 BodyElement::Table(table) => {
                     preceding_after = 0.0;
+                    self.body_has_boxed_table |=
+                        !self.rendering_header_footer_story && !self.rendering_note_story;
                     let plan = self.prepare_text_box_table(
                         table,
                         (content_right - content_left).max(1.0),
@@ -52905,6 +52921,29 @@ where
         self.table_layouts.get(table_id).map(|info| info.order)
     }
 
+    fn align_table_orders_with_body(&mut self, document: &Document) {
+        let Some(body) = document.body.as_ref() else {
+            return;
+        };
+        // Nested tables reserve their paint slots before a cell's drawings
+        // are placed. The table commands use the order of the source blocks.
+        let mut orders = rustc_hash::FxHashMap::default();
+        let mut order = 0;
+        let _: std::ops::ControlFlow<()> =
+            WordDocument::visit_tables_in_elements(&body.elements, &mut |table| {
+                if let Some(id) = table.node_id {
+                    orders.insert(id.raw(), order);
+                }
+                order += 1;
+                std::ops::ControlFlow::Continue(())
+            });
+        for layout in &mut self.table_layouts {
+            if let Some(order) = layout.node_id.and_then(|id| orders.get(&id)) {
+                layout.order = *order;
+            }
+        }
+    }
+
     pub fn nested_column_resize_geometry(
         &self,
         order: usize,
@@ -54634,6 +54673,7 @@ mod tests {
             .map(|i| TableLayoutInfo {
                 index: i + usize::from(phase),
                 order: count - i,
+                paint_order: i,
                 resize_geometry: None,
                 save_resolved_grid: false,
                 node_id: phase
@@ -54751,6 +54791,7 @@ mod tests {
         let source = TableLayoutInfo {
             index: 3,
             order: 7,
+            paint_order: 5,
             resize_geometry: None,
             save_resolved_grid: false,
             node_id: Some(42),
@@ -64306,6 +64347,71 @@ mod tests {
         assert!(first.top < second.top, "{lines:?}");
         assert!(other_cell.start_x > first.start_x, "{lines:?}");
         assert_eq!(renderer.table_layouts.len(), 1);
+    }
+
+    #[test]
+    fn text_box_table_cell_resolves_to_the_model_table() {
+        use jade_docx_reader::document::{TableCell, TableRow};
+
+        let table = |id, blocks| {
+            BodyElement::Table(Box::new(Table {
+                node_id: Some(XmlNodeId::new(id)),
+                rows: vec![TableRow {
+                    cells: vec![TableCell {
+                        blocks,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+        };
+        let paragraph =
+            |text| BodyElement::from_paragraph(band_test_paragraph(vec![text_box_run(text, None)]));
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![table(2, vec![paragraph("Boxed")])];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![
+                    table(
+                        1,
+                        vec![
+                            BodyElement::from_paragraph(band_test_paragraph(vec![host])),
+                            table(3, vec![paragraph("Nested")]),
+                            paragraph("Outer"),
+                        ],
+                    ),
+                    table(4, vec![paragraph("Following")]),
+                ],
+            }),
+            ..Default::default()
+        };
+        let mut model = WordDocument::from_document(document.clone());
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let lines = renderer.layout_debug_lines();
+        let table_order_at = |text| {
+            let line = lines.iter().find(|line| line.text == text).unwrap();
+            let cell = renderer.cell_id_for_paragraph(line.paragraph).unwrap();
+            let layout = renderer.cell_layout(cell).unwrap();
+            renderer.table_order_for(layout.table_id).unwrap()
+        };
+        for (text, id) in [("Boxed", 2), ("Nested", 3), ("Outer", 1), ("Following", 4)] {
+            let order = table_order_at(text);
+            assert_eq!(
+                model.table_by_order(order).unwrap().node_id,
+                Some(XmlNodeId::new(id)),
+                "{text} selected table {order}"
+            );
+        }
+        let boxed_order = table_order_at("Boxed");
+        let nested_order = table_order_at("Nested");
+        model.insert_table_row(boxed_order, 1, None).unwrap();
+        assert_eq!(model.table_by_order(boxed_order).unwrap().rows.len(), 2);
+        assert_eq!(model.table_by_order(nested_order).unwrap().rows.len(), 1);
     }
 
     /// The last `rect` traced before the last stroke: the text box frame.

@@ -3769,6 +3769,7 @@ where
         self.table_layouts.push(TableLayoutInfo {
             index: table_index,
             order: order_index,
+            paint_order: order_index,
             node_id: table.node_id.map(|id| id.raw()),
             column_widths: column_widths.clone(),
             resize_geometry: None,
@@ -9757,12 +9758,13 @@ where
         let table_index = self
             .table_layouts
             .iter()
-            .position(|info| info.order == order)
+            .position(|info| info.paint_order == order)
             .unwrap_or_else(|| {
                 let index = self.table_layouts.len();
                 self.table_layouts.push(TableLayoutInfo {
                     index,
                     order,
+                    paint_order: order,
                     node_id: layout.table.node_id.map(|id| id.raw()),
                     column_widths: layout.column_widths.clone(),
                     resize_geometry: layout.resize_geometry.clone(),
