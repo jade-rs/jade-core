@@ -542,6 +542,13 @@ fn windows_excel_unique_canonical() {
     ));
 }
 
+#[test]
+fn windows_excel_pivotby_sort_vectors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-sort-vectors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

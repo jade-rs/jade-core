@@ -349,13 +349,24 @@ impl<'a> Model<'a> {
         if matches!(value, CalcResult::EmptyArg) {
             return Ok(vec![1.0]);
         }
-        let shape_error = || {
-            CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "SORT index and order must be scalars or one-dimensional vectors".to_string(),
-            )
-        };
+        self.sort_vector_array(
+            value,
+            "SORT index and order must be scalars or one-dimensional vectors",
+            cell,
+        )?
+        .iter()
+        .flatten()
+        .map(|node| self.cast_to_number(array_node_to_calc_result(node, cell), cell))
+        .collect()
+    }
+
+    fn sort_vector_array(
+        &mut self,
+        value: CalcResult,
+        invalid_shape: &str,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<Vec<ArrayNode>>, CalcResult> {
+        let shape_error = || CalcResult::new_error(Error::VALUE, cell, invalid_shape.to_string());
         if let CalcResult::Range { left, right } = &value {
             if left.sheet != right.sheet || left.row != right.row && left.column != right.column {
                 return Err(shape_error());
@@ -370,11 +381,7 @@ impl<'a> Model<'a> {
         if array.first().is_none_or(Vec::is_empty) || array.len() > 1 && array[0].len() > 1 {
             return Err(shape_error());
         }
-        array
-            .iter()
-            .flatten()
-            .map(|node| self.cast_to_number(array_node_to_calc_result(node, cell), cell))
-            .collect()
+        Ok(array)
     }
 
     // ── SORTBY ────────────────────────────────────────────────────────────────
@@ -1050,28 +1057,50 @@ fn distinct_keys(fields: &[Vec<ArrayNode>], rows: &[usize]) -> Vec<(Vec<ArrayNod
     keys
 }
 
+enum PivotSortOrder {
+    Scalar(i64),
+    Fields(Vec<Option<bool>>),
+}
+
+impl PivotSortOrder {
+    fn scalar(&self) -> i64 {
+        match self {
+            Self::Scalar(order) => *order,
+            Self::Fields(_) => 1,
+        }
+    }
+
+    fn ascending(&self, index: usize, width: usize) -> bool {
+        match self {
+            Self::Scalar(order) => {
+                let selector = order.unsigned_abs();
+                *order > 0 || (selector <= width as u64 && selector != index as u64 + 1)
+            }
+            Self::Fields(descending) => !descending[index].unwrap_or(false),
+        }
+    }
+}
+
 fn pivot_key_cmp(
     left: &[ArrayNode],
     right: &[ArrayNode],
-    order: i64,
+    order: &PivotSortOrder,
     cell: CellReferenceIndex,
 ) -> Ordering {
-    let direction_field = order.unsigned_abs();
-    let descending_field = (direction_field <= left.len() as u64).then_some(direction_field);
     left.iter()
         .zip(right)
         .enumerate()
-        .map(|(index, (x, y))| {
-            let ascending =
-                order > 0 || descending_field.is_some_and(|field| field != index as u64 + 1);
-            sort_key_cmp(x, y, ascending, cell)
-        })
+        .map(|(index, (x, y))| sort_key_cmp(x, y, order.ascending(index, left.len()), cell))
         .find(|ordering| *ordering != Ordering::Equal)
         .unwrap_or(Ordering::Equal)
 }
 
-fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellReferenceIndex) {
-    if order != 0 {
+fn sort_keys(
+    keys: &mut [(Vec<ArrayNode>, Vec<usize>)],
+    order: &PivotSortOrder,
+    cell: CellReferenceIndex,
+) {
+    if order.scalar() != 0 {
         keys.sort_by(|a, b| pivot_key_cmp(&a.0, &b.0, order, cell));
     }
 }
@@ -1220,6 +1249,62 @@ fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
 }
 
 impl<'a> Model<'a> {
+    fn pivot_sort_order(
+        &mut self,
+        option: Option<&Node>,
+        width: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<PivotSortOrder, CalcResult> {
+        let invalid = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort order vector must identify distinct numeric fields".to_string(),
+            )
+        };
+        let array = match self.evaluate_sort_argument(option, cell) {
+            CalcResult::EmptyArg | CalcResult::EmptyCell => return Ok(PivotSortOrder::Scalar(1)),
+            array @ (CalcResult::Array(_) | CalcResult::Range { .. }) => self.sort_vector_array(
+                array,
+                "sort order must be a scalar or one-dimensional vector",
+                cell,
+            )?,
+            scalar => {
+                return self
+                    .cast_to_number(scalar, cell)
+                    .map(|order| PivotSortOrder::Scalar(order.trunc() as i64));
+            }
+        };
+        let vector: Result<Vec<_>, _> = array
+            .into_iter()
+            .flatten()
+            .map(|item| match item {
+                ArrayNode::Number(order) => Ok(order),
+                error @ ArrayNode::Error(_) => Err(array_node_to_calc_result(&error, cell)),
+                _ => Err(invalid()),
+            })
+            .collect();
+        let vector = vector?;
+        if let [order] = vector.as_slice() {
+            return Ok(PivotSortOrder::Scalar(order.trunc() as i64));
+        }
+
+        let mut descending = vec![None; width];
+        for order in vector {
+            let index = order.abs();
+            if index.fract() != 0.0 || !(1.0..=width as f64).contains(&index) {
+                return Err(invalid());
+            }
+            if descending[index as usize - 1]
+                .replace(order < 0.0)
+                .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(PivotSortOrder::Fields(descending))
+    }
+
     /// `=PIVOTBY(row_fields, col_fields, values, function, [field_headers],
     /// [row_total_depth], [row_sort_order], [col_total_depth],
     /// [col_sort_order], [filter_array])`
@@ -1232,7 +1317,8 @@ impl<'a> Model<'a> {
     ///     0 none, 1 headers not shown, 2 generated, 3 shown
     ///   * row/col_total_depth  – 0 none, 1 totals only (default), 2 or more
     ///     for subtotals. Positive puts totals after, negative before.
-    ///   * row/col_sort_order   – 1 ascending (default), -1 descending
+    ///   * row/col_sort_order   – a signed field or value selector, or a
+    ///     vector of distinct signed field selectors (default 1)
     ///   * filter_array         – TRUE for the rows to take
     ///   * relative_to          – what a function of two arguments (as
     ///     PERCENTOF) measures against: 0 the column total (default), 1 the
@@ -1285,23 +1371,27 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             },
         };
-        let mut read = |index: usize, default: f64| -> Result<f64, CalcResult> {
-            if index >= args.len() {
-                return Ok(default);
-            }
-            match self.evaluate_node_in_context(&args[index], cell) {
-                CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(default),
-                _ => self.get_number(&args[index], cell),
+        let key_width = fields[0].len();
+        let depth = columns[0].len();
+        let read_total = |model: &mut Self, index: usize| -> Result<f64, CalcResult> {
+            let value = model.evaluate_sort_argument(args.get(index), cell);
+            match value {
+                CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(1.0),
+                _ => model.cast_to_number(value, cell),
             }
         };
-        let (row_total, row_sort, col_total, col_sort) =
-            match (read(5, 1.0), read(6, 1.0), read(7, 1.0), read(8, 1.0)) {
-                (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
-                (Err(error), ..)
-                | (_, Err(error), ..)
-                | (_, _, Err(error), ..)
-                | (_, _, _, Err(error)) => return error,
-            };
+        let (row_total, row_order, col_total, col_order) = match (
+            read_total(self, 5),
+            self.pivot_sort_order(args.get(6), key_width, cell),
+            read_total(self, 7),
+            self.pivot_sort_order(args.get(8), depth, cell),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+            (Err(error), ..)
+            | (_, Err(error), ..)
+            | (_, _, Err(error), ..)
+            | (_, _, _, Err(error)) => return error,
+        };
         let has_headers = headers == 1 || headers == 3;
         let generate_headers = headers == 2;
         let show_headers = generate_headers || headers == 3;
@@ -1337,8 +1427,6 @@ impl<'a> Model<'a> {
         }
         let mut row_keys = distinct_keys(&fields, &taken);
         let mut col_keys = distinct_keys(&columns, &taken);
-        let key_width = fields[0].len();
-        let depth = columns[0].len();
         let value_width = values[0].len();
         let valid_total_depth =
             |total: f64, width: usize| total.fract() == 0.0 && total.abs() <= width as f64;
@@ -1350,7 +1438,7 @@ impl<'a> Model<'a> {
             );
         }
         let (row_total, col_total) = (row_total as i64, col_total as i64);
-        let (row_sort, col_sort) = (row_sort.trunc() as i64, col_sort.trunc() as i64);
+        let (row_sort, col_sort) = (row_order.scalar(), col_order.scalar());
         let single_field_axes = key_width == 1 && depth == 1;
         let row_sort_field = row_sort.unsigned_abs();
         let col_sort_field = col_sort.unsigned_abs();
@@ -1439,7 +1527,7 @@ impl<'a> Model<'a> {
             // When there is no column of row totals, Excel falls back to
             // ascending row keys for either direction of a value sort.
             if col_total == 0 {
-                sort_keys(&mut row_keys, 1, cell);
+                sort_keys(&mut row_keys, &PivotSortOrder::Scalar(1), cell);
             } else {
                 sort_keys_by_total(
                     &mut row_keys,
@@ -1452,7 +1540,7 @@ impl<'a> Model<'a> {
                 );
             }
         } else {
-            sort_keys(&mut row_keys, row_sort, cell);
+            sort_keys(&mut row_keys, &row_order, cell);
         }
         let sort_by_col_value = col_sort_field == depth as u64 + 1;
         // A value sort moves the column legend with the first field-sorted
@@ -1460,7 +1548,7 @@ impl<'a> Model<'a> {
         let legend_row = if show_headers && sort_by_col_value {
             col_keys
                 .iter()
-                .min_by(|a, b| pivot_key_cmp(&a.0, &b.0, 1, cell))
+                .min_by(|a, b| pivot_key_cmp(&a.0, &b.0, &PivotSortOrder::Scalar(1), cell))
                 .map(|(_, rows)| rows[0])
         } else {
             None
@@ -1478,7 +1566,7 @@ impl<'a> Model<'a> {
                 },
             );
         } else {
-            sort_keys(&mut col_keys, col_sort, cell);
+            sort_keys(&mut col_keys, &col_order, cell);
         }
         let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
         let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
