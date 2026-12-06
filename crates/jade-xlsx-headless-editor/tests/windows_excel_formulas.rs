@@ -269,6 +269,13 @@ fn paired_statistics_match_windows_excel() {
     ));
 }
 
+#[test]
+fn stacking_blank_cells_and_omitted_arguments_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-stack-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
