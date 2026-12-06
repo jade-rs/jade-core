@@ -1479,14 +1479,28 @@ def generate_picture_position_tab_flow_controls(output, kind):
 
 
 def picture_position_tab_ending_variants(kind):
-    sides = {
-        'kept-room-right-tab-right-out': ((240, -240), '\u2002\u2003\u2002'),
+    left = ((-240, 360), '\u2002\u2009\u2002')
+    right = ((240, -240), '\u2002\u2003\u2002')
+    tab_sides = {
+        'kept-room-right-tab-right-out': right,
+        'kept-room-right-tab-left-out': left,
     }
-    indents, spaces = sides[kind]
+    closing_spaces = {
+        'kept-room-right-end-space': {'margin': '   ', 'indent': '\u2002\u2003\u2002'},
+        'kept-room-right-end-nbsp': {'margin': '\u00a0\u2007\u00a0', 'indent': '\u2002\u2009\u2002'},
+    }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
-    for height, reference, end in product((226, 252), ('margin', 'indent'), ('end', 'text')):
-        case = (f'word-windows-pic-ptab-{kind}-room-{height}-{reference}-{end}', seed, 'box', height)
-        yield case, reference, indents, spaces, ' ', 'End' if end == 'text' else ''
+    if kind in tab_sides:
+        indents, spaces = tab_sides[kind]
+        for height, reference, end in product((226, 252), ('margin', 'indent'), ('end', 'text')):
+            case = (f'word-windows-pic-ptab-{kind}-room-{height}-{reference}-{end}', seed, 'box', height)
+            yield case, reference, indents, spaces, ' ', 'End' if end == 'text' else ''
+    else:
+        for height, (side, (indents, spaces)), reference in product(
+            (226, 252), (('left', left), ('right', right)), ('margin', 'indent'),
+        ):
+            case = (f'word-windows-pic-ptab-{kind}-room-{height}-{side}-{reference}', seed, 'box', height)
+            yield case, reference, indents, spaces, closing_spaces[kind][reference], None
 
 
 def generate_picture_position_tab_ending_controls(output, kind):

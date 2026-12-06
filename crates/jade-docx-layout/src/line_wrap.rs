@@ -9809,6 +9809,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_clusters: Vec<InlineCluster> = Vec::new();
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
+    let mut picture_tab_end_spaces = None;
     let mut pending_leading_width = 0.0;
     let mut arabic_span = ArabicWrapSpan::default();
     let mut snap_to_chars_cell_width_cache: FxHashMap<SnapToCharsCacheKey, f64> =
@@ -10203,8 +10204,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
                 let negative_right_indent =
                     right_position_tab && paragraph_style.right_indent < -f64::EPSILON;
-                let hanging_right_position_tab =
-                    negative_right_indent && current_line_indent < -f64::EPSILON;
                 let right_position_tab_with_negative_indent = negative_right_indent
                     || (right_position_tab && paragraph_style.tab_origin_offset > f64::EPSILON);
                 // With both sides indented, Word measures a margin-relative right
@@ -10237,6 +10236,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             capacity
                         },
                         width: Some(0.0),
+                        previous_width: None,
+                        ends_at_tab: false,
+                        paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
@@ -10271,10 +10273,55 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     &mut snap_to_chars_cell_width_cache,
                     fitting_prefix.as_mut(),
                 )?;
+                let signed_picture_field = right_position_tab_with_negative_indent
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.includes_inline_object);
+                let visible_segment_width = if signed_picture_field {
+                    segment_width
+                        - fitting_prefix
+                            .as_ref()
+                            .map_or(0.0, |prefix| prefix.trailing_space_before_tab)
+                } else {
+                    segment_width
+                };
+                let fits_visible_field = visible_segment_width <= capacity;
                 let fitting_width = fitting_prefix
                     .as_ref()
-                    .filter(|_| fits_aligned_prefix && segment_width > capacity)
-                    .and_then(|prefix| prefix.width);
+                    .filter(|_| fits_aligned_prefix)
+                    .and_then(|prefix| {
+                        if !fits_visible_field {
+                            return prefix.width;
+                        }
+                        // The last word can move with an ordinary tab at a
+                        // right indent while the rest of the picture field
+                        // stays aligned on this line.
+                        if signed_picture_field
+                            && paragraph_style.right_indent > f64::EPSILON
+                            && prefix.ends_at_tab
+                            && paragraph_style.tab_stops.is_empty()
+                            && positional_tab_stops.is_some_and(|(stops, _)| stops.len() == 1)
+                            && find_next_tab_stop(
+                                paragraph_style,
+                                frame_base_x,
+                                target_x,
+                                &paragraph_style.tab_stops,
+                            )
+                            .0 > line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                        {
+                            return prefix.width.and_then(|width| {
+                                if width + WRAP_FIT_TOLERANCE_PX >= visible_segment_width {
+                                    prefix.previous_width
+                                } else {
+                                    Some(width)
+                                }
+                                .filter(|width| *width > 0.0)
+                            });
+                        }
+                        None
+                    });
+                let complete_picture_field =
+                    signed_picture_field && fits_visible_field && fitting_width.is_none();
                 // Before an authored break, Word aligns the moved picture field through
                 // its last visible advance for center and indented right stops.
                 let next_line_field_width = segment_width
@@ -10296,16 +10343,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     .filter(|(width, _)| *width > 0.0);
                 let move_tab_and_field = fitting_width == Some(0.0)
                     && (alignment != TabAlignment::Decimal || continuation.is_some());
-                // Word aligns a complete picture field to the column edge
-                // when the right indent is negative. On a hanging line it also
-                // uses that edge for the prefix that fits.
-                let use_column_edge = (negative_right_indent && segment_width <= capacity)
-                    || (hanging_right_position_tab
-                        && fitting_width.is_some_and(|width| width > 0.0));
-                if use_column_edge
-                    && fitting_prefix
-                        .as_ref()
-                        .is_some_and(|prefix| prefix.includes_inline_object)
+                // The negative indent contributes to fitting; Word anchors
+                // the part of the picture field that fits at the column edge.
+                if signed_picture_field
+                    && negative_right_indent
+                    && (complete_picture_field || fitting_width.is_some_and(|width| width > 0.0))
                 {
                     target_x = frame_right_edge;
                 }
@@ -10321,6 +10363,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     })
                     .filter(|width| *width > 0.0)
                     .unwrap_or(segment_width);
+                let aligned_fit_width = if complete_picture_field {
+                    visible_segment_width
+                } else {
+                    aligned_width
+                };
                 let decimal_prefix_width = decimal_prefix_width.map(|prefix| {
                     if mirror_tab {
                         segment_width - prefix
@@ -10438,7 +10485,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || move_tab_and_field
                         || (!continues_past_frame
                             && authored_field_end_x.is_none()
-                            && desired_width + aligned_width
+                            && desired_width + aligned_fit_width
                                 > effective_available + WRAP_FIT_TOLERANCE_PX))
                 {
                     let next_line_index = lines.len() + 1;
@@ -10501,7 +10548,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     if move_tab_and_field
                         || move_left_position_tab
                         || retry_aligned_stop
-                        || next_desired_width + segment_width
+                        || next_desired_width + visible_segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
                         || at_float_edge
                         || move_tab_to_own_line
@@ -10586,11 +10633,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // Paint the retained spaces at the same widths so their
                 // following text and pictures keep the measured origins.
                 picture_tab_space_advances.clear();
-                if let Some(prefix) = fitting_prefix.as_ref().filter(|prefix| {
-                    right_position_tab_with_negative_indent && segment_width <= capacity
-                }) {
+                picture_tab_end_spaces = None;
+                if let Some(prefix) = fitting_prefix.as_ref().filter(|_| complete_picture_field) {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
+                    picture_tab_end_spaces = prefix
+                        .paragraph_end_space_start
+                        .map(|start| (start, target_x));
                 }
                 current_line_tab_stops.push(TabStopSegment {
                     start_offset: grapheme_start_abs,
@@ -11076,6 +11125,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .last()
                         .is_some_and(|cluster| is_arabic_letter_cluster(&cluster.text))
                     && next_grapheme.is_some_and(is_arabic_letter_cluster);
+                // A terminal thin space can start a blank continuation
+                // after the visible right-aligned picture field.
+                let wraps_picture_tab_thin_space = grapheme == "\u{2009}"
+                    && !current_line_tab_stops.is_empty()
+                    && picture_tab_end_spaces.is_some_and(|(start, right)| {
+                        grapheme_start_abs >= start
+                            && paragraph_style.line_base_x(frame_base_x, current_index)
+                                + current_line_indent
+                                + current_width
+                                + candidate_fit_width
+                                > right + WRAP_FIT_TOLERANCE_PX
+                    });
                 let fits_with_windows_float_mark = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && current_line_tab_stops.is_empty()
                     && if grapheme_end_abs == base_offset + float_terminal_end {
@@ -11096,7 +11157,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 // Word for Mac can place an invisible break opportunity on
                 // its own line between overwide glyphs.
-                if candidate_overflow > WRAP_FIT_TOLERANCE_PX
+                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_thin_space)
                     && (current_width > 0.0
                         || empty_float_segment
                         || (current_line_clusters.last().is_some_and(|cluster| {
@@ -11112,7 +11173,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                 && crate::line_metrics::word_windows_latin_control_font(
                                     font_desc,
                                 )))))
-                    && (!is_whitespace || wraps_arabic_space || wraps_arabic_nbsp)
+                    && (!is_whitespace
+                        || wraps_arabic_space
+                        || wraps_arabic_nbsp
+                        || wraps_picture_tab_thin_space)
                     && !shaped_arabic.is_some_and(|(_, continuation)| continuation)
                     && (!zero_width_oracle_glyph
                         || (mac_overflow && is_word_mac_join_control(grapheme)))
@@ -12789,6 +12853,9 @@ struct TabFieldPrefix {
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
     /// use the ordinary wrapping policy.
     width: Option<f64>,
+    previous_width: Option<f64>,
+    ends_at_tab: bool,
+    paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
     trailing_space_before_tab: f64,
@@ -12932,6 +12999,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut numeric_prefix_width = None;
     let mut numeric_prefix_ended = false;
     let mut trailing_space = 0.0;
+    let mut paragraph_end_space = 0.0;
+    let mut paragraph_end_space_start = None;
     let mut measured_object = false;
     let mut run_index = start_run_index;
     let mut cursor_rel = start_abs_offset.saturating_sub(base_offset);
@@ -12981,6 +13050,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
             }
             trailing_space = 0.0;
+            paragraph_end_space = 0.0;
+            paragraph_end_space_start = None;
             state = TextAdvanceState {
                 follows_inline_object: true,
                 ..TextAdvanceState::default()
@@ -13075,6 +13146,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             {
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                    prefix.ends_at_tab = grapheme == "\t";
                     // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
                     if measured_object && grapheme != "\t" {
@@ -13214,10 +13286,19 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let picture_space = prefix.aligns_trimmed_picture_field
                     && measured_object
                     && matches!(grapheme, "\u{2002}" | "\u{2003}");
-                if grapheme == " " || picture_space {
-                    trailing_space += advance + fitted_gap;
+                let trailing_blank = grapheme == " " || picture_space;
+                let space_width = advance + fitted_gap;
+                if trailing_blank {
+                    trailing_space += space_width;
                 } else {
                     trailing_space = 0.0;
+                }
+                if trailing_blank || (measured_object && grapheme == "\u{2009}") {
+                    paragraph_end_space += space_width;
+                    paragraph_end_space_start.get_or_insert(grapheme_start_abs);
+                } else {
+                    paragraph_end_space = 0.0;
+                    paragraph_end_space_start = None;
                 }
                 if !grapheme.chars().all(char::is_whitespace) {
                     prefix.retained_en_spaces = prefix.en_space_advances.len();
@@ -13239,6 +13320,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                     && state.prev_grapheme.as_deref() != Some(" ")
                     && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
                 {
+                    prefix.previous_width = prefix.width;
                     prefix.width = Some(width);
                     prefix.with_space = width + advance + fitted_gap;
                     if width > 0.0 {
@@ -13279,7 +13361,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     if let Some(prefix) =
         fitting_prefix.filter(|prefix| measured_object && prefix.trims_space_at_paragraph_end)
     {
-        prefix.trailing_space_before_tab = trailing_space;
+        prefix.trailing_space_before_tab = paragraph_end_space;
+        prefix.paragraph_end_space_start = paragraph_end_space_start;
     }
     let total = width + character_border_extent_px(previous_border);
     let implicit_prefix = if windows {
