@@ -2040,6 +2040,9 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-line-edge-keep-lines-no-widow-kept',
         'ptab-kept-flow-equal',
         'ptab-kept-flow-right-margin-uneven',
+        'ptab-kept-flow-right-margin-cross-indent',
+        'ptab-kept-flow-right-indent-cross-indent',
+        'ptab-kept-flow-right-margin-hang-depth',
         'ptab-kept-flow-right-margin-first-line',
         'ptab-kept-flow-right-indent-first-line',
         'ptab-kept-flow-right-margin-signed',
@@ -2474,6 +2477,12 @@ def check_bordered_proportional_pictures(
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
     print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-flow-right-margin-cross-indent', '6467fde4f8578a05961df6a6b02f066d4ed222dd271ea5844f362c2d332a4440',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-margin-cross-indent'))),
+        ('proportional-picture-border-mix-ptab-kept-flow-right-indent-cross-indent', 'cf9e7d41b5f6c3afb5b27af858a9b6a39fb50481ebc48b904487051a85f7f422',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-indent-cross-indent'))),
+        ('proportional-picture-border-mix-ptab-kept-flow-right-margin-hang-depth', 'c9db13f28560d7ad7b477f2aaec04a30fd48eda3ed06defb01a27d6eb7213682',
+         (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-margin-hang-depth'))),
         ('proportional-picture-border-mix-ptab-kept-flow-right-margin-first-line', '417b11d25d8c8febc519ee7db58882b2e6770625c357aa13ca3af9f3ac48e745',
          (case for case, *_ in picture_position_tab_flow_control_variants('kept-flow-right-margin-first-line'))),
         ('proportional-picture-border-mix-ptab-kept-flow-right-indent-first-line', 'c3c2a4103dcd25e89e3eb3dd5f1644e4c4faa29639ef3a8284f21161297409d2',

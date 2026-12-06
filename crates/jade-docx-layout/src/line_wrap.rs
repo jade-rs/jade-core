@@ -10207,6 +10207,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         glyph_width: 0.0,
                         trailing_space_before_tab: 0.0,
                         picture_break_trailing_space: 0.0,
+                        includes_inline_object: false,
                         right_position_tab,
                         aligns_trimmed_picture_field: centered_position_tab
                             || indented_right_position_tab,
@@ -10258,6 +10259,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     .filter(|(width, _)| *width > 0.0);
                 let move_tab_and_field = fitting_width == Some(0.0)
                     && (alignment != TabAlignment::Decimal || continuation.is_some());
+                // Word lets the negative right indent contribute to fitting
+                // words beside the picture on a hanging first line, but aligns
+                // that fitting prefix to the column edge.
+                if right_position_tab
+                    && current_line_indent < -f64::EPSILON
+                    && paragraph_style.right_indent < -f64::EPSILON
+                    && fitting_width.is_some_and(|width| width > 0.0)
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.includes_inline_object)
+                {
+                    target_x = frame_right_edge;
+                }
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -12721,6 +12735,7 @@ struct TabFieldPrefix {
     glyph_width: f64,
     trailing_space_before_tab: f64,
     picture_break_trailing_space: f64,
+    includes_inline_object: bool,
     right_position_tab: bool,
     aligns_trimmed_picture_field: bool,
     trims_space_at_flow_break: bool,
@@ -12893,6 +12908,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             width += object.width.max(1.0);
             measured_object = true;
             if let Some(prefix) = fitting_prefix.as_deref_mut() {
+                prefix.includes_inline_object = true;
                 if width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = width;
                 }

@@ -95,6 +95,8 @@ class PictureTabSelectionTests(unittest.TestCase):
         for label in (
             'kept-flow-right-margin-signed', 'kept-flow-right-indent-signed',
             'kept-flow-right-margin-first-line', 'kept-flow-right-indent-first-line',
+            'kept-flow-right-margin-cross-indent', 'kept-flow-right-indent-cross-indent',
+            'kept-flow-right-margin-hang-depth',
         ):
             with self.subTest(group=label):
                 args, kwargs = focused[f'proportional-picture-border-mix-ptab-{label}']
