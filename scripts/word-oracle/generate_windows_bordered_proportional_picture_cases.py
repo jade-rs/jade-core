@@ -1162,6 +1162,19 @@ def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
 
 
 def picture_position_tab_flow_control_variants(kind):
+    special_spaces = {
+        'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0'), ('en', '\u2002')),
+        'kept-flow-wide-last-typographic-spaces': (('em', '\u2003'), ('thin', '\u2009')),
+    }.get(kind)
+    if special_spaces is not None:
+        for flow, height, (label, blank) in product(('column', 'page'), (178, 196), special_spaces):
+            name = f'word-windows-pic-ptab-{kind}-{flow}-{height}-{label}'
+            seed = 'word-windows-inline-pair-auto-480-align-top-28'
+            yield (
+                (name, seed, 'box', height), (4440, 4560, 7440), (640, 'exact'),
+                'center', 'margin', flow, 'With pictures' + blank * 3, True, True,
+            )
+        return
     profiles = picture_position_tab_profiles(crossed=kind == 'kept-flow-reversed')
     blank_length_height = {
         'kept-flow-wide-last-blank-length': 178,
@@ -1237,6 +1250,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'column-trailing', 'page-trailing', 'left-breaks', 'kept-flow-linked',
         'kept-flow-wide-last', 'kept-flow-wide-last-room', 'kept-flow-wide-last-blank-length',
         'kept-flow-wide-last-room-blank-length', 'kept-flow-wide-last-indent',
+        'kept-flow-wide-last-unicode-spaces', 'kept-flow-wide-last-typographic-spaces',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant

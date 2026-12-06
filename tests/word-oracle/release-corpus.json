@@ -73730,6 +73730,70 @@
     {
       "fixture": "word-windows-pic-ptab-kept-flow-wide-last-indent-minimum-page-196",
       "docx_sha256": "50e9868d23e7baf14cd5ddf17f4a064cb664d458503dca613c8b46c8ae0f8d58"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-column-178-en",
+      "docx_sha256": "d9b7aff9ffeb6e3fca529d022ee3c231d9ce4661a281b27f7d78e57c1f2cc4fc"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-column-178-nbsp",
+      "docx_sha256": "de14741a284832c18d0ff410fb4c6758b8e60cb58e17d1b4e814177ae80241c5"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-column-196-en",
+      "docx_sha256": "3f48e10d41ce53d1376ffe9fe24bfb4e433c4aee27f070d7077ba34f28cadbb5"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-column-196-nbsp",
+      "docx_sha256": "f9824cc61f13d822b93a1d6e7d08e3e34dfb99844089e621c8609840d94f2c03"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-page-178-en",
+      "docx_sha256": "892d5185fcfcc2a0003850a0d890cb68d32cc06f0b171979b56f688701e1cc7b"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-page-178-nbsp",
+      "docx_sha256": "ee3b59a1a1c1ac113f0eb90c17992d33f2248f8f3989113e6f5efd66208cd232"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-page-196-en",
+      "docx_sha256": "b432fe0744942b87c63b74fd7847f3bddd34ef395dd6fd0777ff38040fab757f"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-unicode-spaces-page-196-nbsp",
+      "docx_sha256": "6be99ddb92f587f63b0ab75c7fd25c0abaa8fcdb8620df4df03c1607e7ebe953"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-column-178-em",
+      "docx_sha256": "371c4376b29c1c008ba193f701fa85aa703ec3f2fe480305edfdf2b8abd02779"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-column-178-thin",
+      "docx_sha256": "b5dde3cf6a3fd006d7425452185d84312f5fffdc55dc39d5c5ef18dc7cd04f37"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-column-196-em",
+      "docx_sha256": "d1af754a3a33c169fb9f171103c01a73125f6a3f86356ef28ba1584f4a3ebb4e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-column-196-thin",
+      "docx_sha256": "a80b9382965e1d2ed18cb34d655e6a4d44b158233370a07faf99e1163ca6c8e7"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-page-178-em",
+      "docx_sha256": "8bab972f0ca84f0b51bfa20e153c185d2fc592a42b93247bb32d3c16294a0cea"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-page-178-thin",
+      "docx_sha256": "eff0519194cfafb005e9ccde11fe8aebf886bb91dcd3031275a50d62a205c90e"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-page-196-em",
+      "docx_sha256": "d4ab49a3fcf6b3dbe14c5d2f09afd3e44e8f9f84b1af18d3a0a230ca12617b33"
+    },
+    {
+      "fixture": "word-windows-pic-ptab-kept-flow-wide-last-typographic-spaces-page-196-thin",
+      "docx_sha256": "e72b556268b4730de1aa13e9196048f21d4d03a4d4280672aadeb2bb0e164255"
     }
   ]
 }
