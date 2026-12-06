@@ -117,17 +117,22 @@ fn row_key(row: &[ArrayNode]) -> Vec<CellKey> {
     row.iter().map(cell_key).collect()
 }
 
-fn col_key(data: &[Vec<ArrayNode>], j: usize) -> Vec<CellKey> {
-    data.iter().map(|row| cell_key(&row[j])).collect()
+fn unique_cell_key(node: &ArrayNode) -> CellKey {
+    match node {
+        ArrayNode::String(text) => CellKey::Str(super::japanese::unique_text_key(text)),
+        _ => cell_key(node),
+    }
 }
 
 fn unique_indices(data: &[Vec<ArrayNode>], by_col: bool, exactly_once: bool) -> Vec<usize> {
     let count = if by_col { data[0].len() } else { data.len() };
-    let key = |index: usize| {
+    let key = |index: usize| -> Vec<CellKey> {
         if by_col {
-            col_key(data, index)
+            data.iter()
+                .map(|row| unique_cell_key(&row[index]))
+                .collect()
         } else {
-            row_key(&data[index])
+            data[index].iter().map(unique_cell_key).collect()
         }
     };
     if exactly_once {

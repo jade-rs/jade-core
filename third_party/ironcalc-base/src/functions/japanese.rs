@@ -108,22 +108,49 @@ const KATAKANA: &[(char, &str)] = &[
     ('゜', "ﾟ"),
 ];
 
+fn push_halfwidth(out: &mut String, c: char) {
+    match c {
+        '\u{3000}' => out.push(' '),
+        '！'..='～' => out.push(char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)),
+        '、' | '。' | '「' | '」' | '゛'..='ー' => {
+            if let Some((_, half)) = KATAKANA.iter().find(|(full, _)| *full == c) {
+                out.push_str(half);
+            } else {
+                out.push(c);
+            }
+        }
+        _ => out.push(c),
+    }
+}
+
 /// ASC: full-width letters, digits, symbols, space and katakana half-width.
 pub(crate) fn to_halfwidth(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let code = c as u32;
-        if code == 0x3000 {
-            out.push(' ');
-        } else if (0xFF01..=0xFF5E).contains(&code) {
-            out.push(char::from_u32(code - 0xFF01 + 0x21).unwrap_or(c));
-        } else if let Some((_, half)) = KATAKANA.iter().find(|(full, _)| *full == c) {
-            out.push_str(half);
-        } else {
-            out.push(c);
-        }
+        push_halfwidth(&mut out, c);
     }
     out
+}
+
+/// Excel’s UNIQUE treats Japanese width variants alike when forming groups.
+pub(super) fn unique_text_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_uppercase();
+    }
+
+    let mut key = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_uppercase) {
+        match c {
+            '\u{3099}' => key.push('ﾞ'),
+            '\u{309a}' => key.push('ﾟ'),
+            // A fullwidth reverse solidus stays distinct from ASCII in UNIQUE.
+            '＼' => key.push(c),
+            '¥' | '￥' => key.push('\\'),
+            '￦' => key.push('₩'),
+            _ => push_halfwidth(&mut key, c),
+        }
+    }
+    key
 }
 
 /// JIS: the reverse, a half-width kana and its sound mark becoming one
