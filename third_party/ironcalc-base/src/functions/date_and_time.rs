@@ -716,56 +716,79 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let start = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) => number,
-                Err(error) => return error,
-            };
-            if !start.is_finite() {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            use crate::constants::{EXCEL_DATE_BASE, MAXIMUM_DATE_SERIAL_NUMBER};
+            use crate::date_system::{base, maximum_serial, with_date_system, DateSystem};
+            use crate::formatter::dates::convert_to_serial_number;
+
+            let out_of_range =
+                || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            if matches!(values[0], CalcResult::Boolean(_)) {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected numeric date".into());
             }
-            let date = match model.excel_date(start.floor() as i64, cell) {
-                Ok(date) => date,
+            let start = match model.cast_to_number(values[0].clone(), cell) {
+                Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            // Retain EOMONTH's existing Boolean-month coercion policy.
-            if end_of_month && matches!(values[1], CalcResult::Boolean(_)) {
+            if start < 0.0
+                && matches!(&values[0], CalcResult::String(text)
+                    if crate::formatter::format::parse_date(text, model.locale).is_ok())
+            {
+                return CalcResult::new_error(Error::VALUE, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            }
+            if !(0.0..=f64::from(maximum_serial())).contains(&start) {
+                return out_of_range();
+            }
+            // These functions shift on the 1900 calendar even in a 1904
+            // workbook, where a result before the workbook epoch is negative.
+            let epoch_offset = base() - EXCEL_DATE_BASE;
+            // Excel passes a coerced text date through as a 1900 serial.
+            let start = start as i64
+                + if matches!(values[0], CalcResult::String(_)) {
+                    0
+                } else {
+                    i64::from(epoch_offset)
+                };
+            if matches!(values[1], CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected numeric months".into());
             }
             let months = match model.cast_to_number(values[1].clone(), cell) {
                 Ok(number) => number.trunc(),
                 Err(error) => return error,
             };
-            if !months.is_finite() || months.abs() > u32::MAX as f64 {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            if !months.is_finite() || months.abs() > f64::from(u32::MAX) {
+                return out_of_range();
             }
             let offset = Months::new(months.abs() as u32);
-            let shifted = if months >= 0.0 {
-                date.checked_add_months(offset)
-            } else {
-                date.checked_sub_months(offset)
-            };
-            let Some(shifted) = shifted else {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            };
-            let serial = if end_of_month {
-                let (year, month) = if shifted.month() == 12 {
-                    (shifted.year() + 1, 1)
+            let serial = with_date_system(DateSystem::Excel1900, || {
+                let (year, month, day) = excel_serial_to_ymd(start)?;
+                let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)?;
+                let shifted = if months >= 0.0 {
+                    first.checked_add_months(offset)?
                 } else {
-                    (shifted.year(), shifted.month() + 1)
+                    first.checked_sub_months(offset)?
                 };
-                match date_to_serial_number(1, month, year) {
-                    Ok(serial) => serial - 1,
-                    Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                if !end_of_month && day == 0 {
+                    // EDATE retains January day zero. Moving it to March
+                    // lands on the fictional leap day in the serial calendar.
+                    return Some(convert_to_serial_number(shifted) - 1);
                 }
-            } else {
-                crate::formatter::dates::convert_to_serial_number(shifted)
-            };
-            if serial < crate::date_system::minimum_serial()
-                || serial > crate::date_system::maximum_serial()
-            {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+                // Month ends use real calendar days. A start on serial 60
+                // still carries day 29 when the target month can hold it.
+                let last = shifted.checked_add_months(Months::new(1))?.pred_opt()?;
+                let date = if end_of_month {
+                    last
+                } else {
+                    shifted.with_day(day.min(last.day()))?
+                };
+                let serial = convert_to_serial_number(date);
+                (serial > 0).then_some(serial)
+            });
+            match serial {
+                Some(serial) if (0..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&serial) => {
+                    CalcResult::Number(f64::from(serial - epoch_offset))
+                }
+                _ => out_of_range(),
             }
-            CalcResult::Number(serial as f64)
         })
     }
 

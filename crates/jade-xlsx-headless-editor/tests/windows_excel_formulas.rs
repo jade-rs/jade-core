@@ -155,6 +155,20 @@ fn text_case_and_exact_match_windows_excel() {
     ));
 }
 
+#[test]
+fn month_shifts_match_windows_excel_in_the_1900_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-month-shifts-1900.xlsx"
+    ));
+}
+
+#[test]
+fn month_shifts_match_windows_excel_in_the_1904_system() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-month-shifts-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
