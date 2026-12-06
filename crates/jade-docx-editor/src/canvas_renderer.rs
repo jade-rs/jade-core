@@ -31080,7 +31080,11 @@ where
         let before_content =
             section_break_without_content || placed_leading_column_break || leading_picture_break || opening_split;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
-        let keep_next_enabled = keep_next_enabled && !before_content;
+        // A keepNext link does not pull the bands before an authored break
+        // into the same column as the following paragraph.
+        let keep_next_stopped_by_break =
+            mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
+        let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break;
         let widow_control_enabled = widow_control_enabled && !before_content;
 
         // Keep the arena borrow independent of `self` while render helpers
@@ -31220,6 +31224,23 @@ where
                 heights[start..end].iter().copied().fold(0.0, f64::max)
             })
         };
+        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break {
+            lines
+                .iter()
+                .position(|line| matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
+                .map_or(band_count, |line| {
+                    band_starts.partition_point(|&start| start <= line)
+                })
+        } else {
+            band_count
+        };
+        // Keep the bands up to the first authored boundary together.
+        let kept_band_count = if mixed_picture_breaks && authored_picture_break {
+            widow_band_count
+        } else {
+            band_count
+        };
+        let kept_line_end = band_starts.get(kept_band_count).copied().unwrap_or(lines.len());
         let paragraph_height = if line_heights.is_some() {
             (0..band_count).map(band_height).sum::<f64>()
         } else {
@@ -31280,19 +31301,19 @@ where
             .as_ref()
             .filter(|planned| {
                 keep_lines_enabled
-                    && band_count > 1
+                    && (kept_band_count > 1 || kept_band_count < band_count)
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                     && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
-                    && lines.iter().zip(planned.iter()).any(|(line, bounds)| {
+                    && lines[..kept_line_end].iter().zip(planned.iter()).any(|(line, bounds)| {
                         bounds.is_some()
                             && line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
                     })
             })
             .map(|planned| {
-                let last_band = band_count - 1;
+                let last_band = kept_band_count - 1;
                 let last_height = band_height(last_band);
-                let last_fit = planned[band_starts[last_band]..]
+                let last_fit = planned[band_starts[last_band]..kept_line_end]
                     .iter()
                     .map(|bounds| {
                         bounds.map_or(last_height, |bounds| {
@@ -31302,7 +31323,10 @@ where
                     .fold(0.0, f64::max);
                 let edge_fit = lines
                     .last()
-                    .filter(|line| matches!(line.break_kind, LineBreakKind::ParagraphEnd))
+                    .filter(|line| {
+                        kept_band_count == band_count
+                            && matches!(line.break_kind, LineBreakKind::ParagraphEnd)
+                    })
                     .and(paragraph_borders.as_ref())
                     .and_then(|borders| {
                         borders
@@ -31311,7 +31335,7 @@ where
                             .or_else(|| borders.closing_edge_extent())
                     })
                     .unwrap_or(0.0);
-                paragraph_height - last_height + last_fit + edge_fit
+                (0..last_band).map(band_height).sum::<f64>() + last_fit + edge_fit
             });
 
         // `w:keepLines` (ECMA-376 Part 1 §17.3.1.15): keep the whole paragraph
@@ -31380,7 +31404,8 @@ where
         // for it, as above). When the whole paragraph fits but that line does
         // not, Word moves the last line, or the last two under widow control,
         // or the whole paragraph when it cannot split.
-        let keep_next_property = self.current_paragraph_keep_next && !before_content;
+        let keep_next_property =
+            self.current_paragraph_keep_next && !before_content && !keep_next_stopped_by_break;
         if keep_next_property
             && !keep_lines_handled
             && !keep_next_handled
@@ -31405,20 +31430,6 @@ where
                 }
             }
         }
-        // The restart handles each authored flow boundary independently.
-        // Widow control must count only the bands being placed before it.
-        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break {
-            lines
-                .iter()
-                .position(|line| {
-                    matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column)
-                })
-                .map_or(band_count, |line| {
-                    band_starts.partition_point(|&start| start <= line)
-                })
-        } else {
-            band_count
-        };
         let needs_widow_control = !keep_lines_handled
             && !keep_next_handled
             && force_break_before_line.is_none()
@@ -31434,7 +31445,7 @@ where
             && self.column_layout.count() > 1
             && rewrap_after_column_move
             && !keep_lines_enabled
-            && !self.current_paragraph_keep_next
+            && (!self.current_paragraph_keep_next || keep_next_stopped_by_break)
             && !first_line_positioned
             && !reapply_facing_indent
             && !text.contains('\t');
