@@ -1187,7 +1187,10 @@ def picture_position_tab_flow_control_variants(kind):
             )
         return
     signed_indents = (('left-out', '\u2002\u2009\u2002'), ('right-out', '\u2002\u2003\u2002'))
+    first_line_spaces = (('first', '\u2002\u2009\u2002'), ('hanging', '\u2002\u2003\u2002'))
     special_spaces = {
+        'kept-flow-right-margin-first-line': first_line_spaces,
+        'kept-flow-right-indent-first-line': first_line_spaces,
         'kept-flow-right-margin-signed': signed_indents,
         'kept-flow-right-indent-signed': signed_indents,
         'kept-flow-wide-last-unicode-spaces': (('nbsp', '\u00a0' * 3), ('en', '\u2002' * 3)),
@@ -1218,6 +1221,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
             'kept-flow-left-uneven-indent',
             'kept-flow-right-thin-figure', 'kept-flow-right-indent-signed',
+            'kept-flow-right-indent-first-line',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
@@ -1233,6 +1237,8 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-margin-uneven': 'right',
             'kept-flow-right-margin-signed': 'right',
             'kept-flow-right-indent-signed': 'right',
+            'kept-flow-right-margin-first-line': 'right',
+            'kept-flow-right-indent-first-line': 'right',
             'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
@@ -1244,7 +1250,10 @@ def picture_position_tab_flow_control_variants(kind):
         ):
             default_indents = (360, 240)
         signed_sides = {'left-out': (-240, 360), 'right-out': (360, -240)}
+        first_line_indents = {'first': (240, 360, 240), 'hanging': (240, 360, -360)}
         indents_by_label = {
+            'kept-flow-right-margin-first-line': first_line_indents,
+            'kept-flow-right-indent-first-line': first_line_indents,
             'kept-flow-right-margin-signed': signed_sides,
             'kept-flow-right-indent-signed': signed_sides,
             'kept-flow-right-single-indent': {'left': (240, 0), 'right': (0, 360)},
@@ -1343,6 +1352,7 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-margin-indented', 'kept-flow-right-margin-ascii', 'kept-flow-right-thin-figure',
         'kept-flow-right-margin-uneven',
         'kept-flow-right-margin-signed', 'kept-flow-right-indent-signed',
+        'kept-flow-right-margin-first-line', 'kept-flow-right-indent-first-line',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
@@ -1494,14 +1504,19 @@ def generate_bordered_pictures(
                 tabs = f'<w:tabs><w:tab w:val="{opening_tab_alignment}" w:pos="{opening_tab_stop}"/></w:tabs>'
                 xml = xml[:spacing] + tabs + xml[spacing:]
         if picture_side_indents is not None:
-            left, right = picture_side_indents
+            left, right, *first_line = picture_side_indents
+            indent_attributes = f'w:left="{left}" w:right="{right}"'
+            if first_line:
+                offset, = first_line
+                attribute = 'hanging' if offset < 0 else 'firstLine'
+                indent_attributes += f' w:{attribute}="{abs(offset)}"'
             text = xml.index('Paint order sample line 2')
             start = xml.rindex('<w:pPr>', 0, text)
             end = xml.index('</w:pPr>', start)
             properties = xml[start:end]
             assert '<w:ind ' not in properties, name
             properties, count = re.subn(
-                r'(<w:spacing[^/>]*/>)', rf'\1<w:ind w:left="{left}" w:right="{right}"/>', properties,
+                r'(<w:spacing[^/>]*/>)', rf'\1<w:ind {indent_attributes}/>', properties,
             )
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
