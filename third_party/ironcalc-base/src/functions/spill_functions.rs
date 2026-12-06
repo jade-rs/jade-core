@@ -1032,6 +1032,20 @@ fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellRe
     });
 }
 
+fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
+    let Some([ArrayNode::String(_)]) = values.first().map(Vec::as_slice) else {
+        return Some(false);
+    };
+    let mut text_rows = values
+        .iter()
+        .skip(1)
+        .map(|row| matches!(row.first(), Some(ArrayNode::String(_))));
+    let first_data_is_text = text_rows.next()?;
+    text_rows
+        .all(|is_text| is_text == first_data_is_text)
+        .then_some(!first_data_is_text)
+}
+
 impl<'a> Model<'a> {
     /// `=PIVOTBY(row_fields, col_fields, values, function, [field_headers],
     /// [row_total_depth], [row_sort_order], [col_total_depth],
@@ -1041,8 +1055,8 @@ impl<'a> Model<'a> {
     /// top, `function` applied to the values each pair has; totals for each
     /// row and column and in all.
     ///   * function             – a LAMBDA, or a function by name, as `SUM`
-    ///   * field_headers        – 0 none (default), 1 headers not shown,
-    ///     3 shown
+    ///   * field_headers        – automatic for a single value column;
+    ///     0 none, 1 headers not shown, 3 shown
     ///   * row/col_total_depth  – 1 totals after (default), 0 none, -1 before
     ///   * row/col_sort_order   – 1 ascending (default), -1 descending
     ///   * filter_array         – TRUE for the rows to take
@@ -1071,7 +1085,26 @@ impl<'a> Model<'a> {
                 "row_fields, col_fields and values must have as many rows".to_string(),
             );
         }
-        let mut option = |index: usize, default: i64| -> Result<i64, CalcResult> {
+        let headers = match args
+            .get(4)
+            .map(|arg| self.evaluate_node_in_context(arg, cell))
+        {
+            None | Some(CalcResult::EmptyArg | CalcResult::EmptyCell) => {
+                let Some(inferred) = pivot_has_inferred_headers(&values) else {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "cannot infer field headers from the values".to_string(),
+                    );
+                };
+                i64::from(inferred)
+            }
+            Some(value) => match self.cast_to_number(value, cell) {
+                Ok(value) => value.trunc() as i64,
+                Err(error) => return error,
+            },
+        };
+        let mut read = |index: usize, default: i64| -> Result<i64, CalcResult> {
             if index >= args.len() {
                 return Ok(default);
             }
@@ -1082,15 +1115,13 @@ impl<'a> Model<'a> {
                     .map(|n| n.trunc() as i64),
             }
         };
-        let mut read = |index: usize, default: i64| option(index, default);
-        let (headers, row_total, row_sort, col_total, col_sort) =
-            match (read(4, 0), read(5, 1), read(6, 1), read(7, 1), read(8, 1)) {
-                (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        let (row_total, row_sort, col_total, col_sort) =
+            match (read(5, 1), read(6, 1), read(7, 1), read(8, 1)) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
                 (Err(error), ..)
                 | (_, Err(error), ..)
                 | (_, _, Err(error), ..)
-                | (_, _, _, Err(error), _)
-                | (_, _, _, _, Err(error)) => return error,
+                | (_, _, _, Err(error)) => return error,
             };
         let has_headers = headers == 1 || headers == 3;
         let first = usize::from(has_headers);
