@@ -1113,26 +1113,35 @@ def generate_picture_position_tab_breaks(output, kind):
         )
 
 
-def picture_position_tab_line_space_variants():
-    profiles = (
-        ('exact', 'exact', 'top', 'box'),
-        ('minimum', 'atLeast', 'center', 'join-after'),
-    )
-    for (profile, rule, align, border), (label, trailing), tab in product(
+def picture_position_tab_line_space_variants(kind='roomy-line-spaces'):
+    profiles = {
+        'roomy-line-spaces': (
+            ('exact', 'exact', 'top', 'box', 245),
+            ('minimum', 'atLeast', 'center', 'join-after', 245),
+        ),
+        'line-edge-keep-lines-spaces': (
+            ('178', 'exact', 'top', 'box', 178),
+            ('179', 'exact', 'top', 'box', 179),
+        ),
+    }[kind]
+    for (profile, rule, align, border, height), (label, trailing), tab in product(
             profiles, (('plain', ''), ('spaces', '   ')), ('center', 'right')):
-        name = f'word-windows-pic-ptab-roomy-line-spaces-{profile}-{label}-{tab}'
+        name = f'word-windows-pic-ptab-{kind}-{profile}-{label}-{tab}'
         seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
-        yield (name, seed, border, 245), (640, rule), tab, 'With pictures' + trailing
+        yield (name, seed, border, height), (640, rule), tab, 'With pictures' + trailing
 
 
-def generate_picture_position_tab_line_spaces(output):
-    for case, spacing, tab, text in picture_position_tab_line_space_variants():
+def generate_picture_position_tab_line_spaces(output, kind='roomy-line-spaces'):
+    short_page = kind == 'line-edge-keep-lines-spaces'
+    for case, spacing, tab, text in picture_position_tab_line_space_variants(kind):
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
             picture_line_spacing=spacing, column_break='between',
             column_break_kinds=('textWrapping',), keep_picture_next=True,
-            opening_tab=True, opening_position_tab=tab, opening_position_tab_reference='indent',
-            picture_side_indents=(240, 360), opening_tab_field_text=text,
+            keep_picture_lines=short_page, disable_widow_control=short_page,
+            opening_tab=True, opening_position_tab=tab,
+            opening_position_tab_reference='margin' if short_page else 'indent',
+            picture_side_indents=None if short_page else (240, 360), opening_tab_field_text=text,
         )
 
 
