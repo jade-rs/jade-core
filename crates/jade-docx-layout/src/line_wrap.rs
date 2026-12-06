@@ -894,6 +894,14 @@ impl ParagraphStyle {
             .flatten()
     }
 
+    fn has_aligned_tab_fields(&self) -> bool {
+        self.positional_tabs.as_deref().is_some_and(|stops| {
+            stops.iter().any(|stop| matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right))
+        }) || self.tab_stops.iter().any(|stop| {
+            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
+        })
+    }
+
     /// Absolute field positions, tabs, and forced breaks use their own
     /// placement rules. The width plan models advances after full lines.
     pub fn allows_automatic_column_widths(&self, text: &str) -> bool {
@@ -9787,16 +9795,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let has_aligned_windows_tabs = windows_tabs
         && paragraph_style.float_line_segments.is_empty()
         && text.contains('\t')
-        && (positional_tab_stops.is_some_and(|(stops, _)| {
-            stops
-                .iter()
-                .any(|stop| matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center))
-        }) || paragraph_style.tab_stops.iter().any(|stop| {
-            matches!(
-                stop.alignment,
-                TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
-            )
-        }));
+        && paragraph_style.has_aligned_tab_fields();
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -12797,9 +12796,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut width = 0.0;
     let measures_objects = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
-        && paragraph_style.tab_stops.iter().any(|stop| {
-            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
-        });
+        && paragraph_style.has_aligned_tab_fields();
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
     // scanning in those common paths (including implicit default tabs).
     let has_decimal_stop = paragraph_style
