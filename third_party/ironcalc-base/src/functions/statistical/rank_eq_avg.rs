@@ -10,7 +10,7 @@ impl<'a> Model<'a> {
         arg: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Vec<f64>, CalcResult> {
-        let values = match self.evaluate_node_in_context(arg, cell) {
+        let values = match self.evaluate_node_with_reference(arg, cell) {
             CalcResult::Array(array) => match self.values_from_array(array) {
                 Ok(v) => v,
                 Err(e) => {
@@ -18,7 +18,7 @@ impl<'a> Model<'a> {
                         error: e,
                         origin: cell,
                         message: "Error in rank data array".into(),
-                    })
+                    });
                 }
             },
             CalcResult::Range { left, right } => {
@@ -34,23 +34,13 @@ impl<'a> Model<'a> {
             CalcResult::Number(number) => vec![Some(number)],
             error @ CalcResult::Error { .. } => return Err(error),
             CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
-            CalcResult::Boolean(value) => {
-                if !matches!(arg, Node::ReferenceKind { .. }) {
-                    vec![Some(if value { 1.0 } else { 0.0 })]
-                } else {
-                    return Err(CalcResult::Error {
-                        error: Error::NUM,
-                        origin: cell,
-                        message: "Unsupported argument type".to_string(),
-                    });
-                }
-            }
+            CalcResult::Boolean(value) => vec![Some(f64::from(value))],
             _ => {
                 return Err(CalcResult::Error {
                     error: Error::NIMPL,
                     origin: cell,
                     message: "Unsupported argument type".to_string(),
-                })
+                });
             }
         };
 
@@ -97,33 +87,15 @@ impl<'a> Model<'a> {
             operands.push(order.clone());
         }
         self.map_scalar_arguments(&operands, cell, |model, values| {
-            let numeric = |model: &mut Self, value: &CalcResult| {
-                if matches!(value, CalcResult::Boolean(_)) {
-                    Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Expecting number".into(),
-                    ))
-                } else {
-                    model.cast_to_number(value.clone(), cell)
-                }
-            };
-            let number = match numeric(model, &values[0]) {
+            let number = match model.cast_to_number(values[0].clone(), cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
             if !number.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid rank number".into());
             }
-            let data = match &data {
-                Ok(data) => data,
-                Err(error) => return error.clone(),
-            };
-            if data.is_empty() {
-                return CalcResult::new_error(Error::NUM, cell, "Empty rank data".into());
-            }
             let order = if values.len() == 2 {
-                match numeric(model, &values[1]) {
+                match model.cast_to_number(values[1].clone(), cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 }
@@ -133,6 +105,10 @@ impl<'a> Model<'a> {
             if !order.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid rank order".into());
             }
+            let data = match &data {
+                Ok(data) => data,
+                Err(error) => return error.clone(),
+            };
             let lower = data.partition_point(|value| *value < number);
             let upper = data.partition_point(|value| *value <= number);
             let equal = upper - lower;
