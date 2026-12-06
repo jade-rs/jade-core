@@ -1196,6 +1196,8 @@ def picture_position_tab_flow_control_variants(kind):
         'kept-flow-right-ascii-mix': (('en-space', ' \u2002 '), ('thin-nbsp', ' \u2009\u00a0')),
         'kept-flow-right-indent': (('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0')),
         'kept-flow-right-indent-blanks': (('plain', ''), ('ascii', '   ')),
+        'kept-flow-right-uneven-indent': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
+        'kept-flow-center-uneven-indent': (('en-ascii', ' \u2002 '), ('nbsp', '\u00a0' * 3)),
         'kept-line-right-indent': (
             ('plain', ''), ('ascii', '   '),
             ('wide', '\u2002\u2003\u2002'), ('narrow', '\u00a0\u2009\u00a0'),
@@ -1204,6 +1206,7 @@ def picture_position_tab_flow_control_variants(kind):
     if special_spaces is not None:
         reference = 'indent' if kind in (
             'kept-flow-center-indent', 'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
+            'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
@@ -1211,6 +1214,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-ascii-mix': 'right',
             'kept-flow-right-indent': 'right',
             'kept-flow-right-indent-blanks': 'right',
+            'kept-flow-right-uneven-indent': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
         breaks = ('textWrapping',) if kind == 'kept-line-right-indent' else ('column', 'page')
@@ -1302,18 +1306,23 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-space-controls', 'kept-flow-center-indent', 'kept-flow-center-ascii-mix',
         'kept-flow-left-space-mix', 'kept-flow-right-ascii-mix',
         'kept-flow-right-indent', 'kept-flow-right-indent-blanks',
+        'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
     for variant in picture_position_tab_flow_control_variants(kind):
         case, widths, spacing, tab, reference, break_type, text, keep_lines, no_widow = variant
+        side_indents = {
+            'kept-flow-right-uneven-indent': (360, 240),
+            'kept-flow-center-uneven-indent': (360, 240),
+        }.get(kind, (240, 360) if reference == 'indent' else None)
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=widths, space=6, picture_line_spacing=spacing,
             uniform_columns=kind == 'kept-flow-equal',
             column_break='between', column_break_kinds=(break_type,), keep_picture_next=keep_next,
             keep_picture_lines=keep_lines, disable_widow_control=no_widow,
             opening_tab=True, opening_position_tab=tab, opening_position_tab_reference=reference,
-            picture_side_indents=(240, 360) if reference == 'indent' else None, opening_tab_field_text=text,
+            picture_side_indents=side_indents, opening_tab_field_text=text,
         )
 
 
