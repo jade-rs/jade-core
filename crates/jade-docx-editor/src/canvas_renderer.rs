@@ -22399,14 +22399,11 @@ where
         section_props: Option<&SectionProperties>,
         document: &Document,
     ) -> Option<TextDirection> {
+        // The body sectPr describes the final section. Missing direction in
+        // a supplied section is horizontal, not the final section's direction.
         section_props
+            .or(document.default_section.as_ref())
             .and_then(|props| props.text_direction)
-            .or_else(|| {
-                document
-                    .default_section
-                    .as_ref()
-                    .and_then(|props| props.text_direction)
-            })
             .map(word_section_text_direction)
     }
 
@@ -80754,6 +80751,28 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn omitted_section_direction_is_horizontal_before_final_vertical_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>AB</w:t></w:r></w:p>
+                <w:p><w:r><w:t>天地</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let paragraphs = renderer.selection.paragraphs();
+        let first = paragraphs.iter().find(|layout| layout.text == "AB").unwrap();
+        let last = paragraphs.iter().find(|layout| layout.text == "天地").unwrap();
+        assert_eq!(first.lines.len(), 1);
+        assert!(!first.lines[0].vertical);
+        assert_eq!(last.lines.len(), 2);
+        assert!(last.lines.iter().all(|line| line.vertical));
     }
 
     #[test]
