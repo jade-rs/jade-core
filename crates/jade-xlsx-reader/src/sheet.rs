@@ -362,8 +362,8 @@ pub(crate) fn parse_sheet_noting_order(
                             cell = Some(parsed);
                         }
                     }
-                    b"v" if !empty => {
-                        in_value = true;
+                    b"v" => {
+                        in_value = !empty;
                         raw_value = Some(String::new());
                     }
                     b"f" => {
@@ -1133,6 +1133,31 @@ mod tests {
     }
     use super::translate_formula as translate_shared_formula;
     use crate::CellRef;
+
+    #[test]
+    fn empty_formula_text_cache_is_distinct_from_missing_cache() {
+        let xml = r#"<worksheet><sheetData><row r="1">
+            <c r="A1" t="str"><f>""</f><v/></c>
+            <c r="B1" t="str"><f>""</f><v></v></c>
+            <c r="C1" t="str"><f>""</f></c>
+            <c r="D1"><f>2</f><v/></c>
+        </row></sheetData></worksheet>"#;
+        let sheet = super::parse_sheet("Sheet1", "xl/worksheets/sheet1.xml", xml, &[]).unwrap();
+        let values: Vec<_> = sheet.rows[0]
+            .cells
+            .iter()
+            .map(|cell| cell.value.clone())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                crate::CellValue::Text(String::new()),
+                crate::CellValue::Text(String::new()),
+                crate::CellValue::Empty,
+                crate::CellValue::Empty,
+            ]
+        );
+    }
 
     #[test]
     fn rich_text_escapes_are_decoded_before_joining_runs() {

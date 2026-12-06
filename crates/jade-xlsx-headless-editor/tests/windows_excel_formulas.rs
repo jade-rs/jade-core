@@ -29,12 +29,34 @@ fn unicode_search_matches_excel_compatibility_version_two() {
     ));
 }
 
+#[test]
+fn unicode_slices_match_excel_compatibility_version_one() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-slicing-v1.xlsx"
+    ));
+}
+
+#[test]
+fn unicode_slices_match_excel_compatibility_version_two() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unicode-slicing-v2.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let expected: Vec<_> = (2..=rows)
-        .map(|row| workbook.cell(SHEET, &format!("B{row}")).unwrap())
+        .map(|row| {
+            let mut cell = workbook.cell(SHEET, &format!("B{row}")).unwrap();
+            // Column D records Excel's visible text when a result contains
+            // an isolated surrogate, which a Rust string cannot represent.
+            if let Some(display) = workbook.cell(SHEET, &format!("D{row}")).unwrap().text {
+                cell.text = Some(display);
+            }
+            cell
+        })
         .collect();
     assert!(!expected.is_empty());
 
