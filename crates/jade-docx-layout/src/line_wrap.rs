@@ -12798,7 +12798,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let measures_objects = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && paragraph_style.tab_stops.iter().any(|stop| {
-            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right)
+            matches!(stop.alignment, TabAlignment::Center | TabAlignment::Right | TabAlignment::Decimal)
         });
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
     // scanning in those common paths (including implicit default tabs).
