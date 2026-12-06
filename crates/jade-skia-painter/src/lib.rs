@@ -322,6 +322,53 @@ enum PaintSurface {
     },
 }
 
+/// Copies packed RGBA pixels with their red and blue channels exchanged.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn copy_rgba_as_bgra(bytes: &[u8]) -> Vec<u8> {
+    use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+
+    let mut output = Vec::with_capacity(bytes.len());
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    let order = [2_u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    // SAFETY: `order` contains 16 readable bytes.
+    let shuffle = unsafe { vld1q_u8(order.as_ptr()) };
+    for (source, target) in blocks
+        .iter()
+        .zip(output.spare_capacity_mut().chunks_exact_mut(16))
+    {
+        // SAFETY: Each input block and output slot span 16 bytes. The output is
+        // unused capacity in a separate allocation, so the ranges cannot alias.
+        unsafe {
+            let rgba = vld1q_u8(source.as_ptr());
+            vst1q_u8(target.as_mut_ptr().cast(), vqtbl1q_u8(rgba, shuffle));
+        }
+    }
+    // SAFETY: The loop initialized every complete 16-byte output block.
+    unsafe { output.set_len(blocks.len() * 16) };
+    output.extend(
+        tail.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, a]| [b, g, r, a]),
+    );
+    output
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+fn copy_rgba_as_bgra(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| {
+            // Keep green and alpha, and exchange red and blue.
+            let rgba = u32::from_le_bytes(bytes);
+            ((rgba & 0xff00_ff00) | (rgba & 0x00ff_00ff).rotate_left(16)).to_le_bytes()
+        })
+        .collect::<Vec<_>>()
+        .into_flattened()
+}
+
 impl SkiaPainter {
     /// Enable before drawing a new vector recording. Keep culled TrueType
     /// text with its actual physical font and rectangular clip in the PDF.
@@ -1748,20 +1795,9 @@ impl SkiaPainter {
                 skia_safe::ColorType::BGRA8888 => Some(bytes.to_vec()),
                 // Skia's compiled conversion is faster than the unoptimized
                 // Rust pixel loop in debug builds.
-                skia_safe::ColorType::RGBA8888 if !cfg!(debug_assertions) => Some(
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&bytes| {
-                            // Keep green and alpha, and exchange red and blue.
-                            let rgba = u32::from_le_bytes(bytes);
-                            ((rgba & 0xff00_ff00) | (rgba & 0x00ff_00ff).rotate_left(16))
-                                .to_le_bytes()
-                        })
-                        .collect::<Vec<_>>()
-                        .into_flattened(),
-                ),
+                skia_safe::ColorType::RGBA8888 if !cfg!(debug_assertions) => {
+                    Some(copy_rgba_as_bgra(bytes))
+                }
                 _ => None,
             };
             if let Some(pixels) = pixels {
@@ -3243,6 +3279,24 @@ impl Painter for SkiaPainter {
 mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
+
+    #[test]
+    fn rgba_copy_preserves_alpha_for_complete_blocks_and_tails() {
+        let pixels: Vec<u8> = (0..=255).collect();
+        for len in (0..=pixels.len()).step_by(4) {
+            // Offset the slice too, so a pixel row need not start at a 16-byte boundary.
+            for offset in 0..=(pixels.len() - len).min(3) {
+                let source = &pixels[offset..offset + len];
+                let expected: Vec<_> = source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[red, green, blue, alpha]| [blue, green, red, alpha])
+                    .collect();
+                assert_eq!(copy_rgba_as_bgra(source), expected);
+            }
+        }
+    }
 
     fn media_size(bytes: &[u8]) -> (f32, f32) {
         let pdf = lopdf::Document::load_mem(bytes).unwrap();
