@@ -763,6 +763,12 @@ impl CellParagraph {
             .map_or(0, |layout| layout.column_ranges.len())
     }
 
+    /// Source byte offset at the start of a vertical line.
+    pub(super) fn vertical_column_start(&self, index: usize) -> Option<usize> {
+        let range = self.vertical_layout.as_ref()?.column_ranges.get(index)?;
+        self.lines.get(range.start).map(|line| line.start)
+    }
+
     /// How far apart a vertically laid paragraph's columns are: as wide as
     /// its widest character, and never narrower than a line.
     pub(super) fn vertical_column_pitch(&self, line_height: f64) -> f64 {
@@ -3235,12 +3241,14 @@ where
         );
         let padding_y = points_to_px(CELL_VERTICAL_PADDING_PT);
         let page_content_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
-        let use_column_frame = !self.pageless_mode
+        let use_section_frame = !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none()
             && !table_floats(table)
             && self.column_layout.count() > 1;
+        // Vertical bands change where rows continue but do not narrow the table.
+        let use_column_frame = use_section_frame && !self.column_layout.has_vertical_bands();
         let available_width = if use_column_frame {
             self.current_column_width()
         } else {
@@ -3786,6 +3794,7 @@ where
             fixed_vertical_body_table && table_width > page_content_width + ROW_SPLIT_EPSILON;
         let vertical_table_needs_fresh_page = fixed_vertical_body_table
             && !use_column_frame
+            && !self.column_layout.has_vertical_bands()
             && self.vertical_flow.is_some_and(|(page, edge)| {
                 page == self.current_page_number
                     && table_width > edge - self.margin_left + ROW_SPLIT_EPSILON
@@ -3795,6 +3804,13 @@ where
             // preceding vertical text. Otherwise it starts on a fresh page.
             self.force_page_break()?;
         }
+        // A vertical table keeps its cross-axis origin in later bands on this page.
+        let vertical_opening_flow = self
+            .vertical_flow
+            .filter(|(page, _)| *page == self.current_page_number);
+        let align_vertical_table = overwide_vertical_table
+            || vertical_table_needs_fresh_page
+            || (fixed_vertical_body_table && self.column_layout.has_vertical_bands());
 
         let order_index = self.table_counter;
         self.table_counter += 1;
@@ -3895,20 +3911,13 @@ where
             };
             let x = floating_table_x.map_or_else(
                 || {
-                    if (overwide_vertical_table || vertical_table_needs_fresh_page) && jc.is_none()
-                    {
-                        let used_width = renderer
-                            .vertical_flow
+                    if align_vertical_table && jc.is_none() {
+                        let right = vertical_opening_flow
                             .filter(|(page, _)| *page == renderer.current_page_number)
-                            .map_or(0.0, |(_, edge)| {
-                                (renderer.current_column_x() + renderer.current_column_width()
-                                    - edge)
-                                    .max(0.0)
+                            .map_or(renderer.page_width - renderer.margin_right, |(_, edge)| {
+                                edge
                             });
-                        return renderer.page_width
-                            - renderer.margin_right
-                            - used_width
-                            - frame_width;
+                        return right - frame_width;
                     }
                     compute_inline_body_table_x_inner(
                         left,
@@ -3959,7 +3968,7 @@ where
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
         let at_table_frame_top = |renderer: &Self| {
-            let top = if use_column_frame {
+            let top = if use_section_frame {
                 renderer.current_column_top()
             } else {
                 renderer.margin_top
@@ -4178,7 +4187,7 @@ where
             // does not bound: no fresh page offers more than the margins.
             let page_content_height = self.page_height - self.margin_top - self.margin_bottom;
             if height <= page_content_height
-                && self.ensure_table_row_space(height, use_column_frame)?
+                && self.ensure_table_row_space(height, use_section_frame)?
             {
                 (table_x, _, _) = table_segment_edges(self, None, true);
                 self.configure_table_context();
@@ -4607,7 +4616,7 @@ where
             while renderer.current_page_number == table_anchor_page
                 && renderer.table_row_needs_page_break(header_height + first_body_line)
             {
-                if !renderer.advance_table_flow(use_column_frame)? {
+                if !renderer.advance_table_flow(use_section_frame)? {
                     break;
                 }
             }
@@ -4742,7 +4751,7 @@ where
                             row.cant_split,
                             row_start,
                             fresh_page_segment.is_some(),
-                            use_column_frame,
+                            use_section_frame,
                             pending_height,
                             if should_repeat_header_before_row(header_row_count, row_index, true) {
                                 header_height
@@ -4977,7 +4986,7 @@ where
                             )?;
                             self.current_y += split.head_height;
                             let closing_y = self.current_y;
-                            if self.advance_table_flow(use_column_frame)? {
+                            if self.advance_table_flow(use_section_frame)? {
                                 if wrap_before_table && opening_float.is_some() {
                                     first_floating_fragment_bottom = Some(closing_y);
                                 }
@@ -5034,7 +5043,7 @@ where
                 // until we reach a full-height frame, where oversized rows retain
                 // the existing fallback placement.
                 let can_advance = fresh_page_segment.is_none()
-                    || (use_column_frame
+                    || (use_section_frame
                         && self.current_column_top()
                             > self.effective_body_top()
                                 + self.current_page_valign_offset()
@@ -5079,7 +5088,8 @@ where
                 let advanced = if force_page_break {
                     self.force_table_page_break()?
                 } else {
-                    can_advance && self.ensure_table_row_space(required_height, use_column_frame)?
+                    can_advance
+                        && self.ensure_table_row_space(required_height, use_section_frame)?
                 };
                 if advanced {
                     if wrap_before_table && opening_float.is_some() {
@@ -10308,7 +10318,7 @@ where
         if self.pageless_mode || self.rendering_header_footer_story {
             self.page_height - self.margin_bottom
         } else {
-            self.effective_body_bottom()
+            self.current_column_bottom()
         }
     }
 
@@ -10322,7 +10332,7 @@ where
         cant_split: bool,
         row_start: bool,
         fresh_frame: bool,
-        use_column_frame: bool,
+        use_section_frame: bool,
         height: f64,
         header_height: f64,
     ) -> Result<bool, JsValue> {
@@ -10334,7 +10344,7 @@ where
         {
             return Ok(false);
         }
-        let top = if use_column_frame {
+        let top = if use_section_frame {
             self.current_column_top()
         } else {
             self.effective_body_top()
@@ -10349,7 +10359,7 @@ where
         {
             return Ok(false);
         }
-        let next_frame = if use_column_frame {
+        let next_frame = if use_section_frame {
             self.table_full_page_content_height()
         } else {
             // The next page's own header/footer variant bounds its body.
@@ -10404,7 +10414,7 @@ where
     fn ensure_table_row_space(
         &mut self,
         height: f64,
-        use_column_frame: bool,
+        use_section_frame: bool,
     ) -> Result<bool, JsValue> {
         if self.rendering_header_footer_story {
             return Ok(false);
@@ -10419,13 +10429,13 @@ where
 
         // Rows stop above the page's footnote area (#294).
         if self.table_row_needs_page_break(height) {
-            return self.advance_table_flow(use_column_frame);
+            return self.advance_table_flow(use_section_frame);
         }
         Ok(false)
     }
 
-    fn advance_table_flow(&mut self, use_column_frame: bool) -> Result<bool, JsValue> {
-        if use_column_frame
+    fn advance_table_flow(&mut self, use_section_frame: bool) -> Result<bool, JsValue> {
+        if use_section_frame
             && !self.measuring_keep_next
             && self.paragraph_frame_column.is_none()
             && self.column_index + 1 < self.column_layout.count()
