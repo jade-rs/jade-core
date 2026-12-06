@@ -763,6 +763,12 @@ impl CellParagraph {
             .map_or(0, |layout| layout.column_ranges.len())
     }
 
+    /// Source byte offset at the start of a vertical line.
+    pub(super) fn vertical_column_start(&self, index: usize) -> Option<usize> {
+        let range = self.vertical_layout.as_ref()?.column_ranges.get(index)?;
+        self.lines.get(range.start).map(|line| line.start)
+    }
+
     /// How far apart a vertically laid paragraph's columns are: as wide as
     /// its widest character, and never narrower than a line.
     pub(super) fn vertical_column_pitch(&self, line_height: f64) -> f64 {
@@ -3235,12 +3241,16 @@ where
         );
         let padding_y = points_to_px(CELL_VERTICAL_PADDING_PT);
         let page_content_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
+        // Word lets horizontal table rows cross the bands of a vertical
+        // section. Only a section with horizontal writing constrains the
+        // table to a column frame.
         let use_column_frame = !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none()
             && !table_floats(table)
-            && self.column_layout.count() > 1;
+            && self.column_layout.count() > 1
+            && !self.column_layout.has_vertical_bands();
         let available_width = if use_column_frame {
             self.current_column_width()
         } else {
@@ -3786,6 +3796,7 @@ where
             fixed_vertical_body_table && table_width > page_content_width + ROW_SPLIT_EPSILON;
         let vertical_table_needs_fresh_page = fixed_vertical_body_table
             && !use_column_frame
+            && !self.column_layout.has_vertical_bands()
             && self.vertical_flow.is_some_and(|(page, edge)| {
                 page == self.current_page_number
                     && table_width > edge - self.margin_left + ROW_SPLIT_EPSILON
@@ -3795,6 +3806,13 @@ where
             // preceding vertical text. Otherwise it starts on a fresh page.
             self.force_page_break()?;
         }
+        // The opening paragraph determines the horizontal origin for this page.
+        let vertical_opening_flow = self
+            .vertical_flow
+            .filter(|(page, _)| *page == self.current_page_number);
+        let align_vertical_table = overwide_vertical_table
+            || vertical_table_needs_fresh_page
+            || (fixed_vertical_body_table && self.column_layout.has_vertical_bands());
 
         let order_index = self.table_counter;
         self.table_counter += 1;
@@ -3895,20 +3913,13 @@ where
             };
             let x = floating_table_x.map_or_else(
                 || {
-                    if (overwide_vertical_table || vertical_table_needs_fresh_page) && jc.is_none()
-                    {
-                        let used_width = renderer
-                            .vertical_flow
+                    if align_vertical_table && jc.is_none() {
+                        let right = vertical_opening_flow
                             .filter(|(page, _)| *page == renderer.current_page_number)
-                            .map_or(0.0, |(_, edge)| {
-                                (renderer.current_column_x() + renderer.current_column_width()
-                                    - edge)
-                                    .max(0.0)
+                            .map_or(renderer.page_width - renderer.margin_right, |(_, edge)| {
+                                edge
                             });
-                        return renderer.page_width
-                            - renderer.margin_right
-                            - used_width
-                            - frame_width;
+                        return right - frame_width;
                     }
                     compute_inline_body_table_x_inner(
                         left,
@@ -3959,7 +3970,7 @@ where
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
         let at_table_frame_top = |renderer: &Self| {
-            let top = if use_column_frame {
+            let top = if use_column_frame || renderer.current_vertical_band().is_some() {
                 renderer.current_column_top()
             } else {
                 renderer.margin_top
@@ -5079,7 +5090,8 @@ where
                 let advanced = if force_page_break {
                     self.force_table_page_break()?
                 } else {
-                    can_advance && self.ensure_table_row_space(required_height, use_column_frame)?
+                    can_advance
+                        && self.ensure_table_row_space(required_height, use_column_frame)?
                 };
                 if advanced {
                     if wrap_before_table && opening_float.is_some() {

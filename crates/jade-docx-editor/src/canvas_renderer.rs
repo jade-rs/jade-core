@@ -3168,6 +3168,8 @@ impl ParagraphWrapCacheStats {
 struct ColumnLayout {
     widths: Vec<f64>,
     offsets: Vec<f64>,
+    /// Top and bottom coordinates for each band in a right-to-left vertical section.
+    vertical_bands: Vec<(f64, f64)>,
     /// Top of a continuous section on the page where it begins.
     section_top: Option<(usize, f64)>,
     /// The lowest point an earlier column reached on a page: a continuous
@@ -3196,6 +3198,7 @@ impl ColumnLayout {
             separator: widths.len() > 1 && columns.separator.unwrap_or(false),
             widths,
             offsets,
+            vertical_bands: Vec::new(),
             section_top: None,
             flow_bottom: None,
         }
@@ -3211,10 +3214,31 @@ impl ColumnLayout {
         Self {
             widths,
             offsets,
+            vertical_bands: Vec::new(),
             section_top: None,
             flow_bottom: None,
             separator: false,
         }
+    }
+
+    fn from_vertical_section(
+        columns: &SectionColumns,
+        left: f64,
+        width: f64,
+        top: f64,
+        height: f64,
+    ) -> Self {
+        let mut layout = Self::single(width, left);
+        layout.vertical_bands =
+            jade_docx_layout::section_columns::resolve_section_columns(columns, top, height)
+                .map(|frame| (frame.left, frame.right()))
+                .collect();
+        layout.separator = columns.separator.unwrap_or(false);
+        layout
+    }
+
+    fn has_vertical_bands(&self) -> bool {
+        !self.vertical_bands.is_empty()
     }
 
     fn mirror_offsets(&mut self, left: f64, width: f64) {
@@ -3224,10 +3248,15 @@ impl ColumnLayout {
         }
     }
 
-    /// X coordinates (one per gutter) at which to draw a vertical separator
-    /// rule, centered in the gap between each pair of adjacent columns. Returns
-    /// an empty vector when the separator is disabled or there is one column.
+    /// Separator positions across the gutters along the section's cross axis.
     fn separator_positions(&self) -> Vec<f64> {
+        if self.separator && self.has_vertical_bands() {
+            return self
+                .vertical_bands
+                .windows(2)
+                .map(|bands| (bands[0].1 + bands[1].0) / 2.0)
+                .collect();
+        }
         if !self.separator || self.widths.len() < 2 {
             return Vec::new();
         }
@@ -3244,7 +3273,11 @@ impl ColumnLayout {
     }
 
     fn count(&self) -> usize {
-        self.widths.len().max(1)
+        if self.has_vertical_bands() {
+            self.vertical_bands.len()
+        } else {
+            self.widths.len().max(1)
+        }
     }
 
     fn start_x(&self, index: usize) -> f64 {
@@ -9691,7 +9724,11 @@ where
     }
 
     fn vertical_footnote_band_geometry(&self, document: &Document) -> ColumnLayout {
-        let top = self.vertical_body_line_top();
+        let top = if self.column_layout.has_vertical_bands() {
+            self.effective_body_top() + self.current_page_valign_offset()
+        } else {
+            self.vertical_body_line_top()
+        };
         let height = (self.effective_body_bottom() - top).max(1.0);
         let section = document
             .sections
@@ -11302,6 +11339,7 @@ where
     ) -> Result<(), JsValue> {
         let columns = self.column_layout.count();
         if columns < 2
+            || self.column_layout.has_vertical_bands()
             || self.column_index != 0
             || self.measuring_keep_next
             || self.pageless_mode
@@ -11371,13 +11409,17 @@ where
             _ => self.current_y,
         };
         self.column_layout.flow_bottom = Some((page, bottom));
-        if !self.measuring_keep_next {
+        let vertical = self.column_layout.has_vertical_bands();
+        if !self.measuring_keep_next && !vertical {
             self.render_pending_footnotes_for_current_page()?;
         }
         self.column_index += 1;
+        if vertical {
+            self.vertical_flow = None;
+        }
         self.current_y = self.current_column_top();
         self.last_line_baseline = self.current_y;
-        if !self.measuring_keep_next {
+        if !self.measuring_keep_next && !vertical {
             self.reserve_carried_footnote_on_new_page()?;
         }
         Ok(())
@@ -14779,6 +14821,25 @@ where
             return;
         }
         let page = self.current_page_number;
+        if let Some(&(top, _)) = self.column_layout.vertical_bands.first() {
+            if self.column_separators_drawn == Some((page, top.to_bits())) {
+                return;
+            }
+            self.column_separators_drawn = Some((page, top.to_bits()));
+            let context = self.host.painter();
+            context.save();
+            context.set_stroke_style_str(COLUMN_SEPARATOR_COLOR);
+            context.set_line_width(COLUMN_SEPARATOR_WIDTH_PX);
+            for y in positions.into_iter().take(active_rules) {
+                let py = if windows { y } else { y.round() + 0.5 };
+                context.begin_path();
+                context.move_to(self.margin_left, py);
+                context.line_to(self.page_width - self.margin_right, py);
+                context.stroke();
+            }
+            context.restore();
+            return;
+        }
         let top = self.current_column_top();
         if self.column_separators_drawn == Some((page, top.to_bits())) {
             return;
@@ -22414,6 +22475,7 @@ where
                 if let Some((top, previous)) = section_mark_top.zip(previous_layout) {
                     if previous.widths != self.column_layout.widths
                         || previous.offsets != self.column_layout.offsets
+                        || previous.vertical_bands != self.column_layout.vertical_bands
                     {
                         self.current_y = top;
                     }
@@ -22646,14 +22708,30 @@ where
         let available_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
         let mut new_layout =
             if let Some(columns) = Self::resolve_section_columns(section_props, document) {
-                ColumnLayout::from_section(columns, available_width, self.margin_left)
+                if !self.pageless_mode
+                    && columns
+                        .count
+                        .map_or(columns.columns.len() > 1, |count| count > 1)
+                    && Self::resolve_section_text_direction(section_props, document)
+                        == Some(TextDirection::TbRl)
+                {
+                    ColumnLayout::from_vertical_section(
+                        columns,
+                        self.margin_left,
+                        available_width,
+                        self.margin_top,
+                        (self.page_height - self.margin_top - self.margin_bottom).max(1.0),
+                    )
+                } else {
+                    ColumnLayout::from_section(columns, available_width, self.margin_left)
+                }
             } else {
                 ColumnLayout::single(available_width, self.margin_left)
             };
         let right_to_left = section_props
             .or(document.default_section.as_ref())
             .is_some_and(|props| props.bidi);
-        if right_to_left && new_layout.count() > 1 {
+        if right_to_left && !new_layout.has_vertical_bands() && new_layout.count() > 1 {
             new_layout.mirror_offsets(self.margin_left, available_width);
         }
 
@@ -22672,11 +22750,34 @@ where
     }
 
     fn current_column_top(&self) -> f64 {
-        let page_top = self.effective_body_top() + self.current_page_valign_offset();
+        let page_top = self.effective_body_top();
+        let page_top = self
+            .current_vertical_band()
+            .map_or(page_top, |(top, _)| page_top.max(top))
+            + self.current_page_valign_offset();
         self.column_layout
             .section_top
             .filter(|(page, _)| *page == self.current_page_number)
             .map_or(page_top, |(_, top)| top.max(page_top))
+    }
+
+    fn current_column_bottom(&self) -> f64 {
+        let bottom = self.effective_body_bottom();
+        self.current_vertical_band()
+            .map_or(bottom, |(_, limit)| bottom.min(limit))
+    }
+
+    fn current_vertical_band(&self) -> Option<(f64, f64)> {
+        if self.rendering_header_footer_story
+            || self.rendering_note_story
+            || self.paragraph_frame_column.is_some()
+        {
+            return None;
+        }
+        self.column_layout
+            .vertical_bands
+            .get(self.column_index)
+            .copied()
     }
 
     fn current_column_x(&self) -> f64 {
@@ -22732,7 +22833,7 @@ where
             return Ok(());
         }
 
-        let bottom_limit = self.effective_body_bottom();
+        let bottom_limit = self.current_column_bottom();
         // The aligned repaint shifts visible body lines. An empty section
         // mark excluded from that alignment must still fit as in the
         // unaligned pass, or it can insert a page before the section break.
@@ -42267,7 +42368,42 @@ where
         pending_numbering: Option<&PendingNumberingRender>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
-        let body_top = self.vertical_line_top(direction);
+        let breaks = [PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR];
+        let uses_bands = direction == TextDirection::TbRl
+            && self.current_vertical_band().is_some()
+            && self.vertical_footnote_extent.is_none();
+        if uses_bands && !self.measuring_keep_next && text.contains(breaks) {
+            use jade_docx_layout::line_wrap::run_styles_for_text_range;
+
+            let mut start = 0;
+            let mut numbering = pending_numbering;
+            for (end, marker) in text
+                .match_indices(breaks)
+                .chain(std::iter::once((text.len(), "")))
+            {
+                if start < end {
+                    self.render_text_line_with_direction(
+                        paragraph_index,
+                        base_offset + start,
+                        &text[start..end],
+                        base_x,
+                        paragraph_style,
+                        &run_styles_for_text_range(run_styles, start, end),
+                        line_height,
+                        direction,
+                        numbering.take(),
+                        commands_out,
+                    )?;
+                }
+                match marker.chars().next() {
+                    Some(PAGE_BREAK_CHAR) => self.force_page_break()?,
+                    Some(jade_docx_reader::COLUMN_BREAK_CHAR) => self.force_column_break()?,
+                    _ => {}
+                }
+                start = end + marker.len();
+            }
+            return Ok(());
+        }
         let (leading_indent, trailing_indent) = if direction == TextDirection::TbRl {
             (
                 base_x - self.current_column_x(),
@@ -42276,11 +42412,13 @@ where
         } else {
             (0.0, 0.0)
         };
-        let column_top = body_top + leading_indent;
-        let column_bottom = self
-            .vertical_footnote_extent
-            .map_or_else(|| self.effective_body_bottom(), |(_, bottom)| bottom);
-        let column_length = (column_bottom - trailing_indent - column_top).max(line_height);
+        let writing_length = |renderer: &Self| {
+            let top = renderer.vertical_line_top(direction) + leading_indent;
+            let bottom = renderer
+                .vertical_footnote_extent
+                .map_or_else(|| renderer.current_column_bottom(), |(_, bottom)| bottom);
+            (bottom - trailing_indent - top).max(line_height)
+        };
         if text.is_empty() {
             // An empty paragraph still takes a column, as an empty line does.
             if !self.measuring_keep_next {
@@ -42296,104 +42434,157 @@ where
 
         let column_right = self.current_column_x() + self.current_column_width();
         let available_width = (column_right - base_x).max(1.0);
-        let paragraph_layout = match direction {
-            TextDirection::TbRl
-            | TextDirection::TbRlV
-            | TextDirection::BtLr
-            | TextDirection::BtLrV
-            | TextDirection::TbLrV => table_layout_vertical_paragraph(
-                self,
-                text,
-                run_styles,
-                direction,
-                Some(column_length),
-                line_height,
-                paragraph_style
-                    .doc_grid_snap_to_chars
-                    .then(|| paragraph_style.doc_grid_char_space_px.unwrap_or(0.0)),
-            )?,
-            _ => {
-                let canvas = self.host.painter();
-                table_layout_paragraph(
-                    &canvas,
-                    text,
-                    available_width,
-                    line_height,
-                    Some(direction),
-                    None,
-                    &[],
-                )?
-            }
-        };
-        #[cfg(all(debug_assertions, target_arch = "wasm32"))]
-        web_sys::console::log_1(&JsValue::from_str(&format!(
-            "vertical layout: lines={}, columns={}, entries={}, text={}",
-            paragraph_layout.line_count(),
-            paragraph_layout.column_count(),
-            paragraph_layout.vertical_line_count(),
-            text
-        )));
-
-        if self.measuring_keep_next {
-            return Ok(());
-        }
         let align = Self::paragraph_table_align(paragraph_style, direction);
         let exact_pitch = paragraph_style.exact_line_spacing
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let grid_pitch = self.vertical_section_grid_pitch(paragraph_style);
-        let pitch_for = |column| {
-            if exact_pitch {
-                line_height.max(1.0)
-            } else {
-                let natural_pitch =
-                    paragraph_layout.vertical_section_column_pitch(column, line_height);
-                grid_pitch.map_or(natural_pitch, |pitch| {
-                    (natural_pitch / pitch).ceil() * pitch
-                })
-            }
+        let required_length = leading_indent + trailing_indent.max(0.0) + line_height;
+        let band_is_too_short = |renderer: &Self| {
+            uses_bands
+                && !renderer.measuring_keep_next
+                && renderer
+                    .current_vertical_band()
+                    .is_some_and(|(top, bottom)| bottom - top < required_length)
+                && renderer
+                    .column_layout
+                    .vertical_bands
+                    .iter()
+                    .any(|(top, bottom)| bottom - top >= required_length)
         };
-        let total = paragraph_layout.vertical_columns().max(1);
-        let mut drawn = 0;
         let mut numbering = pending_numbering;
-        while drawn < total {
-            // As many of the paragraph's columns as the page still has room
-            // for; the rest go on the next page.
-            let pitch = pitch_for(drawn);
-            let same_pitch_count = (drawn + 1..total)
-                .take_while(|&column| (pitch_for(column) - pitch).abs() < 1e-6)
-                .count()
-                + 1;
-            let (x, count) = self.place_vertical_columns(direction, pitch, same_pitch_count)?;
-            if let Some(numbering) = numbering.take() {
-                let baseline = column_top + line_height;
-                self.draw_pending_numbering_marker(
-                    numbering,
-                    baseline,
-                    line_height,
-                    Some(paragraph_style),
-                    commands_out,
-                )?;
+        let mut offset = 0usize;
+        'rewrap: loop {
+            // A large authored indent can leave an unequal band with no room
+            // for even the first glyph. Continue in a band that can hold it.
+            while band_is_too_short(self) {
+                self.force_column_break()?;
             }
-            let part =
-                paragraph_layout.with_vertical_columns(drawn..drawn + count, pitch, exact_pitch);
-            let top = self.vertical_line_top(direction) + leading_indent;
-            self.render_vertical_paragraph(
-                &part,
-                paragraph_index,
-                direction,
-                align,
-                x,
-                top,
-                pitch * count as f64,
-                0.0,
-                line_height,
-                base_offset,
-                "auto",
-                &[],
-                true,
-            )?;
-            drawn += count;
+            let column_length = writing_length(self);
+            let adjusted_styles;
+            let styles = if offset == 0 {
+                run_styles
+            } else {
+                adjusted_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
+                    run_styles,
+                    offset,
+                    text.len(),
+                );
+                &adjusted_styles
+            };
+            let paragraph_layout = match direction {
+                TextDirection::TbRl
+                | TextDirection::TbRlV
+                | TextDirection::BtLr
+                | TextDirection::BtLrV
+                | TextDirection::TbLrV => table_layout_vertical_paragraph(
+                    self,
+                    &text[offset..],
+                    styles,
+                    direction,
+                    Some(column_length),
+                    line_height,
+                    paragraph_style
+                        .doc_grid_snap_to_chars
+                        .then(|| paragraph_style.doc_grid_char_space_px.unwrap_or(0.0)),
+                )?,
+                _ => {
+                    let canvas = self.host.painter();
+                    table_layout_paragraph(
+                        &canvas,
+                        text,
+                        available_width,
+                        line_height,
+                        Some(direction),
+                        None,
+                        &[],
+                    )?
+                }
+            };
+            #[cfg(all(debug_assertions, target_arch = "wasm32"))]
+            web_sys::console::log_1(&JsValue::from_str(&format!(
+                "vertical layout: lines={}, columns={}, entries={}, text={}",
+                paragraph_layout.line_count(),
+                paragraph_layout.column_count(),
+                paragraph_layout.vertical_line_count(),
+                &text[offset..]
+            )));
+
+            if self.measuring_keep_next {
+                return Ok(());
+            }
+            let pitch_for = |column| {
+                if exact_pitch {
+                    line_height.max(1.0)
+                } else {
+                    let natural_pitch =
+                        paragraph_layout.vertical_section_column_pitch(column, line_height);
+                    grid_pitch.map_or(natural_pitch, |pitch| {
+                        (natural_pitch / pitch).ceil() * pitch
+                    })
+                }
+            };
+            let total = paragraph_layout.vertical_columns().max(1);
+            let mut drawn = 0;
+            while drawn < total {
+                // Batch consecutive lines at the same pitch until the current band fills.
+                let pitch = pitch_for(drawn);
+                let same_pitch_count = (drawn + 1..total)
+                    .take_while(|&column| (pitch_for(column) - pitch).abs() < 1e-6)
+                    .count()
+                    + 1;
+                let previous_band = (self.current_page_number, self.column_index);
+                let (x, count) = self.place_vertical_columns(direction, pitch, same_pitch_count)?;
+                let rewrap_start = if uses_bands
+                    && previous_band != (self.current_page_number, self.column_index)
+                    && (band_is_too_short(self)
+                        || (writing_length(self) - column_length).abs() > 0.01)
+                {
+                    paragraph_layout
+                        .vertical_column_start(drawn)
+                        .filter(|start| offset + start < text.len())
+                } else {
+                    None
+                };
+                if let Some(start) = rewrap_start {
+                    // Restore the new band's right edge before measuring the remaining text.
+                    self.vertical_flow = Some((self.current_page_number, x + pitch * count as f64));
+                    offset += start;
+                    continue 'rewrap;
+                }
+                let top = self.vertical_line_top(direction) + leading_indent;
+                if let Some(numbering) = numbering.take() {
+                    self.draw_pending_numbering_marker(
+                        numbering,
+                        top + line_height,
+                        line_height,
+                        Some(paragraph_style),
+                        commands_out,
+                    )?;
+                }
+                let part = paragraph_layout.with_vertical_columns(
+                    drawn..drawn + count,
+                    pitch,
+                    exact_pitch,
+                );
+                self.render_vertical_paragraph(
+                    &part,
+                    paragraph_index,
+                    direction,
+                    align,
+                    x,
+                    top,
+                    pitch * count as f64,
+                    0.0,
+                    line_height,
+                    base_offset + offset,
+                    "auto",
+                    &[],
+                    true,
+                )?;
+                drawn += count;
+            }
+            break;
         }
         self.current_y = self.vertical_line_top(direction);
         self.last_line_baseline = self.current_y;
@@ -42414,12 +42605,17 @@ where
     }
 
     fn vertical_body_line_top(&self) -> f64 {
-        let top = self.effective_body_top() + self.current_page_valign_offset();
-        if self.pageless_mode || self.column_layout.count() != 1 {
+        let top = self.current_column_top();
+        if self.pageless_mode {
             return top;
         }
         // A horizontal table extending across the vertical text area starts
         // a new band for the body and footnotes below its bottom edge.
+        let right_edge = self
+            .vertical_flow
+            .filter(|(page, _)| *page == self.current_page_number)
+            .map_or(self.page_width - self.margin_right, |(_, edge)| edge);
+        let bottom = self.current_column_bottom();
         self.table_row_handles
             .iter()
             .rev()
@@ -42427,8 +42623,8 @@ where
             .find(|handle| {
                 handle.kind == TableRowResizeHandleKind::TableBottomEdge
                     && handle.left < self.margin_left
-                    && handle.right >= self.page_width - self.margin_right - 1.0
-                    && handle.y < self.page_offset_y + self.page_height
+                    && handle.right >= right_edge - 1.0
+                    && handle.y < self.page_offset_y + bottom
             })
             .map_or(top, |handle| (handle.y - self.page_offset_y).max(top))
     }
@@ -42499,7 +42695,14 @@ where
                 // Note measurement can exhaust a set of vertical columns
                 // without advancing the document page being measured.
                 if !self.measuring_notes {
-                    self.force_page_break()?;
+                    if direction == TextDirection::TbRl
+                        && self.current_vertical_band().is_some()
+                        && self.vertical_footnote_extent.is_none()
+                    {
+                        self.force_column_break()?;
+                    } else {
+                        self.force_page_break()?;
+                    }
                 }
                 self.vertical_flow = None;
                 continue;
@@ -81041,6 +81244,157 @@ mod tests {
         let right_margin = renderer.page_width - renderer.margin_right;
         assert!(painted[0].1 > right_margin - points_to_px(24.0), "{painted:?}");
         assert_eq!(renderer.column_layout.count(), 2);
+    }
+
+    #[test]
+    fn vertical_column_break_starts_a_lower_band_at_the_same_right_edge() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:r><w:t>甲</w:t><w:br w:type="column"/><w:t>乙</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/><w:cols w:num="2"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
+
+        let painted = painted_at(&painter.ops(), &["甲", "乙"]);
+        assert_eq!(painted.len(), 2, "{painted:?}");
+        assert!((painted[0].1 - painted[1].1).abs() < 0.5, "{painted:?}");
+        assert!(
+            painted[1].2 - painted[0].2 > renderer.page_height / 3.0,
+            "{painted:?}"
+        );
+        assert_eq!(renderer.current_page_number, 1);
+    }
+
+    #[test]
+    fn vertical_body_rewraps_at_the_longer_band() {
+        let content = format!("{}了", "甲".repeat(73));
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:r><w:t>{content}</w:t></w:r></w:p>
+                <w:sectPr>
+                    <w:pgSz w:w="1200" w:h="8000"/>
+                    <w:pgMar w:left="100" w:right="100" w:top="100" w:bottom="100"/>
+                    <w:textDirection w:val="tbRl"/>
+                    <w:cols w:num="2" w:equalWidth="0">
+                        <w:col w:w="1800" w:space="120"/><w:col w:w="5000"/>
+                    </w:cols>
+                </w:sectPr>
+            </w:body></w:document>"#
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
+
+        let painted = painted_at(&painter.ops(), &["甲", "了"]);
+        assert_eq!(painted.len(), 74);
+        assert_eq!(painted.last().unwrap().0, "了");
+        assert_eq!(renderer.current_page_number, 1);
+        assert!(
+            painted.iter().any(|glyph| glyph.2 > points_to_px(220.0)),
+            "{painted:?}"
+        );
+        let offsets: Vec<_> = renderer.selection.paragraphs()[0]
+            .lines
+            .iter()
+            .flat_map(|line| line.fragments.iter().map(|fragment| fragment.start))
+            .collect();
+        assert_eq!(
+            offsets,
+            content
+                .char_indices()
+                .map(|(start, _)| start)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn vertical_body_skips_a_band_shorter_than_the_paragraph_indent() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:ind w:left="2500"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>
+                <w:sectPr>
+                    <w:pgSz w:w="5000" w:h="8000"/>
+                    <w:pgMar w:left="100" w:right="100" w:top="100" w:bottom="100"/>
+                    <w:textDirection w:val="tbRl"/>
+                    <w:cols w:num="2" w:equalWidth="0">
+                        <w:col w:w="1800" w:space="120"/><w:col w:w="5000"/>
+                    </w:cols>
+                </w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let (mut renderer, painter) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer.render(&document, &options_for_seek_tests()).unwrap();
+
+        let painted = painted_at(&painter.ops(), &["甲"]);
+        assert_eq!(painted.len(), 1);
+        assert_eq!(renderer.current_page_number, 1);
+        assert_eq!(renderer.column_index, 1);
+        assert!(painted[0].2 >= points_to_px((100.0 + 1800.0 + 120.0 + 2500.0) / 20.0));
+        assert!(painted[0].2 < renderer.page_height);
+    }
+
+    #[test]
+    fn horizontal_table_in_vertical_section_keeps_rows_contiguous_across_bands() {
+        let rows = (1..=12)
+            .map(|number| {
+                format!(
+                    r#"
+            <w:tr><w:trPr><w:trHeight w:val="250" w:hRule="exact"/><w:cantSplit/></w:trPr>
+                <w:tc><w:p><w:r><w:t>項目{number}</w:t></w:r></w:p></w:tc>
+            </w:tr>"#
+                )
+            })
+            .collect::<String>();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr>
+                <w:tblGrid><w:gridCol w:w="1400"/></w:tblGrid>{rows}
+            </w:tbl><w:sectPr>
+                <w:pgSz w:w="5000" w:h="4000"/>
+                <w:pgMar w:left="100" w:right="100" w:top="100" w:bottom="100"/>
+                <w:textDirection w:val="tbRl"/><w:cols w:num="2" w:space="100"/>
+            </w:sectPr></w:body></w:document>"#
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap();
+        let (mut renderer, _) = recording_renderer();
+        renderer.pageless_mode = false;
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
+
+        assert_eq!(renderer.current_page_number, 1);
+        let rows = renderer.selection.paragraphs();
+        let first = rows.iter().find(|row| row.text == "項目1").unwrap();
+        let second = rows.iter().find(|row| row.text == "項目2").unwrap();
+        let before_boundary = rows.iter().find(|row| row.text == "項目7").unwrap();
+        let later = rows.iter().find(|row| row.text == "項目8").unwrap();
+        let last = rows.iter().find(|row| row.text == "項目12").unwrap();
+        assert!((first.lines[0].start_x - later.lines[0].start_x).abs() < 0.5);
+        assert!(last.lines[0].top > renderer.page_height / 2.0);
+        let row_pitch = second.lines[0].top - first.lines[0].top;
+        let boundary_pitch = later.lines[0].top - before_boundary.lines[0].top;
+        assert!(
+            (boundary_pitch - row_pitch).abs() < 0.5,
+            "row pitch {row_pitch}, across-band row pitch {boundary_pitch}"
+        );
     }
 
     #[test]
