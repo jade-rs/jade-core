@@ -52,15 +52,9 @@ impl Ord for CalcResult {
     // ..., -2, -1, 0, 1, 2, ..., A-Z, FALSE, TRUE, empty;
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-                if (value2 - value1).abs() < f64::EPSILON {
-                    return Ordering::Equal;
-                }
-                if value1 < value2 {
-                    return Ordering::Less;
-                }
-                Ordering::Greater
-            }
+            (CalcResult::Number(value1), CalcResult::Number(value2)) => value1
+                .partial_cmp(value2)
+                .unwrap_or_else(|| value1.total_cmp(value2)),
             (CalcResult::Number(_value1), CalcResult::String(_value2)) => Ordering::Less,
             (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => Ordering::Less,
             (CalcResult::String(value1), CalcResult::String(value2)) => {

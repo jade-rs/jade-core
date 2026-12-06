@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::{calc_result::CalcResult, expressions::types::CellReferenceIndex, model::Model};
 
-use super::util::compare_values;
+use super::util::compare_lookup_values;
 
 // NOTE: We don't know how Excel exactly implements binary search internally.
 // This means that if the values on the lookup range are not in order our results and Excel's will differ
@@ -181,7 +181,7 @@ pub(crate) fn binary_search_on_array(target: &CalcResult, array: &[CalcResult]) 
     let mut r = array.len();
     while l < r {
         let m = (l + r) / 2;
-        match compare_values(&array[m], target) {
+        match compare_lookup_values(&array[m], target) {
             -1 => {
                 l = m + 1;
             }
