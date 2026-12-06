@@ -255,6 +255,15 @@ impl<'a> Model<'a> {
     // At the moment IronCalc does not support references with multiple areas,
     // so area_num = 1 (or missing).
     pub(crate) fn fn_index(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.index(args, cell, false)
+    }
+
+    pub(crate) fn index(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
         if !(2..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
@@ -312,7 +321,12 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        match self.evaluate_node_in_context(&args[0], cell) {
+        let source = if preserve_reference {
+            self.evaluate_node_with_reference(&args[0], cell)
+        } else {
+            self.evaluate_node_in_context(&args[0], cell)
+        };
+        match source {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
                 let (row_eff, col_eff) =
@@ -337,7 +351,7 @@ impl<'a> Model<'a> {
                     let c = left.column + col_eff as i32 - 1;
                     (c, c)
                 };
-                if row_start == row_end && col_start == col_end {
+                if !preserve_reference && row_start == row_end && col_start == col_end {
                     self.evaluate_cell(CellReferenceIndex {
                         sheet: left.sheet,
                         row: row_start,

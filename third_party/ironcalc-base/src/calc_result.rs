@@ -29,6 +29,13 @@ pub(crate) enum CalcResult {
 }
 
 impl CalcResult {
+    pub fn from_number(value: f64, origin: CellReferenceIndex) -> CalcResult {
+        if !value.is_finite() {
+            return Self::new_error(Error::NUM, origin, "Numeric result out of range".into());
+        }
+        Self::Number(if value.is_subnormal() { 0.0 } else { value })
+    }
+
     pub fn new_error(error: Error, origin: CellReferenceIndex, message: String) -> CalcResult {
         CalcResult::Error {
             error,
