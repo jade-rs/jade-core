@@ -23,7 +23,10 @@ pub fn check_array_size(rows: usize, columns: usize) -> Option<(Error, String)> 
     check_array_element_count(rows, columns)
 }
 
-pub(super) fn check_array_element_count(rows: usize, columns: usize) -> Option<(Error, String)> {
+pub(in crate::functions) fn check_array_element_count(
+    rows: usize,
+    columns: usize,
+) -> Option<(Error, String)> {
     // If rows * columns exceeds MAX_SIZE, return #VALUE!
     // Otherwise this would be an easy way to crash the program by trying to create a huge array.
     // NB: This is a limitation of IronCalc

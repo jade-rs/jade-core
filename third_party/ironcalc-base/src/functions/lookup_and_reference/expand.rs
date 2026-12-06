@@ -2,13 +2,13 @@ use super::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult,
     cast::calc_result_to_array_node,
-    constants::{LAST_COLUMN, LAST_ROW},
+    constants::LAST_ROW,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
         types::CellReferenceIndex,
     },
-    functions::check_array_size,
+    functions::math_and_trigonometry::array_size::check_array_element_count,
     model::Model,
 };
 
@@ -60,13 +60,6 @@ impl<'a> Model<'a> {
                         "Expanded array is too large".into(),
                     );
                 }
-                if columns > LAST_COLUMN as usize {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Expanded array is too wide".into(),
-                    );
-                }
                 let pad = match &pad {
                     Ok(pad) => pad,
                     Err(error) => return error.clone(),
@@ -81,7 +74,7 @@ impl<'a> Model<'a> {
         let (Ok(mut data), Ok(pad), Some((rows, columns))) = (data, pad, scalar_dimensions) else {
             return first;
         };
-        if let Some((error, message)) = check_array_size(rows, columns) {
+        if let Some((error, message)) = check_array_element_count(rows, columns) {
             return CalcResult::new_error(error, cell, message);
         }
 
