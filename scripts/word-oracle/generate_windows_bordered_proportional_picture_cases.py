@@ -348,6 +348,18 @@ def mixed_picture_keep_text_prefix_variants():
         yield (name, f'{base}-{setting}-page-153', mode, height), where, kinds
 
 
+def picture_separated_widow_off_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('widow-off', base, 'box'), ('widow-off', base, 'join-after'))
+    placements = (('leading', 'between'), ('between', 'closing'))
+    layouts = (('equal', 168), ('stepped', 188))
+    for (setting, seed, mode), positions, (layout, height), kinds in product(
+        profiles, placements, layouts, (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture', layout, setting, mode, *positions, *kinds, str(height)))
+        yield (name, seed, mode, height), layout, tuple(zip(positions, kinds)), setting == 'widow-off'
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
