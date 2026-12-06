@@ -493,6 +493,13 @@ fn windows_excel_pivotby_multivalue_sort() {
     ));
 }
 
+#[test]
+fn windows_excel_pivotby_subtotals() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pivotby-subtotals.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

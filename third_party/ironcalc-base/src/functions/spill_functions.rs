@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -1049,18 +1050,106 @@ fn distinct_keys(fields: &[Vec<ArrayNode>], rows: &[usize]) -> Vec<(Vec<ArrayNod
     keys
 }
 
-fn sort_keys(keys: &mut [(Vec<ArrayNode>, Vec<usize>)], order: i64, cell: CellReferenceIndex) {
+fn sort_keys(
+    keys: &mut [(Vec<ArrayNode>, Vec<usize>)],
+    order: i64,
+    total_depth: i64,
+    cell: CellReferenceIndex,
+) {
     if order == 0 {
         return;
     }
-    let ascending = order > 0;
+    let direction_field = order.unsigned_abs();
     keys.sort_by(|a, b| {
+        let descending_field = (total_depth.unsigned_abs() > 1
+            && direction_field <= a.0.len() as u64)
+            .then_some(direction_field);
         a.0.iter()
             .zip(&b.0)
-            .map(|(x, y)| sort_key_cmp(x, y, ascending, cell))
+            .enumerate()
+            .map(|(index, (x, y))| {
+                let ascending =
+                    order > 0 || descending_field.is_some_and(|field| field != index as u64 + 1);
+                sort_key_cmp(x, y, ascending, cell)
+            })
             .find(|ordering| *ordering != Ordering::Equal)
             .unwrap_or(Ordering::Equal)
     });
+}
+
+struct PivotAxisGroup<'a> {
+    depth: usize,
+    rows: Cow<'a, [usize]>,
+}
+
+fn pivot_axis_groups<'a>(
+    keys: &'a [(Vec<ArrayNode>, Vec<usize>)],
+    all_rows: &'a [usize],
+    depth: usize,
+    total_depth: i64,
+) -> Vec<PivotAxisGroup<'a>> {
+    let levels = (total_depth.unsigned_abs() as usize).saturating_sub(1);
+    let prefixes: Vec<_> = if levels == 0 {
+        Vec::new()
+    } else {
+        keys.iter()
+            .map(|(key, _)| row_key(&key[..levels]))
+            .collect()
+    };
+    let shares_prefix =
+        |a: usize, b: usize, level: usize| prefixes[a][..level] == prefixes[b][..level];
+    let grand = || PivotAxisGroup {
+        depth: 0,
+        rows: Cow::Borrowed(all_rows),
+    };
+    let subtotal = |first: usize, end: usize, level: usize| {
+        let mut rows: Vec<_> = keys[first..end]
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        // Field sort changes group order. Reducers receive the source order.
+        rows.sort_unstable();
+        PivotAxisGroup {
+            depth: level,
+            rows: Cow::Owned(rows),
+        }
+    };
+
+    let mut groups = Vec::with_capacity(keys.len() + usize::from(total_depth != 0));
+    if total_depth < 0 {
+        groups.push(grand());
+    }
+    for (index, (_, rows)) in keys.iter().enumerate() {
+        if total_depth < 0 {
+            for level in 1..=levels {
+                if index == 0 || !shares_prefix(index - 1, index, level) {
+                    let end = (index + 1..keys.len())
+                        .find(|next| !shares_prefix(index, *next, level))
+                        .unwrap_or(keys.len());
+                    groups.push(subtotal(index, end, level));
+                }
+            }
+        }
+        groups.push(PivotAxisGroup {
+            depth,
+            rows: Cow::Borrowed(rows),
+        });
+        if total_depth > 0 {
+            for level in (1..=levels).rev() {
+                if index + 1 == keys.len() || !shares_prefix(index, index + 1, level) {
+                    let first = (0..index)
+                        .rev()
+                        .find(|previous| !shares_prefix(index, *previous, level))
+                        .map_or(0, |previous| previous + 1);
+                    groups.push(subtotal(first, index + 1, level));
+                }
+            }
+        }
+    }
+    if total_depth > 0 {
+        groups.push(grand());
+    }
+    groups
 }
 
 fn sort_keys_by_total(
@@ -1105,7 +1194,8 @@ impl<'a> Model<'a> {
     ///   * function             – a LAMBDA, or a function by name, as `SUM`
     ///   * field_headers        – inferred from the first value column;
     ///     0 none, 1 headers not shown, 3 shown
-    ///   * row/col_total_depth  – 1 totals after (default), 0 none, -1 before
+    ///   * row/col_total_depth  – 0 none, 1 totals only (default), 2 or more
+    ///     for subtotals. Positive puts totals after, negative before.
     ///   * row/col_sort_order   – 1 ascending (default), -1 descending
     ///   * filter_array         – TRUE for the rows to take
     ///   * relative_to          – what a function of two arguments (as
@@ -1152,19 +1242,17 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             },
         };
-        let mut read = |index: usize, default: i64| -> Result<i64, CalcResult> {
+        let mut read = |index: usize, default: f64| -> Result<f64, CalcResult> {
             if index >= args.len() {
                 return Ok(default);
             }
             match self.evaluate_node_in_context(&args[index], cell) {
                 CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(default),
-                _ => self
-                    .get_number(&args[index], cell)
-                    .map(|n| n.trunc() as i64),
+                _ => self.get_number(&args[index], cell),
             }
         };
         let (row_total, row_sort, col_total, col_sort) =
-            match (read(5, 1), read(6, 1), read(7, 1), read(8, 1)) {
+            match (read(5, 1.0), read(6, 1.0), read(7, 1.0), read(8, 1.0)) {
                 (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
                 (Err(error), ..)
                 | (_, Err(error), ..)
@@ -1207,12 +1295,24 @@ impl<'a> Model<'a> {
         let key_width = fields[0].len();
         let depth = columns[0].len();
         let value_width = values[0].len();
+        let valid_total_depth =
+            |total: f64, width: usize| total.fract() == 0.0 && total.abs() <= width as f64;
+        if !valid_total_depth(row_total, key_width) || !valid_total_depth(col_total, depth) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "total_depth is not valid for these fields".to_string(),
+            );
+        }
+        let (row_total, col_total) = (row_total as i64, col_total as i64);
+        let (row_sort, col_sort) = (row_sort.trunc() as i64, col_sort.trunc() as i64);
         let single_field_axes = key_width == 1 && depth == 1;
         let row_sort_field = row_sort.unsigned_abs();
         let col_sort_field = col_sort.unsigned_abs();
-        if single_field_axes
-            && (!(1..=value_width as u64 + 1).contains(&row_sort_field)
-                || !(1..=2).contains(&col_sort_field))
+        if ((single_field_axes || row_total.unsigned_abs() > 1)
+            && !(1..=(key_width + value_width) as u64).contains(&row_sort_field))
+            || ((single_field_axes || col_total.unsigned_abs() > 1)
+                && !(1..=depth as u64 + 1).contains(&col_sort_field))
         {
             return CalcResult::new_error(
                 Error::VALUE,
@@ -1239,42 +1339,42 @@ impl<'a> Model<'a> {
                 model.groupby_apply(&args[3], pick(rows), pick(relative), cell)
             };
         let both = |a: &[usize], b: &[usize]| -> Vec<usize> {
-            a.iter().copied().filter(|row| b.contains(row)).collect()
-        };
-        let parent_key = |fields: &[Vec<ArrayNode>], row: usize| {
-            let key = &fields[row];
-            row_key(&key[..key.len().saturating_sub(1)])
+            a.iter()
+                .copied()
+                .filter(|row| b.binary_search(row).is_ok())
+                .collect()
         };
         let parent_fields = match relative_to {
-            3 => Some(&columns),
-            4 => Some(&fields),
+            3 => Some((&columns, depth, col_total)),
+            4 => Some((&fields, key_width, row_total)),
             _ => None,
         };
         let mut parent_groups = HashMap::<_, Vec<usize>>::new();
-        if let Some(parent_fields) = parent_fields {
-            for &row in &taken {
-                parent_groups
-                    .entry(parent_key(parent_fields, row))
-                    .or_default()
-                    .push(row);
+        if let Some((parent_fields, width, total)) = parent_fields {
+            let subtotal_levels = (total.unsigned_abs() as usize).saturating_sub(1);
+            let parent_depths = (1..subtotal_levels).chain((1 < width).then(|| width - 1));
+            for level in parent_depths {
+                for &row in &taken {
+                    parent_groups
+                        .entry(row_key(&parent_fields[row][..level]))
+                        .or_default()
+                        .push(row);
+                }
             }
         }
-        let relative_rows = |group: Option<&[usize]>, column: Option<&[usize]>| {
-            let rows = group.unwrap_or(&taken);
-            match (relative_to, column) {
-                (0, Some(column_rows)) => column_rows.to_vec(),
-                (1, _) => rows.to_vec(),
-                (3, Some(column_rows)) => {
-                    let parent = &parent_groups[&parent_key(&columns, column_rows[0])];
-                    both(rows, parent)
-                }
-                (3, None) => rows.to_vec(),
-                (4, column) => {
-                    let parent = group.map_or(taken.as_slice(), |rows| {
-                        parent_groups[&parent_key(&fields, rows[0])].as_slice()
-                    });
-                    column.map_or_else(|| parent.to_vec(), |column| both(parent, column))
-                }
+        let parent_rows = |axis: &[Vec<ArrayNode>], depth: usize, rows: &[usize]| {
+            if depth <= 1 {
+                taken.as_slice()
+            } else {
+                parent_groups[&row_key(&axis[rows[0]][..depth - 1])].as_slice()
+            }
+        };
+        let relative_rows = |row_depth: usize, rows: &[usize], col_depth: usize, cols: &[usize]| {
+            match relative_to {
+                0 => cols.to_vec(),
+                1 => rows.to_vec(),
+                3 => both(rows, parent_rows(&columns, col_depth, cols)),
+                4 => both(parent_rows(&fields, row_depth, rows), cols),
                 _ => taken.clone(),
             }
         };
@@ -1282,36 +1382,29 @@ impl<'a> Model<'a> {
             // When there is no column of row totals, Excel falls back to
             // ascending row keys for either direction of a value sort.
             if col_total == 0 {
-                sort_keys(&mut row_keys, 1, cell);
+                sort_keys(&mut row_keys, 1, row_total, cell);
             } else {
                 sort_keys_by_total(&mut row_keys, row_sort > 0, cell, |rows| {
                     aggregate_value(
                         self,
                         rows,
-                        &relative_rows(Some(rows), None),
+                        &relative_rows(key_width, rows, 0, &taken),
                         row_sort_field as usize - 2,
                     )
                 });
             }
         } else {
-            sort_keys(&mut row_keys, row_sort, cell);
+            sort_keys(&mut row_keys, row_sort, row_total, cell);
         }
         if single_field_axes && col_sort_field == 2 {
             sort_keys_by_total(&mut col_keys, col_sort > 0, cell, |columns| {
-                aggregate_value(self, columns, &relative_rows(None, Some(columns)), 0)
+                aggregate_value(self, columns, &relative_rows(0, &taken, depth, columns), 0)
             });
         } else {
-            sort_keys(&mut col_keys, col_sort, cell);
+            sort_keys(&mut col_keys, col_sort, col_total, cell);
         }
-        // The columns across: each column key (and the total) times each
-        // value column.
-        let mut across: Vec<Option<&[usize]>> =
-            col_keys.iter().map(|(_, rows)| Some(&rows[..])).collect();
-        if col_total < 0 {
-            across.insert(0, None);
-        } else if col_total > 0 {
-            across.push(None);
-        }
+        let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
+        let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
 
         let show_headers = headers == 3;
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
@@ -1324,7 +1417,10 @@ impl<'a> Model<'a> {
                 Ok(names) => ArrayNode::String(names.join(", ")),
                 Err(error) => ArrayNode::Error(error),
             };
-            let preceding_totals = across.iter().take_while(|column| column.is_none()).count();
+            let preceding_totals = across
+                .iter()
+                .take_while(|column| column.depth < depth)
+                .count();
             let mut row = vec![blank(); key_width + preceding_totals * value_width];
             row.push(title);
             row.resize(key_width + across.len() * value_width, blank());
@@ -1333,10 +1429,12 @@ impl<'a> Model<'a> {
         for level in 0..depth {
             let mut row = vec![blank(); key_width];
             for column in &across {
-                let label = match column {
-                    Some(rows) => columns[rows[0]][level].clone(),
-                    None if level == 0 => ArrayNode::String("Total".to_string()),
-                    None => blank(),
+                let label = if level < column.depth {
+                    columns[column.rows[0]][level].clone()
+                } else if level == 0 {
+                    ArrayNode::String("Total".to_string())
+                } else {
+                    blank()
                 };
                 row.extend(std::iter::repeat_n(label, value_width));
             }
@@ -1349,37 +1447,32 @@ impl<'a> Model<'a> {
             }
             out.push(row);
         }
-        let mut body: Vec<Vec<ArrayNode>> = Vec::new();
-        let line = |model: &mut Self, label: Vec<ArrayNode>, group: Option<&[usize]>| {
-            let rows = group.unwrap_or(&taken);
-            let mut row = label;
+        for group in &down {
+            let mut row = if group.depth == 0 {
+                vec![ArrayNode::String("Total".to_string())]
+            } else {
+                fields[group.rows[0]][..group.depth].to_vec()
+            };
+            row.resize(key_width, blank());
             for column in &across {
-                let cells = match column {
-                    Some(column_rows) => both(rows, column_rows),
-                    None => rows.to_vec(),
+                // Each row subtotal can show all measures. Across the report,
+                // Excel leaves subtotal and grand-total measures blank.
+                if value_width > 1 && column.depth < depth {
+                    row.extend(std::iter::repeat_n(blank(), value_width));
+                    continue;
+                }
+                let cells = if column.depth == 0 {
+                    group.rows.to_vec()
+                } else {
+                    both(&group.rows, &column.rows)
                 };
-                let relative = relative_rows(group, *column);
+                let relative = relative_rows(group.depth, &group.rows, column.depth, &column.rows);
                 row.extend(
-                    (0..value_width)
-                        .map(|column| aggregate_value(model, &cells, &relative, column)),
+                    (0..value_width).map(|column| aggregate_value(self, &cells, &relative, column)),
                 );
             }
-            row
-        };
-        for (key, rows) in &row_keys {
-            body.push(line(self, key.clone(), Some(rows)));
+            out.push(row);
         }
-        if row_total != 0 {
-            let mut label = vec![ArrayNode::String("Total".to_string())];
-            label.extend(std::iter::repeat_n(blank(), key_width - 1));
-            let total = line(self, label, None);
-            if row_total < 0 {
-                body.insert(0, total);
-            } else {
-                body.push(total);
-            }
-        }
-        out.extend(body);
         CalcResult::Array(out)
     }
 }
