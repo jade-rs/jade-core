@@ -33,6 +33,11 @@ pub(in crate::functions) enum MatchMode {
 
 struct MatchKey(CalcResult);
 
+enum VectorDialect {
+    Match,
+    Xmatch,
+}
+
 impl MatchKey {
     fn is_blank(&self) -> bool {
         matches!(self.0, CalcResult::EmptyCell | CalcResult::EmptyArg)
@@ -69,6 +74,63 @@ impl Eq for MatchKey {}
 pub(in crate::functions) struct MatchVector {
     keys: Vec<(usize, MatchKey)>,
     length: usize,
+}
+
+struct LegacyMatchVector {
+    vector: MatchVector,
+    typed_positions: Option<[Vec<usize>; 3]>,
+}
+
+impl LegacyMatchVector {
+    fn new(vector: MatchVector) -> Self {
+        Self {
+            vector,
+            typed_positions: None,
+        }
+    }
+
+    fn approximate(&mut self, lookup_value: &CalcResult, descending: bool) -> Option<usize> {
+        let kind = match_kind(lookup_value)?;
+        let keys = &self.vector.keys;
+        // Approximate MATCH searches only cells of the lookup value's type.
+        // Cache the physical ordering so broadcast lookups share the same index.
+        let positions = &self.typed_positions.get_or_insert_with(|| {
+            let mut positions = [Vec::new(), Vec::new(), Vec::new()];
+            for (position, (_, key)) in keys.iter().enumerate() {
+                if let Some(kind) = match_kind(&key.0) {
+                    positions[kind].push(position);
+                }
+            }
+            positions
+        })[kind];
+        let compare = |position: usize| compare_lookup_values(&keys[position].1 .0, lookup_value);
+        let boundary = positions.partition_point(|&position| {
+            if descending {
+                compare(position) > 0
+            } else {
+                compare(position) <= 0
+            }
+        });
+        if descending {
+            if let Some(&position) = positions.get(boundary) {
+                if compare(position) == 0 {
+                    return Some(keys[position].0);
+                }
+            }
+        }
+        boundary
+            .checked_sub(1)
+            .map(|index| keys[positions[index]].0)
+    }
+}
+
+fn match_kind(value: &CalcResult) -> Option<usize> {
+    match value {
+        CalcResult::Number(_) => Some(0),
+        CalcResult::String(_) => Some(1),
+        CalcResult::Boolean(_) => Some(2),
+        _ => None,
+    }
 }
 
 impl MatchVector {
@@ -228,6 +290,58 @@ fn linear_search(
 }
 
 impl<'a> Model<'a> {
+    /// `=MATCH(lookup_value, lookup_array, [match_type])`
+    pub(crate) fn fn_match(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if !(2..=3).contains(&args.len()) {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let mut operands = vec![args[0].clone()];
+        operands.extend_from_slice(&args[2..]);
+        let mut search_vector = None;
+        self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, _| {
+            let zero = CalcResult::Number(0.0);
+            let lookup_value = match &values[0] {
+                CalcResult::EmptyCell | CalcResult::EmptyArg => &zero,
+                error if error.is_error() => return error.clone(),
+                value => value,
+            };
+            let match_type = match values.get(1) {
+                None => 1.0,
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                },
+            };
+            let array = match search_vector.get_or_insert_with(|| {
+                let vector = model.evaluate_node_with_reference(&args[1], cell);
+                model
+                    .lookup_vector(vector, VectorDialect::Match, cell)
+                    .map(LegacyMatchVector::new)
+            }) {
+                Ok(array) => array,
+                Err(error) => return error.clone(),
+            };
+            let index = if match_type == 0.0 {
+                match find_match(
+                    lookup_value,
+                    &array.vector,
+                    SearchMode::FirstToLast,
+                    MatchMode::Wildcard,
+                    cell,
+                ) {
+                    Ok(index) => index,
+                    Err(error) => return error,
+                }
+            } else {
+                array.approximate(lookup_value, match_type < 0.0)
+            };
+            match index {
+                Some(index) => CalcResult::Number(index as f64 + 1.0),
+                None => CalcResult::new_error(Error::NA, cell, "Not found".into()),
+            }
+        })
+    }
+
     /// `=XMATCH(lookup_value, lookup_array, [match_mode], [search_mode])`
     ///
     /// Returns the relative position (1-based) of an item in a row or column array.
@@ -267,8 +381,10 @@ impl<'a> Model<'a> {
             };
 
             // The table is shared by every broadcast lookup and mode.
-            let array = match lookup_array.get_or_insert_with(|| model.xmatch_array(&args[1], cell))
-            {
+            let array = match lookup_array.get_or_insert_with(|| {
+                let vector = model.evaluate_node_in_context(&args[1], cell);
+                model.lookup_vector(vector, VectorDialect::Xmatch, cell)
+            }) {
                 Ok(array) => array,
                 Err(error) => return error.clone(),
             };
@@ -329,19 +445,23 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn xmatch_array(
+    fn lookup_vector(
         &mut self,
-        arg: &Node,
+        result: CalcResult,
+        dialect: VectorDialect,
         cell: CellReferenceIndex,
     ) -> Result<MatchVector, CalcResult> {
         let invalid_shape = || {
             CalcResult::new_error(
-                Error::VALUE,
+                match dialect {
+                    VectorDialect::Match => Error::NA,
+                    VectorDialect::Xmatch => Error::VALUE,
+                },
                 cell,
                 "lookup_array must be a single row or column".into(),
             )
         };
-        let values = match self.evaluate_node_in_context(arg, cell) {
+        let values = match result {
             CalcResult::Range { left, right } => {
                 let is_col_vec = left.column == right.column;
                 let is_row_vec = left.row == right.row;
@@ -367,7 +487,11 @@ impl<'a> Model<'a> {
             value @ (CalcResult::Number(_)
             | CalcResult::String(_)
             | CalcResult::Boolean(_)
-            | CalcResult::EmptyCell) => vec![value],
+            | CalcResult::EmptyCell)
+                if matches!(dialect, VectorDialect::Xmatch) =>
+            {
+                vec![value]
+            }
             error @ CalcResult::Error { .. } => return Err(error),
             _ => return Err(invalid_shape()),
         };

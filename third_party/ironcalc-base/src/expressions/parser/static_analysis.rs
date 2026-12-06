@@ -644,10 +644,8 @@ fn args_signature_lookup(arg_count: usize) -> Vec<Signature> {
 }
 
 fn args_signature_match(arg_count: usize) -> Vec<Signature> {
-    if arg_count == 2 {
-        vec![Signature::Vector, Signature::Vector]
-    } else if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Scalar]
+    if (2..=3).contains(&arg_count) {
+        vec![Signature::Vector; arg_count]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1727,7 +1725,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Index => static_analysis_index(args),
         Function::Indirect => static_analysis_indirect(args),
         Function::Lookup => not_implemented(args),
-        Function::Match => not_implemented(args),
+        Function::Match => scalar_argument_shapes(args.iter().take(1).chain(args.iter().skip(2))),
         Function::Offset => static_analysis_offset(args),
         Function::Row => StaticResult::Scalar,
         Function::Rows => not_implemented(args),
