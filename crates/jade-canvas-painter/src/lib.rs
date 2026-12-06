@@ -1,8 +1,8 @@
 //! Canvas backing for [`Painter`].
 //!
 //! Every method forwards straight to `CanvasRenderingContext2d` with no added
-//! logic, so routing a renderer through [`Painter`] cannot change what the
-//! browser draws. A newtype is required because both the trait and the canvas
+//! logic beyond [`canvas_font`], so routing a renderer through [`Painter`]
+//! cannot change what the browser draws. A newtype is required because both the trait and the canvas
 //! type are foreign to this crate.
 //!
 //! The crate is format-neutral on purpose: it started inside
@@ -19,6 +19,40 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::JsValue;
 use web_sys::{CanvasRenderingContext2d, ImageBitmap};
+
+/// Family appended to every font handed to the canvas, after the descriptor's
+/// own families and its generic one.
+///
+/// When none of a font's families has a glyph, Chromium searches the system
+/// for one, and on a Mac that search costs about 7–10 ms the first time a font
+/// meets such a glyph. jade sets Latin fonts against kana in
+/// `VERTICAL_METRICS_SAMPLE` ("Hgあ") and draws formatting marks (U+21B5,
+/// U+2193, U+21D3) in the run's font, so every Latin font of a document paid
+/// that search on its first measurement. On a Mac the search ends in Hiragino
+/// Sans for all of those glyphs, so naming it skips the search and draws and
+/// measures the same: widths, bounding boxes and pixels are identical (checked
+/// in Chromium for Times New Roman, Arial, Calibri, Georgia and Century). The
+/// generic family before it always resolves, so it never becomes the primary
+/// font, and where it is not installed the canvas skips it.
+const SYSTEM_FALLBACK_FAMILY: &str = "'Hiragino Sans'";
+
+/// The font string the canvas is given for `descriptor`: OpenType features
+/// dropped (a canvas rejects the whole shorthand over a token it does not
+/// know) and [`SYSTEM_FALLBACK_FAMILY`] appended.
+pub fn canvas_font(descriptor: &str) -> String {
+    let plain = jade_painter::font_features::strip(descriptor);
+    let plain = plain.trim_end();
+    if plain.is_empty() || plain.to_ascii_lowercase().contains("hiragino sans") {
+        return plain.to_string();
+    }
+    format!("{plain}, {SYSTEM_FALLBACK_FAMILY}")
+}
+
+thread_local! {
+    /// [`canvas_font`] results for the glyph-run batch, keyed by descriptor.
+    static CANVAS_FONTS: std::cell::RefCell<HashMap<Rc<str>, Rc<str>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
 
 /// Converts a painter's error into the `JsValue` the renderer reports.
 ///
@@ -198,10 +232,8 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
     }
 
     fn set_font(&self, value: &str) {
-        // A canvas rejects the whole shorthand over a token it does not know,
-        // so OpenType features are dropped here: the text is drawn plain.
-        self.ctx()
-            .set_font(&jade_painter::font_features::strip(value));
+        // OpenType features are dropped here: the text is drawn plain.
+        self.ctx().set_font(&canvas_font(value));
     }
 
     fn set_text_baseline(&self, value: &str) {
@@ -425,30 +457,69 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
         fonts: &[Rc<str>],
         y: f64,
     ) -> Result<bool, Self::Error> {
-        if fonts
-            .iter()
-            .any(|font| jade_painter::font_features::has_features(font))
-        {
-            let plain: Vec<Rc<str>> = fonts
+        // The batch sets these on the canvas itself, so they go through the
+        // same mapping as `set_font`. Mapped strings are kept, since the batch
+        // runs once per drawn line.
+        let canvas_fonts: Vec<Rc<str>> = CANVAS_FONTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            fonts
                 .iter()
-                .map(|font| Rc::from(jade_painter::font_features::strip(font).as_ref()))
-                .collect();
-            return fill_bmp_glyph_run_batch(
-                self.ctx(),
-                text,
-                x_positions,
-                font_indexes,
-                &plain,
-                y,
-            );
-        }
-        fill_bmp_glyph_run_batch(self.ctx(), text, x_positions, font_indexes, fonts, y)
+                .map(|font| {
+                    if let Some(mapped) = cache.get(font.as_ref()) {
+                        return Rc::clone(mapped);
+                    }
+                    let mapped: Rc<str> = Rc::from(canvas_font(font));
+                    cache.insert(Rc::clone(font), Rc::clone(&mapped));
+                    mapped
+                })
+                .collect()
+        });
+        fill_bmp_glyph_run_batch(
+            self.ctx(),
+            text,
+            x_positions,
+            font_indexes,
+            &canvas_fonts,
+            y,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_font_appends_the_system_fallback_after_the_generic_family() {
+        assert_eq!(
+            canvas_font("11.00pt Century, serif"),
+            "11.00pt Century, serif, 'Hiragino Sans'"
+        );
+        assert_eq!(
+            canvas_font("bold 10.50pt 'MS Mincho', 'Hiragino Mincho ProN', serif"),
+            "bold 10.50pt 'MS Mincho', 'Hiragino Mincho ProN', serif, 'Hiragino Sans'"
+        );
+    }
+
+    #[test]
+    fn canvas_font_drops_opentype_features() {
+        assert_eq!(
+            canvas_font("ot:liga,onum 11.00pt Calibri, sans-serif"),
+            "11.00pt Calibri, sans-serif, 'Hiragino Sans'"
+        );
+    }
+
+    #[test]
+    fn canvas_font_does_not_repeat_a_family_already_named() {
+        assert_eq!(
+            canvas_font("12pt 'Hiragino Sans', sans-serif"),
+            "12pt 'Hiragino Sans', sans-serif"
+        );
+        assert_eq!(canvas_font(""), "");
+    }
 
     /// The bound `CanvasRenderHost::Painter` carries has to admit backends that
     /// cannot fail, not just the canvas.
