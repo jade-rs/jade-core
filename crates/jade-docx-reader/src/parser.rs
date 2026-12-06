@@ -413,7 +413,24 @@ impl DocumentParser {
     ) -> Result<Document, Box<dyn std::error::Error>> {
         let xml_content = crate::word_namespaces::normalize(xml_content)?;
         let xml_content = crate::field_runs::normalize(&xml_content)?;
-        let mut reader = SliceXmlReader::new(&xml_content);
+        self.parse_normalized_semantic_document(&xml_content, identify_simple_numbered_refs)
+    }
+
+    /// Parses the initial render model from XML already processed by
+    /// [`crate::word_namespaces::normalize`] and [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_for_initial_render(
+        &self,
+        xml_content: &str,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        self.parse_normalized_semantic_document(xml_content, true)
+    }
+
+    fn parse_normalized_semantic_document(
+        &self,
+        xml_content: &str,
+        identify_simple_numbered_refs: bool,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let mut reader = SliceXmlReader::new(xml_content);
         if !identify_simple_numbered_refs || !xml_content.contains("w:fldSimple") {
             return self.parse_document_events(&mut reader, None);
         }
@@ -453,7 +470,17 @@ impl DocumentParser {
             }
         }
         let xml_content = crate::field_runs::normalize(&normalized)?;
-        let mut reader = RawTreeTeeReader::new(&xml_content);
+        self.parse_normalized_document_xml_with_raw_tree(&xml_content)
+    }
+
+    /// Builds the render model and the raw tree from the same XML stream,
+    /// already processed by [`crate::word_namespaces::normalize`] and
+    /// [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_with_raw_tree(
+        &self,
+        xml_content: &str,
+    ) -> Result<(Document, Result<DocxXmlDocument, DocxXmlError>), Box<dyn std::error::Error>> {
+        let mut reader = RawTreeTeeReader::new(xml_content);
         let document = self.parse_document_events(&mut reader, None)?;
         Ok((document, reader.finish()))
     }

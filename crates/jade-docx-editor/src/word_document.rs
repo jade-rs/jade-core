@@ -3093,11 +3093,11 @@ impl WordDocument {
                 parse_roundtrip_xml || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
             let mut parsed_doc = if parse_roundtrip_xml {
                 let (parsed_doc, raw_document) =
-                    parser.parse_document_xml_with_raw_tree(&doc_part.content)?;
+                    parser.parse_normalized_document_xml_with_raw_tree(&doc_part.content)?;
                 document.raw_document = raw_document.ok();
                 parsed_doc
             } else {
-                parser.parse_document_xml_for_initial_render(&doc_part.content)?
+                parser.parse_normalized_document_xml_for_initial_render(&doc_part.content)?
             };
             if let Some(body) = parsed_doc.body.as_mut() {
                 Self::capture_direct_run_fonts(&mut body.elements);
