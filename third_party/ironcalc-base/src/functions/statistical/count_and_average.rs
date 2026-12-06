@@ -12,6 +12,19 @@ impl<'a> Model<'a> {
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
+        f: F,
+    ) -> Result<(), CalcResult>
+    where
+        F: FnMut(f64),
+    {
+        self.for_each_value_with_reference_coercion(args, cell, false, f)
+    }
+
+    pub(super) fn for_each_value_with_reference_coercion<F>(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        coerce_referenced_text_and_booleans: bool,
         mut f: F,
     ) -> Result<(), CalcResult>
     where
@@ -82,6 +95,14 @@ impl<'a> Model<'a> {
                             }) {
                                 CalcResult::Number(value) => {
                                     f(value);
+                                }
+                                CalcResult::Boolean(value)
+                                    if coerce_referenced_text_and_booleans =>
+                                {
+                                    f(f64::from(value));
+                                }
+                                CalcResult::String(_) if coerce_referenced_text_and_booleans => {
+                                    f(0.0);
                                 }
                                 error @ CalcResult::Error { .. } => return Err(error),
                                 CalcResult::Range { .. } => {
