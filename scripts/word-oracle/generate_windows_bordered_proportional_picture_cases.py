@@ -374,6 +374,19 @@ def picture_separated_kept_variants():
         yield (name, seed, mode, height), layout, tuple(zip(positions, kinds)), setting == 'widow-off'
 
 
+def picture_separated_keep_boundary_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('keep-lines', f'{base}-keep-lines-page-153', 'box'),
+                ('keep-next-after', f'{base}-keep-next-after-page-153', 'join-after'))
+    placements = (('leading', 'closing'), ('before-first-picture', 'between'))
+    layouts = (('stepped', 164), ('stepped', 196))
+    for (setting, seed, mode), positions, (layout, height), kinds in product(
+        profiles, placements, layouts, (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture', layout, setting, mode, *positions, *kinds, str(height)))
+        yield (name, seed, mode, height), layout, tuple(zip(positions, kinds)), setting == 'widow-off'
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
