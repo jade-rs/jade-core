@@ -485,6 +485,19 @@ def mixed_picture_padding_boundary_variants():
         yield (name, seed, mode, height), widths, where, kinds, space
 
 
+def mixed_picture_maximum_padding_variants():
+    base = 'word-windows-inline-pair-auto-480-align-baseline-28'
+    profiles = (('keep-lines', f'{base}-keep-lines-page-153', 'box'),
+                ('plain', base, 'join-after'))
+    layouts = (('equal', None, 188), ('stepped', LAST_WIDE_PICTURE_COLUMN_WIDTHS, 206))
+    for (setting, seed, mode), where, (layout, widths, height), kinds in product(
+        profiles, (('leading', 'closing'), ('between', 'closing')),
+        layouts, (('column', 'page'), ('page', 'column')),
+    ):
+        name = '-'.join(('word-windows-picture', layout, setting, mode, 'gap31', *where, *kinds, str(height)))
+        yield (name, seed, mode, height), widths, tuple(zip(where, kinds))
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
