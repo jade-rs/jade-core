@@ -248,13 +248,14 @@ fn regular_calibri(descriptor: &str) -> Option<(&str, &str)> {
     None
 }
 
-// Runs following an inline picture keep their layout origin in the PDF,
-// but Word advances the following regular Arial glyphs at the realized em.
-pub(crate) fn inline_picture_advance_scale<P: Painter>(
+// Runs following an inline picture keep their layout origin in the PDF.
+// Word's printer adjusts individual Arial advances at the realized em.
+pub(crate) fn inline_picture_print_origins<P: Painter>(
     context: &P,
     text: &str,
     style: &TextStyle,
-) -> Option<f64> {
+    offsets: impl ExactSizeIterator<Item = f64> + Clone,
+) -> Option<Vec<f64>> {
     let dpi = context.text_output_dpi()?;
     let descriptor = &style.font_descriptor_latin_ascii;
     if !text.is_ascii()
@@ -266,8 +267,20 @@ pub(crate) fn inline_picture_advance_scale<P: Painter>(
         return None;
     }
     let (_, _, realized) = realized_print_parts(descriptor, dpi)?;
+    context.save();
+    context.set_font(descriptor);
+    let widths = context.measure_windows_pdf_ascii_widths(text).ok().flatten();
+    context.restore();
+    if let Some(widths) = widths {
+        if let Some(origins) = normalized_print_offsets(offsets.clone(), &widths, realized, dpi) {
+            return Some(origins);
+        }
+    }
+
     let source = jade_docx_layout::line_metrics::font_em_px(descriptor)?;
-    Some(realized / source)
+    let first = offsets.clone().next()?;
+    let scale = realized / source;
+    Some(offsets.map(|x| first + (x - first) * scale).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,8 +405,16 @@ fn normalized_print_origins(
     em: f64,
     dpi: f64,
 ) -> Option<Vec<f64>> {
-    if glyphs.len() != widths.len()
-        || glyphs.is_empty()
+    normalized_print_offsets(glyphs.iter().map(|glyph| glyph.x_offset), widths, em, dpi)
+}
+
+fn normalized_print_offsets(
+    mut offsets: impl ExactSizeIterator<Item = f64>,
+    widths: &[f64],
+    em: f64,
+    dpi: f64,
+) -> Option<Vec<f64>> {
+    if offsets.len() != widths.len()
         || !em.is_finite()
         || em <= 0.0
         || !dpi.is_finite()
@@ -406,17 +427,16 @@ fn normalized_print_origins(
     if height <= 0.0 || !height.is_finite() {
         return None;
     }
-    let first = glyphs[0].x_offset;
-    let phases: Vec<f64> = glyphs
-        .iter()
-        .map(|g| ((g.x_offset - first) * dpi / 96.0).round())
+    let first = offsets.next()?;
+    let phases: Vec<f64> = std::iter::once(0.0)
+        .chain(offsets.map(|x| ((x - first) * dpi / 96.0).round()))
         .collect();
     if phases.iter().any(|x| !x.is_finite()) || phases.windows(2).any(|p| p[1] < p[0]) {
         return None;
     }
     let mut x = first;
     let mut debt = 0.0;
-    let mut origins = Vec::with_capacity(glyphs.len());
+    let mut origins = Vec::with_capacity(widths.len());
     for (i, width) in widths.iter().enumerate() {
         origins.push(x);
         if i + 1 == widths.len() {
