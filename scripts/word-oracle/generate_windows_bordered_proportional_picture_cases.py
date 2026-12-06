@@ -919,6 +919,16 @@ def fixed_picture_before_successor_variants():
         yield (name,seed,mode,height), widths, (640,rule)
 
 
+def fixed_picture_tab_before_break_variants(explicit_tab):
+    profiles = (('exact','top','box'), ('atLeast','center','join-after'))
+    layouts = (('wide-start',(7440,4440,4560)), ('wide-middle',(4440,7440,4560)))
+    for (rule,align,mode),(layout,widths),height in product(profiles, layouts, (160,178)):
+        label = 'exact' if rule == 'exact' else 'min'
+        seed = f'word-windows-inline-pair-auto-480-align-{align}-28'
+        name = '-'.join(('word-windows-pic',label,align,mode,layout,('tab-stop-keep-next' if explicit_tab else 'tab-keep-next'),str(height)))
+        yield (name,seed,mode,height), widths, (640,rule)
+
+
 def insert_picture_column_break(xml, where, count=1, kinds=None):
     picture_text = xml.index('Paint order sample line 2')
     property_end = xml.index('</w:pPr>', xml.rindex('<w:pPr>', 0, picture_text)) + len('</w:pPr>')
@@ -944,7 +954,7 @@ def generate_bordered_pictures(
     disable_widow_control=False, column_break=None, column_break_count=1, column_break_kinds=None,
     separated_breaks=(), picture_line_spacing=None, keep_picture_lines=False,
     uniform_columns=False, keep_picture_next=False, omit_inline_pictures=False,
-    successor_exact_line_pitch=None,
+    successor_exact_line_pitch=None, opening_tab=False, opening_tab_stop=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1035,6 +1045,15 @@ def generate_bordered_pictures(
             properties, count = re.subn(r'<w:spacing[^/>]*/>', update_spacing, xml[start:end])
             assert count == 1, name
             xml = xml[:start] + properties + xml[end:]
+        if opening_tab:
+            xml, count = re.subn(r'( Opening </w:t>)', r'\1<w:tab/>', xml, count=1)
+            assert count == 1, name
+            if opening_tab_stop is not None:
+                text = xml.index('Paint order sample line 2')
+                start = xml.rindex('<w:pPr>', 0, text)
+                spacing = xml.index('<w:spacing ', start)
+                tabs = f'<w:tabs><w:tab w:val="left" w:pos="{opening_tab_stop}"/></w:tabs>'
+                xml = xml[:spacing] + tabs + xml[spacing:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
