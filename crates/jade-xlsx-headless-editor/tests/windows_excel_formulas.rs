@@ -148,6 +148,13 @@ fn date_arguments_match_windows_excel_in_the_1904_system() {
     ));
 }
 
+#[test]
+fn text_case_and_exact_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-case.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");

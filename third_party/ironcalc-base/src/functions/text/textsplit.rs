@@ -10,7 +10,7 @@ use crate::{
     model::Model,
 };
 
-use super::util::{excel_lowercase, DelimiterText};
+use super::{case_mapping::excel_lowercase, util::DelimiterText};
 
 impl<'a> Model<'a> {
     /// TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with])
