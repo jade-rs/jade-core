@@ -10,9 +10,7 @@ use crate::{
 };
 
 use super::binary_search::binary_search_on_array;
-use super::util::{
-    compare_lookup_values, from_wildcard_to_regex, result_matches_regex, values_are_equal,
-};
+use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
 mod choosecols_chooserows;
@@ -393,113 +391,6 @@ impl<'a> Model<'a> {
                 origin: cell,
                 message: "Expecting a Range".to_string(),
             },
-        }
-    }
-
-    //     MATCH(lookup_value, lookup_array, [match_type])
-    // The MATCH function syntax has the following arguments:
-    //   * lookup_value    Required. The value that you want to match in lookup_array.
-    //                     The lookup_value argument can be a value (number, text, or logical value)
-    //                     or a cell reference to a number, text, or logical value.
-    //   * lookup_array    Required. The range of cells being searched.
-    //   * match_type      Optional. The number -1, 0, or 1.
-    //                     The match_type argument specifies how Excel matches lookup_value
-    //                     with values in lookup_array. The default value for this argument is 1.
-    // NOTE: Please read the caveat above in binary search
-    pub(crate) fn fn_match(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 3 || args.len() < 2 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let target = self.evaluate_node_in_context(&args[0], cell);
-        if target.is_error() {
-            return target;
-        }
-        if matches!(target, CalcResult::EmptyCell) {
-            return CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Cannot match empty cell".to_string(),
-            };
-        }
-        let match_type = if args.len() == 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(v) => v as i32,
-                Err(s) => return s,
-            }
-        } else {
-            1
-        };
-        let match_range = self.evaluate_node_in_context(&args[1], cell);
-
-        // MATCH operates on a vector (a single row or single column). We
-        // materialize the second argument, be it a range reference or an array
-        // literal, into a flat list of values and then run the search on it.
-        let values = match self.as_vector(match_range, cell) {
-            Ok(values) => values,
-            Err(error) => return error,
-        };
-
-        match match_type {
-            -1 => {
-                // We apply binary search leftmost for value in the vector
-                let mut l = 0;
-                let mut r = values.len();
-                while l < r {
-                    let m = (l + r) / 2;
-                    if compare_lookup_values(&values[m], &target) >= 0 {
-                        l = m + 1;
-                    } else {
-                        r = m;
-                    }
-                }
-                // r is the number of elements less than target in the vector
-                // If target is less than the minimum return #N/A
-                if l == 0 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
-                    };
-                }
-                // Now l points to the leftmost element
-                CalcResult::Number(l as f64)
-            }
-            0 => {
-                // We apply linear search
-                let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-                    if let CalcResult::String(s) = &target {
-                        if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
-                            Box::new(move |x| result_matches_regex(x, &reg))
-                        } else {
-                            Box::new(move |_| false)
-                        }
-                    } else {
-                        Box::new(move |x| values_are_equal(x, &target))
-                    };
-                for (l, value) in values.iter().enumerate() {
-                    if result_matches(value) {
-                        return CalcResult::Number(l as f64 + 1.0);
-                    }
-                }
-                CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Not found".to_string(),
-                }
-            }
-            _ => {
-                // l is the number of elements less than target in the vector
-                let l = binary_search_on_array(&target, &values);
-                if l == -2 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
-                    };
-                }
-
-                CalcResult::Number(l as f64 + 1.0)
-            }
         }
     }
 
