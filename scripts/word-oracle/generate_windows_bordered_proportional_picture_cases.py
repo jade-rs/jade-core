@@ -1188,7 +1188,17 @@ def picture_position_tab_flow_control_variants(kind):
         return
     signed_indents = (('left-out', '\u2002\u2009\u2002'), ('right-out', '\u2002\u2003\u2002'))
     first_line_spaces = (('first', '\u2002\u2009\u2002'), ('hanging', '\u2002\u2003\u2002'))
+    crossed_spaces = (('left-first', '\u2002\u2009\u2002'), ('right-hang', '\u2002\u2003\u2002'))
+    hanging_depths = {
+        'shallow': (240, -240, -120),
+        'flush': (240, -240, -240),
+        'deep': (240, -120, -540),
+        'right-far': (240, -420, -360),
+    }
     special_spaces = {
+        'kept-flow-right-margin-cross-indent': crossed_spaces,
+        'kept-flow-right-indent-cross-indent': crossed_spaces,
+        'kept-flow-right-margin-hang-depth': tuple((label, '\u2002\u2003\u2002') for label in hanging_depths),
         'kept-flow-right-margin-first-line': first_line_spaces,
         'kept-flow-right-indent-first-line': first_line_spaces,
         'kept-flow-right-margin-signed': signed_indents,
@@ -1221,7 +1231,7 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-uneven-indent', 'kept-flow-center-uneven-indent',
             'kept-flow-left-uneven-indent',
             'kept-flow-right-thin-figure', 'kept-flow-right-indent-signed',
-            'kept-flow-right-indent-first-line',
+            'kept-flow-right-indent-first-line', 'kept-flow-right-indent-cross-indent',
             'kept-line-right-indent',
         ) else 'margin'
         tab = {
@@ -1239,6 +1249,9 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-indent-signed': 'right',
             'kept-flow-right-margin-first-line': 'right',
             'kept-flow-right-indent-first-line': 'right',
+            'kept-flow-right-margin-cross-indent': 'right',
+            'kept-flow-right-indent-cross-indent': 'right',
+            'kept-flow-right-margin-hang-depth': 'right',
             'kept-flow-right-thin-figure': 'right',
             'kept-line-right-indent': 'right',
         }.get(kind, 'center')
@@ -1251,7 +1264,11 @@ def picture_position_tab_flow_control_variants(kind):
             default_indents = (360, 240)
         signed_sides = {'left-out': (-240, 360), 'right-out': (360, -240)}
         first_line_indents = {'first': (240, 360, 240), 'hanging': (240, 360, -360)}
+        crossed_indents = {'left-first': (-240, 360, 240), 'right-hang': (240, -240, -360)}
         indents_by_label = {
+            'kept-flow-right-margin-cross-indent': crossed_indents,
+            'kept-flow-right-indent-cross-indent': crossed_indents,
+            'kept-flow-right-margin-hang-depth': hanging_depths,
             'kept-flow-right-margin-first-line': first_line_indents,
             'kept-flow-right-indent-first-line': first_line_indents,
             'kept-flow-right-margin-signed': signed_sides,
@@ -1259,7 +1276,8 @@ def picture_position_tab_flow_control_variants(kind):
             'kept-flow-right-single-indent': {'left': (240, 0), 'right': (0, 360)},
             'kept-flow-right-margin-uneven': {'small': (120, 200), 'reversed': (360, 240)},
         }.get(kind, {})
-        for flow, height, (label, blank) in product(breaks, (178, 196), special_spaces):
+        heights = (178,) if kind == 'kept-flow-right-margin-hang-depth' else (178, 196)
+        for flow, height, (label, blank) in product(breaks, heights, special_spaces):
             flow_name = 'line' if flow == 'textWrapping' else flow
             name = f'word-windows-pic-ptab-{kind}-{flow_name}-{height}-{label}'
             seed = 'word-windows-inline-pair-auto-480-align-top-28'
@@ -1353,6 +1371,8 @@ def generate_picture_position_tab_flow_controls(output, kind):
         'kept-flow-right-margin-uneven',
         'kept-flow-right-margin-signed', 'kept-flow-right-indent-signed',
         'kept-flow-right-margin-first-line', 'kept-flow-right-indent-first-line',
+        'kept-flow-right-margin-cross-indent', 'kept-flow-right-indent-cross-indent',
+        'kept-flow-right-margin-hang-depth',
         'kept-line-right-indent',
         'kept-flow-right-spaces', 'kept-flow-wide-mixed', 'kept-flow-room-mixed',
     )
