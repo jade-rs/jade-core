@@ -672,6 +672,7 @@ const BAND_ABOVE_SLACK: f64 = 80.0;
 /// Paragraphs on each side of the edited one whose ink a band may reach and
 /// repaint under its clip; reaching more falls back to the dirty-page render.
 const BAND_MAX_REPAINTED_NEIGHBORS: usize = 2;
+const BAND_PARAGRAPH_WINDOW_RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
 
 /// Page-local vertical bounds `(top, bottom)` for a band redraw of a single
 /// paragraph, given its page-local start Y, advance-end Y, and last-line
@@ -6572,6 +6573,14 @@ pub(crate) struct TrailingJoinBandCandidate {
     page: usize,
     local_top: f64,
     local_bottom: f64,
+    window_anchor: Option<TrailingJoinBandWindowAnchor>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrailingJoinBandWindowAnchor {
+    edited: usize,
+    body_element_index: usize,
+    paragraph_index: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -16591,11 +16600,62 @@ where
             && local_top >= 0.0
             && local_bottom <= self.page_height_for_page(page)
             && local_top < local_bottom)
-            .then_some(TrailingJoinBandCandidate {
+            .then(|| TrailingJoinBandCandidate {
                 page: page + 1,
                 local_top,
                 local_bottom,
+                window_anchor: self.trailing_join_band_window_anchor(
+                    model,
+                    edited,
+                    page + 1,
+                    options,
+                ),
             })
+    }
+
+    fn trailing_join_band_window_anchor(
+        &self,
+        model: &WordDocument,
+        edited: usize,
+        page: usize,
+        options: &Options,
+    ) -> Option<TrailingJoinBandWindowAnchor> {
+        let document = model.document.as_ref()?;
+        // With only body surfaces, the model and the paragraph window both
+        // count the same depth-first sequence through body blocks and cells.
+        if model.body_paragraph_count() != model.paragraph_count()
+            || !self
+                .last_document
+                .as_ref()
+                .is_some_and(|last| Rc::ptr_eq(last, document))
+        {
+            return None;
+        }
+        let cache = self.page_start_seek_cache_by_page.borrow();
+        let snapshot = cache.get(&page)?;
+        let first = edited.saturating_sub(BAND_PARAGRAPH_WINDOW_RADIUS);
+        if snapshot.spanning
+            || snapshot.paragraph_index > first
+            || snapshot.paragraph_index >= edited
+            || !self.window_seek_snapshot_is_valid(snapshot, page, options)
+        {
+            return None;
+        }
+        let paragraph = document
+            .body
+            .as_ref()?
+            .elements
+            .get(snapshot.body_element_index)?
+            .as_paragraph()?;
+        // Match the physical block to the model's index before the join.
+        // The certified terminal edit preserves this entire prefix.
+        std::ptr::eq(paragraph, model.paragraph(snapshot.paragraph_index)?).then_some(
+            TrailingJoinBandWindowAnchor {
+                edited,
+                body_element_index: snapshot.body_element_index,
+                paragraph_index: snapshot.paragraph_index,
+            },
+        )
     }
 
     pub(crate) fn prefer_trailing_join_band_once(
@@ -16698,9 +16758,26 @@ where
                 .set(self.band_redraw_fallback_not_plain_paragraph.get() + 1);
             return None;
         };
-        const RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
+        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
         let first = edited.saturating_sub(RADIUS);
-        let window = top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first);
+        let window = trailing_join
+            .and_then(|candidate| candidate.window_anchor)
+            .filter(|anchor| anchor.edited == edited)
+            .and_then(|anchor| {
+                let relative_first = first.checked_sub(anchor.paragraph_index)?;
+                let elements = body.elements.get(anchor.body_element_index..)?;
+                let window =
+                    top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(elements, relative_first);
+                let paragraph = window.paragraphs[edited - first]?;
+                body.elements
+                    .last()
+                    .and_then(BodyElement::as_paragraph)
+                    .is_some_and(|last| std::ptr::eq(last, paragraph))
+                    .then_some(window)
+            })
+            .unwrap_or_else(|| {
+                top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first)
+            });
         let paragraph_at = |index: usize| {
             index
                 .checked_sub(first)
@@ -56293,6 +56370,71 @@ mod tests {
             renderer.cached_paragraph_start_page(2)
         );
         assert!(renderer.trailing_join_band_candidate(&model, 1).is_none());
+    }
+
+    #[test]
+    fn final_empty_join_band_window_matches_full_walk_across_table_cells() {
+        let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            panic!("expected a page-start paragraph");
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        elements.insert(1, band_table_with_cell_paragraphs(2));
+        elements.insert(3, band_table_with_cell_paragraphs(2));
+
+        let mut model = WordDocument::from_document(document);
+        let options = Options::default();
+        let (host, _) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(model.document.as_ref().unwrap()),
+                &options,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let edited = 7;
+        let anchor = renderer
+            .trailing_join_band_candidate(&model, edited)
+            .and_then(|band| band.window_anchor)
+            .expect("the page-start checkpoint precedes the tail window");
+        assert_eq!((anchor.paragraph_index, anchor.body_element_index), (3, 2));
+        renderer
+            .page_start_seek_cache_by_page
+            .borrow_mut()
+            .get_mut(&2)
+            .unwrap()
+            .spanning = true;
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .expect("the band can still use the full paragraph walk")
+            .window_anchor
+            .is_none());
+
+        let elements = &mut model.document_mut().unwrap().body.as_mut().unwrap().elements;
+        elements.pop();
+        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
+        let first = edited - RADIUS;
+        let full = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(elements, first);
+        let anchored = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(
+            &elements[anchor.body_element_index..],
+            first - anchor.paragraph_index,
+        );
+        assert_eq!(anchored.in_table, full.in_table);
+        assert_eq!(anchored.in_table[..2], [true, true]);
+        assert_eq!(
+            anchored.paragraphs.map(|slot| slot.map(std::ptr::from_ref)),
+            full.paragraphs.map(|slot| slot.map(std::ptr::from_ref))
+        );
     }
 
     #[test]
