@@ -16991,7 +16991,7 @@ impl OffscreenDocumentView {
             )
             .map(|(merged, removed)| merged + removed);
 
-        let tail_edit_cache = {
+        let (tail_edit_cache, trailing_join_band) = {
             let state = self.state.borrow();
             let can_join = state.lazy_mode
                 && selected_object.is_none()
@@ -17002,10 +17002,16 @@ impl OffscreenDocumentView {
                 .as_ref()
                 .filter(|_| can_join)
                 .map(|word_doc| {
-                    self.renderer
-                        .borrow()
-                        .local_text_edit_cache_for_trailing_body_edit(word_doc, dirty_from)
+                    let renderer = self.renderer.borrow();
+                    (
+                        Some(
+                            renderer
+                                .local_text_edit_cache_for_trailing_body_edit(word_doc, dirty_from),
+                        ),
+                        renderer.trailing_join_band_candidate(word_doc, dirty_from),
+                    )
                 })
+                .unwrap_or_default()
         };
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
@@ -17177,6 +17183,7 @@ impl OffscreenDocumentView {
         renderer.set_incremental_dirty_from(dirty_from);
         if trailing_join {
             Self::prepare_lazy_trailing_join(&mut renderer, dirty_from, anchor_page, new_selection);
+            renderer.prefer_trailing_join_band_once(trailing_join_band);
         } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is
             // layout-equivalent to typing, so it takes the same visible-window
