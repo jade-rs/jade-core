@@ -45,7 +45,16 @@ impl<'a> Model<'a> {
             let mut numbers = [0.0; 2];
             for (number, value) in numbers.iter_mut().zip(values) {
                 *number = match model.cast_to_number(value.clone(), cell) {
-                    Ok(number) => number,
+                    Ok(number) if number.is_finite() || !matches!(value, CalcResult::String(_)) => {
+                        number
+                    }
+                    Ok(_) => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expecting a finite numeric text".into(),
+                        );
+                    }
                     Err(error) => return error,
                 };
             }
@@ -79,11 +88,14 @@ impl<'a> Model<'a> {
                     }
                 }
                 BitOperation::Left | BitOperation::Right => {
-                    if numbers[1].abs() > 53.0 {
+                    if number == 0 {
+                        return CalcResult::Number(0.0);
+                    }
+                    let shift = numbers[1].trunc();
+                    if shift.abs() > 53.0 {
                         return invalid();
                     }
-                    // Retain the existing shift-count truncation policy.
-                    let shift = numbers[1].trunc() as i32;
+                    let shift = shift as i32;
                     let left = matches!(operation, BitOperation::Left) == (shift >= 0);
                     // At most 48 + 53 bits: u128 preserves all shifted bits so
                     // the Excel 48-bit limit can be checked without wrapping.

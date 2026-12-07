@@ -831,7 +831,7 @@ fn bit_operations_broadcast_and_detect_wide_shift_overflow() {
             CellValue::Text("{3,0;2,1}".into()),
             CellValue::Text("{1,4;1,6}".into()),
             CellValue::Text("{4,1;6,1}".into()),
-            CellValue::Text("{0,0,0,#NUM!;140737488355328,#NUM!,#NUM!,#NUM!}".into()),
+            CellValue::Text("{0,0,0,0;140737488355328,#NUM!,#NUM!,#NUM!}".into()),
             CellValue::Text("{0,#NUM!;0,#NUM!}".into()),
             CellValue::Text("{#NUM!,#NUM!,#NUM!,#N/A}".into()),
             CellValue::Text("{#N/A,#DIV/0!;#N/A,#DIV/0!}".into()),
