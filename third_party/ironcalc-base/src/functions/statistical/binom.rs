@@ -124,6 +124,8 @@ fn binomial_interval(dist: &Binomial, n: u64, p: f64, lower: u64, upper: u64) ->
     }
 }
 
+const BINOMIAL_TRIAL_LIMIT: f64 = i32::MAX as f64;
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_binom_dist(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 4 {
@@ -168,8 +170,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        // Limit to u64
-        if trials > u64::MAX as f64 {
+        if trials >= BINOMIAL_TRIAL_LIMIT {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -266,7 +267,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        if trials > u64::MAX as f64 {
+        if trials >= BINOMIAL_TRIAL_LIMIT {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -326,7 +327,7 @@ impl<'a> Model<'a> {
         };
 
         if trials < 0.0
-            || trials > u64::MAX as f64
+            || trials >= BINOMIAL_TRIAL_LIMIT
             || p.is_nan()
             || p <= 0.0
             || p >= 1.0

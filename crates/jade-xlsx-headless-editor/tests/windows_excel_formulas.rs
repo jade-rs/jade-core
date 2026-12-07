@@ -2160,6 +2160,20 @@ fn windows_excel_subtotal_matching_filter() {
     ));
 }
 
+#[test]
+fn windows_excel_binomial_trial_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binomial-trial-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_binomial_large_trials() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binomial-large-trials.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
