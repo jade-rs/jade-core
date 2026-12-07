@@ -56596,6 +56596,12 @@ mod tests {
             ..Default::default()
         });
         elements.insert(1, band_table_with_cell_paragraphs(2));
+        if restore_with_enter {
+            // The real split re-derives section ranges. Start with the same
+            // section representation a loaded document already has.
+            elements.pop();
+            WordDocument::rebuild_section_ranges(&mut document);
+        }
         let mut model = WordDocument::from_document(document);
         let options = Options::default();
         let (host, _) = PerPageRecordingHost::new(1);
@@ -56630,9 +56636,15 @@ mod tests {
             .body
             .as_ref()
             .unwrap()
-            .elements[3]
-            .clone();
-        for change in [TrailingBandChange::Remove, TrailingBandChange::Restore] {
+            .elements
+            .get(3)
+            .cloned();
+        let changes: &[_] = if restore_with_enter {
+            &[TrailingBandChange::Restore]
+        } else {
+            &[TrailingBandChange::Remove, TrailingBandChange::Restore]
+        };
+        for &change in changes {
             let band = renderer
                 .trailing_band_candidate(&model, edited, change)
                 .unwrap();
@@ -56662,9 +56674,17 @@ mod tests {
                     TrailingBandChange::Remove => {
                         elements.pop();
                     }
-                    TrailingBandChange::Restore => elements.push(blank.clone()),
+                    TrailingBandChange::Restore => elements.push(blank.as_ref().unwrap().clone()),
                 }
                 model.rebuild_paragraph_surfaces();
+            }
+            assert!(band
+                .retained_line
+                .as_ref()
+                .unwrap()
+                .matches_paragraph(model.paragraph(edited).unwrap()));
+            if change == TrailingBandChange::Restore {
+                assert!(paragraph_is_empty_for_trailing_band(model.paragraph(edited + 1).unwrap()));
             }
 
             renderer.clear_dirty_regions();
@@ -56682,7 +56702,9 @@ mod tests {
 
             assert_eq!(
                 renderer.last_edit_full_page_valid(),
-                Some((0, EditRenderKind::Band))
+                Some((0, EditRenderKind::Band)),
+                "band stats: {:?}",
+                renderer.band_redraw_stats(),
             );
             assert_eq!(renderer.selection_range(), caret);
             assert_eq!(
