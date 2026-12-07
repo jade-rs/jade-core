@@ -679,25 +679,26 @@ fn windows_excel_groupby_sort_vectors() {
 #[test]
 fn windows_excel_regression_cse_options() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-regression-options.xlsx");
-    compare_cse_formulas(bytes, 2..=33, 3);
+    compare_in_place_formulas(bytes, 2..=33, 3, 32);
 }
 
 #[test]
 fn windows_excel_npv_cse() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-npv-cse.xlsx");
-    compare_cse_formulas(bytes, 2..=4, 5);
+    compare_in_place_formulas(bytes, 2..=4, 5, 3);
 }
-fn compare_cse_formulas(
+fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
-    scalar_formulas: usize,
+    input_formulas: usize,
+    legacy_formulas: usize,
 ) {
-    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel CSE capture");
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel formula capture");
     let expected: Vec<_> = rows
         .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
         .collect();
     let formulas = workbook.workbook().sheets[0].array_formulas.clone();
-    assert_eq!(formulas.len(), expected.len());
+    assert_eq!(formulas.len(), legacy_formulas);
     assert!(formulas
         .iter()
         .all(|array| array.kind == ArrayFormulaKind::Legacy));
@@ -705,11 +706,11 @@ fn compare_cse_formulas(
     // Recalculate the imported formulas in place to keep their legacy array context.
     let summary = workbook
         .recalculate()
-        .expect("recalculate Excel CSE formulas");
+        .expect("recalculate imported Excel formulas");
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
     assert_eq!(
         summary.refreshed + summary.unchanged,
-        expected.len() + scalar_formulas
+        expected.len() + input_formulas
     );
     let reopened = compare_exported_formula_results(&workbook, &expected, 'B', |_| 0.0);
     assert_eq!(reopened.workbook().sheets[0].array_formulas, formulas);
@@ -906,9 +907,49 @@ fn windows_excel_roman_options() {
 
 #[test]
 fn windows_excel_roman_controls() {
-    compare_formulas(include_bytes!(
-        "../../../public/fixtures/windows-excel-roman-controls.xlsx"
-    ));
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-roman-controls.xlsx");
+    compare_in_place_formulas(bytes, 2..=21, 1, 0);
+}
+
+#[test]
+fn windows_excel_roman_array_modes() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-roman-array-modes.xlsx");
+    compare_in_place_formulas(bytes, 2..=23, 0, 16);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel array capture");
+    let golden = [("E2", "B2"), ("E3", "B3"), ("F2", "B4"), ("F3", "B5")]
+        .map(|(address, recorded)| (address, workbook.cell("Cases", recorded).unwrap()));
+    workbook
+        .set_cells(
+            "Cases",
+            &[
+                ("E2".into(), CellInput::Formula("ROMAN(499,AA3:AA4)".into())),
+                ("F2".into(), CellInput::Formula("ARABIC(AB3:AB4)".into())),
+            ],
+        )
+        .expect("calculate new spill formulas");
+    let saved = workbook.export_bytes().expect("export new spill formulas");
+    let reopened = HeadlessWorkbook::open(&saved).expect("open exported arrays");
+    for book in [&workbook, &reopened] {
+        for (address, expected) in &golden {
+            let actual = book.cell("Cases", address).unwrap();
+            assert_eq!(
+                (actual.kind, actual.number, actual.text),
+                (expected.kind, expected.number, expected.text.clone()),
+                "{address}",
+            );
+        }
+        let arrays = &book.workbook().sheets[0].array_formulas;
+        for anchor in ["E2", "F2"] {
+            assert!(
+                arrays.iter().any(|array| {
+                    array.anchor == jade_xlsx_reader::CellRef::parse(anchor).unwrap()
+                        && array.kind == ArrayFormulaKind::Dynamic
+                }),
+                "{anchor} is a dynamic array"
+            );
+        }
+    }
 }
 
 #[test]
