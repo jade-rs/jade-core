@@ -96,6 +96,15 @@ fn fn_irr_npv_arguments() {
 }
 
 #[test]
+fn fn_xnpv_requires_dates() {
+    let mut model = new_empty_model();
+    model._set("A1", "=XNPV(0.1,{1})");
+    model.evaluate();
+
+    assert_eq!(model._get_text("A1"), "#ERROR!");
+}
+
+#[test]
 fn fn_mirr() {
     let mut model = new_empty_model();
     model._set("A2", "-120000");
