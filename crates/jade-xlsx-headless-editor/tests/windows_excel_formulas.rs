@@ -1503,6 +1503,13 @@ fn windows_excel_besselj_tiny() {
     ));
 }
 
+#[test]
+fn windows_excel_besseli_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-besseli-overflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
