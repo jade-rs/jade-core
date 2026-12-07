@@ -1552,6 +1552,13 @@ fn windows_excel_beta_literal_endpoints() {
     ));
 }
 
+#[test]
+fn windows_excel_irr_input_priority() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-irr-input-priority.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
