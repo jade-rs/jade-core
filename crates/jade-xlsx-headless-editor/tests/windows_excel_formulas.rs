@@ -570,6 +570,13 @@ fn windows_excel_regression_layout() {
     ));
 }
 
+#[test]
+fn windows_excel_convert() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-convert.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
