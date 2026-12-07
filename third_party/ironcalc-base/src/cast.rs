@@ -680,7 +680,9 @@ impl<'a> Model<'a> {
                 let value = if matches!(
                     node,
                     Node::FunctionKind {
-                        kind: crate::functions::Function::If | crate::functions::Function::Xlookup,
+                        kind: crate::functions::Function::If
+                            | crate::functions::Function::Index
+                            | crate::functions::Function::Xlookup,
                         ..
                     }
                 ) {

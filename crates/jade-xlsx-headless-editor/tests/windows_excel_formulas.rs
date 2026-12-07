@@ -741,6 +741,20 @@ fn windows_excel_radix_places_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_index_reference() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-reference.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_reference_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-reference-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

@@ -335,11 +335,7 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        let source = if preserve_reference {
-            self.evaluate_node_with_reference(&args[0], cell)
-        } else {
-            self.evaluate_node_in_context(&args[0], cell)
-        };
+        let source = self.evaluate_node_with_reference(&args[0], cell);
         match source {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
@@ -397,6 +393,12 @@ impl<'a> Model<'a> {
                 let (row_eff, col_eff) =
                     index_effective_indices(arr.len(), row_num, col_num, two_arg);
                 index_from_array(&arr, row_eff, col_eff, cell)
+            }
+            value @ CalcResult::Number(_) => {
+                if row_num > 1 || col_num > 1 {
+                    return CalcResult::new_error(Error::REF, cell, "Index outside the source".into());
+                }
+                value
             }
             error @ CalcResult::Error { .. } => error,
             _ => CalcResult::Error {
