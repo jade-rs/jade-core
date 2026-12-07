@@ -31838,11 +31838,10 @@ where
             }
         }
 
-        let wraps_authored_picture_field = (!paragraph_style.tab_stops.is_empty()
-            || paragraph_style.positional_tabs.as_ref().is_some_and(|tabs| tabs.len() > 1))
-            && lines.iter().any(|line| {
-                line.tab_stops.iter().any(|tab| tab.wraps_authored_picture_field)
-            });
+        let wraps_authored_picture_field = paragraph_style.positional_tabs.is_some()
+            && lines
+                .iter()
+                .any(|line| line.tab_stops.iter().any(|tab| tab.wraps_authored_picture_field));
         // Word-like widow/orphan control:
         // split is allowed only when both pages keep at least 2 lines.
         let mut force_break_before_line: Option<usize> = None;
