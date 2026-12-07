@@ -1502,6 +1502,7 @@ def picture_position_tab_ending_variants(kind):
         'kept-tab-after-page-center': ('\u2002\u2009\u2002', 'End'),
         'kept-tab-after-br-no-tab': ('\u2002\u2009\u2002', None),
         'kept-tab-after-br-empty': ('\u2002\u2009\u2002', None),
+        'kept-tab-after-br-space': ('\u2002\u2009\u2002', None),
         'kept-tab-after-col-empty': ('\u2002\u2009\u2002', None),
         'kept-tab-after-page-empty': ('\u2002\u2009\u2002', None),
         'kept-tab-after-page-no-tab': ('\u2002\u2009\u2002', None),
@@ -1607,6 +1608,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
         'kept-tab-after-page-center': ('page', 'Marker'),
         'kept-tab-after-br-no-tab': ('line', 'MarkerEnd'),
         'kept-tab-after-br-empty': ('line', ''),
+        'kept-tab-after-br-space': ('line', '    '),
         'kept-tab-after-col-empty': ('column', ''),
         'kept-tab-after-page-empty': ('page', ''),
         'kept-tab-after-page-no-tab': ('page', 'MarkerEnd'),
@@ -1805,7 +1807,8 @@ def generate_bordered_pictures(
             if closing_tab_break is not None:
                 break_type, prefix = closing_tab_break
                 replacement += '<w:br/>' if break_type == 'line' else f'<w:br w:type="{break_type}"/>'
-                replacement += f'<w:t>{escape(prefix)}</w:t>'
+                space = ' xml:space="preserve"' if prefix and prefix.isspace() else ''
+                replacement += f'<w:t{space}>{escape(prefix)}</w:t>'
             if closing_tab_text is not None:
                 if closing_position_tab is None:
                     replacement += '<w:tab/>'
