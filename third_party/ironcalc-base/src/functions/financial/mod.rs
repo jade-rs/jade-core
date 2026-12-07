@@ -1697,7 +1697,7 @@ impl<'a> Model<'a> {
         };
         // The rate at which the balance declines.
         let factor = if arg_count > 4 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -1735,7 +1735,7 @@ impl<'a> Model<'a> {
             Err(s) => return s,
         };
         let month = if arg_count > 4 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f.trunc(),
                 Err(s) => return s,
             }
@@ -1748,6 +1748,7 @@ impl<'a> Model<'a> {
             || month > 12.0
             || period <= 0.0
             || cost < 0.0
+            || salvage < 0.0
         {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         };

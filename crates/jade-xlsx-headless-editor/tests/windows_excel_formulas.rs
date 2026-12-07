@@ -818,6 +818,13 @@ fn windows_excel_prob_singleton() {
     ));
 }
 
+#[test]
+fn windows_excel_db_ddb_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-ddb-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
