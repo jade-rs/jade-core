@@ -155,6 +155,10 @@ pub(crate) fn wildcard_regex_pattern(wildcard: &str, exact: bool) -> String {
     reg.to_string()
 }
 
+fn criteria_wildcard_regex(wildcard: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!("(?s){}", wildcard_regex_pattern(wildcard, true)))
+}
+
 // NUMBERS ///
 //*********///
 
@@ -387,7 +391,7 @@ pub(crate) fn build_criteria<'a>(
                 } else if is_english_error_string(v) {
                     Box::new(move |x| result_is_not_equal_to_error(x, v))
                 } else if v.contains('*') || v.contains('?') {
-                    if let Ok(reg) = from_wildcard_to_regex(&v.to_lowercase(), true) {
+                    if let Ok(reg) = criteria_wildcard_regex(&v.to_lowercase()) {
                         Box::new(move |x| !result_matches_regex(x, &reg))
                     } else {
                         Box::new(move |_| false)
@@ -434,7 +438,7 @@ pub(crate) fn build_criteria<'a>(
                 } else if is_english_error_string(v) {
                     Box::new(move |x| result_is_equal_to_error(x, v))
                 } else if v.contains('*') || v.contains('?') {
-                    if let Ok(reg) = from_wildcard_to_regex(&v.to_lowercase(), true) {
+                    if let Ok(reg) = criteria_wildcard_regex(&v.to_lowercase()) {
                         Box::new(move |x| result_matches_regex(x, &reg))
                     } else {
                         Box::new(move |_| false)
