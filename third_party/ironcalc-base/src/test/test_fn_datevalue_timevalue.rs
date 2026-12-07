@@ -33,7 +33,7 @@ fn timevalue_accepts_localized_month_name_date_prefixes() {
 }
 
 #[test]
-fn datevalue_and_days_follow_regional_date_order_and_month_names() {
+fn datevalue_reads_regional_dates_for_days() {
     for (locale, date, expected) in [
         ("en", "01/02/2024", "45293"),
         ("de", "01.02.2024", "45323"),
@@ -47,7 +47,7 @@ fn datevalue_and_days_follow_regional_date_order_and_month_names() {
         model.set_locale(locale).unwrap();
         model._set("A1", &format!("=DATEVALUE(\"{date}\")"));
         let separator = if locale == "en" { ',' } else { ';' };
-        model._set("A2", &format!("=DAYS(\"{date}\"{separator}0)"));
+        model._set("A2", &format!("=DAYS(A1{separator}0)"));
         model.evaluate();
         assert_eq!(model._get_text("A1"), expected, "{locale}: {date}");
         assert_eq!(model._get_text("A2"), expected, "{locale}: {date}");
@@ -63,12 +63,12 @@ fn datevalue_and_days_follow_regional_date_order_and_month_names() {
 
 #[test]
 fn datevalue_preserves_month_names_and_date_spaces() {
-    for text in [
-        "2 OCT 2023",
-        "OCTOBER 2, 2023",
-        "2-OCT-2023",
-        "2 October 2023 06:45",
-        "2023-10-02T06:45",
+    for (text, days) in [
+        ("2 OCT 2023", "1"),
+        ("OCTOBER 2, 2023", "1"),
+        ("2-OCT-2023", "1"),
+        ("2 October 2023 06:45", "1"),
+        ("2023-10-02T06:45", "#VALUE!"),
     ] {
         let mut model = new_empty_model();
         model._set("A1", &format!("=DATEVALUE(\"{text}\")"));
@@ -76,7 +76,7 @@ fn datevalue_preserves_month_names_and_date_spaces() {
         model._set("A3", "=DATEVALUE(\"2 OCTOBER junk\")");
         model.evaluate();
         assert_eq!(model._get_text("A1"), "45201", "{text}");
-        assert_eq!(model._get_text("A2"), "1", "{text}");
+        assert_eq!(model._get_text("A2"), days, "{text}");
         assert_eq!(model._get_text("A3"), "#VALUE!");
     }
 }

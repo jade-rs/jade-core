@@ -1454,6 +1454,20 @@ fn windows_excel_poisson_central() {
     ));
 }
 
+#[test]
+fn windows_excel_yearfrac_actual_actual() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-actual-actual.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_unit_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-unit-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
