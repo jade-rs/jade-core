@@ -1,3 +1,4 @@
+use crate::cast::calc_result_to_array_node;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::lookup_and_reference::array_node_to_calc_result;
@@ -542,19 +543,43 @@ impl<'a> Model<'a> {
             Ok(b) => b,
             Err(e) => return e,
         };
-        let stats = match eval_optional_bool(self, args.get(3), cell, false) {
+        let fit = |model: &mut Self, stats| {
+            let data = model.collect_regression_data(&args[0], x_arg, cell)?;
+            linear_regression(&data.y, &data.x, data.p, const_term, stats).ok_or_else(|| {
+                CalcResult::new_error(Error::NUM, cell, "LINEST: singular matrix".into())
+            })
+        };
+        let flags = args.get(3).map_or(CalcResult::EmptyArg, |node| {
+            self.evaluate_node_in_context(node, cell)
+        });
+        let stats = match flags {
+            CalcResult::Array(mut flags) if !self.is_legacy_array_formula(cell) => {
+                // Each lifted flag returns the first coefficient, regardless of its value.
+                let mut coefficient = None;
+                for flag in flags.iter_mut().flatten() {
+                    *flag = match self.cast_to_bool(array_node_to_calc_result(flag, cell), cell) {
+                        Ok(_) => coefficient
+                            .get_or_insert_with(|| {
+                                fit(self, false)
+                                    .map(|reg| ArrayNode::Number(reg.coeffs[0]))
+                                    .unwrap_or_else(calc_result_to_array_node)
+                            })
+                            .clone(),
+                        Err(error) => calc_result_to_array_node(error),
+                    };
+                }
+                return CalcResult::Array(flags);
+            }
+            value => cast_regression_bool(self, value, cell),
+        };
+        let stats = match stats {
             Ok(b) => b,
             Err(e) => return e,
         };
 
-        let data = match self.collect_regression_data(&args[0], x_arg, cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        match linear_regression(&data.y, &data.x, data.p, const_term, stats) {
-            Some(reg) => build_output_array(reg, stats),
-            None => CalcResult::new_error(Error::NUM, cell, "LINEST: singular matrix".to_string()),
+        match fit(self, stats) {
+            Ok(reg) => build_output_array(reg, stats),
+            Err(error) => error,
         }
     }
 
@@ -701,10 +726,19 @@ fn eval_optional_bool(
     let Some(node) = arg.filter(|node| !matches!(node, Node::EmptyArgKind)) else {
         return Ok(default);
     };
+    let value = model.evaluate_node_in_context(node, cell);
+    cast_regression_bool(model, value, cell)
+}
+
+fn cast_regression_bool(
+    model: &mut Model<'_>,
+    value: CalcResult,
+    cell: CellReferenceIndex,
+) -> Result<bool, CalcResult> {
     if !model.is_legacy_array_formula(cell) {
-        return model.get_boolean(node, cell);
+        return model.cast_to_bool(value, cell);
     }
-    let value = match model.evaluate_node_in_context(node, cell) {
+    let value = match value {
         CalcResult::Range { left, right } if left.sheet == right.sheet => model.evaluate_cell(left),
         CalcResult::Array(array) => match array.first().and_then(|row| row.first()) {
             Some(value) => array_node_to_calc_result(value, cell),
