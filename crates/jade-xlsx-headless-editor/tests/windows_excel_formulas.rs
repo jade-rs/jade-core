@@ -1496,6 +1496,13 @@ fn windows_excel_bessel_order() {
     ));
 }
 
+#[test]
+fn windows_excel_besselj_tiny() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-besselj-tiny.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
