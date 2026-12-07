@@ -1330,6 +1330,20 @@ fn windows_excel_lognormal_tails() {
     ));
 }
 
+#[test]
+fn windows_excel_f_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-tails.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_f_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
