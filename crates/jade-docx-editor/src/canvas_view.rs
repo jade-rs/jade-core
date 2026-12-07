@@ -1884,7 +1884,7 @@ impl OffscreenDocumentView {
             .unwrap_or(fallback)
     }
 
-    fn prepare_lazy_trailing_join(
+    fn prepare_lazy_trailing_paragraph_edit(
         renderer: &mut CanvasRenderer,
         index: usize,
         anchor_page: usize,
@@ -9733,7 +9733,12 @@ impl OffscreenDocumentView {
                     .or_else(|| renderer.layout_page_limit())
                     .unwrap_or(1);
                 Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
-                Self::prepare_lazy_trailing_join(&mut renderer, index, anchor_page, new_selection);
+                Self::prepare_lazy_trailing_paragraph_edit(
+                    &mut renderer,
+                    index,
+                    anchor_page,
+                    new_selection,
+                );
                 renderer.prefer_trailing_join_band_once(history_join_band);
             } else {
                 // A structural history action (paragraph split/merge, table op,
@@ -12097,7 +12102,7 @@ impl OffscreenDocumentView {
             }
         };
 
-        let tail_edit_cache = {
+        let (tail_edit_cache, terminal_band) = {
             let state = self.state.borrow();
             let potentially_trailing = state.lazy_mode
                 && use_single_break_optimizations
@@ -12120,13 +12125,31 @@ impl OffscreenDocumentView {
                         .is_some_and(|(last, edited)| std::ptr::eq(last, edited))
                 })
                 .map(|word_doc| {
-                    self.renderer
-                        .borrow()
-                        .local_text_edit_cache_for_trailing_body_edit(
-                            word_doc,
-                            edited_paragraph_index,
-                        )
+                    let renderer = self.renderer.borrow();
+                    let band = word_doc
+                        .paragraph(edited_paragraph_index)
+                        .and_then(|paragraph| {
+                            let keeps_with_next = paragraph
+                                .properties
+                                .as_ref()
+                                .is_some_and(|props| props.keep_next == Some(true));
+                            if keeps_with_next
+                                || state.options.record_changes
+                                || word_doc.revision_session().is_some()
+                            {
+                                return None;
+                            }
+                            renderer
+                                .trailing_restore_band_candidate(word_doc, edited_paragraph_index)
+                                .map(|band| (band, paragraph.properties.clone()))
+                        });
+                    let cache = renderer.local_text_edit_cache_for_trailing_body_edit(
+                        word_doc,
+                        edited_paragraph_index,
+                    );
+                    (Some(cache), band)
                 })
+                .unwrap_or_default()
         };
         let _document_cache = self.drop_renderer_document_cache();
 
@@ -12248,10 +12271,41 @@ impl OffscreenDocumentView {
             Vec::new()
         };
         let lazy_mode = self.state.borrow().lazy_mode;
+        let terminal_band = terminal_band
+            .filter(|(_, old_properties)| {
+                paragraph_count_after == edited_paragraph_index + 2
+                    && new_selection.is_some_and(|range| {
+                        range.is_collapsed()
+                            && range.focus.paragraph == edited_paragraph_index + 1
+                            && range.focus.offset == 0
+                    })
+                    && self
+                        .state
+                        .borrow()
+                        .word_doc
+                        .as_ref()
+                        .is_some_and(|word_doc| {
+                            word_doc.is_top_level_body_paragraph_surface(edited_paragraph_index + 1)
+                                && word_doc.paragraph(edited_paragraph_index).is_some_and(
+                                    |paragraph| &paragraph.properties == old_properties,
+                                )
+                        })
+            })
+            .map(|(band, _)| band);
+        let paints_terminal_band = terminal_band.is_some();
 
         {
             let mut renderer = self.renderer.borrow_mut();
-            if edited_paragraph_numbered {
+            if let Some(band) = terminal_band {
+                renderer.set_incremental_dirty_from(dirty_from);
+                Self::prepare_lazy_trailing_paragraph_edit(
+                    &mut renderer,
+                    dirty_from,
+                    anchor_page,
+                    new_selection,
+                );
+                renderer.prefer_trailing_join_band_once(Some(band));
+            } else if edited_paragraph_numbered {
                 // Numbered paragraph breaks change the marker text of downstream list items.
                 // Cached render entries only know the resolved marker drawn during the previous
                 // render. Shift indices to preserve unrelated downstream entries, then invalidate
@@ -12344,7 +12398,7 @@ impl OffscreenDocumentView {
             // 2. If splitting at end: bound to current + 1 page
             // 3. Otherwise: bound to current + 2 pages (conservative)
             let lazy_mode = self.state.borrow().lazy_mode;
-            if lazy_mode {
+            if lazy_mode && !paints_terminal_band {
                 let visible_end = Self::lazy_visible_end(&renderer, anchor_page);
                 let dirty_page_bound = if split_at_end {
                     // Be conservative even when we *think* it fits: line-height estimates can be off,
@@ -12356,7 +12410,7 @@ impl OffscreenDocumentView {
                 };
                 let dirty_page_bound = dirty_page_bound.min(visible_end);
                 renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, dirty_page_bound);
-            } else {
+            } else if !lazy_mode {
                 renderer.mark_dirty_from_paragraph_to_end(dirty_from);
             }
         }
@@ -12409,7 +12463,9 @@ impl OffscreenDocumentView {
                         let prev = renderer.layout_page_limit();
                         // Clamp layout work to the viewport window during edits so large documents
                         // do not force a full layout pass while typing.
-                        renderer.set_layout_page_limit(Some(desired));
+                        // Lay out the entire certified tail so a new page can
+                        // trigger the ordinary repaint if the line crosses over.
+                        renderer.set_layout_page_limit((!paints_terminal_band).then_some(desired));
                         Some(prev)
                     } else {
                         None
@@ -17199,7 +17255,12 @@ impl OffscreenDocumentView {
         }
         renderer.set_incremental_dirty_from(dirty_from);
         if trailing_join {
-            Self::prepare_lazy_trailing_join(&mut renderer, dirty_from, anchor_page, new_selection);
+            Self::prepare_lazy_trailing_paragraph_edit(
+                &mut renderer,
+                dirty_from,
+                anchor_page,
+                new_selection,
+            );
             renderer.prefer_trailing_join_band_once(trailing_join_band);
         } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is

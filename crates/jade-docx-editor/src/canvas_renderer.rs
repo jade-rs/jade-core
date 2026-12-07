@@ -56574,6 +56574,15 @@ mod tests {
 
     #[test]
     fn final_join_and_restore_preserve_the_line_below_a_table() {
+        assert_final_line_band_below_table(false);
+    }
+
+    #[test]
+    fn final_enter_band_preserves_the_line_below_a_table() {
+        assert_final_line_band_below_table(true);
+    }
+
+    fn assert_final_line_band_below_table(restore_with_enter: bool) {
         let mut document = doc_with_paragraph_texts(&["Before table", "Retained text", ""]);
         let elements = &mut document.body.as_mut().unwrap().elements;
         let BodyElement::Paragraph(survivor) = &mut elements[1] else {
@@ -56628,20 +56637,35 @@ mod tests {
                 .trailing_band_candidate(&model, edited, change)
                 .unwrap();
             assert!(band.retained_line.is_some());
-            let elements = &mut model
-                .document_mut()
-                .unwrap()
-                .body
-                .as_mut()
-                .unwrap()
-                .elements;
-            match change {
-                TrailingBandChange::Remove => {
-                    elements.pop();
+            if change == TrailingBandChange::Restore && restore_with_enter {
+                use crate::commands::insert_paragraph_break::InsertParagraphBreakCommand;
+                use crate::commands::{Command, CommandContext};
+                let range =
+                    SelectionRange::collapsed(TextPosition::new(edited, "Retained text".len()));
+                let mut selection = Some(range);
+                InsertParagraphBreakCommand::new(range)
+                    .apply(&mut CommandContext::new(&mut model, &mut selection))
+                    .unwrap();
+                assert_eq!(
+                    selection,
+                    Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)))
+                );
+            } else {
+                let elements = &mut model
+                    .document_mut()
+                    .unwrap()
+                    .body
+                    .as_mut()
+                    .unwrap()
+                    .elements;
+                match change {
+                    TrailingBandChange::Remove => {
+                        elements.pop();
+                    }
+                    TrailingBandChange::Restore => elements.push(blank.clone()),
                 }
-                TrailingBandChange::Restore => elements.push(blank.clone()),
+                model.rebuild_paragraph_surfaces();
             }
-            model.rebuild_paragraph_surfaces();
 
             renderer.clear_dirty_regions();
             renderer.set_incremental_dirty_from(edited);
