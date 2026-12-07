@@ -166,26 +166,6 @@ fn weekday_number(weekday: usize, return_type: i32) -> Result<f64, Error> {
     Ok(num as f64)
 }
 
-// Port of `isFeb29BetweenConsecutiveYears` from ExcelFinancialFunctions. Only
-// called for dates at most one year apart (`y1 == y2` or `y2 == y1 + 1`).
-fn is_feb29_between_consecutive_years(start: chrono::NaiveDate, end: chrono::NaiveDate) -> bool {
-    let (y1, m1) = (start.year(), start.month());
-    let (y2, m2) = (end.year(), end.month());
-    if y1 == y2 {
-        is_leap_year(y1) && m1 <= 2 && m2 > 2
-    } else if y2 == y1 + 1 {
-        if is_leap_year(y1) {
-            m1 <= 2
-        } else if is_leap_year(y2) {
-            m2 > 2
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Helper macros to eliminate boilerplate in date/time component extraction
 // functions (DAY, MONTH, YEAR, HOUR, MINUTE, SECOND).
@@ -1254,21 +1234,6 @@ impl<'a> Model<'a> {
         CalcResult::Number(count as f64 * sign)
     }
 
-    fn excel_date(
-        &self,
-        serial: i64,
-        cell: CellReferenceIndex,
-    ) -> Result<chrono::NaiveDate, CalcResult> {
-        match from_excel_date(serial) {
-            Ok(date) => Ok(date),
-            Err(_) => Err(CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Out of range parameters for date".to_string(),
-            }),
-        }
-    }
-
     fn weekend_mask_value(
         value: CalcResult,
         cell: CellReferenceIndex,
@@ -1949,138 +1914,109 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let start_serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(c) if c.is_finite() => c.floor() as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-                Err(s) => return s,
-            };
-            let end_serial = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(c) if c.is_finite() => c.floor() as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-                Err(s) => return s,
-            };
-            let basis = if args.len() == 3 {
-                match model.cast_to_number(values[2].clone(), cell) {
-                    Ok(f) if f.is_finite() => f as i32,
-                    Ok(_) => {
-                        return CalcResult::new_error(Error::NUM, cell, "Invalid basis".into())
+            let calendar_offset =
+                i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+            let date = |model: &mut Self, value: &CalcResult| match value {
+                CalcResult::EmptyArg => Err(CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Missing date".into(),
+                )),
+                CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected numeric date".into(),
+                )),
+                value => model.cast_date_serial(value.clone(), cell).map(|serial| {
+                    // Excel validates a text value before applying the 1904 offset.
+                    if matches!(value, CalcResult::String(_)) {
+                        serial - calendar_offset
+                    } else {
+                        serial
                     }
-                    Err(s) => return s,
-                }
-            } else {
-                0
+                }),
             };
-            // Day-count adjustments and Actual/Actual year spans operate on
-            // chronological endpoints, even when callers provide reversed dates.
-            let (start_serial, end_serial) = if start_serial > end_serial {
-                (end_serial, start_serial)
-            } else {
-                (start_serial, end_serial)
+            let serial_a = match date(model, &values[0]) {
+                Ok(serial) => serial,
+                Err(error) => return error,
             };
-            let start_date = match model.excel_date(start_serial, cell) {
-                Ok(d) => d,
-                Err(e) => return e,
+            let serial_b = match date(model, &values[1]) {
+                Ok(serial) => serial,
+                Err(error) => return error,
             };
-            let end_date = match model.excel_date(end_serial, cell) {
-                Ok(d) => d,
-                Err(e) => return e,
+            let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
+            let basis = match values.get(2) {
+                None => 0,
+                Some(value) => match model.cast_to_number_no_bools(value.clone(), cell) {
+                    Ok(number) if (0.0..5.0).contains(&number) => number as i32,
+                    Ok(_) => return invalid_basis(),
+                    Err(error) => return error,
+                },
             };
-            let days = (end_date - start_date).num_days() as f64;
-            let result = match basis {
-                0 => {
-                    // YEARFRAC basis 0 uses the financial US 30/360 convention
-                    // (`dateDiff360Us`, ModifyStartDate), which differs from the
-                    // DAYS360 worksheet function for February month-ends: a
-                    // February-end *end* date only collapses to 30 when the *start*
-                    // is also a February month-end, and the `end == 31` rule tests
-                    // the original (un-normalised) start day.
-                    let last_day_feb = |year: i32| if is_leap_year(year) { 29 } else { 28 };
-                    let sd_is_feb_last = start_date.month() == 2
-                        && start_date.day() == last_day_feb(start_date.year());
-                    let ed_is_feb_last =
-                        end_date.month() == 2 && end_date.day() == last_day_feb(end_date.year());
-                    let mut sd_day = start_date.day() as i32;
-                    let mut ed_day = end_date.day() as i32;
 
-                    if ed_is_feb_last && sd_is_feb_last {
-                        ed_day = 30;
+            let (start, end) = (serial_a.min(serial_b), serial_a.max(serial_b));
+            let days = (end - start) as f64;
+            let invalid_date =
+                || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            let fraction = match basis {
+                0 | 4 => {
+                    if start == end {
+                        return CalcResult::Number(0.0);
                     }
-                    if ed_day == 31 && sd_day >= 30 {
-                        ed_day = 30;
-                    }
-                    if sd_day == 31 {
-                        sd_day = 30;
-                    }
-                    if sd_is_feb_last {
-                        sd_day = 30;
-                    }
-                    let d360 = (end_date.year() - start_date.year()) * 360
-                        + (end_date.month() as i32 - start_date.month() as i32) * 30
-                        + (ed_day - sd_day);
-                    d360 as f64 / 360.0
+                    let (Some(early), Some(late)) = (
+                        excel_serial_to_ymd(start + calendar_offset),
+                        excel_serial_to_ymd(end + calendar_offset),
+                    ) else {
+                        return invalid_date();
+                    };
+                    let count = if basis == 4 {
+                        days360_eu(early, late)
+                    } else {
+                        // YEARFRAC uses the bond convention, so the fictional
+                        // 29 February 1900 is not a Gregorian February month-end.
+                        let (y1, m1, mut d1) = early;
+                        let (y2, m2, mut d2) = late;
+                        let start_is_feb_end = m1 == 2 && d1 == last_day_of_feb(y1);
+                        let end_is_feb_end = m2 == 2 && d2 == last_day_of_feb(y2);
+                        if (start_is_feb_end && end_is_feb_end) || (d2 == 31 && d1 >= 30) {
+                            d2 = 30;
+                        }
+                        if d1 == 31 || start_is_feb_end {
+                            d1 = 30;
+                        }
+                        f64::from(
+                            (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + d2 as i32 - d1 as i32,
+                        )
+                    };
+                    count / 360.0
                 }
                 1 => {
-                    // Actual/Actual. Port of ExcelFinancialFunctions
-                    // `ActualActual.DaysInYear`: yearfrac = actual_days / DaysInYear.
-                    let (y1, m1, d1) = (start_date.year(), start_date.month(), start_date.day());
-                    let (y2, m2, d2) = (end_date.year(), end_date.month(), end_date.day());
-
-                    // lessOrEqualToAYearApart
-                    let within_a_year =
-                        y1 == y2 || (y2 == y1 + 1 && (m1 > m2 || (m1 == m2 && d1 >= d2)));
-
+                    let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
+                        excel_serial_to_ymd(start + calendar_offset),
+                        excel_serial_to_ymd(end + calendar_offset),
+                    ) else {
+                        return invalid_date();
+                    };
+                    let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m1, d1) >= (m2, d2));
                     let days_in_year = if !within_a_year {
-                        // Dates more than a year apart: average the calendar-year
-                        // lengths spanned, inclusive of both end years.
-                        let tot_days: i64 = (y1..=y2)
+                        let total: i64 = (y1..=y2)
                             .map(|y| if is_leap_year(y) { 366 } else { 365 })
                             .sum();
-                        tot_days as f64 / (y2 - y1 + 1) as f64
+                        total as f64 / f64::from(y2 - y1 + 1)
+                    } else if (is_leap_year(y1) && (y1 == y2 || m1 <= 2))
+                        || (is_leap_year(y2) && (m2, d2) >= (2, 29))
+                    {
+                        366.0
                     } else {
-                        // considerAsBisestile
-                        let consider = (y1 == y2 && is_leap_year(y1))
-                            || (m2 == 2 && d2 == 29)
-                            || is_feb29_between_consecutive_years(start_date, end_date);
-                        if consider {
-                            366.0
-                        } else {
-                            365.0
-                        }
+                        365.0
                     };
                     days / days_in_year
                 }
                 2 => days / 360.0,
                 3 => days / 365.0,
-                4 => {
-                    let d360 = model.fn_days360(
-                        &[
-                            Node::NumberKind(start_serial as f64),
-                            Node::NumberKind(end_serial as f64),
-                            Node::NumberKind(1.0),
-                        ],
-                        cell,
-                    );
-                    if let CalcResult::Number(n) = d360 {
-                        n / 360.0
-                    } else {
-                        return d360;
-                    }
-                }
-                _ => return CalcResult::new_error(Error::NUM, cell, "Invalid basis".to_string()),
+                _ => return invalid_basis(),
             };
-            CalcResult::Number(result.abs())
+            CalcResult::Number(fraction)
         })
     }
 }

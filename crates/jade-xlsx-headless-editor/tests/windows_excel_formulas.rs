@@ -1281,6 +1281,41 @@ fn windows_excel_days360_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_yearfrac_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_bounds_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-bounds-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_bounds_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-bounds-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_text_epoch() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-text-epoch.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
