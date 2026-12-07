@@ -577,6 +577,20 @@ fn windows_excel_convert() {
     ));
 }
 
+#[test]
+fn windows_excel_coupon_schedule() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-schedule.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_coupon_schedule_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-schedule-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
