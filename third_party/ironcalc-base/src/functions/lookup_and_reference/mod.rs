@@ -17,6 +17,7 @@ mod choosecols_chooserows;
 mod drop_take;
 mod expand;
 mod hstack_vstack;
+mod indirect;
 mod tocol_torow;
 mod transpose;
 mod trimrange;
@@ -802,23 +803,25 @@ impl<'a> Model<'a> {
             Ok(text) => text,
             Err(error) => return error,
         };
-        if let Some(mode) = args.get(1) {
-            match self.get_boolean(mode, cell) {
-                Ok(true) => (),
-                Ok(false) => {
-                    return CalcResult::new_error(
-                        Error::NIMPL,
-                        cell,
-                        "R1C1 references are not implemented".into(),
-                    );
-                }
+        let use_a1 = match args.get(1) {
+            None => true,
+            Some(mode) => match self.get_boolean(mode, cell) {
+                Ok(value) => value,
                 Err(error) => return error,
-            }
-        }
+            },
+        };
         if text.starts_with(char::is_whitespace) {
             return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
         }
 
+        if !use_a1 {
+            return match indirect::r1c1_range(&text, cell, |name| {
+                self.get_sheet_index_by_name(name)
+            }) {
+                Some((left, right)) => CalcResult::Range { left, right },
+                None => CalcResult::new_error(Error::REF, cell, "Invalid reference".into()),
+            };
+        }
         if let Some(separator) = text.rfind('!') {
             let start = separator + 1;
             let reference = &text[start..];
