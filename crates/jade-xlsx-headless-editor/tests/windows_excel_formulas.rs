@@ -1426,6 +1426,13 @@ fn windows_excel_t_origin_threshold() {
     ));
 }
 
+#[test]
+fn windows_excel_weibull_scale() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weibull-scale.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
