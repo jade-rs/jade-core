@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::{
     calc_result::CalcResult,
+    constants::{LAST_COLUMN, LAST_ROW},
     expressions::{
         lexer::util::get_tokens,
         parser::Node,
@@ -11,6 +12,8 @@ use crate::{
     model::Model,
     number_format::to_precision,
 };
+
+use super::super::lookup_and_reference::array_node_to_calc_result;
 
 /// This implements all functions with complex arguments in the standard
 /// NOTE: If performance is ever needed we should have a new entry in CalcResult,
@@ -74,14 +77,18 @@ impl fmt::Display for Complex {
 }
 
 fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
+    parse_complex_number_with_suffix(s).map(|(x, y, suffix)| (x, y, suffix.unwrap_or(Suffix::I)))
+}
+
+fn parse_complex_number_with_suffix(s: &str) -> Result<(f64, f64, Option<Suffix>), String> {
     // Check for i, j, -i, -j
     let (sign, s) = match s.strip_prefix('-') {
         Some(r) => (-1.0, r),
         None => (1.0, s),
     };
     match s {
-        "i" => return Ok((0.0, sign * 1.0, Suffix::I)),
-        "j" => return Ok((0.0, sign * 1.0, Suffix::J)),
+        "i" => return Ok((0.0, sign, Some(Suffix::I))),
+        "j" => return Ok((0.0, sign, Some(Suffix::J))),
         _ => {
             // Let it go
         }
@@ -103,8 +110,7 @@ fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
                 TokenType::Number(f) => f,
                 _ => return Err(format!("Not a complex number: {s}")),
             };
-            // i is the default
-            Ok((sign * number1, 0.0, Suffix::I))
+            Ok((sign * number1, 0.0, None))
         }
         2 => {
             // number2 i
@@ -122,7 +128,7 @@ fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
                     return Err(format!("Not a complex number: {s}"));
                 }
             };
-            Ok((0.0, sign * number2, suffix))
+            Ok((0.0, sign * number2, Some(suffix)))
         }
         3 => {
             let number1 = match tokens[0].token {
@@ -148,7 +154,7 @@ fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
             } else {
                 1.0
             };
-            Ok((sign * number1, number2, suffix))
+            Ok((sign * number1, number2, Some(suffix)))
         }
         4 => {
             let number1 = match tokens[0].token {
@@ -176,22 +182,13 @@ fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
             if matches!(operation, OpSum::Minus) {
                 number2 = -number2
             }
-            Ok((sign * number1, number2, suffix))
+            Ok((sign * number1, number2, Some(suffix)))
         }
         _ => Err(format!("Not a complex number: {s}")),
     }
 }
 
 impl<'a> Model<'a> {
-    fn get_complex_number(
-        &mut self,
-        node: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<(f64, f64, Suffix), CalcResult> {
-        let value = self.evaluate_node_in_context(node, cell);
-        self.cast_complex_number(value, cell)
-    }
-
     fn cast_complex_number(
         &mut self,
         value: CalcResult,
@@ -609,7 +606,7 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_improduct(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.complex_scalar_aggregate(args, cell, true)
+        self.complex_aggregate(args, cell, true)
     }
     pub(crate) fn fn_imreal(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
@@ -756,11 +753,10 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_imsum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.complex_scalar_aggregate(args, cell, false)
+        self.complex_aggregate(args, cell, false)
     }
 
-    // Preserve scalar coercion/suffix policy; range aggregation needs native captures.
-    fn complex_scalar_aggregate(
+    fn complex_aggregate(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
@@ -769,25 +765,102 @@ impl<'a> Model<'a> {
         if !(1..=255).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let (mut x, mut y, suffix) = match self.get_complex_number(&args[0], cell) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        for arg in &args[1..] {
-            let (next_x, next_y, next_suffix) = match self.get_complex_number(arg, cell) {
-                Ok(value) => value,
-                Err(error) => return error,
+        let (mut x, mut y) = (f64::from(product), 0.0);
+        let mut suffix = None;
+        let mut accumulate = |value| -> Result<(), CalcResult> {
+            let (next_x, next_y, next_suffix) = match value {
+                CalcResult::Number(value) => (value, 0.0, None),
+                CalcResult::String(value) => parse_complex_number_with_suffix(&value)
+                    .map_err(|message| CalcResult::new_error(Error::NUM, cell, message))?,
+                CalcResult::EmptyCell | CalcResult::EmptyArg => (0.0, 0.0, None),
+                error @ CalcResult::Error { .. } => return Err(error),
+                _ => {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected a complex number".into(),
+                    ));
+                }
             };
-            if suffix != next_suffix {
-                return CalcResult::new_error(Error::VALUE, cell, "Different suffixes".into());
+            if let Some(next_suffix) = next_suffix {
+                if suffix.as_ref().is_some_and(|suffix| *suffix != next_suffix) {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Different suffixes".into(),
+                    ));
+                }
+                suffix = Some(next_suffix);
             }
             (x, y) = if product {
                 (x * next_x - y * next_y, x * next_y + y * next_x)
             } else {
                 (x + next_x, y + next_y)
             };
+            Ok(())
+        };
+        for arg in args {
+            let result = match self.evaluate_node_with_reference(arg, cell) {
+                CalcResult::Array(array) => array
+                    .iter()
+                    .flatten()
+                    .try_for_each(|node| accumulate(array_node_to_calc_result(node, cell))),
+                CalcResult::Range { left, right } => {
+                    if left.sheet != right.sheet {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Ranges are in different sheets".into(),
+                        );
+                    }
+                    let (mut last_row, mut last_column) = (right.row, right.column);
+                    let whole_columns = left.row == 1 && right.row == LAST_ROW;
+                    let whole_rows = left.column == 1 && right.column == LAST_COLUMN;
+                    if whole_columns || whole_rows {
+                        let Ok(sheet) = self.workbook.worksheet(left.sheet) else {
+                            return CalcResult::new_error(Error::REF, cell, "Invalid sheet".into());
+                        };
+                        let dimension = sheet.dimension();
+                        if whole_columns {
+                            last_row = dimension.max_row;
+                        }
+                        if whole_rows {
+                            last_column = dimension.max_column;
+                        }
+                    }
+                    for row in left.row..=last_row {
+                        for column in left.column..=last_column {
+                            let value = self.evaluate_cell(CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            });
+                            if let Err(error) = accumulate(value) {
+                                return error;
+                            }
+                        }
+                    }
+                    // Blank cells beyond the used dimension still contribute zero.
+                    if last_row < right.row || last_column < right.column {
+                        accumulate(CalcResult::EmptyCell)
+                    } else {
+                        Ok(())
+                    }
+                }
+                value => accumulate(value),
+            };
+            if let Err(error) = result {
+                return error;
+            }
         }
-        CalcResult::String(Complex { x, y, suffix }.to_string())
+        CalcResult::String(
+            Complex {
+                x,
+                y,
+                suffix: suffix.unwrap_or(Suffix::I),
+            }
+            .to_string(),
+        )
     }
 
     pub(crate) fn fn_imtan(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
