@@ -61,13 +61,13 @@ impl<'a> Model<'a> {
 
         // number_s
         let number_s = match self.get_number(&args[0], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
 
         // trials
         let trials = match self.get_number(&args[1], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
 
@@ -86,7 +86,7 @@ impl<'a> Model<'a> {
         // Domain checks
         if trials < 0.0
             || number_s < 0.0
-            || number_s > trials
+            || number_s.trunc() > trials.trunc()
             || p.is_nan()
             || !(0.0..=1.0).contains(&p)
         {
@@ -306,7 +306,7 @@ impl<'a> Model<'a> {
         }
 
         let number_f = match self.get_number(&args[0], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
         let number_s = match self.get_number(&args[1], cell) {
