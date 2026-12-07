@@ -56315,7 +56315,7 @@ mod tests {
         let (host, _) = PerPageRecordingHost::new(1);
         let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
         renderer.set_band_redraw_enabled(true);
-        let render_model = |renderer: &mut CanvasRenderer, model: &WordDocument| {
+        let render_model = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
             renderer
                 .render_with_numbering_rc(
                     Rc::clone(model.document.as_ref().unwrap()),
