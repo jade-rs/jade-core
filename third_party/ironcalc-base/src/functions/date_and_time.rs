@@ -916,19 +916,32 @@ impl<'a> Model<'a> {
 
             let out_of_range =
                 || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            if matches!(values[0], CalcResult::Boolean(_)) {
-                return CalcResult::new_error(Error::VALUE, cell, "Expected numeric date".into());
-            }
-            let start = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) => number.floor(),
-                Err(error) => return error,
+            let start = match &values[0] {
+                CalcResult::EmptyArg => {
+                    return CalcResult::new_error(Error::NA, cell, "Missing start date".into());
+                }
+                CalcResult::Boolean(_) => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected numeric date".into(),
+                    );
+                }
+                CalcResult::String(text) => match model.worksheet_date_number(text) {
+                    Some(number) => number.floor(),
+                    None => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Invalid date text".into(),
+                        );
+                    }
+                },
+                value => match model.cast_to_number(value.clone(), cell) {
+                    Ok(number) => number.floor(),
+                    Err(error) => return error,
+                },
             };
-            if start < 0.0
-                && matches!(&values[0], CalcResult::String(text)
-                    if crate::formatter::format::parse_date(text, model.locale).is_ok())
-            {
-                return CalcResult::new_error(Error::VALUE, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            }
             if !(0.0..=f64::from(maximum_serial())).contains(&start) {
                 return out_of_range();
             }
@@ -942,6 +955,9 @@ impl<'a> Model<'a> {
                 } else {
                     i64::from(epoch_offset)
                 };
+            if matches!(values[1], CalcResult::EmptyArg) {
+                return CalcResult::new_error(Error::NA, cell, "Missing month offset".into());
+            }
             if matches!(values[1], CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected numeric months".into());
             }
