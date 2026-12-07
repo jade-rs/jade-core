@@ -1144,6 +1144,7 @@ fn time_components_broadcast_values_errors_and_singleton_shapes() {
 #[test]
 fn yearfrac_reversed_dates_keep_finite_symmetric_day_counts() {
     for date1904 in [false, true] {
+        let month_end_days = if date1904 { 30.0 } else { 31.0 };
         assert_formulas(
             &[
                 "YEARFRAC(DATE(2021,1,1),DATE(2019,1,1),1)",
@@ -1156,7 +1157,7 @@ fn yearfrac_reversed_dates_keep_finite_symmetric_day_counts() {
             &[
                 CellValue::Number(731.0 / (1096.0 / 3.0)),
                 CellValue::Number(1.0),
-                CellValue::Number(31.0 / 360.0),
+                CellValue::Number(month_end_days / 360.0),
                 CellValue::Bool(true),
                 CellValue::Bool(true),
                 CellValue::Text("{2.0009,#NUM!}".into()),
