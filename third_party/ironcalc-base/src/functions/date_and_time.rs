@@ -724,6 +724,62 @@ pub(crate) fn parse_datevalue_text(
     }
 }
 
+fn parse_holiday_date_text(text: &str, locale: &crate::locale::Locale) -> Option<f64> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let (date, clock) = match words.as_slice() {
+        [date]
+            if !date.contains(':')
+                && !date.as_bytes().windows(3).any(|part| {
+                    part[0].is_ascii_digit()
+                        && matches!(part[1], b'T' | b't')
+                        && part[2].is_ascii_digit()
+                }) =>
+        {
+            (date.to_string(), &words[1..])
+        }
+        [date, clock @ ..]
+            if date
+                .get(..4)
+                .is_some_and(|year| year.bytes().all(|b| b.is_ascii_digit()))
+                && date
+                    .as_bytes()
+                    .get(4)
+                    .is_some_and(|b| matches!(b, b'-' | b'/' | b'.'))
+                && date
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/' | b'.')) =>
+        {
+            (date.to_string(), clock)
+        }
+        [day, month, year, clock @ ..]
+            if day.parse::<u32>().is_ok_and(|day| (1..=31).contains(&day))
+                && month.chars().any(char::is_alphabetic)
+                && !month.ends_with(',') =>
+        {
+            (format!("{day} {month} {year}"), clock)
+        }
+        [month, day, year, clock @ ..]
+            if month.chars().any(char::is_alphabetic) && day.ends_with(',') =>
+        {
+            (format!("{month} {day} {year}"), clock)
+        }
+        _ => return None,
+    };
+    if !clock.is_empty() {
+        let clock = clock.join(" ");
+        if parse_time_string(&clock).is_none() {
+            let (time, suffix) = clock.rsplit_once(' ')?;
+            let minutes = time.strip_prefix("00:")?;
+            if !suffix.eq_ignore_ascii_case("AM")
+                || parse_time_string(&format!("12:{minutes} AM")).is_none()
+            {
+                return None;
+            }
+        }
+    }
+    parse_datevalue_text(&date, locale).ok().map(f64::from)
+}
+
 impl<'a> Model<'a> {
     fn cast_date_serial(
         &mut self,
@@ -892,6 +948,26 @@ impl<'a> Model<'a> {
         self.month_shift(args, cell, false)
     }
 
+    fn cast_holiday_text(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        if let Some(inner) = text
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'))
+        {
+            let inner = inner.trim();
+            if inner.starts_with(['-', '+']) || parse_datevalue_text(inner, self.locale).is_ok() {
+                return None;
+            }
+            return self
+                .cast_number(inner)
+                .filter(|number| number.is_finite())
+                .map(|number| -number);
+        }
+        self.cast_number(text)
+            .filter(|number| number.is_finite())
+            .or_else(|| parse_holiday_date_text(text, self.locale))
+    }
+
     fn holiday_serial(&self, number: f64, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
         let serial = number.floor() as i64;
         if !number.is_finite() || !is_valid_calendar_serial(serial) {
@@ -916,11 +992,7 @@ impl<'a> Model<'a> {
         let invalid = || CalcResult::new_error(Error::VALUE, cell, "Invalid holiday date".into());
         let number = match value {
             CalcResult::Number(number) => number,
-            CalcResult::String(text) => self
-                .cast_number(&text)
-                .filter(|number| number.is_finite())
-                .or_else(|| parse_datevalue_text(&text, self.locale).ok().map(f64::from))
-                .ok_or_else(invalid)?,
+            CalcResult::String(text) => self.cast_holiday_text(&text).ok_or_else(invalid)?,
             CalcResult::EmptyArg | CalcResult::EmptyCell => return Ok(()),
             error @ CalcResult::Error { .. } => return Err(error),
             _ => return Err(invalid()),
