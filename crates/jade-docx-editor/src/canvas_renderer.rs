@@ -4223,11 +4223,49 @@ pub struct LocalTextEditCache {
     /// The footnote surface maps belong to the pre-edit snapshot and the edited
     /// body paragraph at this index hosted no note reference or text box.
     footnote_surface_layout: Option<usize>,
-    auxiliary_story_base: Option<(usize, AuxiliaryStoryBaseSnapshot)>,
+    auxiliary_story_base: Option<AuxiliaryStoryBaseEdit>,
     unanchored_footnote_body_count: Option<usize>,
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum AuxiliaryStoryBaseEdit {
+    SingleParagraph {
+        index: usize,
+        snapshot: AuxiliaryStoryBaseSnapshot,
+    },
+    TrailingBody {
+        first: usize,
+        paragraph_count: usize,
+        snapshot: AuxiliaryStoryBaseSnapshot,
+    },
+}
+
+fn trailing_body_edit_paragraphs(
+    model: &WordDocument,
+    first: usize,
+) -> Option<(&Paragraph, Option<&Paragraph>)> {
+    let end = model.paragraph_count();
+    let count = end.checked_sub(first)?;
+    if !matches!(count, 1 | 2)
+        || !(first..end).all(|index| model.is_top_level_body_paragraph_surface(index))
+    {
+        return None;
+    }
+    Some((
+        model.paragraph(first)?,
+        if count == 2 {
+            Some(model.paragraph(first + 1)?)
+        } else {
+            None
+        },
+    ))
+}
+
+fn paragraph_hosts_no_text_boxes(paragraph: &Paragraph) -> bool {
+    paragraph.runs.iter().all(|run| run.text_box.is_none())
 }
 
 /// Measured header and footer content heights per physical page.
@@ -4288,7 +4326,8 @@ struct AuxiliaryStoryBaseCache {
 }
 
 /// An already counted value without an Rc/Weak that could force a document
-/// allocation during editing. Only surface-preserving edits may carry it over.
+/// allocation during editing. A change in surface counts requires adjustment
+/// or recomputation.
 #[derive(Clone, Copy)]
 pub(crate) struct AuxiliaryStoryBaseSnapshot(usize);
 
@@ -5535,6 +5574,7 @@ where
     /// Falls back to `disable_seek_replay_once` behavior when no valid page-start
     /// snapshot is available for the visible window.
     prefer_visible_window_seek_once: bool,
+    prefer_dirty_page_seek_once: bool,
     /// A band escalation may repaint the whole window from the same unchanged
     /// prefix as its first pass. Consumed at entry and revalidated; never freezes
     /// pagination or permits an ordinary full-layout render to skip the prefix.
@@ -7709,6 +7749,36 @@ where
             return None;
         }
 
+        if self.prefer_dirty_page_seek_once && !self.horizontal_float_wrap_cache.seek_guard {
+            let first_dirty_page = self
+                .render_dirty_pages
+                .as_ref()
+                .and_then(|pages| pages.first().copied());
+            if let Some(page) = first_dirty_page.filter(|page| {
+                *page > start_page && visible.contains(page) && self.can_skip_pages_before(*page)
+            }) {
+                let snapshot = self
+                    .page_start_seek_cache_by_page
+                    .borrow()
+                    .get(&page)
+                    .filter(|snapshot| !snapshot.spanning)
+                    .cloned();
+                if let Some(snapshot) = snapshot.filter(|snapshot| {
+                    // An unchanged paragraph must already start on this page.
+                    // A tail paragraph at the page boundary can move to the
+                    // preceding page when its layout changes.
+                    self.forced_dirty_from.is_some_and(|index| {
+                        snapshot.paragraph_index < index
+                            && !self.paragraph_text_shows_elsewhere(index)
+                    }) && self.window_seek_snapshot_is_valid(snapshot, page, options)
+                }) {
+                    self.window_seek_exact_hits
+                        .set(self.window_seek_exact_hits.get() + 1);
+                    return Some(snapshot);
+                }
+            }
+        }
+
         // Prefer an exact snapshot recorded for the top of the first visible page.
         // Non-spanning page-top snapshots only: a spanning snapshot keyed at this
         // page resumes mid-page on an EARLIER page (`page_number < start_page`), so
@@ -9055,6 +9125,11 @@ where
         self.forced_seek_snapshot = None;
         self.force_prefix_replay_all = false;
         self.prefix_replay_until = None;
+    }
+
+    pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
+        self.prefer_visible_window_seek_once();
+        self.prefer_dirty_page_seek_once = true;
     }
 
     fn clear_fast_replay(&mut self) {
@@ -12111,6 +12186,7 @@ where
             forced_seek_snapshot: None,
             disable_seek_replay_once: false,
             prefer_visible_window_seek_once: false,
+            prefer_dirty_page_seek_once: false,
             band_retry_seek_once: None,
             current_y: margin,
             header_distance: points_to_px(36.0),
@@ -17592,11 +17668,11 @@ where
             .and_then(|document| self.cached_auxiliary_story_base(document))
             .filter(|_| {
                 model.is_body_paragraph_surface(index)
-                    && model.paragraph(index).is_some_and(|paragraph| {
-                        paragraph.runs.iter().all(|run| run.text_box.is_none())
-                    })
+                    && model
+                        .paragraph(index)
+                        .is_some_and(paragraph_hosts_no_text_boxes)
             })
-            .map(|snapshot| (index, snapshot));
+            .map(|snapshot| AuxiliaryStoryBaseEdit::SingleParagraph { index, snapshot });
         cache.footnote_surface_layout = model
             .document
             .as_ref()
@@ -17609,6 +17685,32 @@ where
                         .is_some_and(paragraph_hosts_no_note_surfaces)
             })
             .map(|_| index);
+        cache
+    }
+
+    /// Capture feature facts and the existing auxiliary count before a
+    /// certified tail edit, while the old document's surfaces are available.
+    pub(crate) fn local_text_edit_cache_for_trailing_body_edit(
+        &self,
+        model: &WordDocument,
+        first: usize,
+    ) -> LocalTextEditCache {
+        let mut cache = self.local_text_edit_cache();
+        if let Some((paragraph, last)) = trailing_body_edit_paragraphs(model, first) {
+            cache.auxiliary_story_base = model
+                .document
+                .as_ref()
+                .and_then(|document| self.cached_auxiliary_story_base(document))
+                .filter(|_| {
+                    paragraph_hosts_no_text_boxes(paragraph)
+                        && last.is_none_or(paragraph_hosts_no_text_boxes)
+                })
+                .map(|snapshot| AuxiliaryStoryBaseEdit::TrailingBody {
+                    first,
+                    paragraph_count: 1 + usize::from(last.is_some()),
+                    snapshot,
+                });
+        }
         cache
     }
 
@@ -17628,10 +17730,12 @@ where
         else {
             return;
         };
-        if let Some((index, snapshot)) = cache.auxiliary_story_base {
+        if let Some(AuxiliaryStoryBaseEdit::SingleParagraph { index, snapshot }) =
+            cache.auxiliary_story_base
+        {
             if index == paragraph_index
                 && model.is_body_paragraph_surface(index)
-                && paragraph.runs.iter().all(|run| run.text_box.is_none())
+                && paragraph_hosts_no_text_boxes(paragraph)
             {
                 self.restore_auxiliary_story_base(document, snapshot);
             }
@@ -17662,30 +17766,46 @@ where
     /// Reuse feature scans when the command proved that only the last one or
     /// two top-level body paragraphs changed, with every other story unchanged.
     /// The caller takes the cache before the edit and supplies the first changed
-    /// surface after it. Absolute auxiliary and note surface indices can shift
-    /// after adding or removing a paragraph and must be recomputed.
+    /// surface after it. The auxiliary base counts all body, footnote, and
+    /// endnote surfaces. When the changed paragraphs host no text boxes, this
+    /// count moves by one with the body paragraph. The note surface maps still
+    /// need to be rebuilt after an insertion or deletion.
     pub(crate) fn restore_trailing_body_edit_cache(
         &mut self,
         cache: LocalTextEditCache,
         model: &WordDocument,
         first: usize,
     ) {
-        let end = model.paragraph_count();
-        let Some(document) = model.document.as_ref() else {
+        let (Some(document), Some((paragraph, last))) = (
+            model.document.as_ref(),
+            trailing_body_edit_paragraphs(model, first),
+        ) else {
             return;
         };
-        if !matches!(end.checked_sub(first), Some(1 | 2))
-            || !(first..end).all(|index| model.is_top_level_body_paragraph_surface(index))
+        if let Some(AuxiliaryStoryBaseEdit::TrailingBody {
+            first: before_first,
+            paragraph_count: before_count,
+            snapshot,
+        }) = cache.auxiliary_story_base
         {
-            return;
+            if before_first == first
+                && paragraph_hosts_no_text_boxes(paragraph)
+                && last.is_none_or(paragraph_hosts_no_text_boxes)
+            {
+                let count = match (before_count, last) {
+                    (1, Some(_)) => snapshot.0.checked_add(1),
+                    (2, None) => snapshot.0.checked_sub(1),
+                    _ => None,
+                };
+                if let Some(count) = count {
+                    self.restore_auxiliary_story_base(document, AuxiliaryStoryBaseSnapshot(count));
+                }
+            }
         }
-        let Some(paragraph) = model.paragraph(first) else {
-            return;
-        };
-        if first + 1 == end {
-            self.restore_edit_feature_cache(cache, document, &[paragraph]);
-        } else if let Some(last) = model.paragraph(first + 1) {
+        if let Some(last) = last {
             self.restore_edit_feature_cache(cache, document, &[paragraph, last]);
+        } else {
+            self.restore_edit_feature_cache(cache, document, &[paragraph]);
         }
     }
 
@@ -20892,6 +21012,7 @@ where
         self.forced_seek_snapshot = None;
         self.disable_seek_replay_once = false;
         self.prefer_visible_window_seek_once = false;
+        self.prefer_dirty_page_seek_once = false;
         self.skip_change_detection = false;
         self.skip_layout_cache_update = false;
         self.preserve_pagination_for_pixel_rerender = false;
@@ -56839,6 +56960,67 @@ mod tests {
     }
 
     #[test]
+    fn trailing_body_edits_adjust_auxiliary_count_only_for_a_plain_suffix() {
+        let mut document = doc_with_paragraph_texts(&["prefix", "tail"]);
+        document.body.as_mut().unwrap().elements[0] = auxiliary_count_test_block(1);
+        let original = WordDocument::from_document(document.clone());
+        let first = original.paragraph_count() - 1;
+
+        document
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(auxiliary_count_test_block(0));
+        let with_break = WordDocument::from_document(document.clone());
+        document
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .last_mut()
+            .unwrap()
+            .as_paragraph_mut()
+            .unwrap()
+            .runs[0]
+            .text_box = Some(RunTextBox {
+                shape: TextBoxShape::Line,
+                ..Default::default()
+            });
+        let with_text_box = WordDocument::from_document(document);
+        assert_eq!(
+            with_text_box.paragraph_count(),
+            with_break.paragraph_count()
+        );
+
+        let (mut renderer, _) = recording_renderer();
+        renderer.restore_document_cache(Rc::clone(original.document.as_ref().unwrap()));
+        assert_eq!(renderer.auxiliary_story_paragraph_base(), 20);
+        for (before, after, expected_base, reuse) in [
+            (&original, &with_break, 21, true),
+            (&with_break, &original, 20, true),
+            (&original, &with_text_box, 21, false),
+            (&with_text_box, &original, 20, false),
+        ] {
+            let pre_edit_scans = renderer.auxiliary_story_surface_scans();
+            let cache = renderer.local_text_edit_cache_for_trailing_body_edit(before, first);
+            renderer.drop_document_cache();
+            renderer.restore_trailing_body_edit_cache(cache, after, first);
+            let edited = after.document.as_ref().unwrap();
+            assert_eq!(
+                renderer.cached_auxiliary_story_base(edited).is_some(),
+                reuse
+            );
+            renderer.restore_document_cache(Rc::clone(edited));
+            assert_eq!(renderer.auxiliary_story_paragraph_base(), expected_base);
+            assert_eq!(
+                renderer.auxiliary_story_surface_scans(),
+                pre_edit_scans + u64::from(!reuse)
+            );
+        }
+    }
+
+    #[test]
     fn auxiliary_story_reuse_rejects_replacements_breaks_missing_and_text_box_paragraphs() {
         use crate::canvas_view::composition_preserves_auxiliary_story_surfaces;
         use crate::word_document::WordDocument;
@@ -78740,6 +78922,43 @@ mod tests {
         assert_eq!(seek.page_number, 5);
         assert_eq!(seek.column_index, 0);
         assert_eq!(seek.paragraph_index, 40);
+
+        renderer.page_start_seek_cache_by_page.borrow_mut().insert(
+            6,
+            PageStartSeekSnapshot {
+                page_number: 6,
+                paragraph_index: 50,
+                body_element_index: 500,
+                ..seek
+            },
+        );
+        renderer.prefer_dirty_page_seek_once();
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([6]));
+        renderer.forced_dirty_from = Some(51);
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            6
+        );
+        renderer.forced_dirty_from = Some(50);
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
+        renderer.forced_dirty_from = Some(51);
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([5, 6]));
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
     }
 
     #[test]

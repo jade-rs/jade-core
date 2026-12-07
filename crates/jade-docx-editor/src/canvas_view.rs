@@ -1892,7 +1892,7 @@ impl OffscreenDocumentView {
     ) {
         renderer.invalidate_layout_from(index);
         renderer.invalidate_paragraph_wrap_cache_from(index);
-        renderer.prefer_visible_window_seek_once();
+        renderer.prefer_dirty_page_seek_once();
         renderer.set_band_redraw_suppressed_for_structural_edit(true);
         let end_page = Self::lazy_visible_end(renderer, anchor_page);
         renderer.mark_dirty_from_paragraph_to_end_bounded(index, end_page);
@@ -9497,6 +9497,9 @@ impl OffscreenDocumentView {
                 (Some(HistoryRenderFootprint::SingleParagraph { index }), Some(doc)) => {
                     renderer.local_text_edit_cache_for_paragraph(doc, index)
                 }
+                (Some(HistoryRenderFootprint::TrailingParagraphJoin { index }), Some(doc)) => {
+                    renderer.local_text_edit_cache_for_trailing_body_edit(doc, index)
+                }
                 _ => renderer.local_text_edit_cache(),
             };
             (footprint, cache)
@@ -12085,8 +12088,11 @@ impl OffscreenDocumentView {
                 && split_at_end
                 && !edited_paragraph_in_table
                 && !edited_paragraph_numbered;
-            let splits_final_body_paragraph = potentially_trailing
-                && state.word_doc.as_ref().is_some_and(|word_doc| {
+            state
+                .word_doc
+                .as_ref()
+                .filter(|_| potentially_trailing)
+                .filter(|word_doc| {
                     let last = word_doc
                         .document
                         .as_ref()
@@ -12095,8 +12101,15 @@ impl OffscreenDocumentView {
                         .and_then(|element| element.as_paragraph());
                     last.zip(word_doc.paragraph(edited_paragraph_index))
                         .is_some_and(|(last, edited)| std::ptr::eq(last, edited))
-                });
-            splits_final_body_paragraph.then(|| self.renderer.borrow().local_text_edit_cache())
+                })
+                .map(|word_doc| {
+                    self.renderer
+                        .borrow()
+                        .local_text_edit_cache_for_trailing_body_edit(
+                            word_doc,
+                            edited_paragraph_index,
+                        )
+                })
         };
         let _document_cache = self.drop_renderer_document_cache();
 
@@ -12385,6 +12398,7 @@ impl OffscreenDocumentView {
                         None
                     };
                     if let Some(cache) = tail_edit_cache {
+                        renderer.prefer_dirty_page_seek_once();
                         renderer.restore_trailing_body_edit_cache(
                             cache,
                             word_doc,
@@ -16976,11 +16990,22 @@ impl OffscreenDocumentView {
             )
             .map(|(merged, removed)| merged + removed);
 
-        let tail_edit_cache = (selected_object.is_none()
-            && selection_before.is_collapsed()
-            && (will_merge_with_previous || direction == DeleteDirection::Forward)
-            && self.state.borrow().lazy_mode)
-            .then(|| self.renderer.borrow().local_text_edit_cache());
+        let tail_edit_cache = {
+            let state = self.state.borrow();
+            let can_join = state.lazy_mode
+                && selected_object.is_none()
+                && selection_before.is_collapsed()
+                && (will_merge_with_previous || direction == DeleteDirection::Forward);
+            state
+                .word_doc
+                .as_ref()
+                .filter(|_| can_join)
+                .map(|word_doc| {
+                    self.renderer
+                        .borrow()
+                        .local_text_edit_cache_for_trailing_body_edit(word_doc, dirty_from)
+                })
+        };
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
 
