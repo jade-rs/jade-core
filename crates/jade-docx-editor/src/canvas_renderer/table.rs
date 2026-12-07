@@ -16699,42 +16699,87 @@ fn split_nested_table_for_available_height(
         return None;
     }
     let mut head = layout.clone();
-    head.rows = head_rows;
     head.margin_bottom = 0.0;
-    head.height = head.margin_top + head.rows.iter().map(|r| r.height).sum::<f64>();
-    // A vertical merge crossing this boundary needs a blank owner on the
-    // continuation page. Preserve its visual properties without duplicating
-    // the original owner's text or editable paragraph surfaces.
+    head.height = head.margin_top + head_rows.iter().map(|r| r.height).sum::<f64>();
+    // A vertical merge crossing this boundary needs an owner on the
+    // continuation page, including text that falls below the first fragment.
     if let Some(first_tail) = tail_rows.first_mut() {
         for cell in &mut first_tail.cells {
             if cell.skip_render && cell.vertical_merge.as_deref() == Some("continue") {
-                if let Some(owner) = layout
-                    .rows
-                    .iter()
-                    .rev()
-                    .filter(|row| row.source_index < first_tail.source_index)
-                    .filter_map(|row| {
-                        row.cells
-                            .iter()
-                            .find(|candidate| candidate.column_index == cell.column_index)
+                let mut placed_height = 0.0;
+                let owner = head_rows.iter_mut().rev().find_map(|row| {
+                    placed_height += row.height;
+                    if row.source_index >= first_tail.source_index {
+                        return None;
+                    }
+                    row.cells.iter_mut().find(|candidate| {
+                        candidate.column_index == cell.column_index && !candidate.skip_render
                     })
-                    .find(|candidate| !candidate.skip_render)
-                {
-                    let mut continuation = owner.clone();
-                    continuation.blocks.clear();
-                    continuation.logical_paragraph_count = 0;
-                    continuation.hidden_end_marker_paragraph_count = 0;
+                });
+                if let Some(owner) = owner {
+                    let mut continuation = split_nested_exact_merge_owner(
+                        owner,
+                        cell.span,
+                        placed_height,
+                        layout.line_height,
+                        body_page_height,
+                        keep_after_spacing,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut blank = owner.fragment(Vec::new());
+                        blank.height = owner.height;
+                        blank.logical_paragraph_count = 0;
+                        blank.hidden_end_marker_paragraph_count = 0;
+                        blank
+                    });
                     continuation.vertical_merge = Some("restart".to_string());
                     *cell = continuation;
                 }
             }
         }
     }
+    head.rows = head_rows;
     let mut tail = layout.clone();
     tail.rows = tail_rows;
     tail.margin_top = 0.0;
     tail.height = tail.margin_bottom + tail.rows.iter().map(|r| r.height).sum::<f64>();
     Some((head, tail))
+}
+
+/// Keep top-aligned horizontal paragraphs in the exact rows where they fit.
+fn split_nested_exact_merge_owner(
+    owner: &mut PreparedCell,
+    span: usize,
+    placed_height: f64,
+    line_height: f64,
+    body_page_height: f64,
+    keep_after_spacing: bool,
+) -> Option<PreparedCell> {
+    if owner.vertical_merge.as_deref() != Some("restart")
+        || owner.span != span
+        || !owner.row_height_is_exact
+        || owner.vertical_align_share != 0.0
+        || !cell_ink_projection_is_horizontal(owner.text_direction)
+        || owner.blocks.iter().any(|block| {
+            !matches!(
+                block.kind,
+                CellBlockKind::Paragraph(_) | CellBlockKind::Spacing
+            )
+        })
+    {
+        return None;
+    }
+    let mut split = split_prepared_row_for_available_height(
+        std::slice::from_ref(owner),
+        placed_height,
+        line_height,
+        body_page_height,
+        false,
+        keep_after_spacing,
+    )?;
+    let continuation = split.tail_cells.pop()?;
+    *owner = split.head_cells.pop()?;
+    Some(continuation)
 }
 
 fn compute_split_cell_height(cell: &PreparedCell, line_height: f64) -> f64 {
@@ -34617,6 +34662,53 @@ mod tests {
         }
         assert_eq!(indices, (30..40).collect::<Vec<_>>());
         assert!(third.rows[1].cells[0].skip_render);
+    }
+
+    #[test]
+    fn nested_exact_rows_carry_merged_cell_text_across_the_page_boundary() {
+        let mut nested = make_empty_nested_table_layout();
+        let mut owner = make_prepared_cell(0, 1, Some("restart"), false);
+        owner.padding.top = 0.0;
+        owner.padding.bottom = 0.0;
+        owner.border_top = CellBorderSpec::hidden();
+        owner.border_bottom = CellBorderSpec::hidden();
+        owner.height = 32.0;
+        owner.row_height_is_exact = true;
+        owner.blocks = (0..4).map(|_| make_cell_block(8.0)).collect();
+        owner.logical_paragraph_count = 4;
+        let mut continuation = make_prepared_cell(0, 1, Some("continue"), true);
+        continuation.row_height_is_exact = true;
+        for (source_index, cells) in [vec![owner], vec![continuation]].into_iter().enumerate() {
+            nested.rows.push(NestedRowLayout {
+                source_index,
+                height: 16.0,
+                cells,
+                hidden: false,
+            });
+        }
+        nested.table.rows = vec![
+            TableRow {
+                height: Some(16.0),
+                height_rule: Some(TableRowHeightRule::Exact),
+                ..TableRow::default()
+            };
+            2
+        ];
+        nested.height = 32.0;
+        assign_row_paragraph_indices(&mut nested.rows[0].cells, 20, &HashMap::new());
+
+        let (head, tail) = split_nested_table_for_available_height(&nested, 24.0, 100.0, false)
+            .expect("two exact rows fit on separate pages");
+        assert_eq!(head.rows[0].height, 16.0);
+        assert_eq!(tail.rows[0].height, 16.0);
+        assert_eq!(
+            collect_cell_paragraph_indices(&head.rows[0].cells[0]),
+            [20, 21]
+        );
+        assert_eq!(
+            collect_cell_paragraph_indices(&tail.rows[0].cells[0]),
+            [22, 23]
+        );
     }
 
     #[test]
