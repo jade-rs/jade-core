@@ -1727,8 +1727,11 @@ impl<'a> Model<'a> {
             if !is_valid_calendar_serial(start_serial) {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
-            let days = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(number) => number,
+            if matches!(values[1], CalcResult::EmptyArg) {
+                return CalcResult::new_error(Error::NA, cell, "Missing day offset".into());
+            }
+            let days = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+                Ok(number) => number.floor(),
                 Err(error) => return error,
             };
             if days == 0.0 {
@@ -1748,7 +1751,7 @@ impl<'a> Model<'a> {
             if weekend == [true; 7] {
                 return CalcResult::new_error(Error::VALUE, cell, "Invalid weekend mask".into());
             }
-            model.workday_result(start_serial, days.trunc(), &weekend, holidays, cell)
+            model.workday_result(start_serial, days, &weekend, holidays, cell)
         })
     }
 

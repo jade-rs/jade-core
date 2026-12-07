@@ -1085,7 +1085,7 @@ fn workday_rejects_results_outside_the_date_epoch_without_unbounded_walks() {
                 "WORKDAY(DATE(2024,1,5),1E100)",
                 "WORKDAY.INTL(DATE(2024,1,5),-1E100)",
                 "WORKDAY(DATE(2024,1,5),1.9)-DATE(2024,1,8)",
-                "WORKDAY.INTL(DATE(2024,1,5),-1.9)-DATE(2024,1,4)",
+                "WORKDAY.INTL(DATE(2024,1,5),-1.9)-DATE(2024,1,3)",
                 "WORKDAY(DATE(2024,1,5),5,DATE(2024,1,{8,8}))-DATE(2024,1,15)",
                 "WORKDAY.INTL(DATE(2024,1,5),1,\"0000000\")-DATE(2024,1,6)",
                 "WORKDAY(DATE(2024,1,5),100000)-WORKDAY.INTL(DATE(2024,1,5),100000)",
