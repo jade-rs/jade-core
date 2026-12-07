@@ -11,18 +11,27 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values = match self.collect_numeric_flat(&args[0], cell) {
+        let data = self.evaluate_node_with_reference(&args[0], cell);
+        if data.is_error() {
+            return data;
+        }
+        let percent = match self.get_number(&args[1], cell) {
             Ok(v) => v,
             Err(e) => return e,
         };
 
-        if values.is_empty() {
-            return CalcResult::new_error(Error::NUM, cell, "TRIMMEAN: empty array".to_string());
-        }
-
-        let percent = match self.get_number(&args[1], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
+        let values = match data {
+            CalcResult::Range { left, right } => self.values_from_range(left, right),
+            CalcResult::Array(array) => self.values_from_array(array).map_err(|error| {
+                CalcResult::new_error(error, cell, "Invalid TRIMMEAN data".to_string())
+            }),
+            scalar => self
+                .cast_to_number(scalar, cell)
+                .map(|value| vec![Some(value)]),
+        };
+        let mut values: Vec<_> = match values {
+            Ok(values) => values.into_iter().flatten().collect(),
+            Err(error) => return error,
         };
 
         if !(0.0..1.0).contains(&percent) {
@@ -31,6 +40,10 @@ impl<'a> Model<'a> {
                 cell,
                 "TRIMMEAN: percent must be in [0, 1)".to_string(),
             );
+        }
+
+        if values.is_empty() {
+            return CalcResult::new_error(Error::NUM, cell, "TRIMMEAN: empty array".to_string());
         }
 
         let n = values.len();

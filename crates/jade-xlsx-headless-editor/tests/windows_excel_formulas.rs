@@ -699,6 +699,20 @@ fn windows_excel_regression_cse_options() {
     assert_eq!(reopened.workbook().sheets[0].array_formulas, formulas);
 }
 
+#[test]
+fn windows_excel_trimmean() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
