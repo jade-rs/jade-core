@@ -1849,6 +1849,13 @@ fn windows_excel_db_text_criteria() {
     ));
 }
 
+#[test]
+fn windows_excel_criteria_formatted_numbers() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-formatted-numbers.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

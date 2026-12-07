@@ -6,7 +6,7 @@ use regex_lite as regex;
 use crate::{
     calc_result::CalcResult,
     expressions::token::{is_english_error_string, Error},
-    formatter::format::parse_date,
+    formatter::format::{parse_date, parse_formatted_number},
     locale::Locale,
     number_format::comparison_precision,
 };
@@ -172,12 +172,24 @@ fn compare_criteria_numbers(value: f64, target: f64) -> Option<Ordering> {
     value.partial_cmp(&target)
 }
 
-fn result_is_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
+fn parse_criteria_number(text: &str, locale: &Locale) -> Option<f64> {
+    let text = text.trim_matches(' ');
+    text.parse::<f64>().ok().or_else(|| {
+        let percentage = text.ends_with('%');
+        if !percentage && !text.contains(locale.numbers.symbols.group.as_str()) {
+            return None;
+        }
+        let (number, format) = parse_formatted_number(text, &[], locale).ok()?;
+        (percentage || format.is_some_and(|format| format.starts_with("#,##"))).then_some(number)
+    })
+}
+
+fn result_is_equal_to_number(calc_result: &CalcResult, target: f64, locale: &Locale) -> bool {
     let value = match calc_result {
         CalcResult::Number(value) => *value,
-        CalcResult::String(text) => match text.trim_matches(' ').parse::<f64>() {
-            Ok(value) => value,
-            Err(_) => return false,
+        CalcResult::String(text) => match parse_criteria_number(text, locale) {
+            Some(value) => value,
+            None => return false,
         },
         _ => return false,
     };
@@ -340,7 +352,7 @@ pub(crate) fn build_criteria<'a>(
         CalcResult::String(s) => {
             if let Some(v) = s.strip_prefix("<=") {
                 // TODO: I am not implementing <= ERROR or <= BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_less_or_equal_than_number(x, f))
                 } else if v.is_empty() {
                     Box::new(move |_x| false)
@@ -351,7 +363,7 @@ pub(crate) fn build_criteria<'a>(
                 }
             } else if let Some(v) = s.strip_prefix(">=") {
                 // TODO: I am not implementing >= ERROR or >= BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
                 } else if v.is_empty() {
                     Box::new(move |_x| false)
@@ -361,7 +373,7 @@ pub(crate) fn build_criteria<'a>(
                     Box::new(move |x| result_is_greater_or_equal_than_string(x, &v.to_lowercase()))
                 }
             } else if let Some(v) = s.strip_prefix("<>") {
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_not_equal_to_number(x, f))
                 } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
                     Box::new(move |x| result_is_not_equal_to_bool(x, b))
@@ -382,7 +394,7 @@ pub(crate) fn build_criteria<'a>(
                 }
             } else if let Some(v) = s.strip_prefix('<') {
                 // TODO: I am not implementing < ERROR or < BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_less_than_number(x, f))
                 } else if v.is_empty() {
                     Box::new(move |_x| false)
@@ -393,7 +405,7 @@ pub(crate) fn build_criteria<'a>(
                 }
             } else if let Some(v) = s.strip_prefix('>') {
                 // TODO: I am not implementing > ERROR or > BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_greater_than_number(x, f))
                 } else if v.is_empty() {
                     Box::new(move |_x| false)
@@ -408,8 +420,8 @@ pub(crate) fn build_criteria<'a>(
                 } else {
                     s
                 };
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_equal_to_number(x, f))
+                if let Some(f) = parse_criteria_number(v, locale) {
+                    Box::new(move |x| result_is_equal_to_number(x, f, locale))
                 } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
                     Box::new(move |x| result_is_equal_to_bool(x, b))
                 } else if is_english_error_string(v) {
@@ -421,13 +433,15 @@ pub(crate) fn build_criteria<'a>(
                         Box::new(move |_| false)
                     }
                 } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_equal_to_number(x, f))
+                    Box::new(move |x| result_is_equal_to_number(x, f, locale))
                 } else {
                     Box::new(move |x| result_is_equal_to_string(x, &v.to_lowercase()))
                 }
             }
         }
-        CalcResult::Number(target) => Box::new(move |x| result_is_equal_to_number(x, *target)),
+        CalcResult::Number(target) => {
+            Box::new(move |x| result_is_equal_to_number(x, *target, locale))
+        }
         CalcResult::Boolean(b) => Box::new(move |x| result_is_equal_to_bool(x, *b)),
         CalcResult::Error { error, .. } => {
             // An error will match an error (never a string that is an error)
@@ -436,7 +450,7 @@ pub(crate) fn build_criteria<'a>(
         CalcResult::Range { left: _, right: _ } => Box::new(move |_x| false),
         CalcResult::Array(_) | CalcResult::Lambda(_) => Box::new(move |_x| false),
         CalcResult::EmptyCell | CalcResult::EmptyArg => {
-            Box::new(|result| result_is_equal_to_number(result, 0.0))
+            Box::new(|result| result_is_equal_to_number(result, 0.0, locale))
         }
     }
 }
