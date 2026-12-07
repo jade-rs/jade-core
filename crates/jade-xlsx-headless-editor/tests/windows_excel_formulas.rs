@@ -1629,6 +1629,34 @@ fn windows_excel_beta_skew_quantiles() {
     ));
 }
 
+#[test]
+fn windows_excel_xirr_iterations() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-iterations.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xirr_iteration_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-iteration-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xirr_serial_cash_flows() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-serial-cash-flows.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xirr_reference_cash_flows() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-reference-cash-flows.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
