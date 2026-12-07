@@ -2,7 +2,7 @@ use statrs::distribution::{Continuous, ContinuousCDF, FisherSnedecor};
 use statrs::function::beta::checked_beta_reg;
 
 use crate::expressions::types::CellReferenceIndex;
-use crate::functions::statistical::t_dist::sample_var;
+use crate::functions::statistical::t_dist::{sample_var, student_large_df_probability};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -37,7 +37,34 @@ pub(super) fn beta_tail(a: f64, b: f64, x: f64) -> f64 {
     }
 }
 
+fn f_two_df_log_tail(x: f64, df2: f64) -> f64 {
+    let scale = df2 / 2.0;
+    let ratio = x / scale;
+    if ratio <= f64::EPSILON {
+        -x
+    } else if ratio.is_infinite() && x.is_finite() {
+        -scale * (x.ln() - scale.ln())
+    } else {
+        -scale * ratio.ln_1p()
+    }
+}
+
+fn f_large_df_probability(x: f64, df1: f64, df2: f64, central: bool) -> Option<f64> {
+    if df1 == 1.0 {
+        // The square of a Student t variable has an F(1, df2) law.
+        student_large_df_probability(x.sqrt(), df2, central)
+    } else {
+        None
+    }
+}
+
 fn f_right_tail(x: f64, df1: f64, df2: f64) -> f64 {
+    if df1 == 2.0 {
+        return f_two_df_log_tail(x, df2).exp();
+    }
+    if let Some(tail) = f_large_df_probability(x, df1, df2, false) {
+        return tail;
+    }
     let scale = df2 / df1;
     beta_tail(df2 / 2.0, df1 / 2.0, scale / (x + scale))
 }
@@ -169,7 +196,13 @@ impl<'a> Model<'a> {
         };
 
         let result = if cumulative {
-            dist.cdf(x)
+            if df1 == 2.0 {
+                -f_two_df_log_tail(x, df2).exp_m1()
+            } else if let Some(cdf) = f_large_df_probability(x, df1, df2, true) {
+                cdf
+            } else {
+                dist.cdf(x)
+            }
         } else if x == 0.0 {
             match df1 {
                 1.0 => f64::INFINITY,

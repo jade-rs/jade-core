@@ -1,5 +1,6 @@
 use statrs::distribution::{Continuous, StudentsT};
 use statrs::function::beta::inv_beta_reg;
+use statrs::function::gamma::{gamma_lr, gamma_ur};
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::statistical::fisher::beta_tail;
@@ -8,6 +9,25 @@ use crate::{
 };
 
 const MAX_T_DEGREES_OF_FREEDOM: f64 = 10_000_000_000.0;
+
+pub(super) fn student_large_df_probability(x: f64, df: f64, central: bool) -> Option<f64> {
+    if df < 1.0e9 || !(1.0e-6..=10.0).contains(&x) {
+        return None;
+    }
+
+    // Expand the central and two-sided t probabilities around the normal law through 1/df².
+    // The bounded range keeps omitted terms below worksheet precision.
+    let square = x * x;
+    let density = (-0.5 * square).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let leading = (square + 1.0) / 2.0;
+    let next = (((3.0 * square - 7.0) * square - 5.0) * square - 3.0) / 48.0;
+    let correction = density * (x / df) * (leading + next / df);
+    Some(if central {
+        gamma_lr(0.5, 0.5 * square) - correction
+    } else {
+        gamma_ur(0.5, 0.5 * square) + correction
+    })
+}
 
 /// Probability outside [-x, x] for x >= 0.
 fn student_two_tail(x: f64, df: f64) -> f64 {
@@ -27,6 +47,9 @@ fn student_two_tail(x: f64, df: f64) -> f64 {
         return ((2.0 / radius) / radius) / (1.0 + x / radius);
     }
 
+    if let Some(tail) = student_large_df_probability(x, df, false) {
+        return tail;
+    }
     let ratio = (x / df.sqrt()).powi(2);
     if x < 1.0 {
         1.0 - beta_tail(0.5, df / 2.0, ratio / (1.0 + ratio))
