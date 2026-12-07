@@ -1905,6 +1905,13 @@ fn windows_excel_exponential_distribution() {
     ));
 }
 
+#[test]
+fn windows_excel_fisher_transform() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-fisher-transform.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

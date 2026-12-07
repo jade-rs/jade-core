@@ -133,8 +133,13 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid Fisher parameter".into());
             }
             let result = if inverse {
-                // Preserve the stable inverse without overflowing exp(2y).
-                number.tanh()
+                // Match Excel's rounding near zero and its limit for large inputs.
+                let exponential = (2.0 * number).exp();
+                if exponential.is_infinite() {
+                    1.0
+                } else {
+                    (exponential - 1.0) / (exponential + 1.0)
+                }
             } else {
                 // Retain the existing arithmetic/rounding for the transform.
                 0.5 * ((1.0 + number) / (1.0 - number)).ln()
