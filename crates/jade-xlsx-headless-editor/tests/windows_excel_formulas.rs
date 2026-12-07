@@ -1702,6 +1702,13 @@ fn windows_excel_fixture_input_column() {
     ));
 }
 
+#[test]
+fn windows_excel_db_matched_errors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-matched-errors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
