@@ -12397,6 +12397,7 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
+                    renderer.prepare_wrap_cache_capacity(word_doc);
                     if let Some(cache) = tail_edit_cache {
                         renderer.prefer_dirty_page_seek_once();
                         renderer.restore_trailing_body_edit_cache(
