@@ -1398,6 +1398,13 @@ fn windows_excel_cumulative_interest_total() {
         }
     });
 }
+#[test]
+fn windows_excel_ft_high_df() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ft-high-df.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
