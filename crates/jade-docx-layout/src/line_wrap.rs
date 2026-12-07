@@ -13524,19 +13524,18 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
                 let paragraph_end_blank =
                     trailing_blank || (measured_object && grapheme == "\u{2009}");
+                // Leading figure and narrow no-break spaces stay attached to the preceding text.
+                let extends_picture_suffix =
+                    measured_object && picture_suffix_space_start.is_some();
                 let flow_break_blank = paragraph_end_blank
-                    || measured_object && matches!(grapheme, "\u{2007}" | "\u{3000}");
+                    || measured_object && grapheme == "\u{3000}"
+                    || extends_picture_suffix && grapheme == "\u{2007}";
                 if flow_break_blank {
                     flow_break_space += space_width;
                 } else {
                     flow_break_space = 0.0;
                 }
-                // A leading narrow no-break space stays attached to the preceding text.
-                if flow_break_blank
-                    || measured_object
-                        && grapheme == "\u{202f}"
-                        && picture_suffix_space_start.is_some()
-                {
+                if flow_break_blank || extends_picture_suffix && grapheme == "\u{202f}" {
                     picture_suffix_space += space_width;
                     picture_suffix_space_start.get_or_insert(grapheme_start_abs);
                     picture_suffix_has_ideographic_space |= grapheme == "\u{3000}";
