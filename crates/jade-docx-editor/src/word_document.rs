@@ -42162,11 +42162,11 @@ impl WordDocument {
             }
             runs => (&original.children[..0], runs),
         };
-        let ([run], [XmlNode::Element(raw_run)]) = (paragraph.runs.as_slice(), raw_runs) else {
-            return None;
-        };
-        if !Self::terminal_split_keeps_literal_run(run, offset, raw_run) {
-            return None;
+        match (paragraph.runs.as_slice(), raw_runs) {
+            ([], []) if offset == 0 => {}
+            ([run], [XmlNode::Element(raw_run)])
+                if Self::terminal_split_keeps_literal_run(run, offset, raw_run) => {}
+            _ => return None,
         }
         Some(TerminalParagraphMarkCopy {
             source,
