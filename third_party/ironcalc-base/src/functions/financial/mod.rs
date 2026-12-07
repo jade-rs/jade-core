@@ -142,6 +142,24 @@ fn compute_ipmt(
         future_value,
         period_start,
     )?;
+    compute_installment_interest(
+        rate,
+        period,
+        period_count,
+        present_value,
+        period_start,
+        payment,
+    )
+}
+
+fn compute_installment_interest(
+    rate: f64,
+    period: f64,
+    period_count: f64,
+    present_value: f64,
+    period_start: bool,
+    payment: f64,
+) -> Result<f64, (Error, String)> {
     if period < 1.0 || period >= period_count + 1.0 {
         return Err((
             Error::NUM,
@@ -189,14 +207,13 @@ fn compute_ppmt(
         future_value,
         period_start,
     )?;
-    // It's a bit unfortunate that the first thing compute_ipmt does is compute_payment again
-    let ipmt = compute_ipmt(
+    let ipmt = compute_installment_interest(
         rate,
         period,
         period_count,
         present_value,
-        future_value,
         period_start,
+        payment,
     )?;
     Ok(payment - ipmt)
 }
@@ -1542,17 +1559,32 @@ impl<'a> Model<'a> {
                 }
 
                 // Only whole periods within the validated bounds contribute.
-                let payment = if principal {
-                    compute_ppmt
-                } else {
-                    compute_ipmt
-                };
-                let mut result = 0.0;
-                for period in start_period.ceil() as i32..=end_period.trunc() as i32 {
-                    result += payment(rate, f64::from(period), nper, pv, 0.0, period_start)
-                        .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
+                let first = start_period.ceil() as i32;
+                let last = end_period.trunc() as i32;
+                if first > last {
+                    return Ok(0.0);
                 }
-                Ok(result)
+                let payment = compute_payment(rate, nper, pv, 0.0, period_start)
+                    .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
+                let mut total_principal = 0.0;
+                for period in first..=last {
+                    let interest = compute_installment_interest(
+                        rate,
+                        f64::from(period),
+                        nper,
+                        pv,
+                        period_start,
+                        payment,
+                    )
+                    .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
+                    total_principal += payment - interest;
+                }
+                Ok(if principal {
+                    total_principal
+                } else {
+                    // Excel subtracts cumulative principal from total payments.
+                    payment * f64::from(last - first + 1) - total_principal
+                })
             },
         )
     }
