@@ -995,6 +995,27 @@ fn windows_excel_binomial_counts() {
     ));
 }
 
+#[test]
+fn windows_excel_weeknum_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
