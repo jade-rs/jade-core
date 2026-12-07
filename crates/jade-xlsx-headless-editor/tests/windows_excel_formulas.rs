@@ -2188,6 +2188,27 @@ fn windows_excel_matrix_composition() {
     ));
 }
 
+#[test]
+fn windows_excel_conversion_number_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-number-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_number_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-number-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_scientific_thresholds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-scientific-thresholds.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
