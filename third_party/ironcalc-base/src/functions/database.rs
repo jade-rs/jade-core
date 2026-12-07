@@ -185,13 +185,13 @@ impl<'a> Model<'a> {
             row += 1;
         }
 
-        match (matches, result) {
-            (0, _) | (_, None) => CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No matching record".to_string(),
-            },
-            (_, Some(v)) => v,
+        match result {
+            None | Some(CalcResult::EmptyCell | CalcResult::EmptyArg) => CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected one matching record with data in the selected field".to_string(),
+            ),
+            Some(v) => v,
         }
     }
 
