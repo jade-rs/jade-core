@@ -1884,6 +1884,21 @@ impl OffscreenDocumentView {
             .unwrap_or(fallback)
     }
 
+    fn prepare_lazy_trailing_join(
+        renderer: &mut CanvasRenderer,
+        index: usize,
+        anchor_page: usize,
+        selection: Option<SelectionRange>,
+    ) {
+        renderer.invalidate_layout_from(index);
+        renderer.invalidate_paragraph_wrap_cache_from(index);
+        renderer.prefer_visible_window_seek_once();
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        let end_page = Self::lazy_visible_end(renderer, anchor_page);
+        renderer.mark_dirty_from_paragraph_to_end_bounded(index, end_page);
+        renderer.set_selection_range_for_render(selection);
+    }
+
     fn prepare_hf_edit_rerender(&self, mode: EditingMode, anchor_page_index: usize) {
         let lazy_mode = {
             let mut state = self.state.borrow_mut();
@@ -8958,36 +8973,29 @@ impl OffscreenDocumentView {
             // stops right after the edited paragraph, exactly like the lazy
             // stable edit: the band paints over the page's retained pixels, so
             // the caret page is as valid as any other band render.
-            match renderer_ref.last_edit_full_page_valid() {
-                None => {
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderedPageIndex"),
-                        &JsValue::NULL,
-                    )?;
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderKind"),
-                        &JsValue::NULL,
-                    )?;
-                }
-                Some((page0, kind)) => {
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderedPageIndex"),
-                        &JsValue::from_f64(page0 as f64),
-                    )?;
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderKind"),
-                        &JsValue::from_str(kind.as_str()),
-                    )?;
-                }
-            }
+            Self::write_edit_render_metadata(&result, &renderer_ref)?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
         Ok(result.into())
+    }
+
+    fn write_edit_render_metadata(
+        result: &Object,
+        renderer: &CanvasRenderer,
+    ) -> Result<(), JsValue> {
+        let (page, kind) = renderer.last_edit_full_page_valid().map_or(
+            (JsValue::NULL, JsValue::NULL),
+            |(page, kind)| {
+                (
+                    JsValue::from_f64(page as f64),
+                    JsValue::from_str(kind.as_str()),
+                )
+            },
+        );
+        Reflect::set(result, &JsValue::from_str("editRenderedPageIndex"), &page)?;
+        Reflect::set(result, &JsValue::from_str("editRenderKind"), &kind)?;
+        Ok(())
     }
 
     async fn preview_composition_text_async(
@@ -9478,19 +9486,20 @@ impl OffscreenDocumentView {
         // owner so `make_mut` is a no-op, mirroring the insert/paragraph-break
         // edit paths. The guard outlives the block so a failed or no-op action
         // leaves the renderer pointed at the document again.
-        let edit_cache = {
+        let (history_footprint_before, edit_cache) = {
             let state = self.state.borrow();
             let renderer = self.renderer.borrow();
             let footprint = match action {
                 HistoryAction::Undo => state.command_executor.next_undo_render_footprint(),
                 HistoryAction::Redo => state.command_executor.next_redo_render_footprint(),
             };
-            match (footprint, state.word_doc.as_ref()) {
+            let cache = match (footprint, state.word_doc.as_ref()) {
                 (Some(HistoryRenderFootprint::SingleParagraph { index }), Some(doc)) => {
                     renderer.local_text_edit_cache_for_paragraph(doc, index)
                 }
                 _ => renderer.local_text_edit_cache(),
-            }
+            };
+            (footprint, cache)
         };
         let _document_cache = self.drop_renderer_document_cache();
         let maybe_context = {
@@ -9500,6 +9509,12 @@ impl OffscreenDocumentView {
                 .take()
                 .ok_or_else(|| JsValue::from_str("No document loaded"))?;
 
+            let trailing_join_before = match history_footprint_before {
+                Some(HistoryRenderFootprint::TrailingParagraphJoin { index }) => {
+                    Some((index, word_doc.paragraph_count()))
+                }
+                _ => None,
+            };
             state_mut.selection = Some(selection_before);
             state_mut.object_selection = None;
             self.renderer.borrow_mut().clear_object_transform_preview();
@@ -9525,7 +9540,19 @@ impl OffscreenDocumentView {
                     state_mut.word_doc = Some(word_doc);
                     None
                 }
-                Some(footprint) => {
+                Some(mut footprint) => {
+                    if let HistoryRenderFootprint::TrailingParagraphJoin { index } = footprint {
+                        let (before, after) = match action {
+                            HistoryAction::Undo => (index + 1, index + 2),
+                            HistoryAction::Redo => (index + 2, index + 1),
+                        };
+                        if trailing_join_before != Some((index, before))
+                            || word_doc.paragraph_count() != after
+                            || restore_selection.is_some()
+                        {
+                            footprint = HistoryRenderFootprint::Structural;
+                        }
+                    }
                     if let Some(selection) = restore_selection {
                         state_mut.selection = Some(selection);
                     }
@@ -9564,9 +9591,13 @@ impl OffscreenDocumentView {
         }
 
         let lazy_mode = self.state.borrow().lazy_mode;
+        let trailing_join = match footprint {
+            HistoryRenderFootprint::TrailingParagraphJoin { index } if lazy_mode => Some(index),
+            _ => None,
+        };
 
         // History operations can change layout; ensure we get updated bitmaps for the affected page.
-        let dirty_from = {
+        let dirty_from = trailing_join.unwrap_or_else(|| {
             let (before_start, _) = selection_before.normalized();
             let mut dirty = before_start.paragraph;
             if let Some(range) = new_selection {
@@ -9595,7 +9626,7 @@ impl OffscreenDocumentView {
                 }
             }
             dirty
-        };
+        });
 
         // Single-paragraph text undo/redo (e.g. undoing an `InsertTextCommand`
         // that touched one paragraph) is layout-equivalent to typing in that
@@ -9676,6 +9707,14 @@ impl OffscreenDocumentView {
                 } else {
                     renderer.mark_dirty_from_paragraph_to_end(dirty_from);
                 }
+            } else if let Some(index) = trailing_join {
+                let anchor_page = renderer
+                    .cached_paragraph_start_page(index)
+                    .or_else(|| renderer.visible_page_range().map(|range| *range.end()))
+                    .or_else(|| renderer.layout_page_limit())
+                    .unwrap_or(1);
+                Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
+                Self::prepare_lazy_trailing_join(&mut renderer, index, anchor_page, new_selection);
             } else {
                 // A structural history action (paragraph split/merge, table op,
                 // multi-paragraph restore) can move every line below the edited
@@ -9708,14 +9747,25 @@ impl OffscreenDocumentView {
                         renderer.restore_local_text_edit_cache(edit_cache, word_doc, index);
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
-                    renderer.render_with_numbering_rc(
+                    let prior_layout_page_limit = renderer.layout_page_limit();
+                    if trailing_join.is_some() {
+                        // An undo can recreate a trailing page beyond the
+                        // previous lazy limit. The walk ends at the document
+                        // tail, and the visible range still limits painting.
+                        renderer.set_layout_page_limit(None);
+                    }
+                    let result = renderer.render_with_numbering_rc(
                         Rc::clone(document),
                         &options,
                         numbering_part.as_ref(),
                         header_lines.as_deref(),
                         footer_lines.as_deref(),
                         Some(&word_doc.comments),
-                    )?;
+                    );
+                    if trailing_join.is_some() {
+                        renderer.set_layout_page_limit(prior_layout_page_limit);
+                    }
+                    result?;
                 }
             }
         }
@@ -9804,34 +9854,16 @@ impl OffscreenDocumentView {
         Self::write_history_flags(&result, history_flags)?;
         self.write_object_selection(&result)?;
         self.write_merge_state(&result)?;
+        if let Some(index) = trailing_join {
+            Reflect::set(
+                &result,
+                &JsValue::from_str("historyTrailingJoinIndex"),
+                &JsValue::from_f64(index as f64),
+            )?;
+        }
         {
             let renderer_ref = self.renderer.borrow();
-            match renderer_ref.last_edit_full_page_valid() {
-                Some((page0, kind)) => {
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderedPageIndex"),
-                        &JsValue::from_f64(page0 as f64),
-                    )?;
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderKind"),
-                        &JsValue::from_str(kind.as_str()),
-                    )?;
-                }
-                None => {
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderedPageIndex"),
-                        &JsValue::NULL,
-                    )?;
-                    Reflect::set(
-                        &result,
-                        &JsValue::from_str("editRenderKind"),
-                        &JsValue::NULL,
-                    )?;
-                }
-            }
+            Self::write_edit_render_metadata(&result, &renderer_ref)?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
@@ -12416,6 +12448,7 @@ impl OffscreenDocumentView {
         self.write_merge_state(&result)?;
         {
             let renderer_ref = self.renderer.borrow();
+            Self::write_edit_render_metadata(&result, &renderer_ref)?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
@@ -16924,6 +16957,7 @@ impl OffscreenDocumentView {
             footer_lines,
             new_selection,
             merged_paragraphs,
+            trailing_join,
         ) = {
             let mut state = self.state.borrow_mut();
             let mut word_doc = state
@@ -16935,6 +16969,7 @@ impl OffscreenDocumentView {
             state.selection = Some(selection_before);
             state.object_selection = None;
             let mut command_executor = std::mem::take(&mut state.command_executor);
+            let history_revision = command_executor.history_revision();
             let command_result = if let Some(target) = selected_object {
                 let mut ctx = CommandContext::new(&mut word_doc, &mut state.selection);
                 command_executor
@@ -17001,6 +17036,9 @@ impl OffscreenDocumentView {
                 )
                 .map_err(|err| err.to_string())
             };
+            let trailing_join = command_executor.history_revision() != history_revision
+                && command_executor.next_undo_render_footprint()
+                    == Some(HistoryRenderFootprint::TrailingParagraphJoin { index: dirty_from });
             state.command_executor = command_executor;
             state.selection = match command_result {
                 Ok(selection) => selection,
@@ -17028,6 +17066,7 @@ impl OffscreenDocumentView {
                 footer_lines,
                 new_selection,
                 merged_paragraphs,
+                trailing_join,
             )
         };
 
@@ -17069,21 +17108,19 @@ impl OffscreenDocumentView {
         // Respect host-provided visible range if configured (viewport virtualization).
         // Ensure the edited page stays visible even if the range is stale.
         let lazy_mode = self.state.borrow().lazy_mode;
+        let trailing_join = lazy_mode && trailing_join && merged_paragraphs;
         Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
 
-        // Set selection BEFORE rendering to avoid a second rerender pass.
-        // Previously, we rendered first and then called rerender_with_cached_state
-        // if selection changed, causing an unnecessary full redraw.
-        renderer.set_selection_range(new_selection);
+        if !trailing_join {
+            renderer.set_selection_range(new_selection);
+        }
         renderer.set_incremental_dirty_from(dirty_from);
-        if lazy_mode {
+        if trailing_join {
+            Self::prepare_lazy_trailing_join(&mut renderer, dirty_from, anchor_page, new_selection);
+        } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is
             // layout-equivalent to typing, so it takes the same visible-window
-            // seek as insert-text instead of re-rendering every paragraph from
-            // the document start (O(scroll depth) per Backspace). The seek never
-            // resumes past `dirty_from`: `invalidate_layout_from` drops every
-            // snapshot after it. Merges shift paragraph indices below the caret
-            // and keep the conservative render-from-start walk.
+            // seek as insert-text. Other joins can shift surviving indices.
             if merged_paragraphs {
                 renderer.disable_seek_replay_once();
             } else {
@@ -17099,14 +17136,16 @@ impl OffscreenDocumentView {
                 renderer.invalidate_layout_from(dirty_from);
             }
         }
-        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+        if !trailing_join {
+            renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+        }
 
         // Both Backspace at paragraph start and Delete at paragraph end can
         // remove the following paragraph. Their cached indices must shift.
         let merged_one_adjacent_paragraph =
             merged_paragraphs && selection_before.is_collapsed() && !joins_across_stories;
         // Apply cache optimizations based on operation type
-        if will_merge_with_previous || merged_one_adjacent_paragraph {
+        if !trailing_join && (will_merge_with_previous || merged_one_adjacent_paragraph) {
             // Paragraph merge: use specialized optimization that handles
             // render cache gap removal and layout cache updates
             // Without lazy mode nothing extends the layout after this render,
@@ -17116,7 +17155,7 @@ impl OffscreenDocumentView {
                 dirty_from,
                 joined_old_height.filter(|_| lazy_mode),
             );
-        } else {
+        } else if !trailing_join {
             renderer.mark_paragraph_dirty(dirty_from);
             if !merged_paragraphs {
                 if let Some(old_height) = old_height {
@@ -17131,10 +17170,10 @@ impl OffscreenDocumentView {
                 }
             }
         }
-        if lazy_mode {
+        if lazy_mode && !trailing_join {
             let end_page_1idx = Self::lazy_visible_end(&renderer, anchor_page);
             renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page_1idx);
-        } else if merged_paragraphs {
+        } else if !lazy_mode && merged_paragraphs {
             renderer.mark_dirty_from_paragraph_to_end(dirty_from);
         }
 
@@ -17142,12 +17181,11 @@ impl OffscreenDocumentView {
             let state_ref = self.state.borrow();
             if let Some(word_doc) = state_ref.word_doc.as_ref() {
                 if let Some(document) = word_doc.document.as_ref() {
-                    let prev_limit: Option<Option<usize>> = if self.state.borrow().lazy_mode {
-                        let desired = Self::lazy_visible_end(&renderer, anchor_page);
+                    let prev_limit: Option<Option<usize>> = if lazy_mode {
+                        let desired = (!trailing_join)
+                            .then(|| Self::lazy_visible_end(&renderer, anchor_page));
                         let prev = renderer.layout_page_limit();
-                        // Clamp layout work to the viewport window during edits so large documents
-                        // do not force a full layout pass while typing.
-                        renderer.set_layout_page_limit(Some(desired));
+                        renderer.set_layout_page_limit(desired);
                         Some(prev)
                     } else {
                         None
@@ -17175,7 +17213,7 @@ impl OffscreenDocumentView {
         // merge can pull content back from the next page while leaving no reliable dirty rects.
         // For that specific case, return visible-page snapshots instead of relying only on
         // incremental dirty regions.
-        let skip_snapshots = self.state.borrow().lazy_mode && !merged_paragraphs;
+        let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join);
         let (snapshots, dirty_regions) = if skip_snapshots {
             let dirty_regions_js =
                 Self::dirty_regions_to_js(&self.lazy_payload_dirty_regions(&mut renderer)?);
@@ -17216,6 +17254,9 @@ impl OffscreenDocumentView {
         self.write_merge_state(&result)?;
         {
             let renderer_ref = self.renderer.borrow();
+            if trailing_join {
+                Self::write_edit_render_metadata(&result, &renderer_ref)?;
+            }
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 

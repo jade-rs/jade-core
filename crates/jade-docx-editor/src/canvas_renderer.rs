@@ -6376,6 +6376,7 @@ where
     /// escalation the outer render returns early having reset it; the recursive
     /// full-repaint re-render then sets it as `Full`.
     last_edit_full_page_valid: Option<(usize, EditRenderKind)>,
+    edit_render_painted_pages: Vec<usize>,
     /// The edited paragraph captured at render entry for the edit-pixel-reuse
     /// signal. `forced_dirty_from` is cleared mid-render when a seek is active
     /// (line ~7852), so it cannot be read at the completion point; this snapshot
@@ -12423,6 +12424,7 @@ where
             band_redraw_edited_paragraph: None,
             band_redraw_in_edited_paragraph: false,
             last_edit_full_page_valid: None,
+            edit_render_painted_pages: Vec::new(),
             edit_render_dirty_from: None,
             band_redraw_eligible: Cell::new(0),
             band_redraw_taken: Cell::new(0),
@@ -12551,15 +12553,27 @@ where
     /// the re-render already produced a signal; without a cached layout for
     /// the paragraph there is no page to name.
     pub(crate) fn record_escalated_edit_render(&mut self, edited_paragraph: Option<usize>) {
-        if self.last_edit_full_page_valid.is_some() {
-            return;
+        if self.last_edit_full_page_valid.is_none() {
+            self.record_edit_render_page(edited_paragraph, None);
         }
-        let Some(edited_paragraph) = edited_paragraph else {
+    }
+
+    fn record_edit_render_page(
+        &mut self,
+        edited_paragraph: Option<usize>,
+        band_page: Option<usize>,
+    ) {
+        let Some(page) = edited_paragraph.and_then(|index| self.cached_paragraph_start_page(index))
+        else {
             return;
         };
-        if let Some(page_1based) = self.cached_paragraph_start_page(edited_paragraph) {
-            self.last_edit_full_page_valid =
-                Some((page_1based.saturating_sub(1), EditRenderKind::Full));
+        if self.edit_render_painted_pages.contains(&page) {
+            let kind = if band_page == Some(page) {
+                EditRenderKind::Band
+            } else {
+                EditRenderKind::Full
+            };
+            self.last_edit_full_page_valid = Some((page.saturating_sub(1), kind));
         }
     }
 
@@ -14408,6 +14422,9 @@ where
         if !self.should_draw_page_for_current_render(page) {
             return Ok(());
         }
+        if self.edit_render_dirty_from.is_some() {
+            self.edit_render_painted_pages.push(page);
+        }
         self.current_page_border_frame = self.page_border_frame_for_page(page);
         // Band redraw: on the caret page, clear ONLY the edited paragraph's band
         // rect and install a page-wide clip to the band, then return. The rest of
@@ -16192,18 +16209,10 @@ where
         // refers to the new empty paragraph at edited_index + 1.
         {
             let mut cache = self.page_start_seek_cache.borrow_mut();
-            let old = std::mem::take(&mut *cache);
-            for (idx, mut snap) in old {
-                match idx.cmp(&edited_index) {
-                    std::cmp::Ordering::Less => {
-                        cache.insert(idx, snap);
-                    }
-                    std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {
-                        snap.paragraph_index = snap.paragraph_index.saturating_add(1);
-                        snap.body_element_index = snap.body_element_index.saturating_add(1);
-                        cache.insert(idx.saturating_add(1), snap);
-                    }
-                }
+            for (idx, mut snap) in cache.split_off(&edited_index) {
+                snap.paragraph_index = snap.paragraph_index.saturating_add(1);
+                snap.body_element_index = snap.body_element_index.saturating_add(1);
+                cache.insert(idx.saturating_add(1), snap);
             }
         }
         {
@@ -16226,15 +16235,10 @@ where
         }
         {
             let mut cache = self.paragraph_seek_cache.borrow_mut();
-            let old = std::mem::take(&mut *cache);
-            for (idx, mut snap) in old {
-                if idx < edited_index {
-                    cache.insert(idx, snap);
-                } else {
-                    snap.paragraph_index = snap.paragraph_index.saturating_add(1);
-                    snap.body_element_index = snap.body_element_index.saturating_add(1);
-                    cache.insert(idx.saturating_add(1), snap);
-                }
+            for (idx, mut snap) in cache.split_off(&edited_index) {
+                snap.paragraph_index = snap.paragraph_index.saturating_add(1);
+                snap.body_element_index = snap.body_element_index.saturating_add(1);
+                cache.insert(idx.saturating_add(1), snap);
             }
         }
 
@@ -19069,6 +19073,7 @@ where
         // snapshot the edited paragraph now — `forced_dirty_from` is cleared
         // mid-render when a seek is active, so it cannot be read at completion.
         self.last_edit_full_page_valid = None;
+        self.edit_render_painted_pages.clear();
         self.edit_render_dirty_from = self.forced_dirty_from;
         self.edit_render_this_pass = std::mem::take(&mut self.edit_render_pending);
         if !self
@@ -20708,7 +20713,6 @@ where
         }
         let escalate = self.band_redraw_escalate;
         let completed_band_plan = self.band_redraw_plan;
-        let band_was_planned = completed_band_plan.is_some();
         self.band_redraw_plan = None;
         self.band_redraw_escalate = false;
         self.band_redraw_edited_paragraph = None;
@@ -20795,16 +20799,10 @@ where
         // page (the edited paragraph's page) and how it was painted. `Band` when a
         // band plan drove this pass, else `Full` (band ineligible, or the recursive
         // re-render following a band escalation). Non-edit renders leave it `None`.
-        if let Some(edited_paragraph) = self.edit_render_dirty_from {
-            if let Some(page_1based) = self.cached_paragraph_start_page(edited_paragraph) {
-                let kind = if band_was_planned {
-                    EditRenderKind::Band
-                } else {
-                    EditRenderKind::Full
-                };
-                self.last_edit_full_page_valid = Some((page_1based.saturating_sub(1), kind));
-            }
-        }
+        self.record_edit_render_page(
+            self.edit_render_dirty_from,
+            completed_band_plan.map(|plan| plan.page),
+        );
 
         if let Some(regions) = preserved_object_regions {
             *self.object_debug_regions.borrow_mut() = regions;
@@ -90311,6 +90309,10 @@ mod tests {
             .borrow_mut()
             .insert(7, entry);
 
+        renderer.record_escalated_edit_render(Some(7));
+        assert_eq!(renderer.last_edit_full_page_valid(), None);
+
+        renderer.edit_render_painted_pages.push(4);
         renderer.record_escalated_edit_render(Some(7));
         assert_eq!(
             renderer.last_edit_full_page_valid(),
