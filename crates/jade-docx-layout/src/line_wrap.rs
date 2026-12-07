@@ -11267,12 +11267,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .last()
                         .is_some_and(|cluster| is_arabic_letter_cluster(&cluster.text))
                     && next_grapheme.is_some_and(is_arabic_letter_cluster);
-                // A thin space, or a figure space in an ideographic hard-break
-                // suffix, can wrap after the visible right-aligned picture field.
+                // A thin space can wrap after the visible right-aligned picture field.
+                // Figure and narrow no-break spaces can also wrap in an ideographic hard-break suffix.
                 let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
                     && picture_tab_end_spaces.is_some_and(|spaces| {
                         (grapheme == "\u{2009}"
-                            || (spaces.contains_ideographic_space && grapheme == "\u{2007}"))
+                            || (spaces.contains_ideographic_space
+                                && matches!(grapheme, "\u{2007}" | "\u{202f}")))
                             && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
@@ -13175,8 +13176,9 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut trailing_space = 0.0;
     let mut paragraph_end_space = 0.0;
     let mut flow_break_space = 0.0;
-    let mut flow_break_space_start = None;
-    let mut flow_break_has_ideographic_space = false;
+    let mut hard_break_space = 0.0;
+    let mut hard_break_space_start = None;
+    let mut hard_break_has_ideographic_space = false;
     let mut picture_tail_has_nonbreaking_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
@@ -13229,8 +13231,9 @@ fn measure_tab_segment<C: LineWrapContext>(
             }
             trailing_space = 0.0;
             flow_break_space = 0.0;
-            flow_break_space_start = None;
-            flow_break_has_ideographic_space = false;
+            hard_break_space = 0.0;
+            hard_break_space_start = None;
+            hard_break_has_ideographic_space = false;
             picture_tail_has_nonbreaking_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
@@ -13361,10 +13364,10 @@ fn measure_tab_segment<C: LineWrapContext>(
                             prefix.nonbreaking_space_before_hard_break =
                                 picture_tail_has_nonbreaking_space;
                             prefix.ideographic_space_before_hard_break =
-                                flow_break_has_ideographic_space;
-                            if flow_break_has_ideographic_space {
-                                prefix.paragraph_end_space_start = flow_break_space_start;
-                                flow_break_space
+                                hard_break_has_ideographic_space;
+                            if hard_break_has_ideographic_space {
+                                prefix.paragraph_end_space_start = hard_break_space_start;
+                                hard_break_space
                             } else {
                                 prefix.paragraph_end_space_start = paragraph_end_space_start;
                                 paragraph_end_space
@@ -13517,16 +13520,21 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
                 let paragraph_end_blank =
                     trailing_blank || (measured_object && grapheme == "\u{2009}");
-                if paragraph_end_blank
-                    || measured_object && matches!(grapheme, "\u{2007}" | "\u{3000}")
-                {
+                let flow_break_blank = paragraph_end_blank
+                    || measured_object && matches!(grapheme, "\u{2007}" | "\u{3000}");
+                if flow_break_blank {
                     flow_break_space += space_width;
-                    flow_break_space_start.get_or_insert(grapheme_start_abs);
-                    flow_break_has_ideographic_space |= grapheme == "\u{3000}";
                 } else {
                     flow_break_space = 0.0;
-                    flow_break_space_start = None;
-                    flow_break_has_ideographic_space = false;
+                }
+                if flow_break_blank || measured_object && grapheme == "\u{202f}" {
+                    hard_break_space += space_width;
+                    hard_break_space_start.get_or_insert(grapheme_start_abs);
+                    hard_break_has_ideographic_space |= grapheme == "\u{3000}";
+                } else {
+                    hard_break_space = 0.0;
+                    hard_break_space_start = None;
+                    hard_break_has_ideographic_space = false;
                 }
                 if paragraph_end_blank {
                     paragraph_end_space += space_width;
