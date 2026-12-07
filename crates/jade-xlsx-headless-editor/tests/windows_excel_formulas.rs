@@ -2045,6 +2045,27 @@ fn windows_excel_base_numeric_formats() {
     ));
 }
 
+#[test]
+fn windows_excel_subtotal_filtered_rows() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-subtotal-filtered-rows.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_subtotal_manual_rows() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-subtotal-manual-rows.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_subtotal_filtered_table() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-subtotal-filtered-table.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
