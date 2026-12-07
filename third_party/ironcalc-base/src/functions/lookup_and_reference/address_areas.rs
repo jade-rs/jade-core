@@ -1,11 +1,53 @@
 use crate::{
     calc_result::CalcResult,
     constants::{LAST_COLUMN, LAST_ROW},
-    expressions::{parser::Node, token::Error, types::CellReferenceIndex, utils::quote_name},
+    expressions::{
+        parser::Node, token::Error, types::CellReferenceIndex, utils::parse_reference_a1,
+    },
     model::Model,
 };
 
 use crate::expressions::utils::number_to_column;
+
+fn address_sheet_prefix(name: &str) -> String {
+    let safe_char = |ch: char| {
+        !ch.is_whitespace()
+            && (!ch.is_ascii()
+                || ch.is_ascii_alphanumeric()
+                || matches!(ch, '_' | '.' | '\\' | '?'))
+    };
+    let needs_quotes =
+        if let Some((book, sheet)) = name.strip_prefix('[').and_then(|name| name.split_once(']')) {
+            !book.chars().chain(sheet.chars()).all(safe_char)
+        } else {
+            let upper = name.to_ascii_uppercase();
+            let r1c1 = upper
+                .strip_prefix('R')
+                .and_then(|reference| reference.split_once('C'))
+                .is_some_and(|(row, column)| {
+                    (row.is_empty()
+                        || row
+                            .parse::<i32>()
+                            .is_ok_and(|row| (1..=LAST_ROW).contains(&row)))
+                        && (column.is_empty()
+                            || column
+                                .parse::<i32>()
+                                .is_ok_and(|column| (1..=LAST_COLUMN).contains(&column)))
+                });
+            name.chars()
+                .next()
+                .is_some_and(|ch| ch.is_numeric() || ch == '.')
+                || !name.chars().all(safe_char)
+                || matches!(upper.as_str(), "R" | "C" | "TRUE" | "FALSE")
+                || parse_reference_a1(&upper).is_some()
+                || r1c1
+        };
+    if needs_quotes {
+        format!("'{}'!", name.replace('\'', "''"))
+    } else {
+        format!("{name}!")
+    }
+}
 
 impl<'a> Model<'a> {
     // ── ADDRESS ───────────────────────────────────────────────────────────────
@@ -48,7 +90,7 @@ impl<'a> Model<'a> {
         let sheet_prefix = match args.get(4) {
             None | Some(Node::EmptyArgKind) => String::new(),
             Some(arg) => match self.get_string(arg, cell) {
-                Ok(s) => format!("{}!", quote_name(&s)),
+                Ok(s) => address_sheet_prefix(&s),
                 Err(e) => return e,
             },
         };
