@@ -23,9 +23,12 @@ use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compu
 // https://github.com/apache/openoffice/blob/c014b5f2b55cff8d4b0c952d5c16d62ecde09ca1/main/scaddins/source/analysis/financial.cxx
 
 fn tbill_days(settlement: i64, maturity: i64) -> Option<f64> {
-    let end = from_excel_date(maturity).ok()?;
+    // Excel applies the 1904 epoch offset again when checking Treasury dates.
+    // The offset affects the anniversary and date range, not the elapsed days.
+    let epoch_offset = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+    let end = from_excel_date(maturity + epoch_offset).ok()?;
     let minimum = i64::from(crate::date_system::minimum_serial());
-    let mut start = from_excel_date(settlement.max(minimum)).ok()?;
+    let mut start = from_excel_date((settlement + epoch_offset).max(minimum)).ok()?;
     let days = maturity - settlement;
     if days <= 0 {
         return None;
@@ -33,6 +36,9 @@ fn tbill_days(settlement: i64, maturity: i64) -> Option<f64> {
     if settlement < minimum {
         // Serial zero is the day before the 1900 date system's first day.
         start = start.pred_opt()?;
+    }
+    if start.year() >= 9999 {
+        return None;
     }
     let leap_day = (start.month(), start.day()) == (2, 29)
         || (!crate::date_system::is_1904() && settlement == 60);

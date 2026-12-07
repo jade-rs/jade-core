@@ -846,6 +846,27 @@ fn windows_excel_vdb_options() {
     ));
 }
 
+#[test]
+fn windows_excel_treasury_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-treasury-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_treasury_1900_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-treasury-1900-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_treasury_1904_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-treasury-1904-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
