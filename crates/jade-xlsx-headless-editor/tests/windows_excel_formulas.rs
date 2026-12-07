@@ -1384,6 +1384,20 @@ fn windows_excel_annuity_precision() {
     ));
 }
 
+#[test]
+fn windows_excel_cumulative_interest_total() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-cumulative-interest-total.xlsx");
+    compare_formulas_with_tolerance(bytes, |formula| {
+        if formula.starts_with("CUMIPMT(1E-") && !formula.contains('=') {
+            // These cases subtract payment and principal totals on a $1,000 loan.
+            // The Boolean identity controls below the direct values remain exact.
+            f64::EPSILON * 1_000.0
+        } else {
+            0.0
+        }
+    });
+}
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
