@@ -103,6 +103,7 @@ impl<'a> Model<'a> {
                 kind:
                     crate::functions::Function::If
                     | crate::functions::Function::Index
+                    | crate::functions::Function::Indirect
                     | crate::functions::Function::Xlookup,
                 ..
             } => CalcResult::Boolean(matches!(

@@ -1814,6 +1814,20 @@ fn windows_excel_indirect_a1() {
     ));
 }
 
+#[test]
+fn windows_excel_indirect_r1c1() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-r1c1.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_indirect_r1c1_mixed_ranges() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-r1c1-mixed-ranges.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
