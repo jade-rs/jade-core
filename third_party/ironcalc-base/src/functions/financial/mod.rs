@@ -1184,6 +1184,13 @@ impl<'a> Model<'a> {
                 // Note error is NUM not DIV/0 also bellow
                 return CalcResult::new_error(Error::NUM, cell, "Division by 0".to_string());
             }
+            if fv != 0.0 && pv.is_sign_negative() != fv.is_sign_negative() {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Present and future values must have the same sign".to_string(),
+                );
+            }
             let result = (fv / pv).powf(1.0 / nper) - 1.0;
             if result.is_infinite() {
                 return CalcResult::new_error(Error::NUM, cell, "Division by 0".to_string());
@@ -1322,11 +1329,12 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid arguments".to_string());
             }
             let result = (1.0 + nominal_rate / npery).powf(npery) - 1.0;
-            if result.is_infinite() {
-                return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
-            }
-            if result.is_nan() {
-                return CalcResult::new_error(Error::NUM, cell, "Invalid data for RRI".to_string());
+            if !result.is_finite() {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Invalid EFFECT result".to_string(),
+                );
             }
 
             CalcResult::Number(result)
@@ -1360,7 +1368,11 @@ impl<'a> Model<'a> {
             if fv <= 0.0 || pv <= 0.0 || rate <= 0.0 {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid arguments".to_string());
             }
-            let result = (fv.ln() - pv.ln()) / ((1.0 + rate).ln());
+            let log_growth = (1.0 + rate).ln();
+            if log_growth == 0.0 {
+                return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
+            }
+            let result = (fv.ln() - pv.ln()) / log_growth;
             if result.is_infinite() {
                 return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
             }
