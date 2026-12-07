@@ -741,7 +741,7 @@ impl<'a> Model<'a> {
     /// One row per distinct value of `row_fields`, each with `function`
     /// applied to that group's `values`, column by column; a grand total.
     ///   * function      – a LAMBDA, or a function by name, as `SUM`
-    ///   * field_headers – automatic by default, 0 none, 1 headers not shown, 3 shown
+    ///   * field_headers – automatic by default, 0 none, 1 headers hidden, 2 generated, 3 shown
     ///   * total_depth   – 1 a grand total at the bottom (default), 0 none,
     ///     -1 at the top; 2 and more (or -2 and less) subtotals too, after (or
     ///     before) each run of the first keys, one level per step
@@ -771,22 +771,9 @@ impl<'a> Model<'a> {
         }
         let key_width = fields[0].len();
         let value_width = values[0].len();
-        // Excel detects a header only when the first value is text and the
-        // second value is numeric. Explicit field_headers still takes priority.
-        let automatic_headers = if matches!(
-            values.first().and_then(|row| row.first()),
-            Some(ArrayNode::String(_))
-        ) && matches!(
-            values.get(1).and_then(|row| row.first()),
-            Some(ArrayNode::Number(_))
-        ) {
-            if fields[0].len() > 1 || values[0].len() > 1 {
-                3.0
-            } else {
-                1.0
-            }
-        } else {
-            0.0
+        let headers = match self.report_field_headers(args.get(3), &values, cell) {
+            Ok(headers) => headers,
+            Err(error) => return error,
         };
         let mut option = |index: usize, default: f64| -> Result<f64, CalcResult> {
             if index >= args.len() {
@@ -796,10 +783,6 @@ impl<'a> Model<'a> {
                 CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(default),
                 _ => self.get_number(&args[index], cell),
             }
-        };
-        let headers = match option(3, automatic_headers) {
-            Ok(n) => n.trunc() as i64,
-            Err(error) => return error,
         };
         let total = match option(4, 1.0) {
             Ok(n) => n,
@@ -922,7 +905,14 @@ impl<'a> Model<'a> {
         }
 
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
-        if headers == 3 {
+        if headers == 2 {
+            let heading = generated_header_names("Row Field", key_width)
+                .into_iter()
+                .chain(generated_header_names("Value", value_width))
+                .map(ArrayNode::String)
+                .collect();
+            out.push(heading);
+        } else if headers == 3 {
             let mut heading = fields[0].clone();
             heading.extend(values[0].iter().cloned());
             out.push(heading);
@@ -1238,7 +1228,13 @@ fn sort_keys_by_total(
     keys.extend(ranked.into_iter().map(|(_, group)| group));
 }
 
-fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
+fn generated_header_names(prefix: &str, width: usize) -> Vec<String> {
+    (1..=width)
+        .map(|index| format!("{prefix} {index}"))
+        .collect()
+}
+
+fn report_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
     let Some(ArrayNode::String(_)) = values.first().and_then(|row| row.first()) else {
         return Some(false);
     };
@@ -1253,6 +1249,39 @@ fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
 }
 
 impl<'a> Model<'a> {
+    fn report_field_headers(
+        &mut self,
+        option: Option<&Node>,
+        values: &[Vec<ArrayNode>],
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        match option.map(|arg| self.evaluate_node_in_context(arg, cell)) {
+            None | Some(CalcResult::EmptyArg | CalcResult::EmptyCell) => {
+                report_has_inferred_headers(values)
+                    .map(i64::from)
+                    .ok_or_else(|| {
+                        CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "cannot infer field headers from the values".to_string(),
+                        )
+                    })
+            }
+            Some(value) => {
+                let value = self.cast_to_number(value, cell)?;
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) {
+                    Ok(value as i64)
+                } else {
+                    Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "field_headers must be an integer between 0 and 3".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
     fn pivot_sort_order(
         &mut self,
         option: Option<&Node>,
@@ -1349,31 +1378,9 @@ impl<'a> Model<'a> {
                 "row_fields, col_fields and values must have as many rows".to_string(),
             );
         }
-        let headers = match args
-            .get(4)
-            .map(|arg| self.evaluate_node_in_context(arg, cell))
-        {
-            None | Some(CalcResult::EmptyArg | CalcResult::EmptyCell) => {
-                let Some(inferred) = pivot_has_inferred_headers(&values) else {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "cannot infer field headers from the values".to_string(),
-                    );
-                };
-                i64::from(inferred)
-            }
-            Some(value) => match self.cast_to_number(value, cell) {
-                Ok(value) if value.fract() == 0.0 && (0.0..=3.0).contains(&value) => value as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "field_headers must be an integer between 0 and 3".to_string(),
-                    );
-                }
-                Err(error) => return error,
-            },
+        let headers = match self.report_field_headers(args.get(4), &values, cell) {
+            Ok(headers) => headers,
+            Err(error) => return error,
         };
         let key_width = fields[0].len();
         let depth = columns[0].len();
@@ -1575,15 +1582,10 @@ impl<'a> Model<'a> {
         let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
         let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
 
-        let generate_names = |prefix: &str, width: usize| {
-            (1..=width)
-                .map(|index| format!("{prefix} {index}"))
-                .collect::<Vec<_>>()
-        };
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
         if show_headers {
             let title_names = if generate_headers {
-                Ok(generate_names("Column Field", depth))
+                Ok(generated_header_names("Column Field", depth))
             } else {
                 columns[0].iter().map(array_node_to_string).collect()
             };
@@ -1618,11 +1620,11 @@ impl<'a> Model<'a> {
         }
         if show_headers {
             let (mut row, measures) = if generate_headers {
-                let row = generate_names("Row Field", key_width)
+                let row = generated_header_names("Row Field", key_width)
                     .into_iter()
                     .map(ArrayNode::String)
                     .collect();
-                let measures = generate_names("Value", value_width)
+                let measures = generated_header_names("Value", value_width)
                     .into_iter()
                     .map(ArrayNode::String)
                     .collect();

@@ -612,6 +612,13 @@ fn windows_excel_coupon_references_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_groupby_headers() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-groupby-headers.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
