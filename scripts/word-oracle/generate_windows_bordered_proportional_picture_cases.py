@@ -1493,6 +1493,10 @@ def picture_position_tab_ending_variants(kind):
     mixed_endings = {
         'kept-tab-after-br': ('\u2002\u2009\u2002', 'End'),
         'kept-tab-after-col': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-after-br-center': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-after-br-center-left': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-after-col-center': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-after-col-center-left': ('\u2002\u2009\u2002', 'End'),
         'kept-tab-two-left': (' ', 'End'),
         'kept-tab-two-center': (' ', 'End'),
         'kept-tab-center-before': (' ', 'End'),
@@ -1540,22 +1544,30 @@ def picture_position_tab_ending_variants(kind):
 
 def generate_picture_position_tab_ending_controls(output, kind):
     tab_stops = {
-        'kept-tab-after-br': ('left', 7440),
-        'kept-tab-after-col': ('left', 7440),
-        'kept-tab-pos-near': ('left', 1920),
-        'kept-tab-pos-in': ('left', 7200),
-        'kept-tab-pos-edge': ('left', 7440),
-        'kept-tab-edge-heights': ('left', 7440),
-        'kept-tab-pos-far': ('left', 7500),
-        'kept-tab-pos-out': ('left', 7800),
-        'kept-tab-center-before': ('center', 1920),
-        'kept-tab-right-edge': ('right', 7500),
-        'kept-tab-dec-out': ('decimal', 7800),
-        'kept-tab-cont-text': ('left', 7440),
+        'kept-tab-after-br': (('left', 7440),),
+        'kept-tab-after-col': (('left', 7440),),
+        'kept-tab-pos-near': (('left', 1920),),
+        'kept-tab-pos-in': (('left', 7200),),
+        'kept-tab-pos-edge': (('left', 7440),),
+        'kept-tab-edge-heights': (('left', 7440),),
+        'kept-tab-pos-far': (('left', 7500),),
+        'kept-tab-pos-out': (('left', 7800),),
+        'kept-tab-center-before': (('center', 1920),),
+        'kept-tab-right-edge': (('right', 7500),),
+        'kept-tab-dec-out': (('decimal', 7800),),
+        'kept-tab-cont-text': (('left', 7440),),
+        'kept-tab-after-br-center': (('center', 3300),),
+        'kept-tab-after-br-center-left': (('center', 3300), ('left', 7440)),
+        'kept-tab-after-col-center': (('center', 3300),),
+        'kept-tab-after-col-center-left': (('center', 3300), ('left', 7440)),
     }
     closing_tab_breaks = {
         'kept-tab-after-br': ('line', 'Marker'),
         'kept-tab-after-col': ('column', 'Marker'),
+        'kept-tab-after-br-center': ('line', 'Marker'),
+        'kept-tab-after-br-center-left': ('line', 'Marker'),
+        'kept-tab-after-col-center': ('column', 'Marker'),
+        'kept-tab-after-col-center-left': ('column', 'Marker'),
     }
     closing_position_tabs = {
         'kept-tab-two-left': 'left',
@@ -1569,7 +1581,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
-            closing_tab_stop=tab_stops.get(kind), closing_position_tab=closing_position_tabs.get(kind),
+            closing_tab_stops=tab_stops.get(kind, ()), closing_position_tab=closing_position_tabs.get(kind),
             closing_tab_break=closing_tab_breaks.get(kind),
         )
 
@@ -1604,7 +1616,7 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
-    closing_space=None, closing_tab_text=None, closing_tab_stop=None, closing_position_tab=None,
+    closing_space=None, closing_tab_text=None, closing_tab_stops=(), closing_position_tab=None,
     closing_tab_break=None,
 ):
     if cases is None:
@@ -1749,13 +1761,16 @@ def generate_bordered_pictures(
                 if closing_tab_text:
                     replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
             xml = xml.replace(closing, replacement)
-        if closing_tab_stop is not None:
-            alignment, position = closing_tab_stop
+        if closing_tab_stops:
             field = xml.index(' With pictures')
             properties = xml.rindex('<w:pPr>', 0, field)
             properties_end = xml.index('</w:pPr>', properties)
             spacing = xml.index('<w:spacing ', properties, properties_end)
-            tabs = f'<w:tabs><w:tab w:val="{alignment}" w:pos="{position}"/></w:tabs>'
+            tabs = ''.join(
+                f'<w:tab w:val="{alignment}" w:pos="{position}"/>'
+                for alignment, position in closing_tab_stops
+            )
+            tabs = f'<w:tabs>{tabs}</w:tabs>'
             xml = xml[:spacing] + tabs + xml[spacing:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
