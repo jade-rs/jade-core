@@ -248,6 +248,13 @@ use crate::{
     formatter::dates::from_excel_date, model::Model,
 };
 
+#[derive(Clone, Copy)]
+enum HolidayArgument {
+    Networkdays,
+    NetworkdaysIntl,
+    Workday,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum WeekendPattern {
     SatSun,
@@ -984,20 +991,28 @@ impl<'a> Model<'a> {
         &self,
         value: CalcResult,
         cell: CellReferenceIndex,
+        text_epoch_shift: i64,
         handle: &mut F,
     ) -> Result<(), CalcResult>
     where
         F: FnMut(i64) -> Result<(), CalcResult>,
     {
         let invalid = || CalcResult::new_error(Error::VALUE, cell, "Invalid holiday date".into());
-        let number = match value {
-            CalcResult::Number(number) => number,
-            CalcResult::String(text) => self.cast_holiday_text(&text).ok_or_else(invalid)?,
+        let (number, shift) = match value {
+            CalcResult::Number(number) => (number, 0),
+            CalcResult::String(text) => (
+                self.cast_holiday_text(&text).ok_or_else(invalid)?,
+                text_epoch_shift,
+            ),
             CalcResult::EmptyArg | CalcResult::EmptyCell => return Ok(()),
             error @ CalcResult::Error { .. } => return Err(error),
             _ => return Err(invalid()),
         };
-        handle(self.holiday_serial(number, cell)?)
+        let serial = self.holiday_serial(number, cell)? - shift;
+        if serial >= 0 {
+            handle(serial)?;
+        }
+        Ok(())
     }
 
     /// Walk a scalar, range, or array and invoke the closure with each holiday serial.
@@ -1005,18 +1020,20 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-        scalar_holidays_on_weekdays_only: bool,
+        argument: HolidayArgument,
         mut handle: F,
     ) -> Result<(), CalcResult>
     where
         F: FnMut(i64) -> Result<(), CalcResult>,
     {
-        let value = if scalar_holidays_on_weekdays_only {
-            self.evaluate_node_with_reference(node, cell)
-        } else {
-            self.evaluate_node_in_context(node, cell)
+        // Excel applies the 1904 offset to parsed text only in NETWORKDAYS
+        // scalars and WORKDAY arrays. Reference values keep their parsed serial.
+        let epoch_shift = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let (scalar_shift, array_shift) = match argument {
+            HolidayArgument::Workday => (0, epoch_shift),
+            HolidayArgument::Networkdays | HolidayArgument::NetworkdaysIntl => (epoch_shift, 0),
         };
-        match value {
+        match self.evaluate_node_with_reference(node, cell) {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -1032,19 +1049,26 @@ impl<'a> Model<'a> {
                             row,
                             column,
                         });
-                        self.accept_holiday(value, cell, &mut handle)?;
+                        self.accept_holiday(value, cell, 0, &mut handle)?;
                     }
                 }
             }
             CalcResult::Array(array) => {
                 for value in array.iter().flatten() {
-                    self.accept_holiday(array_node_to_calc_result(value, cell), cell, &mut handle)?;
+                    self.accept_holiday(
+                        array_node_to_calc_result(value, cell),
+                        cell,
+                        array_shift,
+                        &mut handle,
+                    )?;
                 }
             }
-            value => self.accept_holiday(value, cell, &mut |serial| {
+            value => self.accept_holiday(value, cell, scalar_shift, &mut |serial| {
                 // NETWORKDAYS.INTL honors scalar holidays only on standard weekdays.
                 // Holiday references and arrays use the specified weekend mask.
-                if !scalar_holidays_on_weekdays_only || serial_weekday(serial) < 5 {
+                if !matches!(argument, HolidayArgument::NetworkdaysIntl)
+                    || serial_weekday(serial) < 5
+                {
                     handle(serial)?;
                 }
                 Ok(())
@@ -1067,7 +1091,12 @@ impl<'a> Model<'a> {
         if args.len() < 2 || args.len() > scalar_count + 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let holidays = self.get_holiday_set(args.get(scalar_count), cell, international);
+        let argument = if international {
+            HolidayArgument::NetworkdaysIntl
+        } else {
+            HolidayArgument::Networkdays
+        };
+        let holidays = self.get_holiday_set(args.get(scalar_count), cell, argument);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -1787,7 +1816,7 @@ impl<'a> Model<'a> {
         if args.len() < 2 || args.len() > scalar_count + 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let holidays = self.get_holiday_set(args.get(scalar_count), cell, false);
+        let holidays = self.get_holiday_set(args.get(scalar_count), cell, HolidayArgument::Workday);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -1906,11 +1935,11 @@ impl<'a> Model<'a> {
         &mut self,
         arg_option: Option<&Node>,
         cell: CellReferenceIndex,
-        scalar_holidays_on_weekdays_only: bool,
+        argument: HolidayArgument,
     ) -> Result<std::collections::HashSet<i64>, CalcResult> {
         let mut holiday_set = std::collections::HashSet::new();
         if let Some(arg) = arg_option {
-            self.collect_serial_numbers(arg, cell, scalar_holidays_on_weekdays_only, |serial| {
+            self.collect_serial_numbers(arg, cell, argument, |serial| {
                 holiday_set.insert(serial);
                 Ok(())
             })?;
@@ -2100,7 +2129,7 @@ mod tests {
                     .collect_serial_numbers(
                         &Node::ArrayKind(vec![vec![ArrayNode::Empty, ArrayNode::Number(45000.0)]]),
                         cell,
-                        false,
+                        HolidayArgument::Workday,
                         |serial| {
                             collected.push(serial);
                             Ok(())
