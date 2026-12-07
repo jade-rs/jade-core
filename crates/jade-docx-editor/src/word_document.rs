@@ -7830,6 +7830,93 @@ impl WordDocument {
             && self.paragraph(index).is_some_and(has_no_hosted_surfaces)
     }
 
+    /// Restores the two saved model paragraphs of a final-body join. The
+    /// caller rolls back the original XML journal, so keep their original
+    /// paragraph and run IDs and leave the raw XML untouched here.
+    pub(crate) fn restore_trailing_body_join(
+        &mut self,
+        index: usize,
+        first: &Paragraph,
+        last: &Paragraph,
+    ) -> bool {
+        if self.paragraph_surfaces.len() != index + 1
+            || self.body_surface_indices.last() != Some(&index)
+            || !self.can_restore_body_paragraph_in_place(index, first)
+            || !self.can_restore_body_paragraph_in_place(index, last)
+            || [first, last].iter().any(|paragraph| {
+                paragraph
+                    .properties
+                    .as_ref()
+                    .is_some_and(|properties| properties.section.is_some())
+            })
+        {
+            return false;
+        }
+        let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.last() else {
+            return false;
+        };
+        let [PathEntry::Element(body_index)] = path.as_slice() else {
+            return false;
+        };
+        let body_index = *body_index;
+
+        let Some(raw) = self.raw_document.as_ref() else {
+            return false;
+        };
+        let (Some(first_id), Some(last_id)) = (first.node_id, last.node_id) else {
+            return false;
+        };
+        let Some(survivor) = self.paragraph(index) else {
+            return false;
+        };
+        if survivor
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.section.is_some())
+        {
+            return false;
+        }
+        let Some(survivor_id) = survivor.node_id else {
+            return false;
+        };
+        let removed_id = if survivor_id == first_id {
+            last_id
+        } else if survivor_id == last_id {
+            first_id
+        } else {
+            return false;
+        };
+        if raw.element(survivor_id).is_none() || raw.element(removed_id).is_some() {
+            return false;
+        }
+
+        let Some(document) = self.document_mut() else {
+            return false;
+        };
+        let (Some(body), Some(section)) = (document.body.as_mut(), document.sections.last_mut())
+        else {
+            return false;
+        };
+        if body.elements.len() != body_index + 1
+            || section.end != body.elements.len()
+            || section.start > body_index
+        {
+            return false;
+        }
+        let Some(BodyElement::Paragraph(survivor)) = body.elements.last_mut() else {
+            return false;
+        };
+        **survivor = first.clone();
+        body.elements.push(BodyElement::from_paragraph(last.clone()));
+        section.end += 1;
+        self.paragraph_surfaces.push(ParagraphSurface::Body {
+            path: vec![PathEntry::Element(body_index + 1)],
+        });
+        self.body_surface_indices.push(index + 1);
+        self.text_metrics_cache.get_mut().invalidate_all();
+        true
+    }
+
     pub(crate) fn body_paragraph_count(&self) -> usize {
         self.body_surface_indices.len()
     }

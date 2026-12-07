@@ -1560,21 +1560,36 @@ impl DeleteTextCommand {
             let raw_xml_undo = std::mem::take(&mut self.raw_xml_undo);
             let preserve_xml_bindings = raw_xml_undo.restores_xml();
             let paragraph_index = self.paragraph_index;
+            let mut restored_tail = false;
             raw_xml_undo.undo(ctx, |ctx| {
-                restore_multi_paragraph_edit(
-                    ctx,
-                    paragraph_index,
-                    &previous_paragraphs,
-                    preserve_xml_bindings,
-                )
+                if preserve_xml_bindings
+                    && matches!(self.render_footprint, HistoryRenderFootprint::TrailingParagraphJoin { index } if index == paragraph_index)
+                {
+                    if let [first, last] = previous_paragraphs.as_slice() {
+                        restored_tail =
+                            ctx.document
+                                .restore_trailing_body_join(paragraph_index, first, last);
+                    }
+                }
+                if restored_tail {
+                    Ok(())
+                } else {
+                    restore_multi_paragraph_edit(
+                        ctx,
+                        paragraph_index,
+                        &previous_paragraphs,
+                        preserve_xml_bindings,
+                    )
+                }
             })?;
-            // Restoring paragraph properties can bring a section break back;
-            // the split used to re-create the paragraphs computed the ranges
-            // before those properties were put back.
-            if let Some(document) = ctx.document.document_mut() {
-                crate::word_document::WordDocument::rebuild_section_ranges(document);
+            if !restored_tail {
+                // Restoring paragraph properties can put a section break
+                // back after the split already computed the section ranges.
+                if let Some(document) = ctx.document.document_mut() {
+                    crate::word_document::WordDocument::rebuild_section_ranges(document);
+                }
+                ctx.document.rebuild_paragraph_surfaces();
             }
-            ctx.document.rebuild_paragraph_surfaces();
             *ctx.selection = self.previous_selection;
             return Ok(());
         }
@@ -2997,9 +3012,11 @@ mod tests {
 
     #[test]
     fn trailing_empty_body_join_restores_the_caret_and_page_break_on_undo() {
-        let body = r#"<w:p><w:r><w:t>Prefix</w:t></w:r></w:p>
+        let body = r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr>
+                <w:r><w:t>Prefix</w:t></w:r></w:p>
             <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Tail</w:t></w:r></w:p>
-            <w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>"#;
+            <w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>
+            <w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
         let joined_caret = Some(SelectionRange::collapsed(TextPosition::new(1, 4)));
         let footprint = Some(HistoryRenderFootprint::TrailingParagraphJoin { index: 1 });
         for (direction, position) in [
@@ -3008,6 +3025,8 @@ mod tests {
         ] {
             let mut doc = load_body(body);
             let original_xml = exported_document_xml(&doc);
+            let original_sections = section_layout(&doc);
+            let original_ids = [1, 2].map(|index| doc.paragraph(index).unwrap().node_id.unwrap());
             let initial_range = SelectionRange::collapsed(position);
             let mut selection = Some(initial_range);
             let mut executor = CommandExecutor::new();
@@ -3027,6 +3046,7 @@ mod tests {
             assert!(merged_xml.contains(">Tail<"));
             assert!(!merged_xml.contains("pageBreakBefore"));
 
+            let surface_rebuilds = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
             assert_eq!(
                 executor
                     .undo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
@@ -3036,6 +3056,15 @@ mod tests {
             assert_eq!(selection, Some(initial_range));
             assert_eq!(doc.paragraph_count(), 3);
             assert_eq!(exported_document_xml(&doc), original_xml);
+            assert_eq!(section_layout(&doc), original_sections);
+            assert_eq!(
+                [1, 2].map(|index| doc.paragraph(index).unwrap().node_id.unwrap()),
+                original_ids,
+            );
+            assert_eq!(
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()),
+                surface_rebuilds,
+            );
 
             assert_eq!(
                 executor
@@ -3081,6 +3110,7 @@ mod tests {
             assert!(merged_xml.contains("pageBreakBefore"));
             assert!(!merged_xml.contains(r#"<w:jc w:val="center"/>"#));
 
+            let surface_rebuilds = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
             assert_eq!(
                 executor
                     .undo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
@@ -3090,6 +3120,10 @@ mod tests {
             assert_eq!(selection, Some(range));
             assert_eq!(doc.paragraph_count(), 3);
             assert_eq!(exported_document_xml(&doc), original_xml);
+            assert_eq!(
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()),
+                surface_rebuilds,
+            );
 
             assert_eq!(
                 executor
@@ -3100,6 +3134,35 @@ mod tests {
             assert_eq!(doc.paragraph_count(), 2);
             assert_eq!(exported_document_xml(&doc), merged_xml);
         }
+    }
+
+    #[test]
+    fn trailing_join_undo_preserves_bookmarks_on_the_restored_paragraph() {
+        let mut doc = load_body(
+            r#"<w:p><w:r><w:t>Tail</w:t></w:r></w:p>
+                <w:p><w:bookmarkStart w:id="3" w:name="TailAnchor"/><w:bookmarkEnd w:id="3"/></w:p>"#,
+        );
+        let original_xml = exported_document_xml(&doc);
+        let anchor = TextPosition::new(1, 0);
+        assert_eq!(doc.bookmark_position("TailAnchor"), Some(anchor));
+        let mut executor = CommandExecutor::new();
+        let mut selection = run_delete(
+            &mut doc,
+            &mut executor,
+            SelectionRange::collapsed(anchor),
+            DeleteDirection::Backward,
+        );
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::TrailingParagraphJoin { index: 0 }),
+        );
+        assert!(executor
+            .undo(&mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap());
+        assert_eq!(doc.bookmark_position("TailAnchor"), Some(anchor));
+        assert_eq!(selection, Some(SelectionRange::collapsed(anchor)));
+        assert_eq!(exported_document_xml(&doc), original_xml);
     }
 
     #[test]
