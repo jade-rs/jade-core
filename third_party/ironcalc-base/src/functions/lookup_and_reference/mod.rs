@@ -793,50 +793,66 @@ impl<'a> Model<'a> {
         }
     }
 
-    // INDIRECT(ref_tex)
-    // Returns the reference specified by 'ref_text'
+    // INDIRECT(ref_text, [a1])
     pub(crate) fn fn_indirect(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() > 2 || args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = self.get_string(&args[0], cell);
-        match value {
-            Ok(s) => {
-                if args.len() == 2 {
-                    return CalcResult::Error {
-                        error: Error::NIMPL,
-                        origin: cell,
-                        message: "Not implemented".to_string(),
-                    };
+        let mut text = match self.get_string(&args[0], cell) {
+            Ok(text) => text,
+            Err(error) => return error,
+        };
+        if let Some(mode) = args.get(1) {
+            match self.get_boolean(mode, cell) {
+                Ok(true) => (),
+                Ok(false) => {
+                    return CalcResult::new_error(
+                        Error::NIMPL,
+                        cell,
+                        "R1C1 references are not implemented".into(),
+                    );
                 }
-
-                let parsed_reference = ParsedReference::parse_reference_formula(
-                    Some(cell.sheet),
-                    &s,
-                    self.locale,
-                    |name| self.get_sheet_index_by_name(name),
-                );
-
-                let parsed_reference = match parsed_reference {
-                    Ok(reference) => reference,
-                    Err(message) => {
-                        return CalcResult::Error {
-                            error: Error::REF,
-                            origin: cell,
-                            message,
-                        };
-                    }
-                };
-
-                match parsed_reference {
-                    ParsedReference::CellReference(reference) => CalcResult::Range {
-                        left: reference,
-                        right: reference,
-                    },
-                    ParsedReference::Range(left, right) => CalcResult::Range { left, right },
-                }
+                Err(error) => return error,
             }
-            Err(v) => v,
+        }
+        if text.starts_with(char::is_whitespace) {
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
+        }
+
+        if let Some(separator) = text.rfind('!') {
+            let start = separator + 1;
+            let reference = &text[start..];
+            let spaces = reference.len() - reference.trim_start_matches(' ').len();
+            text.drain(start..start + spaces);
+        }
+        let parsed = ParsedReference::parse_reference_formula(
+            Some(cell.sheet),
+            &text,
+            self.locale,
+            |name| self.get_sheet_index_by_name(name),
+        );
+        let (left, right) = match parsed {
+            Ok(ParsedReference::CellReference(reference)) => (reference, reference),
+            Ok(ParsedReference::Range(left, right)) => (left, right),
+            Err(message) => return CalcResult::new_error(Error::REF, cell, message),
+        };
+        if [left, right].iter().any(|reference| {
+            !(1..=LAST_ROW).contains(&reference.row)
+                || !(1..=LAST_COLUMN).contains(&reference.column)
+        }) {
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
+        }
+        CalcResult::Range {
+            left: CellReferenceIndex {
+                row: left.row.min(right.row),
+                column: left.column.min(right.column),
+                ..left
+            },
+            right: CellReferenceIndex {
+                row: left.row.max(right.row),
+                column: left.column.max(right.column),
+                ..right
+            },
         }
     }
 

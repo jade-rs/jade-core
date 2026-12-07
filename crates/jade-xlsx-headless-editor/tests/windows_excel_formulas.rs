@@ -1807,6 +1807,13 @@ fn windows_excel_criteria_aggregation() {
     ));
 }
 
+#[test]
+fn windows_excel_indirect_a1() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-a1.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
