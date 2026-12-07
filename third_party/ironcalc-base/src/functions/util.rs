@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 #[cfg(target_arch = "wasm32")]
 use regex_lite as regex;
 
@@ -162,67 +164,49 @@ fn criteria_wildcard_regex(wildcard: &str) -> Result<regex::Regex, regex::Error>
 // NUMBERS ///
 //*********///
 
-// It could be either the number or a string representation of the number
-// In the rest of the cases calc_result needs to be a number (cannot be the string "23", for instance)
-fn result_is_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => {
-            if (f - target).abs() < f64::EPSILON {
-                return true;
-            }
-            false
-        }
-        CalcResult::String(s) => {
-            if let Ok(f) = s.parse::<f64>() {
-                if (f - target).abs() < f64::EPSILON {
-                    return true;
-                }
-                return false;
-            }
-            false
-        }
-        _ => false,
+fn compare_criteria_numbers(value: f64, target: f64) -> Option<Ordering> {
+    // Values this far apart keep their order after rounding to 15 significant digits.
+    if value != target && (value - target).abs() <= value.abs().max(target.abs()) * 1e-14 {
+        return comparison_precision(value).partial_cmp(&comparison_precision(target));
     }
+    value.partial_cmp(&target)
+}
+
+fn result_is_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
+    let value = match calc_result {
+        CalcResult::Number(value) => *value,
+        CalcResult::String(text) => match text.trim_matches(' ').parse::<f64>() {
+            Ok(value) => value,
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    compare_criteria_numbers(value, target) == Some(Ordering::Equal)
 }
 
 fn result_is_less_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f < target,
-        _ => false,
-    }
+    matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target) == Some(Ordering::Less))
 }
 
 fn result_is_less_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f <= target,
-        _ => false,
-    }
+    matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target).is_some_and(Ordering::is_le))
 }
 
 fn result_is_greater_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f > target,
-        _ => false,
-    }
+    matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target) == Some(Ordering::Greater))
 }
 
 fn result_is_greater_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f >= target,
-        _ => false,
-    }
+    matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target).is_some_and(Ordering::is_ge))
 }
 
 fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => {
-            if (f - target).abs() > f64::EPSILON {
-                return true;
-            }
-            false
-        }
-        _ => true,
-    }
+    !matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target) == Some(Ordering::Equal))
 }
 
 // BOOLEANS ///
@@ -331,13 +315,6 @@ fn result_is_not_equal_to_error(calc_result: &CalcResult, target: &str) -> bool 
 
 fn result_is_not_equal_to_empty(calc_result: &CalcResult) -> bool {
     !matches!(calc_result, CalcResult::EmptyCell)
-}
-
-fn result_is_equal_to_empty(calc_result: &CalcResult) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => (f - 0.0).abs() < f64::EPSILON,
-        _ => false,
-    }
 }
 
 /// This returns a function (closure) of signature fn(&CalcResult) -> bool
@@ -458,6 +435,8 @@ pub(crate) fn build_criteria<'a>(
         }
         CalcResult::Range { left: _, right: _ } => Box::new(move |_x| false),
         CalcResult::Array(_) | CalcResult::Lambda(_) => Box::new(move |_x| false),
-        CalcResult::EmptyCell | CalcResult::EmptyArg => Box::new(result_is_equal_to_empty),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => {
+            Box::new(|result| result_is_equal_to_number(result, 0.0))
+        }
     }
 }
