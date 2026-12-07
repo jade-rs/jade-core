@@ -1,9 +1,62 @@
-use statrs::distribution::{Continuous, ContinuousCDF, StudentsT};
+use statrs::distribution::{Continuous, StudentsT};
+use statrs::function::beta::inv_beta_reg;
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::fisher::beta_tail;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+const MAX_T_DEGREES_OF_FREEDOM: f64 = 10_000_000_000.0;
+
+/// Probability outside [-x, x] for x >= 0.
+fn student_two_tail(x: f64, df: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    if df == 1.0 {
+        // Cauchy tail, evaluated at the reciprocal to avoid cancellation.
+        return std::f64::consts::FRAC_2_PI * x.recip().atan();
+    }
+    if df == 2.0 {
+        // 1 - x/sqrt(x^2 + 2), with the subtraction rationalized.
+        let radius = x.hypot(std::f64::consts::SQRT_2);
+        return ((2.0 / radius) / radius) / (1.0 + x / radius);
+    }
+
+    let ratio = (x / df.sqrt()).powi(2);
+    if x < 1.0 {
+        1.0 - beta_tail(0.5, df / 2.0, ratio / (1.0 + ratio))
+    } else {
+        beta_tail(df / 2.0, 0.5, (1.0 + ratio).recip())
+    }
+}
+
+/// Nonnegative quantile for a two-tailed probability in (0, 1].
+fn student_two_tail_quantile(probability: f64, df: f64) -> f64 {
+    if df == 1.0 {
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        return if probability <= 0.5 {
+            (probability * half_pi).tan().recip()
+        } else {
+            ((1.0 - probability) * half_pi).tan()
+        };
+    }
+    if df == 2.0 {
+        return (1.0 - probability) / probability.sqrt() * (2.0 / (2.0 - probability)).sqrt();
+    }
+
+    if probability <= 0.5 {
+        let ratio = inv_beta_reg(df / 2.0, 0.5, probability);
+        (df * (1.0 - ratio) / ratio).sqrt()
+    } else {
+        let ratio = inv_beta_reg(0.5, df / 2.0, 1.0 - probability);
+        (df * ratio / (1.0 - ratio)).sqrt()
+    }
+}
 
 fn mean(xs: &[f64]) -> f64 {
     let n = xs.len();
@@ -49,12 +102,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number_no_bools(&args[1], cell) {
+        let df = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -64,11 +117,11 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if df < 1.0 {
+        if !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "deg_freedom must be >= 1 in T.DIST".to_string(),
+                message: "deg_freedom must be in [1, 10^10] in T.DIST".to_string(),
             };
         }
 
@@ -83,7 +136,16 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if cumulative {
+            let tail = 0.5 * student_two_tail(x.abs(), df);
+            if x <= 0.0 {
+                tail
+            } else {
+                1.0 - tail
+            }
+        } else {
+            dist.pdf(x)
+        };
 
         if !result.is_finite() {
             return CalcResult::Error {
@@ -102,12 +164,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number_no_bools(&args[1], cell) {
+        let df = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -120,29 +182,15 @@ impl<'a> Model<'a> {
             };
         }
 
-        if df < 1.0 {
+        if !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "deg_freedom must be >= 1 in T.DIST.2T".to_string(),
+                message: "deg_freedom must be in [1, 10^10] in T.DIST.2T".to_string(),
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.DIST.2T".to_string(),
-                }
-            }
-        };
-
-        let upper_tail = 1.0 - dist.cdf(x);
-        let mut result = 2.0 * upper_tail;
-
-        result = result.clamp(0.0, 1.0);
+        let result = student_two_tail(x, df);
 
         if !result.is_finite() {
             return CalcResult::Error {
@@ -161,36 +209,26 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number_no_bools(&args[1], cell) {
+        let df = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
-        if df < 1.0 {
+        if !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "deg_freedom must be >= 1 in T.DIST.RT".to_string(),
+                message: "deg_freedom must be in [1, 10^10] in T.DIST.RT".to_string(),
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.DIST.RT".to_string(),
-                }
-            }
-        };
-
-        let result = 1.0 - dist.cdf(x);
+        let tail = 0.5 * student_two_tail(x.abs(), df);
+        let result = if x < 0.0 { 1.0 - tail } else { tail };
 
         if !result.is_finite() || result < 0.0 {
             return CalcResult::Error {
@@ -209,17 +247,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number_no_bools(&args[1], cell) {
+        let df = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
-        if p <= 0.0 || p >= 1.0 || df < 1.0 {
+        if p <= 0.0 || !(0.0..1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -227,18 +265,11 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.INV".to_string(),
-                }
-            }
+        let x = if p < 0.5 {
+            -student_two_tail_quantile(2.0 * p, df)
+        } else {
+            student_two_tail_quantile(2.0 * (1.0 - p), df)
         };
-
-        let x = dist.inverse_cdf(p);
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -257,17 +288,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number_no_bools(&args[1], cell) {
+        let df = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
-        if p <= 0.0 || p > 1.0 || df < 1.0 {
+        if p <= 0.0 || !(0.0..=1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df)
+        {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -275,20 +307,7 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.INV.2T".to_string(),
-                }
-            }
-        };
-
-        // Two-sided: F(x) = 1 - p/2
-        let target_cdf = 1.0 - p / 2.0;
-        let x = dist.inverse_cdf(target_cdf);
+        let x = student_two_tail_quantile(p, df);
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -298,7 +317,7 @@ impl<'a> Model<'a> {
             };
         }
 
-        CalcResult::Number(x.abs())
+        CalcResult::Number(x)
     }
 
     // T.TEST(array1, array2, tails, type)
@@ -556,31 +575,24 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Student's t distribution".to_string(),
-                );
-            }
-        };
-
-        let t_abs = t_stat.abs();
-        let cdf = dist.cdf(t_abs);
-
-        let mut p = match tails {
-            TTestTails::OneTailed => 1.0 - cdf,
-            TTestTails::TwoTailed => 2.0 * (1.0 - cdf),
-        };
-
-        // clamp tiny fp noise
-        if p < 0.0 && p > -1e-15 {
-            p = 0.0;
+        if !df.is_finite() {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid degrees of freedom in T.TEST".to_string(),
+            );
         }
-        if p > 1.0 && p < 1.0 + 1e-15 {
-            p = 1.0;
+        let tail = student_two_tail(t_stat.abs(), df);
+        let p = match tails {
+            TTestTails::OneTailed => 0.5 * tail,
+            TTestTails::TwoTailed => tail,
+        };
+        if !p.is_finite() {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid result for T.TEST".to_string(),
+            );
         }
 
         CalcResult::Number(p)
@@ -595,14 +607,14 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
         if x < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "TDIST: x must be >= 0".to_string());
         }
-        let tails = match self.get_number_no_bools(&args[2], cell) {
+        let tails = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc() as i64,
             Err(e) => return e,
         };

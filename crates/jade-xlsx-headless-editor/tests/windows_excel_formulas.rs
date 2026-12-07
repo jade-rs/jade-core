@@ -1344,6 +1344,20 @@ fn windows_excel_f_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_t_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-tails.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_t_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
