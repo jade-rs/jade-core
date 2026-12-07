@@ -2174,6 +2174,20 @@ fn windows_excel_binomial_large_trials() {
     ));
 }
 
+#[test]
+fn windows_excel_matrix_singletons() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-matrix-singletons.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_matrix_composition() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-matrix-composition.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -175,6 +175,12 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
+        // Excel returns the sole entry directly, preserving a subnormal
+        // value produced by an inner matrix calculation.
+        if n == 1 && mat[0].is_finite() {
+            return CalcResult::Number(mat[0]);
+        }
+
         let factors = match lu_decompose(&mut mat, n) {
             Ok(factors) => factors,
             Err(()) => {
