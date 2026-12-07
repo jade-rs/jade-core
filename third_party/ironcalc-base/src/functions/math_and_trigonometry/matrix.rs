@@ -5,7 +5,10 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    functions::math_and_trigonometry::array_size::check_array_size,
+    functions::{
+        lookup_and_reference::array_node_to_calc_result,
+        math_and_trigonometry::array_size::check_array_size,
+    },
     model::Model,
 };
 
@@ -271,7 +274,19 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let n = match self.get_number(&args[0], cell) {
+        // Legacy imports already intersect scalar arguments. Read the first
+        // value when an array or reference still reaches this function.
+        let dimension = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, .. } => self.evaluate_cell(left),
+            CalcResult::Array(rows) => rows
+                .first()
+                .and_then(|row| row.first())
+                .map_or(CalcResult::EmptyCell, |value| {
+                    array_node_to_calc_result(value, cell)
+                }),
+            value => value,
+        };
+        let n = match self.cast_to_number(dimension, cell) {
             Ok(v) => v.trunc() as i64,
             Err(e) => return e,
         };

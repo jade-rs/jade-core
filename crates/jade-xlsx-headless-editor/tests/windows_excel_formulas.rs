@@ -238,6 +238,36 @@ fn matrix_functions_match_windows_excel() {
 }
 
 #[test]
+fn windows_excel_munit_arguments() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-munit-arguments.xlsx");
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel MUNIT capture");
+    let expected: Vec<_> = (2..=26)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate both formula modes");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+
+    let array_mode_case = &expected[2];
+    workbook
+        .set(
+            "Cases",
+            "C4",
+            CellInput::Formula(array_mode_case.formula.clone().unwrap()),
+        )
+        .expect("enter a new MUNIT formula");
+    assert_eq!(
+        workbook.cell("Cases", "C4").unwrap().number,
+        array_mode_case.number
+    );
+}
+
+#[test]
 fn dispersion_functions_match_windows_excel() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-dispersion.xlsx"
