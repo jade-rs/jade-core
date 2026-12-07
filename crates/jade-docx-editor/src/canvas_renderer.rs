@@ -31838,7 +31838,8 @@ where
             }
         }
 
-        let wraps_authored_picture_field = !paragraph_style.tab_stops.is_empty()
+        let wraps_authored_picture_field = (!paragraph_style.tab_stops.is_empty()
+            || paragraph_style.positional_tabs.as_ref().is_some_and(|tabs| tabs.len() > 1))
             && lines.iter().any(|line| {
                 line.tab_stops.iter().any(|tab| tab.wraps_authored_picture_field)
             });
