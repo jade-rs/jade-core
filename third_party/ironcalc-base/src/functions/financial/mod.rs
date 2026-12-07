@@ -1612,138 +1612,76 @@ impl<'a> Model<'a> {
 
     // CUMIPMT(rate, nper, pv, start_period, end_period, type)
     pub(crate) fn fn_cumipmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 6 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let rate = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let nper = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pv = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let start_period = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.ceil() as i32,
-            Err(s) => return s,
-        };
-        let end_period = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.trunc() as i32,
-            Err(s) => return s,
-        };
-        // 0 at the end of the period, 1 at the beginning of the period
-        let period_type = match self.get_number_no_bools(&args[5], cell) {
-            Ok(f) => {
-                if f == 0.0 {
-                    false
-                } else if f == 1.0 {
-                    true
-                } else {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "invalid period type".to_string(),
-                    );
-                }
-            }
-            Err(s) => return s,
-        };
-        if start_period > end_period {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "start period should come before end period".to_string(),
-            );
-        }
-        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1 {
-            return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
-        }
-        let mut result = 0.0;
-        for period in start_period..=end_period {
-            result += match compute_ipmt(rate, period as f64, nper, pv, 0.0, period_type) {
-                Ok(f) => f,
-                Err(error) => {
-                    return CalcResult::Error {
-                        error: error.0,
-                        origin: cell,
-                        message: error.1,
-                    }
-                }
-            }
-        }
-        CalcResult::Number(result)
+        self.cumulative_payment(args, cell, false)
+            .map(CalcResult::Number)
+            .unwrap_or_else(|error| error)
     }
 
     // CUMPRINC(rate, nper, pv, start_period, end_period, type)
     pub(crate) fn fn_cumprinc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 6 {
-            return CalcResult::new_args_number_error(cell);
+        self.cumulative_payment(args, cell, true)
+            .map(CalcResult::Number)
+            .unwrap_or_else(|error| error)
+    }
+
+    fn cumulative_payment(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        principal: bool,
+    ) -> Result<f64, CalcResult> {
+        let [rate, nper, pv, start_period, end_period, timing] = args else {
+            return Err(CalcResult::new_args_number_error(cell));
+        };
+        if args.iter().any(|arg| matches!(arg, Node::EmptyArgKind)) {
+            return Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Missing cumulative payment argument".into(),
+            ));
         }
-        let rate = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let nper = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pv = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let start_period = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.ceil() as i32,
-            Err(s) => return s,
-        };
-        let end_period = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.trunc() as i32,
-            Err(s) => return s,
-        };
-        // 0 at the end of the period, 1 at the beginning of the period
-        let period_type = match self.get_number_no_bools(&args[5], cell) {
-            Ok(f) => {
-                if f == 0.0 {
-                    false
-                } else if f == 1.0 {
-                    true
-                } else {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "invalid period type".to_string(),
-                    );
-                }
+        let rate = self.get_number_no_bools(rate, cell)?;
+        let nper = self.get_number_no_bools(nper, cell)?;
+        let pv = self.get_number_no_bools(pv, cell)?;
+        let start_period = self.get_number_no_bools(start_period, cell)?;
+        let end_period = self.get_number_no_bools(end_period, cell)?;
+        let period_start = match self.get_number_no_bools(timing, cell)? {
+            0.0 => false,
+            1.0 => true,
+            _ => {
+                return Err(CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Invalid payment timing".into(),
+                ));
             }
-            Err(s) => return s,
         };
-        if start_period > end_period {
-            return CalcResult::new_error(
+        if rate <= 0.0
+            || nper <= 0.0
+            || pv <= 0.0
+            || start_period < 1.0
+            || start_period > end_period
+            || end_period > nper
+        {
+            return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "start period should come before end period".to_string(),
-            );
+                "Invalid cumulative payment parameters".into(),
+            ));
         }
-        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1 {
-            return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
-        }
+
+        // Only whole periods within the validated bounds contribute.
+        let payment = if principal {
+            compute_ppmt
+        } else {
+            compute_ipmt
+        };
         let mut result = 0.0;
-        for period in start_period..=end_period {
-            result += match compute_ppmt(rate, period as f64, nper, pv, 0.0, period_type) {
-                Ok(f) => f,
-                Err(error) => {
-                    return CalcResult::Error {
-                        error: error.0,
-                        origin: cell,
-                        message: error.1,
-                    }
-                }
-            }
+        for period in start_period.ceil() as i32..=end_period.trunc() as i32 {
+            result += payment(rate, f64::from(period), nper, pv, 0.0, period_start)
+                .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
         }
-        CalcResult::Number(result)
+        Ok(result)
     }
 
     // DDB(cost, salvage, life, period, [factor])

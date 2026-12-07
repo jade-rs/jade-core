@@ -1218,6 +1218,13 @@ fn windows_excel_datedif_anniversary_order() {
     ));
 }
 
+#[test]
+fn windows_excel_cumulative_payments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-cumulative-payments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
