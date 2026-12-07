@@ -7724,6 +7724,8 @@ pub struct TabStopSegment {
     pub end_offset: usize,
     pub start_x: f64,
     pub end_x: f64,
+    /// Use the measured stop rather than the fitting gap when positioning the next glyph.
+    pub reanchor_after_picture_field: bool,
     /// Width the tab gave up to a final comma or full stop that would end
     /// past the edge (`shrink_tab_for_final_mark`).
     pub closed_for_final_mark: f64,
@@ -9810,6 +9812,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut picture_tab_end_spaces = None;
+    let mut split_right_picture_tab_field = false;
     let mut pending_leading_width = 0.0;
     let mut arabic_span = ArabicWrapSpan::default();
     let mut snap_to_chars_cell_width_cache: FxHashMap<SnapToCharsCacheKey, f64> =
@@ -10175,6 +10178,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             &paragraph_style.tab_stops,
                         ),
                     };
+                // A right picture field can leave a word with nonbreaking
+                // spaces on the next line. Its fitted and painted widths may
+                // differ, so position the default tab from the measured stop.
+                let reanchor_after_picture_field = split_right_picture_tab_field
+                    && positional.is_none()
+                    && paragraph_style.tab_stops.is_empty()
+                    && current_line_tab_stops.is_empty()
+                    && current_line_clusters.last().is_some_and(|cluster| {
+                        matches!(cluster.text.as_str(), "\u{a0}" | "\u{2007}" | "\u{202f}")
+                    });
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
                 let normal_windows_tabs = windows_tabs
@@ -10299,16 +10312,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         if signed_picture_field
                             && paragraph_style.right_indent > f64::EPSILON
                             && prefix.ends_at_tab
-                            && paragraph_style.tab_stops.is_empty()
                             && positional_tab_stops.is_some_and(|(stops, _)| stops.len() == 1)
-                            && find_next_tab_stop(
+                        {
+                            let (next_stop, _, _) = find_next_tab_stop(
                                 paragraph_style,
                                 frame_base_x,
                                 target_x,
                                 &paragraph_style.tab_stops,
-                            )
-                            .0 > line_origin + current_available + WRAP_FIT_TOLERANCE_PX
-                        {
+                            );
+                            if next_stop <= line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                                || paragraph_style.is_authored_tab_target(frame_base_x, next_stop)
+                            {
+                                return None;
+                            }
                             return prefix.width.and_then(|width| {
                                 if width + WRAP_FIT_TOLERANCE_PX >= visible_segment_width {
                                     prefix.previous_width
@@ -10322,6 +10338,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     });
                 let complete_picture_field =
                     signed_picture_field && fits_visible_field && fitting_width.is_none();
+                split_right_picture_tab_field = signed_picture_field
+                    && negative_right_indent
+                    && fitting_width.is_some_and(|width| width > 0.0)
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.ends_at_tab);
                 // Before an authored break, Word aligns the moved picture field through
                 // its last visible advance for center and indented right stops.
                 let next_line_field_width = segment_width
@@ -10646,6 +10668,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     end_offset: grapheme_end_abs,
                     start_x: gap_start,
                     end_x: gap_start + gap_width,
+                    reanchor_after_picture_field,
                     closed_for_final_mark: 0.0,
                     legacy_metrics: (legacy_tabs && !paragraph_style.tab_stops.is_empty()).then(
                         || {

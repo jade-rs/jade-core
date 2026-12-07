@@ -1491,6 +1491,11 @@ def picture_position_tab_ending_variants(kind):
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
+        'kept-tab-pos-near': (' ', 'End'),
+        'kept-tab-nbsp': ('\u00a0\u2007\u00a0', 'End'),
+        'kept-tab-shy-blanks': ('\u202f\u2007\u202f', 'End'),
+        'kept-tab-fig-blanks': ('\u2007\u2007\u2007\u2007', 'End'),
+        'kept-tab-med-blanks': ('\u00a0\u00a0\u00a0\u00a0\u00a0', 'End'),
         'kept-hair-end': ('\u200a', None),
         'kept-narrow-nbsp': ('\u202f\u2007\u202f', None),
         'kept-next-words': (' ', 'Two words'),
@@ -1525,6 +1530,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
+            closing_tab_position=1920 if kind == 'kept-tab-pos-near' else None,
         )
 
 
@@ -1558,7 +1564,7 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
-    closing_space=None, closing_tab_text=None,
+    closing_space=None, closing_tab_text=None, closing_tab_position=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1693,6 +1699,13 @@ def generate_bordered_pictures(
                 if closing_tab_text:
                     replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
             xml = xml.replace(closing, replacement)
+        if closing_tab_position is not None:
+            field = xml.index(' With pictures')
+            properties = xml.rindex('<w:pPr>', 0, field)
+            properties_end = xml.index('</w:pPr>', properties)
+            spacing = xml.index('<w:spacing ', properties, properties_end)
+            tabs = f'<w:tabs><w:tab w:val="left" w:pos="{closing_tab_position}"/></w:tabs>'
+            xml = xml[:spacing] + tabs + xml[spacing:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
         yield name
