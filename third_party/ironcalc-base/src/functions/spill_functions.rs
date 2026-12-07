@@ -735,6 +735,58 @@ impl<'a> Model<'a> {
         Ok(Some(mask))
     }
 
+    fn groupby_sort_columns(
+        &mut self,
+        option: Option<&Node>,
+        key_width: usize,
+        value_width: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<(usize, bool)>, CalcResult> {
+        let invalid = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort_order must identify a field or value column or distinct field columns"
+                    .to_string(),
+            )
+        };
+        let orders = match self.evaluate_sort_argument(option, cell) {
+            CalcResult::EmptyArg | CalcResult::EmptyCell => vec![1.0],
+            array @ (CalcResult::Array(_) | CalcResult::Range { .. }) => self
+                .sort_vector_array(
+                    array,
+                    "sort_order must be a scalar or one-dimensional vector",
+                    cell,
+                )?
+                .into_iter()
+                .flatten()
+                .map(|item| match item {
+                    ArrayNode::Number(order) => Ok(order),
+                    _ => Err(invalid()),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            scalar => vec![self.cast_to_number(scalar, cell)?],
+        };
+        let width = if orders.len() == 1 {
+            key_width + value_width
+        } else {
+            key_width
+        };
+        let mut columns = Vec::with_capacity(orders.len());
+        for order in orders {
+            let index = order.abs();
+            if index.fract() != 0.0 || !(1.0..=width as f64).contains(&index) {
+                return Err(invalid());
+            }
+            let column = index as usize - 1;
+            if columns.iter().any(|&(previous, _)| previous == column) {
+                return Err(invalid());
+            }
+            columns.push((column, order > 0.0));
+        }
+        Ok(columns)
+    }
+
     /// `=GROUPBY(row_fields, values, function, [field_headers], [total_depth],
     /// [sort_order], [filter_array], [field_relationship])`
     ///
@@ -788,10 +840,6 @@ impl<'a> Model<'a> {
             Ok(n) => n,
             Err(error) => return error,
         };
-        let sort = match option(5, 1.0) {
-            Ok(n) => n,
-            Err(error) => return error,
-        };
         let relationship = match option(7, 0.0) {
             Ok(n) => n,
             Err(error) => return error,
@@ -813,15 +861,12 @@ impl<'a> Model<'a> {
                 "total_depth is not valid for these fields".to_string(),
             );
         }
-        if sort.fract() != 0.0 || !(1.0..=(key_width + value_width) as f64).contains(&sort.abs()) {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "sort_order must identify a field or value column".to_string(),
-            );
-        }
+        let mut sort_columns =
+            match self.groupby_sort_columns(args.get(5), key_width, value_width, cell) {
+                Ok(columns) => columns,
+                Err(error) => return error,
+            };
         let total = total as i64;
-        let sort = sort as i64;
         let has_headers = headers == 1 || headers == 3;
         let first = usize::from(has_headers);
         let filter = match self.report_filter(args.get(6), fields.len(), first, cell) {
@@ -850,10 +895,9 @@ impl<'a> Model<'a> {
         if groups.is_empty() {
             return CalcResult::new_error(Error::VALUE, cell, "nothing to group".to_string());
         }
-        // A function of two arguments measures each group against the
-        // grand total.
-        let aggregate = |model: &mut Self, rows: &[usize]| -> Vec<ArrayNode> {
-            let pick = |rows: &[usize], column: usize| -> Vec<ArrayNode> {
+        // A function of two arguments measures each group against the grand total.
+        let aggregate_column = |model: &mut Self, rows: &[usize], column: usize| -> ArrayNode {
+            let pick = |rows: &[usize]| -> Vec<ArrayNode> {
                 rows.iter()
                     .map(|row| {
                         values[*row]
@@ -863,44 +907,76 @@ impl<'a> Model<'a> {
                     })
                     .collect()
             };
+            model.groupby_apply(&args[2], pick(rows), pick(&all), cell)
+        };
+        let (first_column, ascending) = sort_columns[0];
+        let measure = first_column.checked_sub(key_width);
+        let hierarchical = relationship == 0.0;
+        let mut sort_totals = HashMap::new();
+        if let Some(column) = measure.filter(|_| hierarchical) {
+            // Rank siblings by their aggregate at each level, even when the
+            // parent totals are hidden by total_depth.
+            sort_keys_by_total(
+                &mut groups,
+                ascending,
+                key_width.saturating_sub(1),
+                cell,
+                |depth, rows| {
+                    let summary = aggregate_column(self, rows, column);
+                    sort_totals.insert((depth, rows[0]), summary.clone());
+                    summary
+                },
+            );
+        }
+        let mut aggregate = |model: &mut Self, rows: &[usize], depth: usize| -> Vec<ArrayNode> {
+            let sort_total = sort_totals.remove(&(depth, rows[0]));
             (0..value_width)
                 .map(|column| {
-                    model.groupby_apply(&args[2], pick(rows, column), pick(&all, column), cell)
+                    if let Some(summary) = sort_total.as_ref().filter(|_| measure == Some(column)) {
+                        return summary.clone();
+                    }
+                    aggregate_column(model, rows, column)
                 })
                 .collect()
         };
-        let mut lines: Vec<(Vec<ArrayNode>, Vec<ArrayNode>, Vec<usize>)> =
-            Vec::with_capacity(groups.len());
-        for (key, rows) in &groups {
-            let summary = aggregate(self, rows);
-            lines.push((key.clone(), summary, rows.clone()));
-        }
+        let mut lines: Vec<_> = groups
+            .into_iter()
+            .map(|(key, rows)| {
+                let summary = aggregate(self, &rows, key_width);
+                (key, summary, rows)
+            })
+            .collect();
         // Subtotals |total_depth| - 1 levels deep, as far as there are key
         // columns to subtotal by.
         let levels = (total.unsigned_abs() as usize)
             .saturating_sub(1)
             .min(key_width.saturating_sub(1));
-        let by = sort.unsigned_abs() as usize;
-        if levels > 0 {
-            // Subtotals need each group's rows together: sorted by the keys,
-            // level by level, the sort order's direction kept.
-            let ascending = sort >= 0;
+        if !hierarchical || measure.is_none() {
+            let mut remaining_keys: Vec<_> = (0..key_width)
+                .filter(|key| !sort_columns.iter().any(|(column, _)| column == key))
+                .map(|column| (column, true))
+                .collect();
+            // Flat measure sorts break ties using the innermost field first.
+            if measure.is_some() {
+                remaining_keys.reverse();
+            }
+            sort_columns.extend(remaining_keys);
+            if hierarchical {
+                sort_columns.sort_unstable_by_key(|(column, _)| *column);
+            }
             lines.sort_by(|a, b| {
-                a.0.iter()
-                    .zip(&b.0)
-                    .map(|(x, y)| sort_key_cmp(x, y, ascending, cell))
+                sort_columns
+                    .iter()
+                    .map(|&(column, ascending)| {
+                        let (x, y) = if column < key_width {
+                            (&a.0[column], &b.0[column])
+                        } else {
+                            (&a.1[column - key_width], &b.1[column - key_width])
+                        };
+                        sort_key_cmp(x, y, ascending, cell)
+                    })
                     .find(|ordering| *ordering != Ordering::Equal)
                     .unwrap_or(Ordering::Equal)
-            });
-        } else if by >= 1 && by <= key_width + value_width {
-            let ascending = sort > 0;
-            lines.sort_by(|a, b| {
-                let (x, y) = if by <= key_width {
-                    (&a.0[by - 1], &b.0[by - 1])
-                } else {
-                    (&a.1[by - 1 - key_width], &b.1[by - 1 - key_width])
-                };
-                sort_key_cmp(x, y, ascending, cell)
             });
         }
 
@@ -920,7 +996,7 @@ impl<'a> Model<'a> {
         let total_row = if total != 0 {
             let mut row = vec![ArrayNode::String("Total".to_string())];
             row.extend(std::iter::repeat_n(blank(), key_width.saturating_sub(1)));
-            row.extend(aggregate(self, &all));
+            row.extend(aggregate(self, &all, 0));
             Some(row)
         } else {
             None
@@ -934,14 +1010,16 @@ impl<'a> Model<'a> {
         };
         // The subtotal of the run of lines round `i` sharing its first
         // `level` keys: those keys, blanks, and the function over the run.
-        let subtotal = |model: &mut Self, i: usize, level: usize| -> Vec<ArrayNode> {
-            let rows: Vec<usize> = (0..lines.len())
+        let mut subtotal = |model: &mut Self, i: usize, level: usize| -> Vec<ArrayNode> {
+            let mut rows: Vec<usize> = (0..lines.len())
                 .filter(|j| same(i, *j, level))
                 .flat_map(|j| lines[j].2.iter().copied())
                 .collect();
+            // Reducers receive source row order, independent of field sorting.
+            rows.sort_unstable();
             let mut row = lines[i].0[..level].to_vec();
             row.extend(std::iter::repeat_n(blank(), key_width - level));
-            row.extend(aggregate(model, &rows));
+            row.extend(aggregate(model, &rows, level));
             row
         };
         for i in 0..lines.len() {
