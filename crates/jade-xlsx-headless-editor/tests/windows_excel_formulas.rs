@@ -1793,6 +1793,20 @@ fn windows_excel_criteria_wildcard_newlines() {
     ));
 }
 
+#[test]
+fn windows_excel_criteria_numeric_precision() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-numeric-precision.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_criteria_aggregation() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-aggregation.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
