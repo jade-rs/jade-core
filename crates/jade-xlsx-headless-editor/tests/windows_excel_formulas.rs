@@ -881,6 +881,20 @@ fn windows_excel_arabic_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_roman_options() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-roman-options.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_roman_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-roman-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
