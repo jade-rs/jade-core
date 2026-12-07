@@ -5,7 +5,7 @@ use regex_lite as regex;
 
 use crate::{
     calc_result::CalcResult,
-    expressions::token::{is_english_error_string, Error},
+    expressions::token::{get_error_by_english_name, is_english_error_string, Error},
     formatter::format::{parse_date, parse_formatted_number},
     locale::Locale,
     number_format::comparison_precision,
@@ -196,26 +196,6 @@ fn result_is_equal_to_number(calc_result: &CalcResult, target: f64, locale: &Loc
     compare_criteria_numbers(value, target) == Some(Ordering::Equal)
 }
 
-fn result_is_less_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    matches!(calc_result, CalcResult::Number(value)
-        if compare_criteria_numbers(*value, target) == Some(Ordering::Less))
-}
-
-fn result_is_less_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    matches!(calc_result, CalcResult::Number(value)
-        if compare_criteria_numbers(*value, target).is_some_and(Ordering::is_le))
-}
-
-fn result_is_greater_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    matches!(calc_result, CalcResult::Number(value)
-        if compare_criteria_numbers(*value, target) == Some(Ordering::Greater))
-}
-
-fn result_is_greater_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    matches!(calc_result, CalcResult::Number(value)
-        if compare_criteria_numbers(*value, target).is_some_and(Ordering::is_ge))
-}
-
 fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
     !matches!(calc_result, CalcResult::Number(value)
         if compare_criteria_numbers(*value, target) == Some(Ordering::Equal))
@@ -268,40 +248,6 @@ fn result_is_not_equal_to_string(calc_result: &CalcResult, target: &str) -> bool
     !result_is_equal_to_string(calc_result, target)
 }
 
-fn result_is_less_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Greater,
-        _ => false,
-    }
-}
-
-fn result_is_less_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Less || lower_case == target
-        }
-        _ => false,
-    }
-}
-
-fn result_is_greater_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Less,
-        _ => false,
-    }
-}
-
-fn result_is_greater_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Greater || lower_case == target
-        }
-        _ => false,
-    }
-}
-
 // ERRORS ///
 //********///
 
@@ -329,6 +275,39 @@ fn result_is_not_equal_to_empty(calc_result: &CalcResult) -> bool {
     !matches!(calc_result, CalcResult::EmptyCell)
 }
 
+fn build_ordered_criteria<'a>(
+    target: &str,
+    locale: &Locale,
+    matches: fn(Ordering) -> bool,
+) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
+    if target.is_empty() {
+        return Box::new(|_| false);
+    }
+    if let Some(number) =
+        parse_criteria_number(target, locale).or_else(|| parse_date_criterion(target, locale))
+    {
+        return Box::new(move |value| {
+            matches!(value, CalcResult::Number(value)
+                if compare_criteria_numbers(*value, number).is_some_and(matches))
+        });
+    }
+    if let Some(error) = get_error_by_english_name(target) {
+        let rank = error_sort_rank(&error);
+        return Box::new(
+            move |value| matches!(value, CalcResult::Error { error, .. } if matches(error_sort_rank(error).cmp(&rank))),
+        );
+    }
+    let target = target.to_lowercase();
+    if let Ok(boolean) = target.parse::<bool>() {
+        return Box::new(
+            move |value| matches!(value, CalcResult::Boolean(value) if matches(value.cmp(&boolean))),
+        );
+    }
+    Box::new(
+        move |value| matches!(value, CalcResult::String(value) if matches(value.to_lowercase().cmp(&target))),
+    )
+}
+
 /// This returns a function (closure) of signature fn(&CalcResult) -> bool
 /// It is Boxed because it returns different closures, so the size cannot be known at compile time
 /// The lifetime (a) of value has to be longer or equal to the lifetime of the returned closure
@@ -351,27 +330,9 @@ pub(crate) fn build_criteria<'a>(
         }
         CalcResult::String(s) => {
             if let Some(v) = s.strip_prefix("<=") {
-                // TODO: I am not implementing <= ERROR or <= BOOLEAN
-                if let Some(f) = parse_criteria_number(v, locale) {
-                    Box::new(move |x| result_is_less_or_equal_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_less_or_equal_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_less_or_equal_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_le)
             } else if let Some(v) = s.strip_prefix(">=") {
-                // TODO: I am not implementing >= ERROR or >= BOOLEAN
-                if let Some(f) = parse_criteria_number(v, locale) {
-                    Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_greater_or_equal_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_ge)
             } else if let Some(v) = s.strip_prefix("<>") {
                 if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_not_equal_to_number(x, f))
@@ -393,27 +354,9 @@ pub(crate) fn build_criteria<'a>(
                     Box::new(move |x| result_is_not_equal_to_string(x, &v.to_lowercase()))
                 }
             } else if let Some(v) = s.strip_prefix('<') {
-                // TODO: I am not implementing < ERROR or < BOOLEAN
-                if let Some(f) = parse_criteria_number(v, locale) {
-                    Box::new(move |x| result_is_less_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_less_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_less_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_lt)
             } else if let Some(v) = s.strip_prefix('>') {
-                // TODO: I am not implementing > ERROR or > BOOLEAN
-                if let Some(f) = parse_criteria_number(v, locale) {
-                    Box::new(move |x| result_is_greater_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_greater_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_greater_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_gt)
             } else {
                 let v = if let Some(a) = s.strip_prefix('=') {
                     a

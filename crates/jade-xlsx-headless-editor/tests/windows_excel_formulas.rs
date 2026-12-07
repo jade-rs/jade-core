@@ -1856,6 +1856,13 @@ fn windows_excel_criteria_formatted_numbers() {
     ));
 }
 
+#[test]
+fn windows_excel_criteria_relational_types() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-relational-types.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
