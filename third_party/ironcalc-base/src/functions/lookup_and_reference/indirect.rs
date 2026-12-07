@@ -1,6 +1,7 @@
 use crate::{
     constants::{LAST_COLUMN, LAST_ROW},
     expressions::types::CellReferenceIndex,
+    model::{Model, ParsedDefinedName},
 };
 
 #[derive(Clone, Copy)]
@@ -55,13 +56,13 @@ fn endpoint(text: &str, current: CellReferenceIndex) -> Option<Endpoint> {
     }
 }
 
-pub(super) fn r1c1_range(
+fn sheet_ref(
     text: &str,
-    current: CellReferenceIndex,
+    default_sheet: u32,
     find_sheet: impl FnOnce(&str) -> Option<u32>,
-) -> Option<(CellReferenceIndex, CellReferenceIndex)> {
+) -> Option<(u32, &str)> {
     let text = text.trim_end();
-    let (sheet, text) = if let Some((qualifier, local)) = text.rsplit_once('!') {
+    Some(if let Some((qualifier, local)) = text.rsplit_once('!') {
         let sheet = if let Some(quoted) = qualifier.strip_prefix('\'') {
             let quoted = quoted.strip_suffix('\'')?;
             if quoted.split("''").any(|part| part.contains('\'')) {
@@ -79,8 +80,16 @@ pub(super) fn r1c1_range(
         };
         (sheet, local.trim_start_matches(' '))
     } else {
-        (current.sheet, text)
-    };
+        (default_sheet, text)
+    })
+}
+
+pub(super) fn r1c1_range(
+    text: &str,
+    current: CellReferenceIndex,
+    find_sheet: impl FnOnce(&str) -> Option<u32>,
+) -> Option<(CellReferenceIndex, CellReferenceIndex)> {
+    let (sheet, text) = sheet_ref(text, current.sheet, find_sheet)?;
     let (start, end) = text.split_once(':').unwrap_or((text, text));
     let (r1, c1, r2, c2) = if let Some((middle, end)) = end.split_once(':') {
         match (
@@ -113,4 +122,26 @@ pub(super) fn r1c1_range(
             column: c1.max(c2),
         },
     ))
+}
+
+impl Model<'_> {
+    pub(super) fn indirect_defined_name(
+        &self,
+        text: &str,
+        current: CellReferenceIndex,
+    ) -> Option<(CellReferenceIndex, CellReferenceIndex)> {
+        let (sheet, name) = sheet_ref(text, current.sheet, |name| {
+            self.get_sheet_index_by_name(name)
+        })?;
+        let definition = self
+            .get_parsed_defined_name(name, Some(sheet))
+            .ok()
+            .flatten()
+            .or_else(|| self.get_parsed_defined_name(name, None).ok().flatten())?;
+        match definition {
+            ParsedDefinedName::CellReference(reference) => Some((reference, reference)),
+            ParsedDefinedName::RangeReference(range) => Some((range.left, range.right)),
+            _ => None,
+        }
+    }
 }

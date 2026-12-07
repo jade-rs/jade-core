@@ -799,30 +799,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
         }
 
-        if !use_a1 {
-            return match indirect::r1c1_range(&text, cell, |name| {
-                self.get_sheet_index_by_name(name)
-            }) {
-                Some((left, right)) => CalcResult::Range { left, right },
-                None => CalcResult::new_error(Error::REF, cell, "Invalid reference".into()),
-            };
-        }
-        if let Some(separator) = text.rfind('!') {
-            let start = separator + 1;
-            let reference = &text[start..];
-            let spaces = reference.len() - reference.trim_start_matches(' ').len();
-            text.drain(start..start + spaces);
-        }
-        let parsed = ParsedReference::parse_reference_formula(
-            Some(cell.sheet),
-            &text,
-            self.locale,
-            |name| self.get_sheet_index_by_name(name),
-        );
-        let (left, right) = match parsed {
-            Ok(ParsedReference::CellReference(reference)) => (reference, reference),
-            Ok(ParsedReference::Range(left, right)) => (left, right),
-            Err(message) => return CalcResult::new_error(Error::REF, cell, message),
+        let (left, right) = if use_a1 {
+            if let Some(separator) = text.rfind('!') {
+                let start = separator + 1;
+                let reference = &text[start..];
+                let spaces = reference.len() - reference.trim_start_matches(' ').len();
+                text.drain(start..start + spaces);
+            }
+            match ParsedReference::parse_reference_formula(
+                Some(cell.sheet),
+                &text,
+                self.locale,
+                |name| self.get_sheet_index_by_name(name),
+            ) {
+                Ok(ParsedReference::CellReference(reference)) => (reference, reference),
+                Ok(ParsedReference::Range(left, right)) => (left, right),
+                Err(message) => match self.indirect_defined_name(&text, cell) {
+                    Some(range) => range,
+                    None => return CalcResult::new_error(Error::REF, cell, message),
+                },
+            }
+        } else {
+            let range =
+                indirect::r1c1_range(&text, cell, |name| self.get_sheet_index_by_name(name))
+                    .or_else(|| self.indirect_defined_name(&text, cell));
+            match range {
+                Some(bounds) => bounds,
+                None => return CalcResult::new_error(Error::REF, cell, "Invalid reference".into()),
+            }
         };
         if [left, right].iter().any(|reference| {
             !(1..=LAST_ROW).contains(&reference.row)
