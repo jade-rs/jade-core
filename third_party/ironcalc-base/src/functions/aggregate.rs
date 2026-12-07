@@ -51,19 +51,38 @@ struct Gathered {
     others: usize,
 }
 
-fn is_nested_aggregate(node: &Node) -> bool {
-    matches!(
-        node,
+fn contains_nested_aggregate(node: &Node) -> bool {
+    match node {
         Node::FunctionKind {
             kind: Function::Subtotal | Function::Aggregate,
             ..
+        } => true,
+        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+            args.iter().any(contains_nested_aggregate)
         }
-    )
+        Node::LambdaCallKind { lambda, args } => {
+            contains_nested_aggregate(lambda) || args.iter().any(contains_nested_aggregate)
+        }
+        Node::LambdaDefKind { body: child, .. }
+        | Node::Range3DKind { range: child, .. }
+        | Node::ImplicitIntersection { child, .. }
+        | Node::SpillRangeOperator { child }
+        | Node::UnaryKind { right: child, .. } => contains_nested_aggregate(child),
+        Node::OpRangeKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            contains_nested_aggregate(left) || contains_nested_aggregate(right)
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Model<'a> {
-    /// Whether the cell's formula is a SUBTOTAL or an AGGREGATE.
-    fn cell_is_aggregate(&self, sheet: u32, row: i32, column: i32) -> bool {
+    /// Whether the referenced cell's formula contains a SUBTOTAL or AGGREGATE call.
+    pub(super) fn cell_is_aggregate(&self, sheet: u32, row: i32, column: i32) -> bool {
         let Some(cell) = self
             .workbook
             .worksheets
@@ -77,7 +96,7 @@ impl<'a> Model<'a> {
             self.parsed_formulas
                 .get(sheet as usize)
                 .and_then(|formulas| formulas.get(formula as usize))
-                .is_some_and(|parsed| is_nested_aggregate(&parsed.0))
+                .is_some_and(|parsed| contains_nested_aggregate(&parsed.0))
         })
     }
 
@@ -85,17 +104,18 @@ impl<'a> Model<'a> {
     /// the options do not skip.
     fn aggregate_take(
         value: CalcResult,
+        function: i32,
         skip: Skip,
         gathered: &mut Gathered,
     ) -> Result<(), CalcResult> {
         match value {
             CalcResult::Number(number) => gathered.numbers.push(number),
             CalcResult::String(_) | CalcResult::Boolean(_) => gathered.others += 1,
-            error @ CalcResult::Error { .. } => {
-                if !skip.errors {
-                    return Err(error);
-                }
-            }
+            error @ CalcResult::Error { .. } if !skip.errors => match function {
+                2 => {}
+                3 => gathered.others += 1,
+                _ => return Err(error),
+            },
             _ => {}
         }
         Ok(())
@@ -105,14 +125,12 @@ impl<'a> Model<'a> {
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
+        function: i32,
         skip: Skip,
     ) -> Result<Gathered, CalcResult> {
         let mut gathered = Gathered::default();
         for arg in args {
-            if skip.nested && is_nested_aggregate(arg) {
-                continue;
-            }
-            match self.evaluate_node_in_context(arg, cell) {
+            match self.evaluate_node_with_reference(arg, cell) {
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return Err(CalcResult::new_error(
@@ -138,9 +156,17 @@ impl<'a> Model<'a> {
                                 row,
                                 column,
                             });
-                            Self::aggregate_take(value, skip, &mut gathered)?;
+                            Self::aggregate_take(value, function, skip, &mut gathered)?;
                         }
                     }
+                }
+                error @ CalcResult::Error { .. } if function <= 13 => return Err(error),
+                _ if function <= 13 => {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "AGGREGATE requires a reference for this function".into(),
+                    ));
                 }
                 CalcResult::Array(rows) => {
                     for value in rows.into_iter().flatten() {
@@ -159,7 +185,7 @@ impl<'a> Model<'a> {
                             }
                             _ => continue,
                         };
-                        Self::aggregate_take(value, skip, &mut gathered)?;
+                        Self::aggregate_take(value, function, skip, &mut gathered)?;
                     }
                 }
                 CalcResult::Lambda(_) => {
@@ -169,7 +195,7 @@ impl<'a> Model<'a> {
                         "A function is not a value".to_string(),
                     ))
                 }
-                value => Self::aggregate_take(value, skip, &mut gathered)?,
+                value => Self::aggregate_take(value, function, skip, &mut gathered)?,
             }
         }
         Ok(gathered)
@@ -202,7 +228,7 @@ impl<'a> Model<'a> {
                 Ok(k) => k,
                 Err(error) => return error,
             };
-            let mut values = match self.aggregate_gather(&args[2..3], cell, skip) {
+            let mut values = match self.aggregate_gather(&args[2..3], cell, function, skip) {
                 Ok(gathered) => gathered.numbers,
                 Err(error) => return error,
             };
@@ -255,7 +281,7 @@ impl<'a> Model<'a> {
             return invalid();
         }
 
-        let gathered = match self.aggregate_gather(&args[2..], cell, skip) {
+        let gathered = match self.aggregate_gather(&args[2..], cell, function, skip) {
             Ok(gathered) => gathered,
             Err(error) => return error,
         };

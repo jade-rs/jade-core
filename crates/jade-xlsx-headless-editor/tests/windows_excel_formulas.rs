@@ -1947,6 +1947,27 @@ fn windows_excel_negative_binomial_edges() {
     ));
 }
 
+#[test]
+fn windows_excel_subtotal_references() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-subtotal-references.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_aggregate_references() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-aggregate-references.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_filtered_aggregate_references() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-filtered-aggregate-references.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
