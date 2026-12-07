@@ -1,5 +1,6 @@
 use statrs::distribution::{Discrete, DiscreteCDF, Poisson};
 
+use super::{probability_deviance, stirling_correction};
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
@@ -12,30 +13,8 @@ fn poisson_mass(count: u64, distribution: &Poisson) -> f64 {
 
     let x = count as f64;
     let mean = distribution.lambda();
-    let delta = x - mean;
-    let deviance = if (delta / x).abs() < 0.1 {
-        // Expand x*ln(x/mean) + mean - x around equal arguments.
-        let ratio = delta / (x + mean);
-        let ratio_squared = ratio * ratio;
-        let mut value = delta * ratio;
-        let mut term = 2.0 * x * ratio;
-        for order in 1..=8 {
-            term *= ratio_squared;
-            value += term / f64::from(2 * order + 1);
-        }
-        value
-    } else {
-        x * (x.ln() - mean.ln()) - delta
-    };
-
-    // Stirling's correction to ln(x!), evaluated without a large subtraction.
-    let inverse = 1.0 / x;
-    let squared = inverse * inverse;
-    let correction = inverse
-        * (1.0 / 12.0
-            + squared
-                * (-1.0 / 360.0
-                    + squared * (1.0 / 1260.0 + squared * (-1.0 / 1680.0 + squared / 1188.0))));
+    let deviance = probability_deviance(x, mean, x - mean);
+    let correction = stirling_correction(x);
     (-deviance - correction).exp() / (std::f64::consts::TAU * x).sqrt()
 }
 

@@ -1,9 +1,76 @@
 use statrs::distribution::{Binomial, Discrete, DiscreteCDF};
 
+use super::{probability_deviance, stirling_correction};
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn negative_binomial_mass(failures: f64, successes: f64, p: f64) -> Option<f64> {
+    let total = failures + successes;
+    // The central expansion requires exactly representable integer counts.
+    if total >= 9_007_199_254_740_992.0 {
+        return None;
+    }
+    if failures.min(successes) < 16.0 {
+        if total > 1024.0 {
+            return None;
+        }
+        let terms = failures.min(successes - 1.0) as i32;
+        let coefficient = (1..=terms).fold(1.0, |factor, i| {
+            let i = f64::from(i);
+            factor * ((total - i) / i)
+        });
+        let success_mass = p.powf(successes);
+        let failure_mass = (failures * (-p).ln_1p()).exp();
+        return (success_mass.is_normal() && failure_mass.is_normal())
+            .then_some(coefficient * success_mass * failure_mass);
+    }
+    // The negative binomial mass is s/(s+f) times the corresponding binomial mass.
+    let delta = (-p).mul_add(total, successes);
+    let exponent = stirling_correction(total)
+        - stirling_correction(successes)
+        - stirling_correction(failures)
+        - probability_deviance(successes, p * total, delta)
+        - probability_deviance(failures, (1.0 - p) * total, -delta);
+    let scale = (std::f64::consts::TAU * (failures / total) * successes).sqrt();
+    let mass = (successes / total) * exponent.exp() / scale;
+    mass.is_finite().then_some(mass)
+}
+
+fn negative_binomial_cumulative(failures: f64, successes: f64, p: f64) -> Option<f64> {
+    let q = 1.0 - p;
+    let upper_tail = failures * p >= (successes - 1.0) * q;
+    let mut count = if upper_tail { failures + 1.0 } else { failures };
+    let mut term = negative_binomial_mass(count, successes, p)?;
+    if !term.is_normal() {
+        return None;
+    }
+    let mut sum = term;
+    let mut correction = 0.0;
+    let tail = |sum: f64| if upper_tail { 1.0 - sum } else { sum };
+    // Move away from the mode so each ratio bounds all subsequent ratios.
+    for _ in 0..4096 {
+        if count == 0.0 {
+            return Some(tail(sum));
+        }
+        let ratio = if upper_tail {
+            q * ((count + successes) / (count + 1.0))
+        } else {
+            count / (q * (count + successes - 1.0))
+        };
+        if ratio < 1.0 && term * ratio <= f64::EPSILON * sum * (1.0 - ratio) {
+            return Some(tail(sum));
+        }
+        count += if upper_tail { 1.0 } else { -1.0 };
+        term *= ratio;
+        let adjusted = term - correction;
+        let next = sum + adjusted;
+        correction = (next - sum) - adjusted;
+        sum = next;
+    }
+    None
+}
 
 fn binomial_first_mass(n: u64, p: f64) -> f64 {
     (n as f64 * (-p).ln_1p()).exp()
@@ -387,11 +454,12 @@ impl<'a> Model<'a> {
             }
         };
 
-        let f_u = failures as u64;
         let result = if cumulative {
-            dist.cdf(f_u)
+            negative_binomial_cumulative(failures, number_s, probability_s)
+                .unwrap_or_else(|| dist.cdf(failures as u64))
         } else {
-            dist.pmf(f_u)
+            negative_binomial_mass(failures, number_s, probability_s)
+                .unwrap_or_else(|| dist.pmf(failures as u64))
         };
 
         if !result.is_finite() {
