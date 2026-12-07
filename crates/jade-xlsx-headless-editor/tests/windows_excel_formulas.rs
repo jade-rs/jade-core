@@ -1135,6 +1135,13 @@ fn windows_excel_holiday_text_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_holiday_relative_year() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-holiday-relative-year.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

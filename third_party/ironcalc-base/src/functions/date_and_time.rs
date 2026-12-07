@@ -772,19 +772,57 @@ fn parse_holiday_date_text(text: &str, locale: &crate::locale::Locale) -> Option
         }
         _ => return None,
     };
-    if !clock.is_empty() {
-        let clock = clock.join(" ");
-        if parse_time_string(&clock).is_none() {
-            let (time, suffix) = clock.rsplit_once(' ')?;
-            let minutes = time.strip_prefix("00:")?;
-            if !suffix.eq_ignore_ascii_case("AM")
-                || parse_time_string(&format!("12:{minutes} AM")).is_none()
-            {
-                return None;
-            }
-        }
-    }
+    validate_holiday_clock(clock)?;
     parse_datevalue_text(&date, locale).ok().map(f64::from)
+}
+
+fn validate_holiday_clock(clock: &[&str]) -> Option<()> {
+    if clock.is_empty() {
+        return Some(());
+    }
+    let clock = clock.join(" ");
+    if parse_time_string(&clock).is_some() {
+        return Some(());
+    }
+    let (time, suffix) = clock.rsplit_once(' ')?;
+    let minutes = time.strip_prefix("00:")?;
+    if suffix.eq_ignore_ascii_case("AM") {
+        parse_time_string(&format!("12:{minutes} AM"))?;
+        return Some(());
+    }
+    None
+}
+
+fn parse_holiday_without_year(
+    text: &str,
+    locale: &crate::locale::Locale,
+    timezone: &Tz,
+) -> Option<f64> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let (first, rest) = words.split_first()?;
+    let (date, separator, clock) = if let Some(separator) =
+        first.chars().find(|c| matches!(c, '/' | '-'))
+    {
+        let (_, second) = first.split_once(separator)?;
+        if second.contains(['/', '-']) {
+            return None;
+        }
+        (first.to_string(), separator, rest)
+    } else {
+        let (second, clock) = rest.split_first()?;
+        let is_named_date = first.chars().all(char::is_alphabetic) && second.parse::<u32>().is_ok()
+            || first.parse::<u32>().is_ok() && second.chars().all(char::is_alphabetic);
+        if !is_named_date {
+            return None;
+        }
+        (format!("{first} {second}"), ' ', clock)
+    };
+    validate_holiday_clock(clock)?;
+    let now = crate::tz::excel_serial_for_now(timezone)?;
+    let (year, _, _) = excel_serial_to_ymd(now.floor() as i64)?;
+    parse_datevalue_text(&format!("{date}{separator}{year}"), locale)
+        .ok()
+        .map(f64::from)
 }
 
 impl<'a> Model<'a> {
@@ -973,6 +1011,7 @@ impl<'a> Model<'a> {
         self.cast_number(text)
             .filter(|number| number.is_finite())
             .or_else(|| parse_holiday_date_text(text, self.locale))
+            .or_else(|| parse_holiday_without_year(text, self.locale, &self.tz))
     }
 
     fn holiday_serial(&self, number: f64, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
