@@ -2024,6 +2024,27 @@ fn windows_excel_decimal_width_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_base_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_base_digit_coercion() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-digit-coercion.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_base_numeric_formats() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-numeric-formats.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
