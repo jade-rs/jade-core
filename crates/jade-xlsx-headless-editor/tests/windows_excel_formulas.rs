@@ -1,5 +1,6 @@
-use jade_xlsx_headless_api::CellInput;
+use jade_xlsx_headless_api::{CellInput, CellView};
 use jade_xlsx_headless_editor::HeadlessWorkbook;
+use jade_xlsx_reader::ArrayFormulaKind;
 
 #[test]
 fn rounding_arguments_match_windows_excel() {
@@ -675,6 +676,29 @@ fn windows_excel_groupby_sort_vectors() {
     ));
 }
 
+#[test]
+fn windows_excel_regression_cse_options() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-regression-options.xlsx");
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel CSE capture");
+    let expected: Vec<_> = (2..=33)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let formulas = workbook.workbook().sheets[0].array_formulas.clone();
+    assert_eq!(formulas.len(), expected.len());
+    assert!(formulas
+        .iter()
+        .all(|array| array.kind == ArrayFormulaKind::Legacy));
+
+    // Recalculate the imported formulas in place to keep their legacy array context.
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate Excel CSE formulas");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    assert_eq!(summary.refreshed + summary.unchanged, expected.len() + 3);
+    let reopened = compare_exported_formula_results(&workbook, &expected, 'B', |_| 0.0);
+    assert_eq!(reopened.workbook().sheets[0].array_formulas, formulas);
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
@@ -710,17 +734,30 @@ fn compare_formulas_with_tolerance(bytes: &[u8], absolute_tolerance: impl Fn(&st
     workbook
         .set_cells(SHEET, &edits)
         .expect("calculate formulas");
+    assert_eq!(
+        workbook.workbook().compatibility_version,
+        compatibility_version
+    );
+    compare_exported_formula_results(&workbook, &expected, 'C', absolute_tolerance);
+}
 
+fn compare_exported_formula_results(
+    workbook: &HeadlessWorkbook,
+    expected: &[CellView],
+    column: char,
+    absolute_tolerance: impl Fn(&str) -> f64,
+) -> HeadlessWorkbook {
     let saved = workbook.export_bytes().expect("export calculated workbook");
     let reopened = HeadlessWorkbook::open(&saved).expect("read exported formula caches");
     assert_eq!(
         reopened.workbook().compatibility_version,
-        compatibility_version
+        workbook.workbook().compatibility_version
     );
     let mut mismatches = Vec::new();
-    for (stage, book) in [("calculated", &workbook), ("saved", &reopened)] {
-        for (expected, (address, _)) in expected.iter().zip(&edits) {
-            let actual = book.cell(SHEET, address).unwrap();
+    for (stage, book) in [("calculated", workbook), ("saved", &reopened)] {
+        for (index, expected) in expected.iter().enumerate() {
+            let address = format!("{column}{}", index + 2);
+            let actual = book.cell("Cases", &address).unwrap();
             let numbers_match = match (actual.number, expected.number) {
                 (Some(actual), Some(value)) => {
                     let formula = expected.formula.as_deref().unwrap();
@@ -743,4 +780,5 @@ fn compare_formulas_with_tolerance(bytes: &[u8], absolute_tolerance: impl Fn(&st
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    reopened
 }

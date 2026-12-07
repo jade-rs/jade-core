@@ -1770,6 +1770,16 @@ impl<'a> Model<'a> {
             .get(&cell_reference.column)
     }
 
+    pub(crate) fn is_legacy_array_formula(&self, cell: CellReferenceIndex) -> bool {
+        matches!(
+            self.fetch_cell(cell),
+            Some(Cell::ArrayFormula {
+                kind: ArrayKind::Cse,
+                ..
+            })
+        )
+    }
+
     // Evaluates a cell and returns the value in the cell
     // FIXME: CalcResult cannot be Array or Range, should we have a different type?
     pub(crate) fn evaluate_cell(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
