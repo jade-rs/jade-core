@@ -923,6 +923,27 @@ fn windows_excel_calendar_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_seriessum() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_seriessum_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_seriessum_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
