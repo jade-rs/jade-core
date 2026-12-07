@@ -1005,12 +1005,18 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        scalar_holidays_on_weekdays_only: bool,
         mut handle: F,
     ) -> Result<(), CalcResult>
     where
         F: FnMut(i64) -> Result<(), CalcResult>,
     {
-        match self.evaluate_node_in_context(node, cell) {
+        let value = if scalar_holidays_on_weekdays_only {
+            self.evaluate_node_with_reference(node, cell)
+        } else {
+            self.evaluate_node_in_context(node, cell)
+        };
+        match value {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -1035,7 +1041,14 @@ impl<'a> Model<'a> {
                     self.accept_holiday(array_node_to_calc_result(value, cell), cell, &mut handle)?;
                 }
             }
-            value => self.accept_holiday(value, cell, &mut handle)?,
+            value => self.accept_holiday(value, cell, &mut |serial| {
+                // NETWORKDAYS.INTL honors scalar holidays only on standard weekdays.
+                // Holiday references and arrays use the specified weekend mask.
+                if !scalar_holidays_on_weekdays_only || serial_weekday(serial) < 5 {
+                    handle(serial)?;
+                }
+                Ok(())
+            })?,
         }
         Ok(())
     }
@@ -1054,7 +1067,7 @@ impl<'a> Model<'a> {
         if args.len() < 2 || args.len() > scalar_count + 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let holidays = self.get_holiday_set(args.get(scalar_count), cell);
+        let holidays = self.get_holiday_set(args.get(scalar_count), cell, international);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -1774,7 +1787,7 @@ impl<'a> Model<'a> {
         if args.len() < 2 || args.len() > scalar_count + 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let holidays = self.get_holiday_set(args.get(scalar_count), cell);
+        let holidays = self.get_holiday_set(args.get(scalar_count), cell, false);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -1893,10 +1906,11 @@ impl<'a> Model<'a> {
         &mut self,
         arg_option: Option<&Node>,
         cell: CellReferenceIndex,
+        scalar_holidays_on_weekdays_only: bool,
     ) -> Result<std::collections::HashSet<i64>, CalcResult> {
         let mut holiday_set = std::collections::HashSet::new();
         if let Some(arg) = arg_option {
-            self.collect_serial_numbers(arg, cell, |serial| {
+            self.collect_serial_numbers(arg, cell, scalar_holidays_on_weekdays_only, |serial| {
                 holiday_set.insert(serial);
                 Ok(())
             })?;
@@ -2086,6 +2100,7 @@ mod tests {
                     .collect_serial_numbers(
                         &Node::ArrayKind(vec![vec![ArrayNode::Empty, ArrayNode::Number(45000.0)]]),
                         cell,
+                        false,
                         |serial| {
                             collected.push(serial);
                             Ok(())
