@@ -1723,6 +1723,13 @@ fn windows_excel_db_field_selection() {
     ));
 }
 
+#[test]
+fn windows_excel_dget_blank() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dget-blank.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
