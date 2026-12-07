@@ -124,18 +124,27 @@ fn days360_eu(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
     (360 * (y2 - y1) + 30 * (m2 as i32 - m1 as i32) + (day2 - day1)) as f64
 }
 
-/// Maps a date to the WEEKDAY number for the given `return_type`.
-/// Returns `Error::NUM` for an invalid `return_type`.
-fn weekday_number(date: chrono::NaiveDate, return_type: i32) -> Result<f64, Error> {
-    let weekday = date.weekday();
+fn is_valid_calendar_serial(serial: i64) -> bool {
+    (0..=i64::from(crate::date_system::maximum_serial())).contains(&serial)
+}
+
+/// Returns the weekday index of an Excel serial, with Monday at index zero.
+fn serial_weekday(serial: i64) -> usize {
+    // The 1900 calendar counts the fictitious February 29 as its own weekday.
+    // Its serial zero is a Saturday. Serial zero in the 1904 calendar is a Friday.
+    let offset = if crate::date_system::is_1904() { 4 } else { 5 };
+    (serial + offset).rem_euclid(7) as usize
+}
+
+/// Maps a Monday-based weekday index to the requested WEEKDAY numbering.
+fn weekday_number(weekday: usize, return_type: i32) -> Result<f64, Error> {
     let num = match return_type {
-        1 => weekday.num_days_from_sunday() + 1,
-        2 => weekday.number_from_monday(),
-        3 => (weekday.number_from_monday() - 1) % 7, // 0-based Monday start
+        1 => (weekday + 1) % 7 + 1,
+        2 => weekday + 1,
+        3 => weekday,
         11..=17 => {
-            let start = (return_type - 11) as u32; // 0 = Monday, 6 = Sunday
-            let zero_based = weekday.number_from_monday() - 1; // 0..6, Monday = 0
-            ((zero_based + 7 - start) % 7) + 1
+            let start = (return_type - 11) as usize;
+            (weekday + 7 - start) % 7 + 1
         }
         _ => return Err(Error::NUM),
     };
@@ -871,9 +880,7 @@ impl<'a> Model<'a> {
 
     fn holiday_serial(&self, number: f64, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
         let serial = number.floor() as i64;
-        if !number.is_finite()
-            || !(0..=i64::from(crate::date_system::maximum_serial())).contains(&serial)
-        {
+        if !number.is_finite() || !is_valid_calendar_serial(serial) {
             return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -947,19 +954,6 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn get_array_of_dates(
-        &mut self,
-        arg: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<Vec<i64>, CalcResult> {
-        let mut values = Vec::new();
-        self.collect_serial_numbers(arg, cell, |serial| {
-            values.push(serial);
-            Ok(())
-        })?;
-        Ok(values)
-    }
-
     pub(crate) fn fn_networkdays(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.networkdays_arguments(args, cell, false)
     }
@@ -974,13 +968,7 @@ impl<'a> Model<'a> {
         if args.len() < 2 || args.len() > scalar_count + 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let holidays: Result<std::collections::HashSet<i64>, CalcResult> =
-            match args.get(scalar_count) {
-                Some(arg) => self
-                    .get_array_of_dates(arg, cell)
-                    .map(|dates| dates.into_iter().collect()),
-                None => Ok(std::collections::HashSet::new()),
-            };
+        let holidays = self.get_holiday_set(args.get(scalar_count), cell);
         if let Err(
             error @ CalcResult::Error {
                 error: Error::CIRC, ..
@@ -1036,56 +1024,25 @@ impl<'a> Model<'a> {
         holidays: &std::collections::HashSet<i64>,
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        for serial in [start, end] {
-            if let Err(error) = self.excel_date(serial, cell) {
-                return error;
-            }
+        if !is_valid_calendar_serial(start) || !is_valid_calendar_serial(end) {
+            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
         }
-        let (mut from, to, sign) = if start <= end {
+        let (from, to, sign) = if start <= end {
             (start, end, 1.0)
         } else {
             (end, start, -1.0)
         };
-        let original_from = from;
-        let mut count = 0_i64;
-        // Keep the existing early-1900 serial interpretation, including its
-        // duplicated calendar mapping at serial 60. Later dates are regular.
-        if !crate::date_system::is_1904() {
-            while from <= to.min(60) {
-                let date = match self.excel_date(from, cell) {
-                    Ok(date) => date,
-                    Err(error) => return error,
-                };
-                if !Self::is_weekend(date.weekday(), weekend) {
-                    count += 1;
-                }
-                from += 1;
+        let weekday = serial_weekday(from);
+        let length = to - from + 1;
+        let per_week = weekend.iter().filter(|day| !**day).count() as i64;
+        let mut count = (length / 7) * per_week;
+        for offset in 0..length % 7 {
+            if !weekend[(weekday + offset as usize) % 7] {
+                count += 1;
             }
         }
-        if from <= to {
-            let date = match self.excel_date(from, cell) {
-                Ok(date) => date,
-                Err(error) => return error,
-            };
-            let weekday = date.weekday().num_days_from_monday() as usize;
-            let length = to - from + 1;
-            let per_week = weekend.iter().filter(|day| !**day).count() as i64;
-            count += (length / 7) * per_week;
-            for offset in 0..length % 7 {
-                if !weekend[(weekday + offset as usize) % 7] {
-                    count += 1;
-                }
-            }
-        }
-        for holiday in holidays
-            .iter()
-            .filter(|serial| **serial >= original_from && **serial <= to)
-        {
-            let date = match self.excel_date(*holiday, cell) {
-                Ok(date) => date,
-                Err(error) => return error,
-            };
-            if !Self::is_weekend(date.weekday(), weekend) {
+        for &holiday in holidays {
+            if (from..=to).contains(&holiday) && !weekend[serial_weekday(holiday)] {
                 count -= 1;
             }
         }
@@ -1599,7 +1556,7 @@ impl<'a> Model<'a> {
         }
         self.map_scalar_arguments(args, cell, |model, values| {
             let serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) if number.is_finite() => number,
+                Ok(number) if number.is_finite() => number.floor() as i64,
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1609,16 +1566,9 @@ impl<'a> Model<'a> {
                 }
                 Err(error) => return error,
             };
-            let date = match from_excel_date(serial.floor() as i64) {
-                Ok(date) => date,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-            };
+            if !is_valid_calendar_serial(serial) {
+                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            }
             let return_type = if values.len() == 2 {
                 match model.cast_to_number(values[1].clone(), cell) {
                     Ok(number) if number.is_finite() => number as i32,
@@ -1634,7 +1584,7 @@ impl<'a> Model<'a> {
             } else {
                 1
             };
-            match weekday_number(date, return_type) {
+            match weekday_number(serial_weekday(serial), return_type) {
                 Ok(number) => CalcResult::Number(number),
                 Err(error) => CalcResult::new_error(error, cell, "Invalid return_type".into()),
             }
@@ -1726,18 +1676,6 @@ impl<'a> Model<'a> {
         })
     }
 
-    fn is_weekend(day: chrono::Weekday, weekend_mask: &[bool; 7]) -> bool {
-        match day {
-            chrono::Weekday::Mon => weekend_mask[0],
-            chrono::Weekday::Tue => weekend_mask[1],
-            chrono::Weekday::Wed => weekend_mask[2],
-            chrono::Weekday::Thu => weekend_mask[3],
-            chrono::Weekday::Fri => weekend_mask[4],
-            chrono::Weekday::Sat => weekend_mask[5],
-            chrono::Weekday::Sun => weekend_mask[6],
-        }
-    }
-
     pub(crate) fn fn_workday(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.workday_arguments(args, cell, false)
     }
@@ -1774,10 +1712,9 @@ impl<'a> Model<'a> {
                 }
                 Err(error) => return error,
             };
-            let date = match model.excel_date(start_serial, cell) {
-                Ok(date) => date,
-                Err(error) => return error,
-            };
+            if !is_valid_calendar_serial(start_serial) {
+                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            }
             let days = match model.cast_to_number(values[1].clone(), cell) {
                 Ok(number) => number,
                 Err(error) => return error,
@@ -1799,16 +1736,16 @@ impl<'a> Model<'a> {
             if weekend == [true; 7] {
                 return CalcResult::new_error(Error::VALUE, cell, "Invalid weekend mask".into());
             }
-            model.workday_result(date, days.trunc(), &weekend, holidays, cell)
+            model.workday_result(start_serial, days.trunc(), &weekend, holidays, cell)
         })
     }
 
     fn workday_result(
         &self,
-        start: chrono::NaiveDate,
+        start: i64,
         days: f64,
         weekend: &[bool; 7],
-        holidays: &std::collections::HashSet<chrono::NaiveDate>,
+        holidays: &std::collections::HashSet<i64>,
         cell: CellReferenceIndex,
     ) -> CalcResult {
         let invalid = || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
@@ -1816,26 +1753,21 @@ impl<'a> Model<'a> {
             return invalid();
         }
         let direction = if days < 0.0 { -1 } else { 1 };
-        let boundary_serial = if direction < 0 {
-            crate::date_system::minimum_serial()
+        let available = if direction < 0 {
+            start
         } else {
-            crate::date_system::maximum_serial()
+            i64::from(crate::date_system::maximum_serial()) - start
         };
-        let boundary = match from_excel_date(boundary_serial as i64) {
-            Ok(date) => date,
-            Err(_) => return invalid(),
-        };
-        let available = (boundary - start).num_days().abs();
         if days.abs() > available as f64 {
             return invalid();
         }
         let wanted = days.abs() as i64;
         let workdays_per_week = weekend.iter().filter(|day| !**day).count() as i64;
-        let start_weekday = start.weekday().num_days_from_monday() as i64;
+        let start_weekday = serial_weekday(start) as i64;
         let holiday_offsets: Vec<i64> = holidays
             .iter()
-            .filter(|date| !Self::is_weekend(date.weekday(), weekend))
-            .map(|date| (*date - start).num_days() * direction)
+            .filter(|&&serial| !weekend[serial_weekday(serial)])
+            .map(|&serial| (serial - start) * direction)
             .filter(|offset| *offset > 0 && *offset <= available)
             .collect();
         // Count complete weeks, then at most six residual weekdays. The start
@@ -1867,33 +1799,21 @@ impl<'a> Model<'a> {
                 low = middle + 1;
             }
         }
-        let result = start + chrono::Duration::days(direction * low);
-        CalcResult::Number(crate::formatter::dates::convert_to_serial_number(result) as f64)
+        CalcResult::Number((start + direction * low) as f64)
     }
 
     fn get_holiday_set(
         &mut self,
         arg_option: Option<&Node>,
         cell: CellReferenceIndex,
-    ) -> Result<std::collections::HashSet<chrono::NaiveDate>, CalcResult> {
+    ) -> Result<std::collections::HashSet<i64>, CalcResult> {
         let mut holiday_set = std::collections::HashSet::new();
-
         if let Some(arg) = arg_option {
-            self.collect_serial_numbers(arg, cell, |serial| match from_excel_date(serial) {
-                // In the 1900 system zero is a valid holiday before the supported start dates.
-                Err(_) if serial == 0 => Ok(()),
-                Ok(date) => {
-                    holiday_set.insert(date);
-                    Ok(())
-                }
-                Err(_) => Err(CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid holiday date".to_string(),
-                }),
+            self.collect_serial_numbers(arg, cell, |serial| {
+                holiday_set.insert(serial);
+                Ok(())
             })?;
         }
-
         Ok(holiday_set)
     }
 
@@ -2090,6 +2010,16 @@ mod tests {
         }
     }
 
+    fn reference_weekday(serial: i64) -> usize {
+        let date = if crate::date_system::is_1904() {
+            chrono::NaiveDate::from_ymd_opt(1904, 1, 1).unwrap() + chrono::Duration::days(serial)
+        } else {
+            chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
+                + chrono::Duration::days(serial - 2)
+        };
+        date.weekday().num_days_from_monday() as usize
+    }
+
     #[test]
     fn networkdays_week_counts_match_daily_serial_iteration() {
         let model = crate::test::util::new_empty_model();
@@ -2114,8 +2044,7 @@ mod tests {
                             let end = start + delta;
                             let mut expected = 0;
                             for serial in start.min(end)..=start.max(end) {
-                                let date = from_excel_date(serial).unwrap();
-                                if !Model::is_weekend(date.weekday(), &weekend)
+                                if !weekend[reference_weekday(serial)]
                                     && !holidays.contains(&serial)
                                 {
                                     expected += 1;
@@ -2145,32 +2074,46 @@ mod tests {
             row: 1,
             column: 1,
         };
-        let base = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let base = 57;
         let holidays: std::collections::HashSet<_> = [1, 4, 5, 6, 10, 28]
             .into_iter()
-            .map(|offset| base + chrono::Duration::days(offset))
+            .map(|offset| base + offset)
             .collect();
         for bits in 0..127 {
             let weekend = std::array::from_fn(|index| bits & (1 << index) != 0);
             for start_offset in 0..7 {
-                let start = base + chrono::Duration::days(start_offset);
+                let start = base + start_offset;
                 for days in -30_i64..=30 {
                     let mut expected = start;
                     let mut remaining = days.abs();
                     while remaining > 0 {
-                        expected += chrono::Duration::days(days.signum());
-                        if !Model::is_weekend(expected.weekday(), &weekend)
-                            && !holidays.contains(&expected)
-                        {
+                        expected += days.signum();
+                        if !is_valid_calendar_serial(expected) {
+                            break;
+                        }
+                        if !weekend[reference_weekday(expected)] && !holidays.contains(&expected) {
                             remaining -= 1;
                         }
                     }
                     let actual =
                         model.workday_result(start, days as f64, &weekend, &holidays, cell);
-                    assert!(
-                        matches!(actual, CalcResult::Number(number) if number == crate::formatter::dates::convert_to_serial_number(expected) as f64),
-                        "mask={bits}, start={start}, days={days}"
-                    );
+                    if remaining == 0 {
+                        assert!(
+                            matches!(actual, CalcResult::Number(number) if number == expected as f64),
+                            "mask={bits}, start={start}, days={days}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                actual,
+                                CalcResult::Error {
+                                    error: Error::NUM,
+                                    ..
+                                }
+                            ),
+                            "mask={bits}, start={start}, days={days}"
+                        );
+                    }
                 }
             }
         }

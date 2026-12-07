@@ -909,6 +909,20 @@ fn windows_excel_calendar_holiday_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_calendar_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
