@@ -13298,13 +13298,28 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
                     prefix.ends_at_tab = grapheme == "\t";
+                    let after_break = run_start_aligned + rel_offset + grapheme.len();
                     prefix.ends_at_picture_break = measured_object
                         && prefix.trims_space_at_paragraph_end
                         && !prefix.ends_at_tab
                         && paragraph_style
                             .positional_tabs
                             .as_ref()
-                            .is_some_and(|stops| stops.len() == 1);
+                            .is_some_and(|stops| stops.len() == 1)
+                        && text
+                            .get(after_break..)
+                            .and_then(|tail| {
+                                tail.split([
+                                    '\n',
+                                    jade_docx_reader::PAGE_BREAK_CHAR,
+                                    jade_docx_reader::COLUMN_BREAK_CHAR,
+                                ])
+                                .next()
+                            })
+                            .is_some_and(|tail| {
+                                tail.contains('\t')
+                                    || !tail.trim_start().starts_with(INLINE_OBJECT_TEXT)
+                            });
                     // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
                     if measured_object && grapheme != "\t" {
