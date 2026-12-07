@@ -454,50 +454,13 @@ impl<'a> Model<'a> {
 
     /// PMT(rate, nper, pv, [fv], [type])
     pub(crate) fn fn_pmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(3..=5).contains(&arg_count) {
+        if !(3..=5).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // number of periods
-        let nper = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // present value
-        let pv = match self.get_number(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // future_value
-        let fv = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
-        };
-        let period_start = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => f != 0.0,
-                Err(s) => return s,
-            }
-        } else {
-            // at the end of the period
-            false
-        };
-        match compute_payment(rate, nper, pv, fv, period_start) {
-            Ok(p) => CalcResult::Number(p),
-            Err(error) => CalcResult::Error {
-                error: error.0,
-                origin: cell,
-                message: error.1,
-            },
-        }
+        self.map_loan_arguments(args, cell, true, |[rate, nper, pv, fv, timing]| {
+            compute_payment(rate, nper, pv, fv, timing != 0.0)
+                .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
+        })
     }
 
     // PV(rate, nper, pmt, [fv], [type])
@@ -722,129 +685,32 @@ impl<'a> Model<'a> {
 
     // IPMT(rate, per, nper, pv, [fv], [type])
     pub(crate) fn fn_ipmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(4..=6).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // per
-        let period = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // nper
-        let period_count = match self.get_number(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // pv
-        let present_value = match self.get_number(&args[3], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // fv
-        let future_value = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
-        };
-        let period_start = if arg_count > 5 {
-            match self.get_number(&args[5], cell) {
-                Ok(f) => f != 0.0,
-                Err(s) => return s,
-            }
-        } else {
-            // at the end of the period
-            false
-        };
-        let ipmt = match compute_ipmt(
-            rate,
-            period,
-            period_count,
-            present_value,
-            future_value,
-            period_start,
-        ) {
-            Ok(f) => f,
-            Err(error) => {
-                return CalcResult::Error {
-                    error: error.0,
-                    origin: cell,
-                    message: error.1,
-                }
-            }
-        };
-        CalcResult::Number(ipmt)
+        self.installment_payment(args, cell, false)
     }
 
     // PPMT(rate, per, nper, pv, [fv], [type])
     pub(crate) fn fn_ppmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(4..=6).contains(&arg_count) {
+        self.installment_payment(args, cell, true)
+    }
+
+    fn installment_payment(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        principal: bool,
+    ) -> CalcResult {
+        if !(4..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // per
-        let period = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // nper
-        let period_count = match self.get_number(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // pv
-        let present_value = match self.get_number(&args[3], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        // fv
-        let future_value = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
+        let payment = if principal {
+            compute_ppmt
         } else {
-            0.0
+            compute_ipmt
         };
-        let period_start = if arg_count > 5 {
-            match self.get_number(&args[5], cell) {
-                Ok(f) => f != 0.0,
-                Err(s) => return s,
-            }
-        } else {
-            // at the end of the period
-            false
-        };
-
-        let ppmt = match compute_ppmt(
-            rate,
-            period,
-            period_count,
-            present_value,
-            future_value,
-            period_start,
-        ) {
-            Ok(f) => f,
-            Err(error) => {
-                return CalcResult::Error {
-                    error: error.0,
-                    origin: cell,
-                    message: error.1,
-                }
-            }
-        };
-        CalcResult::Number(ppmt)
+        self.map_loan_arguments(args, cell, true, |[rate, period, nper, pv, fv, timing]| {
+            payment(rate, period, nper, pv, fv, timing != 0.0)
+                .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
+        })
     }
 
     // NPV(rate, value1, [value2],...)
@@ -1198,26 +1064,16 @@ impl<'a> Model<'a> {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let per = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let nper = match self.get_number(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pv = match self.get_number(&args[3], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        if nper == 0.0 {
-            return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
-        }
-        CalcResult::Number(pv * rate * (per / nper - 1.0))
+        self.map_loan_arguments(args, cell, true, |[rate, per, nper, pv]| {
+            if nper == 0.0 {
+                return Err(CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "Division by 0".into(),
+                ));
+            }
+            Ok(pv * rate * (per / nper - 1.0))
+        })
     }
 
     // RRI(nper, pv, fv)
@@ -1632,15 +1488,11 @@ impl<'a> Model<'a> {
     // CUMIPMT(rate, nper, pv, start_period, end_period, type)
     pub(crate) fn fn_cumipmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.cumulative_payment(args, cell, false)
-            .map(CalcResult::Number)
-            .unwrap_or_else(|error| error)
     }
 
     // CUMPRINC(rate, nper, pv, start_period, end_period, type)
     pub(crate) fn fn_cumprinc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.cumulative_payment(args, cell, true)
-            .map(CalcResult::Number)
-            .unwrap_or_else(|error| error)
     }
 
     fn cumulative_payment(
@@ -1648,59 +1500,87 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
         principal: bool,
-    ) -> Result<f64, CalcResult> {
-        let [rate, nper, pv, start_period, end_period, timing] = args else {
-            return Err(CalcResult::new_args_number_error(cell));
-        };
+    ) -> CalcResult {
+        if args.len() != 6 {
+            return CalcResult::new_args_number_error(cell);
+        }
         if args.iter().any(|arg| matches!(arg, Node::EmptyArgKind)) {
-            return Err(CalcResult::new_error(
+            return CalcResult::new_error(
                 Error::NA,
                 cell,
                 "Missing cumulative payment argument".into(),
-            ));
+            );
         }
-        let rate = self.get_number_no_bools(rate, cell)?;
-        let nper = self.get_number_no_bools(nper, cell)?;
-        let pv = self.get_number_no_bools(pv, cell)?;
-        let start_period = self.get_number_no_bools(start_period, cell)?;
-        let end_period = self.get_number_no_bools(end_period, cell)?;
-        let period_start = match self.get_number_no_bools(timing, cell)? {
-            0.0 => false,
-            1.0 => true,
-            _ => {
-                return Err(CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid payment timing".into(),
-                ));
-            }
-        };
-        if rate <= 0.0
-            || nper <= 0.0
-            || pv <= 0.0
-            || start_period < 1.0
-            || start_period > end_period
-            || end_period > nper
-        {
-            return Err(CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "Invalid cumulative payment parameters".into(),
-            ));
-        }
+        self.map_loan_arguments(
+            args,
+            cell,
+            false,
+            |[rate, nper, pv, start_period, end_period, timing]| {
+                let period_start = match timing {
+                    0.0 => false,
+                    1.0 => true,
+                    _ => {
+                        return Err(CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            "Invalid payment timing".into(),
+                        ));
+                    }
+                };
+                if rate <= 0.0
+                    || nper <= 0.0
+                    || pv <= 0.0
+                    || start_period < 1.0
+                    || start_period > end_period
+                    || end_period > nper
+                {
+                    return Err(CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Invalid cumulative payment parameters".into(),
+                    ));
+                }
 
-        // Only whole periods within the validated bounds contribute.
-        let payment = if principal {
-            compute_ppmt
-        } else {
-            compute_ipmt
-        };
-        let mut result = 0.0;
-        for period in start_period.ceil() as i32..=end_period.trunc() as i32 {
-            result += payment(rate, f64::from(period), nper, pv, 0.0, period_start)
-                .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
-        }
-        Ok(result)
+                // Only whole periods within the validated bounds contribute.
+                let payment = if principal {
+                    compute_ppmt
+                } else {
+                    compute_ipmt
+                };
+                let mut result = 0.0;
+                for period in start_period.ceil() as i32..=end_period.trunc() as i32 {
+                    result += payment(rate, f64::from(period), nper, pv, 0.0, period_start)
+                        .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
+                }
+                Ok(result)
+            },
+        )
+    }
+
+    fn map_loan_arguments<const N: usize>(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        coerce_booleans: bool,
+        mut calculate: impl FnMut([f64; N]) -> Result<f64, CalcResult>,
+    ) -> CalcResult {
+        self.map_scalar_arguments(args, cell, |model, values| {
+            let mut numbers = [0.0; N];
+            for (number, value) in numbers.iter_mut().zip(values) {
+                let converted = if coerce_booleans {
+                    model.cast_to_number(value.clone(), cell)
+                } else {
+                    model.cast_to_number_no_bools(value.clone(), cell)
+                };
+                *number = match converted {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+            }
+            calculate(numbers)
+                .map(CalcResult::Number)
+                .unwrap_or_else(|error| error)
+        })
     }
 
     // DDB(cost, salvage, life, period, [factor])

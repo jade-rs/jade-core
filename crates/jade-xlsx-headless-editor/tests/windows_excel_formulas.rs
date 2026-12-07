@@ -687,6 +687,11 @@ fn windows_excel_npv_cse() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-npv-cse.xlsx");
     compare_in_place_formulas(bytes, 2..=4, 5, 3);
 }
+#[test]
+fn windows_excel_annuity_arrays() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-annuity-arrays.xlsx");
+    compare_in_place_formulas(bytes, 2..=25, 0, 24);
+}
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
