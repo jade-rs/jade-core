@@ -5,6 +5,10 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
+fn binomial_first_mass(n: u64, p: f64) -> f64 {
+    (n as f64 * (-p).ln_1p()).exp()
+}
+
 fn binomial_interval(dist: &Binomial, n: u64, p: f64, lower: u64, upper: u64) -> f64 {
     if p == 0.0 || p == 1.0 {
         let point = if p == 0.0 { 0 } else { n };
@@ -108,6 +112,17 @@ impl<'a> Model<'a> {
 
         let n = trials as u64;
         let k = number_s as u64;
+
+        if k == 0 && n != 0 {
+            if p == 1.0 && !cumulative {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Invalid result for BINOM.DIST".to_string(),
+                );
+            }
+            return CalcResult::Number(binomial_first_mass(n, p));
+        }
 
         let dist = match Binomial::new(p, n) {
             Ok(d) => d,
@@ -279,7 +294,7 @@ impl<'a> Model<'a> {
             let midpoint = lower + (upper - lower) / 2;
             let reached = if midpoint == 0 {
                 // Excel advances past zero when alpha equals the first mass.
-                alpha < (n as f64 * (-p).ln_1p()).exp()
+                alpha < binomial_first_mass(n, p)
             } else if alpha <= 0.5 {
                 binomial_interval(&dist, n, p, 0, midpoint) >= alpha
             } else {
