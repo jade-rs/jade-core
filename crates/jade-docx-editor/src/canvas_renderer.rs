@@ -16397,9 +16397,9 @@ where
 
     // ==================================================================    // Band redraw (opt-in `band_redraw=1`)
     // ==================================================================
-    /// Captures the old geometry of a same-page join of two plain empty
-    /// body paragraphs. The command must still prove it joined the final pair
-    /// before this candidate is passed back to the renderer.
+    /// Captures the old geometry of a same-page join that removes a plain
+    /// empty body paragraph. The command must still prove it joined the final
+    /// pair before this candidate is passed back to the renderer.
     pub(crate) fn trailing_join_band_candidate(
         &self,
         model: &WordDocument,
@@ -16419,6 +16419,9 @@ where
             return None;
         }
         let document = model.document.as_ref()?;
+        let (first, Some(last)) = trailing_body_edit_paragraphs(model, edited)? else {
+            return None;
+        };
         if options.render_changes {
             // All Markup can depend on deleted list items in the prefix. Use
             // the same negative witness as a page-top seek, for this exact
@@ -16432,10 +16435,11 @@ where
                 && model.revision_session().is_none();
             // A change bar paints across a whole line box, including where
             // glyph-ink checks would allow a clip. Exclude reviewed paragraphs
-            // in the join and in the bounded preceding band check.
+            // in the bounded preceding band check. Both joined paragraphs
+            // are checked below, regardless of the review display mode.
             let first_checked = edited.saturating_sub(BAND_MAX_REPAINTED_NEIGHBORS + 1);
             if !unchanged_revision_prefix
-                || (first_checked..=edited + 1).any(|index| {
+                || (first_checked..edited).any(|index| {
                     model
                         .paragraph(index)
                         .is_none_or(paragraph_has_band_revision_marks)
@@ -16508,36 +16512,42 @@ where
         }) {
             return None;
         }
-        let (first, Some(last)) = trailing_body_edit_paragraphs(model, edited)? else {
-            return None;
-        };
-        if ![first, last].iter().all(|paragraph| {
-            paragraph.comment_ranges.is_empty()
-                && paragraph.comment_markers.is_empty()
-                && paragraph.properties.as_ref().is_none_or(|props| {
-                    props.numbering.is_none()
-                        && props.shading.is_none()
-                        && props.borders.is_none()
-                        && props.frame.is_none()
-                        && props.section.is_none()
-                        && props.outline_level.is_none_or(|level| level > 8)
-                })
-                && paragraph.runs.iter().all(|run| {
-                    run.text.is_empty()
-                        && run.field.is_none()
-                        && run.image.is_none()
-                        && run.text_box.is_none()
-                        && run.math.is_none()
-                        && run.revision.is_none()
-                        && run.properties.as_ref().is_none_or(|props| {
-                            props.highlight.is_none()
-                                && props.shading.is_none()
-                                && props.border.is_none()
-                        })
-                })
-        }) {
+        if last.runs.iter().any(|run| !run.text.is_empty())
+            || ![first, last].iter().all(|paragraph| {
+                paragraph.comment_ranges.is_empty()
+                    && paragraph.comment_markers.is_empty()
+                    && !paragraph_has_band_revision_marks(paragraph)
+                    && paragraph.properties.as_ref().is_none_or(|props| {
+                        props.numbering.is_none()
+                            && props.shading.is_none()
+                            && props.borders.is_none()
+                            && props.frame.is_none()
+                            && props.drop_cap.is_none()
+                            && props.section.is_none()
+                            && props.outline_level.is_none_or(|level| level > 8)
+                    })
+                    && paragraph.runs.iter().all(|run| {
+                        run.text_controls.is_none()
+                            && run.field.is_none()
+                            && run.image.is_none()
+                            && run.text_box.is_none()
+                            && run.math.is_none()
+                            && run.note_separator.is_none()
+                            && !run.has_footnote_ref
+                            && !run.has_endnote_ref
+                            && run.footnote_reference_ids.is_empty()
+                            && run.endnote_reference_ids.is_empty()
+                            && run.properties.as_ref().is_none_or(|props| {
+                                props.highlight.is_none()
+                                    && props.shading.is_none()
+                                    && props.border.is_none()
+                            })
+                    })
+            })
+        {
             return None;
         }
+        let first_runs = &first.runs;
 
         let layouts = self.paragraph_layout_cache.borrow();
         let first = layouts.get_entry(edited)?;
@@ -16564,16 +16574,17 @@ where
         let [tail_line] = selection.get(edited + 1)?.lines.as_slice() else {
             return None;
         };
-        if [first_line, tail_line]
-            .iter()
-            .zip([first, tail])
-            .any(|(line, layout)| {
-                line.vertical
-                    || !band_layout_matches_selection_baseline(
-                        layout.end_last_line_baseline,
-                        line.baseline + line.absolute_top - line.top,
-                    )
-            })
+        if first_runs.iter().any(|run| run.text.contains(char::is_control))
+            || [first_line, tail_line]
+                .iter()
+                .zip([first, tail])
+                .any(|(line, layout)| {
+                    line.vertical
+                        || !band_layout_matches_selection_baseline(
+                            layout.end_last_line_baseline,
+                            line.baseline + line.absolute_top - line.top,
+                        )
+                })
         {
             return None;
         }
@@ -16583,10 +16594,16 @@ where
             .max(tail_line.absolute_content_top + tail_line.content_height)
             - offset;
         if options.shown_formatting_marks().paragraph_marks {
-            let first_mark = self.band_control_mark_ink(edited)?;
+            // A normal text line already measures its mark in its own box.
+            // The empty placeholder line needs separately recorded mark ink.
+            let first_mark = self.band_control_mark_ink(edited);
+            if first_mark.is_none() && first_runs.iter().all(|run| run.text.trim().is_empty()) {
+                return None;
+            }
             let tail_mark = self.band_control_mark_ink(edited + 1)?;
-            if [first_mark, tail_mark]
-                .iter()
+            if first_mark
+                .into_iter()
+                .chain([tail_mark])
                 .any(|(top, bottom)| !top.is_finite() || !bottom.is_finite())
             {
                 return None;
@@ -56248,9 +56265,18 @@ mod tests {
 
     #[test]
     fn final_empty_join_band_reuses_page_ink_and_matches_full_layout() {
+        assert_final_join_band_matches_full_layout("");
+    }
+
+    #[test]
+    fn final_text_join_band_reuses_page_ink_and_matches_full_layout() {
+        assert_final_join_band_matches_full_layout("Retained text");
+    }
+
+    fn assert_final_join_band_matches_full_layout(survivor: &str) {
         use jade_painter::recording::Op;
         let mut paragraphs = vec!["Unchanged text"; 12];
-        paragraphs.extend(["", ""]);
+        paragraphs.extend([survivor, ""]);
         let mut model = WordDocument::from_document(doc_with_paragraph_texts(&paragraphs));
         let edited = paragraphs.len() - 2;
         let options = Options::default();
@@ -56269,7 +56295,7 @@ mod tests {
             .is_none());
         let band = renderer
             .trailing_join_band_candidate(&model, edited)
-            .expect("two final empty lines on a retained page");
+            .expect("final plain line and empty line on a retained page");
         let original_lines = renderer
             .selection
             .paragraphs()

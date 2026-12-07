@@ -9486,23 +9486,32 @@ impl OffscreenDocumentView {
         // owner so `make_mut` is a no-op, mirroring the insert/paragraph-break
         // edit paths. The guard outlives the block so a failed or no-op action
         // leaves the renderer pointed at the document again.
-        let (history_footprint_before, edit_cache) = {
+        let (history_footprint_before, edit_cache, redo_join_band) = {
             let state = self.state.borrow();
             let renderer = self.renderer.borrow();
             let footprint = match action {
                 HistoryAction::Undo => state.command_executor.next_undo_render_footprint(),
                 HistoryAction::Redo => state.command_executor.next_redo_render_footprint(),
             };
-            let cache = match (footprint, state.word_doc.as_ref()) {
-                (Some(HistoryRenderFootprint::SingleParagraph { index }), Some(doc)) => {
-                    renderer.local_text_edit_cache_for_paragraph(doc, index)
-                }
+            let (cache, band) = match (footprint, state.word_doc.as_ref()) {
+                (Some(HistoryRenderFootprint::SingleParagraph { index }), Some(doc)) => (
+                    renderer.local_text_edit_cache_for_paragraph(doc, index),
+                    None,
+                ),
                 (Some(HistoryRenderFootprint::TrailingParagraphJoin { index }), Some(doc)) => {
-                    renderer.local_text_edit_cache_for_trailing_body_edit(doc, index)
+                    let band = (matches!(action, HistoryAction::Redo)
+                        && state.lazy_mode
+                        && restore_selection.is_none())
+                        .then(|| renderer.trailing_join_band_candidate(doc, index))
+                        .flatten();
+                    (
+                        renderer.local_text_edit_cache_for_trailing_body_edit(doc, index),
+                        band,
+                    )
                 }
-                _ => renderer.local_text_edit_cache(),
+                _ => (renderer.local_text_edit_cache(), None),
             };
-            (footprint, cache)
+            (footprint, cache, band)
         };
         let _document_cache = self.drop_renderer_document_cache();
         let maybe_context = {
@@ -9718,6 +9727,7 @@ impl OffscreenDocumentView {
                     .unwrap_or(1);
                 Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
                 Self::prepare_lazy_trailing_join(&mut renderer, index, anchor_page, new_selection);
+                renderer.prefer_trailing_join_band_once(redo_join_band);
             } else {
                 // A structural history action (paragraph split/merge, table op,
                 // multi-paragraph restore) can move every line below the edited
