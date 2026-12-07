@@ -32,9 +32,11 @@ fn unicode_search_matches_excel_compatibility_version_two() {
 
 #[test]
 fn unicode_slices_match_excel_compatibility_version_one() {
-    compare_formulas(include_bytes!(
-        "../../../public/fixtures/windows-excel-unicode-slicing-v1.xlsx"
-    ));
+    compare_formulas_with_tolerance(
+        include_bytes!("../../../public/fixtures/windows-excel-unicode-slicing-v1.xlsx"),
+        true,
+        |_| 0.0,
+    );
 }
 
 #[test]
@@ -244,6 +246,7 @@ fn dispersion_functions_match_windows_excel() {
 fn rate_matches_windows_excel() {
     compare_formulas_with_tolerance(
         include_bytes!("../../../public/fixtures/windows-excel-rate.xlsx"),
+        false,
         // Excel stops iterating within 1e-7. Keep a tighter bound on the raw
         // RATE results and use the normal comparison for formula controls.
         |formula| {
@@ -1388,7 +1391,7 @@ fn windows_excel_annuity_precision() {
 fn windows_excel_cumulative_interest_total() {
     let bytes =
         include_bytes!("../../../public/fixtures/windows-excel-cumulative-interest-total.xlsx");
-    compare_formulas_with_tolerance(bytes, |formula| {
+    compare_formulas_with_tolerance(bytes, false, |formula| {
         if formula.starts_with("CUMIPMT(1E-") && !formula.contains('=') {
             // These cases subtract payment and principal totals on a $1,000 loan.
             // The Boolean identity controls below the direct values remain exact.
@@ -1692,22 +1695,38 @@ fn windows_excel_xirr_decimal_text_limits() {
     ));
 }
 
-fn compare_formulas(bytes: &[u8]) {
-    compare_formulas_with_tolerance(bytes, |_| 0.0);
+#[test]
+fn windows_excel_fixture_input_column() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixture-input-column.xlsx"
+    ));
 }
 
-fn compare_formulas_with_tolerance(bytes: &[u8], absolute_tolerance: impl Fn(&str) -> f64) {
+fn compare_formulas(bytes: &[u8]) {
+    compare_formulas_with_tolerance(bytes, false, |_| 0.0);
+}
+
+fn compare_formulas_with_tolerance(
+    bytes: &[u8],
+    legacy_surrogate_display: bool,
+    absolute_tolerance: impl Fn(&str) -> f64,
+) {
     const SHEET: &str = "Cases";
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let compatibility_version = workbook.workbook().compatibility_version;
     let rows = workbook.workbook().sheets[0].rows.len();
+    let has_surrogate_display = legacy_surrogate_display
+        || workbook.cell(SHEET, "D1").unwrap().text.as_deref()
+            == Some("Visible text for isolated UTF-16 surrogates");
     let expected: Vec<_> = (2..=rows)
         .map(|row| {
             let mut cell = workbook.cell(SHEET, &format!("B{row}")).unwrap();
             // Column D records Excel's visible text when a result contains
             // an isolated surrogate, which a Rust string cannot represent.
-            if let Some(display) = workbook.cell(SHEET, &format!("D{row}")).unwrap().text {
-                cell.text = Some(display);
+            if has_surrogate_display {
+                if let Some(display) = workbook.cell(SHEET, &format!("D{row}")).unwrap().text {
+                    cell.text = Some(display);
+                }
             }
             cell
         })
