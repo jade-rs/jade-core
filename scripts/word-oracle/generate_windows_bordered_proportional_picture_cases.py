@@ -1491,6 +1491,8 @@ def picture_position_tab_ending_variants(kind):
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
+        'kept-tab-pos-in': (' ', 'End'),
+        'kept-tab-pos-out': (' ', 'End'),
         'kept-tab-pos-near': (' ', 'End'),
         'kept-tab-nbsp': ('\u00a0\u2007\u00a0', 'End'),
         'kept-tab-shy-blanks': ('\u202f\u2007\u202f', 'End'),
@@ -1522,6 +1524,11 @@ def picture_position_tab_ending_variants(kind):
 
 
 def generate_picture_position_tab_ending_controls(output, kind):
+    positions = {
+        'kept-tab-pos-near': 1920,
+        'kept-tab-pos-in': 7200,
+        'kept-tab-pos-out': 7800,
+    }
     for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
@@ -1530,7 +1537,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
-            closing_tab_position=1920 if kind == 'kept-tab-pos-near' else None,
+            closing_tab_position=positions.get(kind),
         )
 
 
