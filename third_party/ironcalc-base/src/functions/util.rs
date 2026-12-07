@@ -174,14 +174,28 @@ fn compare_criteria_numbers(value: f64, target: f64) -> Option<Ordering> {
 
 fn parse_criteria_number(text: &str, locale: &Locale) -> Option<f64> {
     let text = text.trim_matches(' ');
-    text.parse::<f64>().ok().or_else(|| {
+    let (text, accounting) = match text
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        Some(text) => {
+            let text = text.trim_matches(' ');
+            if text.starts_with(['+', '-']) {
+                return None;
+            }
+            (text, true)
+        }
+        None => (text, false),
+    };
+    let number = text.parse::<f64>().ok().or_else(|| {
         let percentage = text.ends_with('%');
         if !percentage && !text.contains(locale.numbers.symbols.group.as_str()) {
             return None;
         }
         let (number, format) = parse_formatted_number(text, &[], locale).ok()?;
         (percentage || format.is_some_and(|format| format.starts_with("#,##"))).then_some(number)
-    })
+    })?;
+    Some(if accounting { -number } else { number })
 }
 
 pub(super) fn result_is_equal_to_number(
