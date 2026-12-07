@@ -2042,6 +2042,8 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-kept-flow-right-margin-uneven',
         'ptab-kept-tab-after-br',
         'ptab-kept-tab-after-col',
+        'ptab-kept-tab-after-page-enquad',
+        'ptab-kept-tab-after-page-emquad',
         'ptab-kept-tab-after-br-ideo-nbsp-narrow',
         'ptab-kept-tab-after-page-ideo-nbsp-narrow',
         'ptab-kept-tab-after-col-ideo-nbsp-narrow',
@@ -2611,6 +2613,10 @@ def check_bordered_proportional_pictures(
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
     print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-tab-after-page-enquad', '30e2db32f8372a72d602ae67b5dbe8c5de15f3f4dd189c3d7a3835e3f04af803',
+         (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-page-enquad'))),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-page-emquad', 'a26b9b35492aeb14bc43a52264df81baf7f20a8a1cb55058698908a06224be88',
+         (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-page-emquad'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-ideo-nbsp-narrow', 'e9ef5fcbbef5307b65a31f65bbe1cda6dbfa4c56ded44b968b343188006583f3',
          (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-br-ideo-nbsp-narrow'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-page-ideo-nbsp-narrow', '2e7b8d4dd56c64b878707e2bb5204ad1f01acbb4d6397cd4ca455e3d1b2a9ad6',
