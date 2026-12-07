@@ -162,11 +162,12 @@ fn edits_keep_filters_nondynamic_until_reapply_without_changing_the_saved_predic
     .unwrap();
     assert!(!hidden(&book, 1));
     assert_eq!(text(&book, "C6"), "60");
+    assert_eq!(text(&book, "B10"), "60");
     let after = book.auto_filters("Operations").unwrap();
     for (before, after) in filter.iter().zip(&after) {
         assert_eq!(before.reference, after.reference);
         assert_eq!(before.columns, after.columns);
-        assert_eq!(after.filter_mode, Some(false));
+        assert_eq!(after.filter_mode, Some(true));
     }
     book.undo().unwrap();
     assert_eq!(book.bytes(), before);

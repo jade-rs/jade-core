@@ -71,6 +71,50 @@ fn export(book: &HeadlessWorkbook, name: &str) {
     }
 }
 #[test]
+fn a_filter_whose_criteria_match_every_row_remains_active_until_cleared() {
+    for table in [false, true] {
+        let mut book = HeadlessWorkbook::open_for_editing(&fixture(table)).unwrap();
+        book.change_auto_filter(
+            "Operations",
+            &AutoFilterChange::Clear {
+                target: target(table),
+                column: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(text(&book, "B10"), "100");
+
+        let summary = book
+            .change_auto_filter(
+                "Operations",
+                &custom(table, 0, &[(Op::NotEqual, " ")], false),
+            )
+            .unwrap();
+        assert_eq!(summary.changed_rows, 0);
+        assert_eq!(summary.active_columns, 1);
+        assert_eq!(book.workbook().sheets[0].filter_mode, Some(true));
+        assert_eq!(text(&book, "B10"), "60");
+
+        let mut reopened =
+            HeadlessWorkbook::open_for_editing(&book.export_bytes().unwrap()).unwrap();
+        assert_eq!(reopened.workbook().sheets[0].filter_mode, Some(true));
+        assert_eq!(text(&reopened, "B10"), "60");
+        reopened
+            .change_auto_filter(
+                "Operations",
+                &AutoFilterChange::Clear {
+                    target: target(table),
+                    column: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(reopened.workbook().sheets[0].filter_mode, Some(false));
+        assert!(hidden(&reopened, 7));
+        assert_eq!(text(&reopened, "B10"), "100");
+    }
+}
+
+#[test]
 fn numeric_comparisons_compose_with_other_columns_and_preserve_exact_history() {
     for table in [false, true] {
         let mut book = HeadlessWorkbook::open_for_editing(&fixture(table)).unwrap();
