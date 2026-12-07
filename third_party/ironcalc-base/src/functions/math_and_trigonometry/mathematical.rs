@@ -129,16 +129,15 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 3];
             for (number, value) in numbers.iter_mut().zip(values) {
-                *number = match model.cast_to_number(value.clone(), cell) {
-                    Ok(number) => number.trunc(),
+                *number = match model.cast_to_number_with_text_precision(value, cell) {
+                    Ok(number) => number,
                     Err(error) => return error,
                 };
             }
             let [number, radix, min_length] = numbers;
-            if numbers.iter().any(|number| !number.is_finite())
-                || !(0.0..9007199254740992.0).contains(&number)
-                || !(2.0..=36.0).contains(&radix)
-                || !(0.0..=255.0).contains(&min_length)
+            if !(0.0..9007199254740992.0).contains(&number)
+                || !(2.0..37.0).contains(&radix)
+                || !(0.0..256.0).contains(&min_length)
             {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid BASE parameters".into());
             }

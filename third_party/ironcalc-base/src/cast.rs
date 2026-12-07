@@ -7,7 +7,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::parse_formatted_number,
+    formatter::format::{parse_formatted_number, parse_formula_number_text},
     model::Model,
 };
 
@@ -539,6 +539,19 @@ impl<'a> Model<'a> {
                 origin: cell,
                 message: "Arrays not supported yet".to_string(),
             }),
+        }
+    }
+
+    pub(crate) fn cast_to_number_with_text_precision(
+        &mut self,
+        result: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        if let CalcResult::String(text) = result {
+            parse_formula_number_text(text, self.locale)
+                .ok_or_else(|| CalcResult::new_error(Error::VALUE, cell, "Expecting number".into()))
+        } else {
+            self.cast_to_number(result.clone(), cell)
         }
     }
 
