@@ -1615,6 +1615,13 @@ fn windows_excel_xirr_input_priority() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_fractional_shapes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-fractional-shapes.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
