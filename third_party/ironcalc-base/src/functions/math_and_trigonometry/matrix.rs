@@ -9,7 +9,7 @@ use crate::{
     model::Model,
 };
 
-pub(super) fn matrix_number(node: &ArrayNode, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+fn matrix_number(node: &ArrayNode, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
     match node {
         ArrayNode::Number(v) => Ok(*v),
         ArrayNode::Boolean(_) | ArrayNode::Empty | ArrayNode::String(_) => {
@@ -27,12 +27,25 @@ pub(super) fn matrix_number(node: &ArrayNode, cell: CellReferenceIndex) -> Resul
     }
 }
 
-/// Coerce a 2-D ArrayNode grid into a flat Vec<f64> in row-major order,
-/// returning the size n (asserts square).
+/// Read matrix elements in row-major order, returning the first invalid value.
+pub(super) fn matrix_numbers(
+    matrix: &[Vec<ArrayNode>],
+    cell: CellReferenceIndex,
+) -> Result<Vec<f64>, CalcResult> {
+    matrix
+        .iter()
+        .flatten()
+        .map(|node| matrix_number(node, cell))
+        .collect()
+}
+
+/// Coerce a matrix to row-major numbers and validate that it is square.
 fn to_square_matrix(
     arr: &[Vec<ArrayNode>],
     cell: CellReferenceIndex,
 ) -> Result<(usize, Vec<f64>), CalcResult> {
+    // Excel reports invalid entries before rejecting the dimensions.
+    let mat = matrix_numbers(arr, cell)?;
     let n = arr.len();
     if n == 0 {
         return Err(CalcResult::new_error(
@@ -41,20 +54,12 @@ fn to_square_matrix(
             "matrix must be non-empty".to_string(),
         ));
     }
-    for row in arr {
-        if row.len() != n {
-            return Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "MDETERM/MINVERSE requires a square matrix".to_string(),
-            ));
-        }
-    }
-    let mut mat = vec![0.0f64; n * n];
-    for (i, row) in arr.iter().enumerate() {
-        for (j, node) in row.iter().enumerate() {
-            mat[i * n + j] = matrix_number(node, cell)?;
-        }
+    if arr.iter().any(|row| row.len() != n) {
+        return Err(CalcResult::new_error(
+            Error::VALUE,
+            cell,
+            "MDETERM/MINVERSE requires a square matrix".to_string(),
+        ));
     }
     Ok((n, mat))
 }
