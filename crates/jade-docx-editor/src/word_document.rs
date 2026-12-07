@@ -7879,14 +7879,10 @@ impl WordDocument {
         let Some(survivor_id) = survivor.node_id else {
             return false;
         };
-        let removed_id = if survivor_id == first_id {
-            last_id
-        } else if survivor_id == last_id {
-            first_id
-        } else {
-            return false;
-        };
-        if raw.element(survivor_id).is_none() || raw.element(removed_id).is_some() {
+        // Look up the surviving XML node. The original journal records
+        // what was removed; looking up its absent ID would walk the XML tree.
+        if (survivor_id != first_id && survivor_id != last_id) || raw.element(survivor_id).is_none()
+        {
             return false;
         }
 
