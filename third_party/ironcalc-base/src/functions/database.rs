@@ -49,6 +49,9 @@ impl<'a> Model<'a> {
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         sum += n;
@@ -235,6 +238,9 @@ impl<'a> Model<'a> {
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         sum += n;
@@ -336,6 +342,9 @@ impl<'a> Model<'a> {
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         product *= n;
@@ -399,6 +408,9 @@ impl<'a> Model<'a> {
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return Err(v);
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         sum += n;
@@ -898,6 +910,9 @@ impl<'a> Model<'a> {
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(value) = v {
                     if value.is_finite() {
                         best = Some(match best {
