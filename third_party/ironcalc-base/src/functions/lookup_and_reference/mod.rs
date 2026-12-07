@@ -114,10 +114,7 @@ fn lookup_index(
     is_sorted: bool,
 ) -> Option<usize> {
     if is_sorted {
-        match binary_search_on_array(lookup_value, search_vector) {
-            -2 => None,
-            l => Some(l as usize),
-        }
+        binary_search_on_array(lookup_value, search_vector)
     } else {
         let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
             if let CalcResult::String(s) = lookup_value {

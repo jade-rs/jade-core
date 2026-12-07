@@ -783,6 +783,13 @@ fn windows_excel_radix_error_order() {
     ));
 }
 
+#[test]
+fn windows_excel_lookup_duplicates() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-duplicates.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
