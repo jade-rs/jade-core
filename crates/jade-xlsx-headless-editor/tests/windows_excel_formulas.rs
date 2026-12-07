@@ -974,6 +974,13 @@ fn windows_excel_npv_overflow() {
     ));
 }
 
+#[test]
+fn windows_excel_binom_range() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binom-range.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
