@@ -86,6 +86,13 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 2];
             for (number, value) in numbers.iter_mut().zip(values) {
+                if matches!(value, CalcResult::EmptyArg) {
+                    return CalcResult::new_error(
+                        Error::NA,
+                        cell,
+                        "Missing error-function limit".into(),
+                    );
+                }
                 // Preserve the existing no-Boolean coercion for all variants.
                 if matches!(value, CalcResult::Boolean(_)) {
                     return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
