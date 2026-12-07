@@ -227,7 +227,7 @@ impl<'a> Model<'a> {
 
         // trials
         let trials = match self.get_number(&args[0], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
 
@@ -246,7 +246,8 @@ impl<'a> Model<'a> {
         if trials < 0.0
             || trials > u64::MAX as f64
             || p.is_nan()
-            || !(0.0..1.0).contains(&p)
+            || p <= 0.0
+            || p >= 1.0
             || alpha.is_nan()
             || alpha <= 0.0
             || alpha >= 1.0
@@ -271,10 +272,26 @@ impl<'a> Model<'a> {
             }
         };
 
-        // DiscreteCDF::inverse_cdf returns u64 for binomial
-        let k = statrs::distribution::DiscreteCDF::inverse_cdf(&dist, alpha);
-
-        CalcResult::Number(k as f64)
+        // Search the entire support, which includes zero successes.
+        let mut lower = 0;
+        let mut upper = n;
+        while lower < upper {
+            let midpoint = lower + (upper - lower) / 2;
+            let reached = if midpoint == 0 {
+                // Excel advances past zero when alpha equals the first mass.
+                alpha < (n as f64 * (-p).ln_1p()).exp()
+            } else if alpha <= 0.5 {
+                binomial_interval(&dist, n, p, 0, midpoint) >= alpha
+            } else {
+                binomial_interval(&dist, n, p, midpoint + 1, n) <= 1.0 - alpha
+            };
+            if reached {
+                upper = midpoint;
+            } else {
+                lower = midpoint + 1;
+            }
+        }
+        CalcResult::Number(lower as f64)
     }
 
     pub(crate) fn fn_negbinom_dist(
