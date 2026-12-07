@@ -1682,6 +1682,7 @@ fn vertical_block_placements(
     content_width: f64,
 ) -> Option<Vec<VerticalBlockPlacement>> {
     let direction = direction.filter(|direction| direction_requires_vertical_stack(*direction))?;
+    let flow = direction_column_flow(direction);
     let mut placements = Vec::with_capacity(blocks.len());
     let mut top = 0.0;
     let mut index = 0;
@@ -1696,7 +1697,9 @@ fn vertical_block_placements(
             index += 1;
             continue;
         }
-        let mut cursor = match direction_column_flow(direction) {
+        let first = index;
+        let mut spacing = 0.0;
+        let mut cursor = match flow {
             ColumnFlow::LeftToRight => 0.0,
             ColumnFlow::RightToLeft => content_width,
         };
@@ -1725,20 +1728,46 @@ fn vertical_block_placements(
                 count as f64
                     * (paragraph.vertical_column_pitch(paragraph.line_height) + ruby_side_width)
             };
-            let left = match direction_column_flow(direction) {
+            // Paragraph spacing follows the column flow, across the cell.
+            let (before, after) = if width > 0.0 {
+                (paragraph.spacing_before, paragraph.spacing_after)
+            } else {
+                (0.0, 0.0)
+            };
+            spacing += before + after;
+            let left = match flow {
                 ColumnFlow::LeftToRight => {
-                    let left = cursor;
-                    cursor += width;
+                    let left = cursor + before;
+                    cursor = left + width + after;
                     left
                 }
                 ColumnFlow::RightToLeft => {
-                    cursor -= width;
-                    cursor
+                    let left = cursor - before - width;
+                    cursor = left - after;
+                    left
                 }
             };
             placements.push(VerticalBlockPlacement { top, left, width });
             height = height.max(block.height);
             index += 1;
+        }
+        let (overflow, toward_start) = match flow {
+            ColumnFlow::LeftToRight => (cursor - content_width, -1.0),
+            ColumnFlow::RightToLeft => (-cursor, 1.0),
+        };
+        if overflow > 0.0 && spacing > 0.0 {
+            // Share the available width across paragraph gaps to keep the measured columns in view.
+            let reduction = overflow.min(spacing) / spacing;
+            let mut preceding_spacing = 0.0;
+            for (placement, block) in placements[first..index].iter_mut().zip(&blocks[first..index]) {
+                if let CellBlockKind::Paragraph(paragraph) = &block.kind {
+                    if placement.width > 0.0 {
+                        preceding_spacing += paragraph.spacing_before;
+                        placement.left += toward_start * reduction * preceding_spacing;
+                        preceding_spacing += paragraph.spacing_after;
+                    }
+                }
+            }
         }
         top += height;
     }
@@ -6425,7 +6454,7 @@ where
                                 direction,
                                 align,
                                 placement.map_or(x_start, |p| x_start + p.left),
-                                block_top + paragraph.spacing_before,
+                                block_top,
                                 placement.map_or(cell_width, |p| p.width + 2.0 * pad_left),
                                 pad_left,
                                 line_height,
@@ -7846,7 +7875,7 @@ where
                         direction,
                         align,
                         placement.map_or(x_start, |p| x_start + p.left),
-                        block_top + paragraph.spacing_before,
+                        block_top,
                         placement.map_or(cell_width, |p| p.width + 2.0 * pad_left),
                         pad_left,
                         line_height,
@@ -19367,24 +19396,30 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         let horizontal = cell
                             .text_direction
                             .is_none_or(|direction| matches!(direction, TextDirection::LrTbV));
-                        let before = if !horizontal || suppress_before.contains(&block_index) {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
-                        let after = if !horizontal || suppress_after.contains(&block_index) {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
+                        let uses_paragraph_spacing = horizontal
+                            || cell
+                                .text_direction
+                                .is_some_and(direction_requires_vertical_stack);
+                        let before =
+                            if !uses_paragraph_spacing || suppress_before.contains(&block_index) {
+                                0.0
+                            } else {
+                                jade_docx_layout::text_extract::spacing_before_px_on_grid(
+                                    paragraph,
+                                    line_height_points,
+                                    config.spacing_grid_pitch_pt,
+                                )
+                            };
+                        let after =
+                            if !uses_paragraph_spacing || suppress_after.contains(&block_index) {
+                                0.0
+                            } else {
+                                jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                    paragraph,
+                                    line_height_points,
+                                    config.spacing_grid_pitch_pt,
+                                )
+                            };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
                         cell_paragraph.spacing_before = (before - previous_after).max(0.0);
@@ -19424,9 +19459,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         } else if windows_vertical_cell(cell.text_direction) {
                             cell_paragraph.height
                         } else {
-                            cell_paragraph.height.max(paragraph_line_height)
-                                + cell_paragraph.spacing_before
-                                + cell_paragraph.spacing_after
+                            let height = cell_paragraph.height.max(paragraph_line_height);
+                            if horizontal {
+                                height
+                                    + cell_paragraph.spacing_before
+                                    + cell_paragraph.spacing_after
+                            } else {
+                                height
+                            }
                         };
                         blocks.push(CellBlock {
                             source_index: 0,
@@ -28031,6 +28071,8 @@ mod tests {
                         &[],
                     )
                     .unwrap();
+                    paragraph.spacing_before = if index == 0 { 4.0 } else { 7.0 };
+                    paragraph.spacing_after = if index == 0 { 10.0 } else { 0.0 };
                     paragraph.background =
                         Some(if index == 0 { "#000080" } else { "#FFFF00" }.into());
                     CellBlock {
@@ -28041,6 +28083,33 @@ mod tests {
                     }
                 })
                 .collect();
+            let placements =
+                vertical_block_placements(&cell.blocks, Some(direction), 300.0).unwrap();
+            let (start, between) = match direction_column_flow(direction) {
+                ColumnFlow::LeftToRight => (
+                    placements[0].left,
+                    placements[1].left - placements[0].left - placements[0].width,
+                ),
+                ColumnFlow::RightToLeft => (
+                    300.0 - placements[0].left - placements[0].width,
+                    placements[0].left - placements[1].left - placements[1].width,
+                ),
+            };
+            assert!((start - 4.0).abs() < 1e-9, "{direction:?}: {placements:?}");
+            assert!(
+                (between - 17.0).abs() < 1e-9,
+                "{direction:?}: {placements:?}"
+            );
+            let narrow_width = placements[0].width + placements[1].width + 12.0;
+            let narrow =
+                vertical_block_placements(&cell.blocks, Some(direction), narrow_width).unwrap();
+            for placement in &narrow {
+                assert!(placement.left >= -1e-9, "{direction:?}: {narrow:?}");
+                assert!(
+                    placement.left + placement.width <= narrow_width + 1e-9,
+                    "{direction:?}: {narrow:?}"
+                );
+            }
             let height = cell.blocks[0].height.max(cell.blocks[1].height);
             assert_eq!(cell_content_height(&cell.blocks, Some(direction)), height);
             assert_eq!(compute_split_cell_height(&cell, 24.0), height + 8.0);
