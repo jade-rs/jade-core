@@ -100,6 +100,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'kept-flow-right-hang-wide-mid', 'kept-room-right-hang-margin', 'kept-room-right-hang-indent',
             'kept-room-right-signed',
             'kept-tab-after-br', 'kept-tab-after-col',
+            'kept-tab-after-br-ascii',
             'kept-tab-after-br-space',
             'kept-tab-after-br-empty',
             'kept-tab-after-page-empty',
