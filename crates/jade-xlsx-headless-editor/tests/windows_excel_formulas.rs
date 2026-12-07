@@ -988,6 +988,13 @@ fn windows_excel_binom_inverse() {
     ));
 }
 
+#[test]
+fn windows_excel_binomial_counts() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binomial-counts.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
