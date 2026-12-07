@@ -9486,7 +9486,7 @@ impl OffscreenDocumentView {
         // owner so `make_mut` is a no-op, mirroring the insert/paragraph-break
         // edit paths. The guard outlives the block so a failed or no-op action
         // leaves the renderer pointed at the document again.
-        let (history_footprint_before, edit_cache, redo_join_band) = {
+        let (history_footprint_before, edit_cache, history_join_band) = {
             let state = self.state.borrow();
             let renderer = self.renderer.borrow();
             let footprint = match action {
@@ -9499,11 +9499,18 @@ impl OffscreenDocumentView {
                     None,
                 ),
                 (Some(HistoryRenderFootprint::TrailingParagraphJoin { index }), Some(doc)) => {
-                    let band = (matches!(action, HistoryAction::Redo)
-                        && state.lazy_mode
-                        && restore_selection.is_none())
-                        .then(|| renderer.trailing_join_band_candidate(doc, index))
-                        .flatten();
+                    let band = if state.lazy_mode && restore_selection.is_none() {
+                        match action {
+                            HistoryAction::Undo => {
+                                renderer.trailing_restore_band_candidate(doc, index)
+                            }
+                            HistoryAction::Redo => {
+                                renderer.trailing_join_band_candidate(doc, index)
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     (
                         renderer.local_text_edit_cache_for_trailing_body_edit(doc, index),
                         band,
@@ -9727,7 +9734,7 @@ impl OffscreenDocumentView {
                     .unwrap_or(1);
                 Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
                 Self::prepare_lazy_trailing_join(&mut renderer, index, anchor_page, new_selection);
-                renderer.prefer_trailing_join_band_once(redo_join_band);
+                renderer.prefer_trailing_join_band_once(history_join_band);
             } else {
                 // A structural history action (paragraph split/merge, table op,
                 // multi-paragraph restore) can move every line below the edited

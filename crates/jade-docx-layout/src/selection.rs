@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod paragraph_registry;
 use paragraph_registry::ParagraphRegistry;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GlyphBox {
     pub start: usize,
     pub end: usize,
@@ -19,7 +19,7 @@ pub struct GlyphBox {
     pub width: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FragmentLayout {
     pub start: usize,
     pub end: usize,
@@ -93,14 +93,14 @@ impl FragmentLayout {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct TabLeaderLayout {
     pub start_x: f64,
     pub end_x: f64,
     pub leader: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct TabStopLayout {
     pub start_offset: usize,
     pub end_offset: usize,
@@ -108,7 +108,7 @@ pub struct TabStopLayout {
     pub end_x: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineLayout {
     /// Zero-based section column containing this line.
     pub column_index: usize,
