@@ -755,6 +755,13 @@ fn windows_excel_index_reference_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_treasury_dates() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-treasury-dates.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
