@@ -16594,16 +16594,10 @@ where
             .max(tail_line.absolute_content_top + tail_line.content_height)
             - offset;
         if options.shown_formatting_marks().paragraph_marks {
-            // A normal text line already measures its mark in its own box.
-            // The empty placeholder line needs separately recorded mark ink.
-            let first_mark = self.band_control_mark_ink(edited);
-            if first_mark.is_none() && first_runs.iter().all(|run| run.text.trim().is_empty()) {
-                return None;
-            }
+            let first_mark = self.band_control_mark_ink(edited)?;
             let tail_mark = self.band_control_mark_ink(edited + 1)?;
-            if first_mark
-                .into_iter()
-                .chain([tail_mark])
+            if [first_mark, tail_mark]
+                .iter()
                 .any(|(top, bottom)| !top.is_finite() || !bottom.is_finite())
             {
                 return None;
@@ -25165,8 +25159,25 @@ where
         // An exact line clips its ink to its box, so its formatting marks,
         // drawn past that clip, can reach past its ink. (So can an empty
         // paragraph's mark, which its paint notes.)
+        // A terminal join repaints the survivor's pilcrow even when the
+        // visible text had a different font. Retain the actual mark font from
+        // the body paint, including a mark styled by trailing whitespace.
+        let terminal_band_marks = self.band_redraw_enabled
+            && options.shown_formatting_marks().paragraph_marks
+            && self
+                .last_document
+                .as_ref()
+                .and_then(|doc| doc.body.as_ref())
+                .and_then(|body| body.elements.get(body_element_index..))
+                .is_some_and(|tail| match tail {
+                    [BodyElement::Paragraph(current)]
+                    | [BodyElement::Paragraph(current), BodyElement::Paragraph(_)] => {
+                        std::ptr::eq(current.as_ref(), paragraph)
+                    }
+                    _ => false,
+                });
         self.band_note_control_marks
-            .set(paragraph_style.exact_line_spacing);
+            .set(paragraph_style.exact_line_spacing || terminal_band_marks);
         let snap_to_grid = self.resolve_paragraph_snap_to_grid(paragraph);
         // The line-height prepass also measures the implicit line box, which
         // synchronizes the renderer's tracked font/fill with the canvas before
@@ -56271,6 +56282,19 @@ mod tests {
     #[test]
     fn final_text_join_band_reuses_page_ink_and_matches_full_layout() {
         assert_final_join_band_matches_full_layout("Retained text");
+    }
+
+    #[test]
+    fn final_text_join_band_requires_recorded_visible_paragraph_marks() {
+        let model = WordDocument::from_document(doc_with_paragraph_texts(&["Retained text", ""]));
+        let document = model.document.as_deref().unwrap();
+        let options = Options::default();
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(false);
+        renderer.render(document, &options).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        assert!(renderer.trailing_join_band_candidate(&model, 0).is_none());
     }
 
     fn assert_final_join_band_matches_full_layout(survivor: &str) {
