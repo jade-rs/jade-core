@@ -1491,6 +1491,10 @@ def picture_position_tab_ending_variants(kind):
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
+        'kept-tab-after-br': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-after-col': ('\u2002\u2009\u2002', 'End'),
+        'kept-tab-two-left': (' ', 'End'),
+        'kept-tab-two-center': (' ', 'End'),
         'kept-tab-center-before': (' ', 'End'),
         'kept-tab-right-edge': (' ', 'End'),
         'kept-tab-dec-out': (' ', '12.75 USD'),
@@ -1536,6 +1540,8 @@ def picture_position_tab_ending_variants(kind):
 
 def generate_picture_position_tab_ending_controls(output, kind):
     tab_stops = {
+        'kept-tab-after-br': ('left', 7440),
+        'kept-tab-after-col': ('left', 7440),
         'kept-tab-pos-near': ('left', 1920),
         'kept-tab-pos-in': ('left', 7200),
         'kept-tab-pos-edge': ('left', 7440),
@@ -1547,6 +1553,14 @@ def generate_picture_position_tab_ending_controls(output, kind):
         'kept-tab-dec-out': ('decimal', 7800),
         'kept-tab-cont-text': ('left', 7440),
     }
+    closing_tab_breaks = {
+        'kept-tab-after-br': ('line', 'Marker'),
+        'kept-tab-after-col': ('column', 'Marker'),
+    }
+    closing_position_tabs = {
+        'kept-tab-two-left': 'left',
+        'kept-tab-two-center': 'center',
+    }
     for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
@@ -1555,7 +1569,8 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
-            closing_tab_stop=tab_stops.get(kind),
+            closing_tab_stop=tab_stops.get(kind), closing_position_tab=closing_position_tabs.get(kind),
+            closing_tab_break=closing_tab_breaks.get(kind),
         )
 
 
@@ -1589,7 +1604,8 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
-    closing_space=None, closing_tab_text=None, closing_tab_stop=None,
+    closing_space=None, closing_tab_text=None, closing_tab_stop=None, closing_position_tab=None,
+    closing_tab_break=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1719,8 +1735,17 @@ def generate_bordered_pictures(
             closing = '<w:t xml:space="preserve"> Closing </w:t>'
             assert xml.count(closing) == 1, name
             replacement = f'<w:t xml:space="preserve"> Closing{escape(closing_space)}</w:t>'
+            if closing_tab_break is not None:
+                break_type, prefix = closing_tab_break
+                replacement += '<w:br/>' if break_type == 'line' else f'<w:br w:type="{break_type}"/>'
+                replacement += f'<w:t>{escape(prefix)}</w:t>'
             if closing_tab_text is not None:
-                replacement += '<w:tab/>'
+                if closing_position_tab is None:
+                    replacement += '<w:tab/>'
+                else:
+                    replacement += (
+                        f'<w:ptab w:alignment="{closing_position_tab}" w:relativeTo="margin" w:leader="none"/>'
+                    )
                 if closing_tab_text:
                     replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
             xml = xml.replace(closing, replacement)
