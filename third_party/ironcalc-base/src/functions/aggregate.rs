@@ -210,6 +210,7 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         let Some(skip) = (match self.get_number(&args[1], cell) {
+            Ok(value) if value < 0.0 => None,
             Ok(value) => Skip::of(value.trunc() as i32),
             Err(error) => return error,
         }) else {
@@ -235,15 +236,13 @@ impl<'a> Model<'a> {
             values.sort_by(|a, b| a.total_cmp(b));
             let result = match function {
                 14 | 15 => {
-                    let k = k.trunc();
-                    if k < 1.0 || k as usize > values.len() {
+                    if !(1.0..=values.len() as f64).contains(&k) {
                         return num();
                     }
-                    let index = k as usize - 1;
                     if function == 14 {
-                        values[values.len() - 1 - index]
+                        values[values.len() - k.ceil() as usize]
                     } else {
-                        values[index]
+                        values[k.floor() as usize - 1]
                     }
                 }
                 16 => match percentile_inc(&values, k) {
@@ -251,7 +250,7 @@ impl<'a> Model<'a> {
                     None => return num(),
                 },
                 17 => {
-                    let quart = k.trunc();
+                    let quart = k.floor();
                     if !(0.0..=4.0).contains(&quart) {
                         return num();
                     }

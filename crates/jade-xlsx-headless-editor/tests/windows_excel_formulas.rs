@@ -1968,6 +1968,13 @@ fn windows_excel_filtered_aggregate_references() {
     ));
 }
 
+#[test]
+fn windows_excel_aggregate_ranks() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-aggregate-ranks.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
