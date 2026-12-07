@@ -1,4 +1,4 @@
-use chrono::{Datelike, Days, Months, NaiveDate};
+use chrono::{Datelike, Days, Duration, Months, NaiveDate};
 
 use crate::{
     calc_result::CalcResult,
@@ -13,6 +13,15 @@ use crate::{
 
 fn naivedate_to_serial(d: NaiveDate) -> i64 {
     crate::formatter::dates::convert_to_serial_number(d) as i64
+}
+
+fn from_coupon_serial(serial: i64) -> Result<NaiveDate, String> {
+    let minimum = i64::from(crate::date_system::minimum_serial());
+    if serial < minimum {
+        // A schedule can extend before the workbook's first date.
+        return Ok(from_excel_date(minimum)? + Duration::days(serial - minimum));
+    }
+    from_excel_date(serial)
 }
 
 fn last_day_of_feb(year: i32) -> u32 {
@@ -126,13 +135,18 @@ fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, 
     let months_per = (12 / frequency) as i32;
     let mat = from_excel_date(maturity)?;
     let maturity_month_end = last_day_of_month(mat.year(), mat.month());
-    let days_from_month_end = maturity_month_end - mat.day();
+    let days_from_month_end = if !crate::date_system::is_1904() && maturity == 59 {
+        // Serial 60 is the month end when maturity is in February 1900.
+        1
+    } else {
+        maturity_month_end - mat.day()
+    };
     let ordinary_coupon_offset = u32::from(crate::date_system::is_1904());
 
-    let mut front = mat;
-    let mut trailing = mat;
+    let mut front = maturity;
+    let mut trailing = maturity;
     let mut month_offset = 0;
-    while naivedate_to_serial(front) > settlement {
+    while front > settlement {
         trailing = front;
         month_offset -= months_per;
         // Shift from maturity so a short month cannot move later coupons.
@@ -143,9 +157,9 @@ fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, 
         } else {
             mat.day().min(month_end - ordinary_coupon_offset)
         };
-        front = month.with_day(day).ok_or("Invalid coupon date")?;
+        front = naivedate_to_serial(month.with_day(day).ok_or("Invalid coupon date")?);
     }
-    Ok((naivedate_to_serial(front), naivedate_to_serial(trailing)))
+    Ok((front, trailing))
 }
 
 // Latest coupon date that is <= settlement, anchored by maturity & frequency.
@@ -161,7 +175,11 @@ fn next_coupon_date(settlement: i64, maturity: i64, frequency: u32) -> Result<i6
 // Number of coupon payments strictly after settlement up to and including maturity.
 fn coupon_count(settlement: i64, maturity: i64, frequency: u32) -> Result<u32, String> {
     let months_per = 12 / frequency as i32;
-    let next = from_excel_date(next_coupon_date(settlement, maturity, frequency)?)?;
+    let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+    if !crate::date_system::is_1904() && prev <= 0 {
+        return Err("Previous coupon predates the 1900 calendar".to_string());
+    }
+    let next = from_excel_date(next)?;
     let mat = from_excel_date(maturity)?;
 
     let next_months = next.year() * 12 + next.month() as i32;
@@ -184,7 +202,10 @@ fn coupon_days_e(
         0 | 2 | 4 => Ok(360.0 / frequency as f64),
         1 => {
             let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
-            Ok(actual_days(from_excel_date(prev)?, from_excel_date(next)?))
+            Ok(actual_days(
+                from_coupon_serial(prev)?,
+                from_excel_date(next)?,
+            ))
         }
         3 => Ok(365.0 / frequency as f64),
         _ => Err("Invalid basis".to_string()),
@@ -201,7 +222,7 @@ fn coupon_days_formula(
         return coupon_days_e(settlement, maturity, frequency, basis);
     }
     // COUPDAYS shifts forward one period from the previous coupon.
-    let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
+    let prev = from_coupon_serial(prev_coupon_date(settlement, maturity, frequency)?)?;
     let month_end =
         crate::date_system::is_1904() && is_last_day_of_month(from_excel_date(maturity)?);
     let period_end = change_month(prev, (12 / frequency) as i32, month_end)?;
@@ -209,7 +230,7 @@ fn coupon_days_formula(
 }
 
 fn coupon_basis_date(serial: i64, basis: u32) -> Result<NaiveDate, String> {
-    let date = from_excel_date(serial)?;
+    let date = from_coupon_serial(serial)?;
     // The 1904 coupon calculation applies 30/360 to dates one day later.
     let adjust = crate::date_system::is_1904() && matches!(basis, 0 | 4);
     Ok(date + Days::new(u64::from(adjust)))
@@ -222,9 +243,21 @@ fn coupon_days_a(
     frequency: u32,
     basis: u32,
 ) -> Result<f64, String> {
-    let prev = coupon_basis_date(prev_coupon_date(settlement, maturity, frequency)?, basis)?;
+    let prev = prev_coupon_date(settlement, maturity, frequency)?;
+    if matches!(basis, 1..=3) {
+        return Ok((settlement - coupon_display_serial(prev)) as f64);
+    }
+    let prev = coupon_basis_date(prev, basis)?;
     let set = coupon_basis_date(settlement, basis)?;
     Ok(basis_days(prev, set, basis))
+}
+
+fn coupon_display_serial(serial: i64) -> i64 {
+    if crate::date_system::is_1904() {
+        serial
+    } else {
+        serial.max(0)
+    }
 }
 
 // ============================================================
@@ -740,7 +773,7 @@ fn parse_coupon_args(
             "basis must be 0–4".to_string(),
         ));
     }
-    if settlement < i64::from(crate::date_system::minimum_serial())
+    if settlement < 0
         || settlement >= maturity
         || maturity > i64::from(crate::date_system::maximum_serial())
     {
@@ -760,6 +793,9 @@ fn coupon_days_remaining(
     basis: u32,
 ) -> Result<f64, String> {
     let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+    if matches!(basis, 1..=3) {
+        return Ok((next - settlement) as f64);
+    }
     let settlement = coupon_basis_date(settlement, basis)?;
     let next = coupon_basis_date(next, basis)?;
     if basis == 0 {
@@ -1399,7 +1435,8 @@ impl<'a> Model<'a> {
     // Most recent coupon date at or before settlement (returned as an Excel serial date).
     pub(crate) fn fn_couppcd(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.calculate_coupon(args, cell, |settlement, maturity, frequency, _| {
-            prev_coupon_date(settlement, maturity, frequency).map(|serial| serial as f64)
+            prev_coupon_date(settlement, maturity, frequency)
+                .map(|serial| coupon_display_serial(serial) as f64)
         })
     }
 }

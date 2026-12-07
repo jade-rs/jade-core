@@ -640,6 +640,20 @@ fn windows_excel_coupon_calculation_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_coupon_epoch() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-epoch.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_coupon_epoch_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-epoch-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
