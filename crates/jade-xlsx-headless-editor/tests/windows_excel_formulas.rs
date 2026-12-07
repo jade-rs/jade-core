@@ -713,6 +713,20 @@ fn windows_excel_trimmean_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_offset_geometry() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-offset-geometry.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_offset_fractions() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-offset-fractions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
