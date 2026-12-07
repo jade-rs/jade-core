@@ -1490,7 +1490,20 @@ def picture_position_tab_ending_variants(kind):
         'kept-room-right-end-nbsp': {'margin': '\u00a0\u2007\u00a0', 'indent': '\u2002\u2009\u2002'},
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
-    if kind in tab_sides:
+    mixed_endings = {
+        'kept-hair-end': ('\u200a', None),
+        'kept-narrow-nbsp': ('\u202f\u2007\u202f', None),
+        'kept-next-words': (' ', 'Two words'),
+        'kept-tab-wide-end': ('\u2003\u2003\u2003', 'End'),
+    }
+    if kind in mixed_endings:
+        closing_space, closing_tab_text = mixed_endings[kind]
+        for height, reference, (side, (indents, spaces)) in product(
+            (226, 252), ('margin', 'indent'), (('left', left), ('right', right)),
+        ):
+            case = (f'word-windows-pic-ptab-{kind}-room-{height}-{reference}-{side}', seed, 'box', height)
+            yield case, reference, indents, spaces, closing_space, closing_tab_text
+    elif kind in tab_sides:
         indents, spaces = tab_sides[kind]
         for height, reference, end in product((226, 252), ('margin', 'indent'), ('end', 'text')):
             case = (f'word-windows-pic-ptab-{kind}-room-{height}-{reference}-{end}', seed, 'box', height)
