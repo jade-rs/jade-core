@@ -1489,6 +1489,13 @@ fn windows_excel_combination_permutation_limits() {
     ));
 }
 
+#[test]
+fn windows_excel_bessel_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bessel-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

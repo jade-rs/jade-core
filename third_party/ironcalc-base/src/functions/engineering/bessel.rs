@@ -44,7 +44,7 @@ impl<'a> Model<'a> {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            if !x.is_finite() || !order.is_finite() || order.trunc() < 0.0 {
+            if !x.is_finite() || !order.is_finite() || order < 0.0 {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid Bessel parameter".into());
             }
             // Retain the existing order truncation and numerical routines.
