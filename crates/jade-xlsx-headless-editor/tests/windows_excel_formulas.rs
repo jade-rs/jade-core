@@ -1601,6 +1601,13 @@ fn windows_excel_beta_probability_tails() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_symmetric_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-symmetric-tails.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
