@@ -727,6 +727,20 @@ fn windows_excel_offset_fractions() {
     ));
 }
 
+#[test]
+fn windows_excel_radix_places() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-places.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_places_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-places-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

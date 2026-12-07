@@ -32,6 +32,19 @@ fn from_binary_to_decimal(value: f64) -> Result<i64, String> {
 }
 
 impl<'a> Model<'a> {
+    fn radix_places(
+        &mut self,
+        value: Option<&CalcResult>,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<i32>, CalcResult> {
+        match value {
+            None | Some(CalcResult::EmptyArg) => Ok(None),
+            Some(value) => self
+                .cast_to_number_no_bools(value.clone(), cell)
+                .map(|places| Some(places.trunc() as i32)),
+        }
+    }
+
     // BIN2DEC(number)
     pub(crate) fn fn_bin2dec(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
@@ -59,13 +72,9 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -113,13 +122,9 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             let value = match from_binary_to_decimal(value) {
                 Ok(n) => n,
@@ -166,13 +171,9 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -211,13 +212,9 @@ impl<'a> Model<'a> {
                 Ok(f) => f.trunc(),
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -256,13 +253,9 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -303,13 +296,9 @@ impl<'a> Model<'a> {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if value.len() > 10 {
                 return CalcResult::new_error(Error::NUM, cell, "Value too large".to_string());
@@ -401,13 +390,9 @@ impl<'a> Model<'a> {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -465,13 +450,9 @@ impl<'a> Model<'a> {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             if let Some(p) = places {
                 if p <= 0 || p > 10 {
@@ -556,13 +537,9 @@ impl<'a> Model<'a> {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
             };
             // There is not a default value for places
             // But if there is a value it needs to be positive and less than 11
