@@ -1358,6 +1358,13 @@ fn windows_excel_t_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_chisq_nearzero() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-chisq-nearzero.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

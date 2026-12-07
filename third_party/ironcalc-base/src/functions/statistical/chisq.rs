@@ -20,6 +20,14 @@ fn chi_squared_cdf(dist: &ChiSquared, x: f64) -> f64 {
     }
 }
 
+fn chi_squared_right_tail(dist: &ChiSquared, x: f64) -> f64 {
+    if x <= 2.0 * statrs::prec::DEFAULT_F64_ACC {
+        1.0 - chi_squared_cdf(dist, x)
+    } else {
+        dist.sf(x)
+    }
+}
+
 /// Bisect the smaller probability tail without subtracting it from one.
 fn chi_squared_quantile(dist: &ChiSquared, probability: f64, right_tail: bool) -> f64 {
     let (probability, right_tail) = if probability > 0.5 {
@@ -170,7 +178,7 @@ impl<'a> Model<'a> {
 
         // Right-tail probability: P(X > x).
         // Use sf(x) directly for better numerical properties than 1 - cdf(x).
-        let result = dist.sf(x);
+        let result = chi_squared_right_tail(&dist, x);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
             return CalcResult::new_error(
@@ -436,6 +444,6 @@ impl<'a> Model<'a> {
             }
         };
 
-        CalcResult::Number(dist.sf(chi2))
+        CalcResult::Number(chi_squared_right_tail(&dist, chi2))
     }
 }
