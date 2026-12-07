@@ -762,6 +762,27 @@ fn windows_excel_treasury_dates() {
     ));
 }
 
+#[test]
+fn windows_excel_radix_digits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-digits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_digits_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-digits-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_error_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-error-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

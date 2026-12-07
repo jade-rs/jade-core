@@ -289,38 +289,35 @@ fn fn_dec2bin_misc() {
     model.evaluate();
 
     assert_eq!(model._get_text("A1"), *"1000000001");
-    // Note Excel here return #NUM! instead
-    assert_eq!(model._get_text("A2"), *"#VALUE!");
-    assert_eq!(model._get_text("A3"), *"#VALUE!");
-    assert_eq!(model._get_text("A4"), *"#VALUE!");
+    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A4"), *"#NUM!");
 }
 
 #[test]
 fn fn_hex2whatever_misc() {
     let mut model = new_empty_model();
     model._set("A1", r#"=HEX2BIN(TRUE, 4)"#);
-    model._set("A2", r#"=HEX2DEC(TRUE, 4)"#);
+    model._set("A2", r#"=HEX2DEC(TRUE)"#);
     model._set("A3", r#"=HEX2OCT(TRUE, 4)"#);
 
     model.evaluate();
-    // Note Excel here return #VALUE! instead
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"#VALUE!");
+    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    assert_eq!(model._get_text("A3"), *"#VALUE!");
 }
 
 #[test]
 fn fn_oct2whatever_misc() {
     let mut model = new_empty_model();
     model._set("A1", r#"=OCT2BIN(TRUE, 4)"#);
-    model._set("A2", r#"=OCT2DEC(TRUE, 4)"#);
+    model._set("A2", r#"=OCT2DEC(TRUE)"#);
     model._set("A3", r#"=OCT2HEX(TRUE, 4)"#);
 
     model.evaluate();
-    // Note Excel here return #VALUE! instead
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"#VALUE!");
+    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    assert_eq!(model._get_text("A3"), *"#VALUE!");
 }
 
 #[test]
