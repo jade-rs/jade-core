@@ -159,53 +159,47 @@ fn to_roman_with_form(n: u32, form: i32) -> Result<String, String> {
 }
 
 impl<'a> Model<'a> {
+    fn roman_scalar_argument(&mut self, arg: &Node, cell: CellReferenceIndex) -> CalcResult {
+        match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            CalcResult::Range { .. } | CalcResult::Array(_) => CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a scalar Roman numeral argument".into(),
+            ),
+            value => value,
+        }
+    }
+
     pub(crate) fn fn_roman(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() || args.len() > 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let number = match self.get_number(&args[0], cell) {
-            Ok(f) => f.floor(),
-            Err(s) => return s,
+
+        let number = self.roman_scalar_argument(&args[0], cell);
+        let number = match self.cast_to_number(number, cell) {
+            Ok(number) => number.trunc(),
+            Err(error) => return error,
+        };
+        let form = args.get(1).map_or(CalcResult::EmptyArg, |arg| {
+            self.roman_scalar_argument(arg, cell)
+        });
+        let form = match form {
+            CalcResult::Boolean(true) => 0,
+            CalcResult::Boolean(false) => 4,
+            value => match self.cast_to_number(value, cell) {
+                Ok(value) => value.trunc() as i32,
+                Err(error) => return error,
+            },
         };
 
+        if !(0.0..=3999.0).contains(&number) || !(0..=4).contains(&form) {
+            return CalcResult::new_error(Error::VALUE, cell, "Invalid ROMAN arguments".into());
+        }
         if number == 0.0 {
             return CalcResult::String(String::new());
         }
-        if !(0.0..=3999.0).contains(&number) {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Number must be between 0 and 3999".to_string(),
-            };
-        }
-        let form = if args.len() == 2 {
-            let mut t = match self.get_number(&args[1], cell) {
-                Ok(f) => f as i32,
-                Err(s) => return s,
-            };
-            // If the value is a boolean TRUE/FALSE, convert to 0/4
-            if t == 0 || t == 1 {
-                if let CalcResult::Boolean(b) = self.evaluate_node_in_context(&args[1], cell) {
-                    if b {
-                        // classic form
-                        t = 0;
-                    } else {
-                        // simplified form
-                        t = 4;
-                    }
-                }
-            }
-            t
-        } else {
-            0
-        };
-        if !(0..=4).contains(&form) {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Form must be between 0 and 4".to_string(),
-            };
-        }
+
         let roman_numeral = match to_roman_with_form(number as u32, form) {
             Ok(s) => s,
             Err(e) => {
@@ -223,10 +217,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
-            value => value,
-        };
+        let value = self.roman_scalar_argument(&args[0], cell);
         let roman_numeral = match value {
             CalcResult::String(text) => text,
             CalcResult::EmptyCell => return CalcResult::Number(0.0),
