@@ -393,7 +393,11 @@ impl<'a> Model<'a> {
             }
             value @ CalcResult::Number(_) => {
                 if row_num > 1 || col_num > 1 {
-                    return CalcResult::new_error(Error::REF, cell, "Index outside the source".into());
+                    return CalcResult::new_error(
+                        Error::REF,
+                        cell,
+                        "Index outside the source".into(),
+                    );
                 }
                 value
             }
