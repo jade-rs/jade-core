@@ -134,6 +134,19 @@ fn lookup_index(
     }
 }
 
+fn offset_bounds(origin: i32, offset: f64, extent: f64, limit: i32) -> Option<(i32, i32)> {
+    if extent == 0.0 {
+        return None;
+    }
+    let anchor = f64::from(origin) + offset.trunc();
+    let endpoint = anchor + extent.trunc() - extent.signum();
+    let grid = 1.0..=f64::from(limit);
+    if !grid.contains(&anchor) || !grid.contains(&endpoint) {
+        return None;
+    }
+    Some((anchor.min(endpoint) as i32, anchor.max(endpoint) as i32))
+}
+
 /// Resolves the effective (row, column) indices for INDEX, where `0` means "the
 /// whole row/column" (used to spill an entire row, column or array).
 ///
@@ -819,93 +832,33 @@ impl<'a> Model<'a> {
             Err(s) => return s,
         };
         let rows = match self.get_number(&args[1], cell) {
-            Ok(c) => {
-                if c < 0.0 {
-                    c.ceil() as i32
-                } else {
-                    c.floor() as i32
-                }
-            }
-            Err(s) => return s,
+            Ok(value) => value,
+            Err(error) => return error,
         };
-        let cols = match self.get_number(&args[2], cell) {
-            Ok(c) => {
-                if c < 0.0 {
-                    c.ceil() as i32
-                } else {
-                    c.floor() as i32
-                }
-            }
-            Err(s) => return s,
+        let columns = match self.get_number(&args[2], cell) {
+            Ok(value) => value,
+            Err(error) => return error,
         };
-        let row_start = reference.left.row + rows;
-        let column_start = reference.left.column + cols;
-        let width;
-        let height;
-        if l == 4 {
-            height = match self.get_number(&args[3], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
-            width = reference.right.column - reference.left.column;
-        } else if l == 5 {
-            height = match self.get_number(&args[3], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
-            width = match self.get_number(&args[4], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
-        } else {
-            width = reference.right.column - reference.left.column;
-            height = reference.right.row - reference.left.row;
-        }
-        // This is what Excel does
-        if width == -1 || height == -1 {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
-        }
-        // NB: Excel documentation says that negative values of width and height are not valid
-        // but in practice they are valid. We follow the documentation and not Excel
-        if width < -1 || height < -1 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "width and height cannot be negative".to_string(),
-            };
-        }
+        let mut extent = |index: usize, default: i32| match args.get(index) {
+            None | Some(Node::EmptyArgKind) => Ok(f64::from(default)),
+            Some(arg) => self.get_number(arg, cell),
+        };
+        let height = match extent(3, reference.right.row - reference.left.row + 1) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let width = match extent(4, reference.right.column - reference.left.column + 1) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
 
-        let column_end = column_start + width;
-        let row_end = row_start + height;
-        if row_start < 1 || row_end > LAST_ROW || column_start < 1 || column_end > LAST_COLUMN {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
-        }
+        let row_bounds = offset_bounds(reference.left.row, rows, height, LAST_ROW);
+        let column_bounds = offset_bounds(reference.left.column, columns, width, LAST_COLUMN);
+        let (Some((row_start, row_end)), Some((column_start, column_end))) =
+            (row_bounds, column_bounds)
+        else {
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".to_string());
+        };
         let left = CellReferenceIndex {
             sheet: reference.left.sheet,
             row: row_start,
