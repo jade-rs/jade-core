@@ -807,9 +807,9 @@ impl<'a> Model<'a> {
         if arg_count > 2 || arg_count == 0 {
             return CalcResult::new_args_number_error(cell);
         }
-        let values = match self.get_array_of_numbers(&args[0], &cell) {
-            Ok(s) => s,
-            Err(error) => return error,
+        let values = match self.evaluate_node_with_reference(&args[0], cell) {
+            error @ CalcResult::Error { .. } => return error,
+            values => values,
         };
         let guess = if arg_count == 2 {
             match self.get_number(&args[1], cell) {
@@ -818,6 +818,29 @@ impl<'a> Model<'a> {
             }
         } else {
             0.1
+        };
+        if matches!(values, CalcResult::String(_) | CalcResult::Boolean(_)) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected numeric cash flows".to_string(),
+            );
+        }
+        let values = match self.get_array_of_numbers_generic(
+            values,
+            &cell,
+            true,
+            || Ok(None),
+            || Ok(None),
+        ) {
+            Ok(values) => values,
+            Err(_) => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Invalid value in cash flows".to_string(),
+                );
+            }
         };
         match compute_irr(&values, guess) {
             Ok(f) => CalcResult::Number(f),
