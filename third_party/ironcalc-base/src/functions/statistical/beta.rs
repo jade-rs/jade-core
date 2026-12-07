@@ -1,9 +1,101 @@
 use statrs::distribution::{Beta, Continuous, ContinuousCDF};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::fisher::beta_tail;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn beta_cumulative(distribution: &Beta, x: f64) -> f64 {
+    let a = distribution.shape_a();
+    let b = distribution.shape_b();
+    if a == 1.0 {
+        -((b * (-x).ln_1p()).exp_m1())
+    } else if b == 1.0 {
+        x.powf(a)
+    } else if a == b && x == 0.5 {
+        0.5
+    } else if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && x <= 0.01 && b * x <= 0.5 {
+        beta_tail(a, b, x)
+    } else {
+        distribution.cdf(x)
+    }
+}
+
+fn stirling_correction(x: f64) -> f64 {
+    let reciprocal = 1.0 / x;
+    let square = reciprocal * reciprocal;
+    reciprocal
+        * (1.0 / 12.0
+            + square
+                * (-1.0 / 360.0
+                    + square * (1.0 / 1260.0 + square * (-1.0 / 1680.0 + square / 1188.0))))
+}
+
+fn beta_density(distribution: &Beta, x: f64) -> f64 {
+    let a = distribution.shape_a();
+    let b = distribution.shape_b();
+    if b == 1.0 {
+        return a * x.powf(a - 1.0);
+    }
+    if a == 1.0 || ((2.0..=64.0).contains(&a) && a.fract() == 0.0 && x <= 0.01 && b * x <= 64.0) {
+        // For integral a, the normalizer is a finite product.
+        let mut density = b * ((b - 1.0) * (-x).ln_1p()).exp();
+        for i in 1..a as u32 {
+            let i = f64::from(i);
+            density *= x * ((b + i) / i);
+        }
+        return density;
+    }
+    if a == b && a >= 32.0 {
+        // The duplication formula reduces the center density to a ratio of
+        // gamma functions a half unit apart. Keep the logarithms in ratio form.
+        let ratio_log =
+            a * (0.5 / a).ln_1p() - 0.5 + stirling_correction(a + 0.5) - stirling_correction(a);
+        let log_scale = if (0.25..=0.75).contains(&x) {
+            (-4.0 * (x - 0.5).powi(2)).ln_1p()
+        } else {
+            (4.0 * x * (1.0 - x)).ln()
+        };
+        return 2.0 * (a / std::f64::consts::PI).sqrt() * (ratio_log + (a - 1.0) * log_scale).exp();
+    }
+    distribution.pdf(x)
+}
+
+fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
+    let a = distribution.shape_a();
+    let b = distribution.shape_b();
+    if a == 1.0 {
+        return -((-probability).ln_1p() / b).exp_m1();
+    }
+    if b == 1.0 {
+        return probability.powf(1.0 / a);
+    }
+    if a == b && probability == 0.5 {
+        return 0.5;
+    }
+    if a == 0.5 && b == 0.5 {
+        return (std::f64::consts::FRAC_PI_2 * probability).sin().powi(2);
+    }
+
+    // Keep the search in the stable beta-tail series for small quantiles.
+    let limit = 0.01_f64.min(0.5 / b);
+    if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && probability <= beta_tail(a, b, limit) {
+        let mut low = 0_u64;
+        let mut high = limit.to_bits();
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if beta_tail(a, b, f64::from_bits(middle)) >= probability {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        return f64::from_bits(high);
+    }
+
+    distribution.inverse_cdf(probability)
+}
 
 impl<'a> Model<'a> {
     fn beta_bound(
@@ -122,10 +214,10 @@ impl<'a> Model<'a> {
         };
 
         let result = if cumulative {
-            dist.cdf(t)
+            beta_cumulative(&dist, t)
         } else {
             // general-interval beta pdf: f_X(x) = f_T(t) / (B - A), t=(x-A)/(B-A)
-            dist.pdf(t) / width
+            beta_density(&dist, t) / width
         };
 
         if result.is_nan() || result.is_infinite() {
@@ -202,7 +294,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let t = dist.inverse_cdf(p);
+        let t = beta_quantile(&dist, p);
         if t.is_nan() || t.is_infinite() {
             return CalcResult::new_error(
                 Error::NUM,

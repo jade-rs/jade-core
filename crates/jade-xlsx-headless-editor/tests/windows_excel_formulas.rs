@@ -1594,6 +1594,13 @@ fn windows_excel_trig_argument_limits() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_probability_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-probability-tails.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
