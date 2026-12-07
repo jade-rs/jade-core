@@ -10267,6 +10267,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         previous_width: None,
                         ends_at_tab: false,
                         ends_at_picture_break: false,
+                        nonbreaking_space_before_hard_break: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10765,6 +10766,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         picture_tab_end_spaces = prefix
                             .paragraph_end_space_start
                             .map(|start| (start, target_x, picture_field_has_break));
+                    } else if prefix.nonbreaking_space_before_hard_break
+                        && fitting_width.is_some_and(|width| width > 0.0)
+                    {
+                        blank_picture_line = Some(lines.len());
                     }
                 }
                 current_line_tab_stops.push(TabStopSegment {
@@ -13006,6 +13011,7 @@ struct TabFieldPrefix {
     previous_width: Option<f64>,
     ends_at_tab: bool,
     ends_at_picture_break: bool,
+    nonbreaking_space_before_hard_break: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13151,6 +13157,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut numeric_prefix_ended = false;
     let mut trailing_space = 0.0;
     let mut paragraph_end_space = 0.0;
+    let mut flow_break_space = 0.0;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
     let mut run_index = start_run_index;
@@ -13201,6 +13208,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
             }
             trailing_space = 0.0;
+            flow_break_space = 0.0;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
             state = TextAdvanceState {
@@ -13326,11 +13334,17 @@ fn measure_tab_segment<C: LineWrapContext>(
                         prefix.picture_break_trailing_space = trailing_space;
                     }
                     if prefix.ends_at_picture_break {
-                        prefix.picture_break_trailing_space = paragraph_end_space;
-                        prefix.trailing_space_before_tab = paragraph_end_space;
-                        if grapheme == "\n" {
+                        let break_space = if grapheme == "\n" {
                             prefix.paragraph_end_space_start = paragraph_end_space_start;
-                        }
+                            prefix.nonbreaking_space_before_hard_break = text
+                                [..after_break - grapheme.len()]
+                                .ends_with(['\u{00a0}', '\u{2007}', '\u{202f}']);
+                            paragraph_end_space
+                        } else {
+                            flow_break_space
+                        };
+                        prefix.picture_break_trailing_space = break_space;
+                        prefix.trailing_space_before_tab = break_space;
                     } else if grapheme == "\t"
                         || measured_object
                             && ((prefix.trims_space_at_line_break && grapheme == "\n")
@@ -13472,7 +13486,16 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     trailing_space = 0.0;
                 }
-                if trailing_blank || (measured_object && grapheme == "\u{2009}") {
+                let paragraph_end_blank =
+                    trailing_blank || (measured_object && grapheme == "\u{2009}");
+                if paragraph_end_blank
+                    || measured_object && matches!(grapheme, "\u{2007}" | "\u{3000}")
+                {
+                    flow_break_space += space_width;
+                } else {
+                    flow_break_space = 0.0;
+                }
+                if paragraph_end_blank {
                     paragraph_end_space += space_width;
                     paragraph_end_space_start.get_or_insert(grapheme_start_abs);
                 } else {
