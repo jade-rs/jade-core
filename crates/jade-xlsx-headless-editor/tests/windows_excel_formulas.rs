@@ -1517,6 +1517,20 @@ fn windows_excel_erf_omitted() {
     ));
 }
 
+#[test]
+fn windows_excel_hypgeom_probabilities() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hypgeom-probabilities.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_hypgeom_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hypgeom-bounds.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
