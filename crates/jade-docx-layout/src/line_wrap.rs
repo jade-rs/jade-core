@@ -10425,22 +10425,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         && (negative_right_indent || picture_field_has_break)
                         && fitting_width.is_some()
                         && !paragraph_style.tab_stops.is_empty()
-                        && (picture_field_has_break
-                            && paragraph_style
-                                .tab_stops
-                                .iter()
-                                .any(|stop| stop.alignment == TabAlignment::Center)
-                            || {
-                                let (stop, alignment, _) = find_next_tab_stop(
-                                    paragraph_style,
-                                    frame_base_x,
-                                    target_x,
-                                    &paragraph_style.tab_stops,
-                                );
-                                alignment == TabAlignment::Left
-                                    && stop >= line_origin + current_available
-                                    && paragraph_style.is_authored_tab_target(frame_base_x, stop)
-                            });
+                        && (picture_field_has_break || {
+                            let (stop, alignment, _) = find_next_tab_stop(
+                                paragraph_style,
+                                frame_base_x,
+                                target_x,
+                                &paragraph_style.tab_stops,
+                            );
+                            alignment == TabAlignment::Left
+                                && stop >= line_origin + current_available
+                                && paragraph_style.is_authored_tab_target(frame_base_x, stop)
+                        });
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -10733,7 +10728,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 if let Some(index) = blank_picture_line.take().filter(|&index| {
                     picture_field_successor
                         && authored_stop
-                        && alignment == TabAlignment::Center
+                        && alignment != TabAlignment::Bar
                         && lines.len() == index + 2
                         && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
                         && gap_end + visible_segment_width
@@ -13299,9 +13294,10 @@ fn measure_tab_segment<C: LineWrapContext>(
                     prefix.break_before_authored_tab = measured_object
                         && prefix.trims_space_at_paragraph_end
                         && !prefix.ends_at_tab
-                        && paragraph_style.tab_stops.iter().any(|stop| {
-                            matches!(stop.alignment, TabAlignment::Left | TabAlignment::Center)
-                        })
+                        && paragraph_style
+                            .tab_stops
+                            .iter()
+                            .any(|stop| stop.alignment != TabAlignment::Bar)
                         && paragraph_style
                             .positional_tabs
                             .as_ref()
