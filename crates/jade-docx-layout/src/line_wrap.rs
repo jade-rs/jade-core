@@ -10266,7 +10266,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         width: Some(0.0),
                         previous_width: None,
                         ends_at_tab: false,
-                        break_before_field_continuation: false,
+                        ends_at_picture_break: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10370,7 +10370,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     signed_picture_field && fits_visible_field && fitting_width.is_none();
                 let picture_field_has_break = fitting_prefix
                     .as_ref()
-                    .is_some_and(|prefix| prefix.break_before_field_continuation);
+                    .is_some_and(|prefix| prefix.ends_at_picture_break);
                 signed_picture_field_before_tab = signed_picture_field
                     && (picture_field_has_break
                         || fitting_prefix
@@ -11552,9 +11552,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     if let Some(index) = blank_picture_line.filter(|&index| {
         lines.len() == index + 2
             && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
-            && current_line_clusters
-                .iter()
-                .any(|cluster| !cluster.is_whitespace)
             && current_width <= current_available + WRAP_FIT_TOLERANCE_PX
     }) {
         if let Some(tab) = lines[index].tab_stops.last_mut() {
@@ -13008,7 +13005,7 @@ struct TabFieldPrefix {
     width: Option<f64>,
     previous_width: Option<f64>,
     ends_at_tab: bool,
-    break_before_field_continuation: bool,
+    ends_at_picture_break: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13301,31 +13298,19 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
                     prefix.ends_at_tab = grapheme == "\t";
-                    let after_break = run_start_aligned + rel_offset + grapheme.len();
-                    prefix.break_before_field_continuation = measured_object
+                    prefix.ends_at_picture_break = measured_object
                         && prefix.trims_space_at_paragraph_end
                         && !prefix.ends_at_tab
                         && paragraph_style
                             .positional_tabs
                             .as_ref()
-                            .is_some_and(|stops| stops.len() == 1)
-                        && text
-                            .get(after_break..)
-                            .and_then(|tail| {
-                                tail.split([
-                                    '\n',
-                                    jade_docx_reader::PAGE_BREAK_CHAR,
-                                    jade_docx_reader::COLUMN_BREAK_CHAR,
-                                ])
-                                .next()
-                            })
-                            .is_some_and(|tail| tail.contains('\t') || !tail.trim().is_empty());
+                            .is_some_and(|stops| stops.len() == 1);
                     // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
                     if measured_object && grapheme != "\t" {
                         prefix.picture_break_trailing_space = trailing_space;
                     }
-                    if prefix.break_before_field_continuation {
+                    if prefix.ends_at_picture_break {
                         prefix.picture_break_trailing_space = paragraph_end_space;
                         prefix.trailing_space_before_tab = paragraph_end_space;
                         if grapheme == "\n" {

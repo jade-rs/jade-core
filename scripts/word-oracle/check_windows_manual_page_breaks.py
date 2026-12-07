@@ -2042,6 +2042,9 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-kept-flow-right-margin-uneven',
         'ptab-kept-tab-after-br',
         'ptab-kept-tab-after-col',
+        'ptab-kept-tab-after-br-empty',
+        'ptab-kept-tab-after-page-empty',
+        'ptab-kept-tab-after-col-empty',
         'ptab-kept-tab-after-br-no-tab',
         'ptab-kept-tab-after-page-no-tab',
         'ptab-kept-tab-after-col-no-tab',
@@ -2540,6 +2543,12 @@ def check_bordered_proportional_pictures(
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
     print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-tab-after-br-empty', '7b8e35445ef36945967c5e7f1d17b27c27a2669a7fc2c440e8a0a13d760ff1e1',
+         (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-br-empty'))),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-page-empty', '2be726c829a23a7f2ee426f5df26b87202e49aad189cd42f278fa42ebaf3c38c',
+         (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-page-empty'))),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-col-empty', '92bd6230c4461aae773d5da305c70a319018fe71c732151d7a3248eef0354ee0',
+         (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-col-empty'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-no-tab', '14971f20f4bf42d0ee0a72f073ecb1aabb766234a2b3fdd2bcaec4941a5a376e',
          (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-br-no-tab'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-page-no-tab', '141ec60f5205af523343ebd17cf5d4ae03a70a4b07d8934caa06f81964f06061',
