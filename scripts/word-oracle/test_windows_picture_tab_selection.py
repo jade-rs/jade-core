@@ -100,6 +100,7 @@ class PictureTabSelectionTests(unittest.TestCase):
             'kept-flow-right-hang-wide-mid', 'kept-room-right-hang-margin', 'kept-room-right-hang-indent',
             'kept-room-right-signed',
             'kept-tab-pos-in', 'kept-tab-pos-out',
+            'kept-tab-pos-edge', 'kept-tab-pos-far', 'kept-tab-edge-heights',
             'kept-tab-pos-near',
             'kept-tab-nbsp',
             'kept-tab-shy-blanks',
@@ -123,7 +124,7 @@ class PictureTabSelectionTests(unittest.TestCase):
         ):
             with self.subTest(group=label):
                 args, kwargs = focused[f'proportional-picture-border-mix-ptab-{label}']
-                self.assertEqual(len(args[2]), 8)
+                self.assertEqual(len(args[2]), 9 if label == 'kept-tab-edge-heights' else 8)
                 self.assertTrue(args[0].name.endswith('-print-layout.zip'))
                 self.assertTrue(args[5])
                 self.assertTrue(kwargs['independent_print_layout'])

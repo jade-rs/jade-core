@@ -1492,6 +1492,8 @@ def picture_position_tab_ending_variants(kind):
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
         'kept-tab-pos-in': (' ', 'End'),
+        'kept-tab-pos-edge': (' ', 'End'),
+        'kept-tab-pos-far': (' ', 'End'),
         'kept-tab-pos-out': (' ', 'End'),
         'kept-tab-pos-near': (' ', 'End'),
         'kept-tab-nbsp': ('\u00a0\u2007\u00a0', 'End'),
@@ -1503,7 +1505,12 @@ def picture_position_tab_ending_variants(kind):
         'kept-next-words': (' ', 'Two words'),
         'kept-tab-wide-end': ('\u2003\u2003\u2003', 'End'),
     }
-    if kind in mixed_endings:
+    if kind == 'kept-tab-edge-heights':
+        indents, spaces = right
+        for height in (244, 248, 250, 251, 252, 253, 254, 256, 260):
+            case = (f'word-windows-pic-ptab-{kind}-{height}', seed, 'box', height)
+            yield case, 'margin', indents, spaces, ' ', 'End'
+    elif kind in mixed_endings:
         closing_space, closing_tab_text = mixed_endings[kind]
         for height, reference, (side, (indents, spaces)) in product(
             (226, 252), ('margin', 'indent'), (('left', left), ('right', right)),
@@ -1527,6 +1534,9 @@ def generate_picture_position_tab_ending_controls(output, kind):
     positions = {
         'kept-tab-pos-near': 1920,
         'kept-tab-pos-in': 7200,
+        'kept-tab-pos-edge': 7440,
+        'kept-tab-edge-heights': 7440,
+        'kept-tab-pos-far': 7500,
         'kept-tab-pos-out': 7800,
     }
     for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):

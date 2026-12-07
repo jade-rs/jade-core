@@ -7726,6 +7726,8 @@ pub struct TabStopSegment {
     pub end_x: f64,
     /// Use the measured stop rather than the fitting gap when positioning the next glyph.
     pub reanchor_after_picture_field: bool,
+    /// A successor stop that led to wrapping within the tabbed text.
+    pub wraps_authored_picture_field: bool,
     /// Width the tab gave up to a final comma or full stop that would end
     /// past the edge (`shrink_tab_for_final_mark`).
     pub closed_for_final_mark: f64,
@@ -9812,6 +9814,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut picture_tab_end_spaces = None;
+    let mut keep_picture_tab_spaces_on_wrap = false;
     let mut split_right_picture_tab_field = false;
     let mut signed_picture_field_before_tab = false;
     let mut pending_leading_width = 0.0;
@@ -10380,6 +10383,21 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 {
                     target_x = frame_right_edge;
                 }
+                let retain_picture_spaces_on_wrap = signed_picture_field_before_tab
+                    && negative_right_indent
+                    && fitting_width.is_some()
+                    && !paragraph_style.tab_stops.is_empty()
+                    && {
+                        let (stop, alignment, _) = find_next_tab_stop(
+                            paragraph_style,
+                            frame_base_x,
+                            target_x,
+                            &paragraph_style.tab_stops,
+                        );
+                        alignment == TabAlignment::Left
+                            && stop >= line_origin + current_available
+                            && paragraph_style.is_authored_tab_target(frame_base_x, stop)
+                    };
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -10468,6 +10486,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         (start, (field_end > origin + available).then_some(field_end))
                     };
                 let mut previous_width = current_width;
+                let mut wraps_authored_picture_field = false;
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -10599,6 +10618,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || at_float_edge
                         || move_tab_to_own_line
                     {
+                        wraps_authored_picture_field = retry_authored_picture_successor
+                            && next_desired_width + visible_segment_width
+                                > next_effective_available + WRAP_FIT_TOLERANCE_PX
+                            && next_target_x < next_line_origin + next_available;
                         lines.push(WrappedLine {
                             segments: std::mem::take(&mut current_line),
                             break_kind: LineBreakKind::Soft,
@@ -10680,12 +10703,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // following text and pictures keep the measured origins.
                 picture_tab_space_advances.clear();
                 picture_tab_end_spaces = None;
-                if let Some(prefix) = fitting_prefix.as_ref().filter(|_| complete_picture_field) {
+                keep_picture_tab_spaces_on_wrap = retain_picture_spaces_on_wrap;
+                if let Some(prefix) = fitting_prefix
+                    .as_ref()
+                    .filter(|_| complete_picture_field || retain_picture_spaces_on_wrap)
+                {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
-                    picture_tab_end_spaces = prefix
-                        .paragraph_end_space_start
-                        .map(|start| (start, target_x));
+                    if complete_picture_field {
+                        picture_tab_end_spaces = prefix
+                            .paragraph_end_space_start
+                            .map(|start| (start, target_x));
+                    }
                 }
                 current_line_tab_stops.push(TabStopSegment {
                     start_offset: grapheme_start_abs,
@@ -10693,6 +10722,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     start_x: gap_start,
                     end_x: gap_start + gap_width,
                     reanchor_after_picture_field,
+                    wraps_authored_picture_field,
                     closed_for_final_mark: 0.0,
                     legacy_metrics: (legacy_tabs && !paragraph_style.tab_stops.is_empty()).then(
                         || {
@@ -10850,16 +10880,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     None
                 };
-                let picture_tab_space_advance = if current_line_tab_stops.is_empty() {
-                    0.0
-                } else {
-                    picture_tab_space_advances
-                        .iter()
-                        .find_map(|&(offset, advance)| {
-                            (offset == grapheme_start_abs).then_some(advance)
-                        })
-                        .unwrap_or(0.0)
-                };
+                let picture_tab_space_advance =
+                    if current_line_tab_stops.is_empty() && !keep_picture_tab_spaces_on_wrap {
+                        0.0
+                    } else {
+                        picture_tab_space_advances
+                            .iter()
+                            .find_map(|&(offset, advance)| {
+                                (offset == grapheme_start_abs).then_some(advance)
+                            })
+                            .unwrap_or(0.0)
+                    };
                 let isolated_width = marker_gap
                     + computed.advance.total_advance
                     + picture_tab_space_advance

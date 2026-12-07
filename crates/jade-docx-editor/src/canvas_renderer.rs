@@ -5287,6 +5287,7 @@ where
     /// only when it can split at all) and clears the flag.
     keep_next_tail_pending: Option<bool>,
     keep_next_tail_bottom: Option<f64>,
+    keep_next_wraps_authored_picture_field: bool,
     /// Measure the rows attached to the preceding paragraph group.
     keep_next_table_prefix: bool,
     /// `w:keepNext` of the body paragraph whose lines `render_text_line` is
@@ -12021,6 +12022,7 @@ where
             column_balance_page: None,
             keep_next_tail_pending: None,
             keep_next_tail_bottom: None,
+            keep_next_wraps_authored_picture_field: false,
             keep_next_table_prefix: false,
             current_paragraph_keep_next: false,
             active_keep_next_group_end: None,
@@ -31836,6 +31838,10 @@ where
             }
         }
 
+        let wraps_authored_picture_field = !paragraph_style.tab_stops.is_empty()
+            && lines.iter().any(|line| {
+                line.tab_stops.iter().any(|tab| tab.wraps_authored_picture_field)
+            });
         // Word-like widow/orphan control:
         // split is allowed only when both pages keep at least 2 lines.
         let mut force_break_before_line: Option<usize> = None;
@@ -31849,6 +31855,9 @@ where
         let keep_next_property =
             self.current_paragraph_keep_next && !before_content && !keep_next_stopped_by_break;
         if keep_next_property
+            // A measured group already accounts for the actual following line.
+            // Reserving another full picture line would advance the group again.
+            && !(wraps_authored_picture_field && self.active_keep_next_group_end.is_some())
             && !keep_lines_handled
             && !keep_next_handled
             && !self.pageless_mode
@@ -32831,6 +32840,12 @@ where
                 // the group continues past it.
                 (required > 0 && (is_tail || required < band_count)).then_some(required)
             });
+        if self.measuring_keep_next && self.keep_next_tail_pending == Some(false) {
+            self.keep_next_wraps_authored_picture_field |= wraps_authored_picture_field;
+        }
+        let fits_keep_next_tail_ink = self.measuring_keep_next
+            && self.keep_next_tail_pending == Some(true)
+            && self.keep_next_wraps_authored_picture_field;
         let mut placed_end = base_offset;
         // `(page, column, top, bottom)` of the previous line's band, for lines
         // that continue it on the far side of a `bothSides` float.
@@ -33577,6 +33592,7 @@ where
                 && !opening_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             let mut closing_fit_height = None;
+            let mut keep_next_tail_fit_height = None;
             if !already_positioned && needs_vertical_space {
                 let single_spaced_fit = || {
                     auto_line_multiple
@@ -33663,6 +33679,9 @@ where
                     0.0
                 };
                 let fit_height = fit_height + outgoing_extent + break_padding;
+                if fits_keep_next_tail_ink {
+                    keep_next_tail_fit_height = Some(fit_height);
+                }
                 if keep_next_tail_bands.is_some()
                     && outgoing_extent > 0.0
                     && paragraph_borders.as_ref().is_some_and(|borders| {
@@ -33785,9 +33804,14 @@ where
                     self.keep_next_tail_pending = None;
                     // Measure the closing edge that the placement pass needs
                     // with this line before deciding if the group fits.
-                    self.keep_next_tail_bottom = Some(closing_fit_height.map_or(
-                        self.current_y,
-                        |height| self.current_y.max(top + height),
+                    // When an edge tab splits its text, use the tail's
+                    // placement height rather than its full trailing advance.
+                    self.keep_next_tail_bottom = Some(keep_next_tail_fit_height.map_or_else(
+                        || {
+                            closing_fit_height
+                                .map_or(self.current_y, |height| self.current_y.max(top + height))
+                        },
+                        |height| top + height,
                     ));
                 }
             }
