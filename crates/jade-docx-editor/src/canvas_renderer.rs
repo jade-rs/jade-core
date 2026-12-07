@@ -56784,7 +56784,7 @@ mod tests {
             EditRenderKind::Full
         };
         assert_eq!(renderer.last_edit_full_page_valid(), Some((0, expected_kind)));
-        assert_eq!(renderer.band_redraw_stats().1, 1);
+        assert_eq!(renderer.band_redraw_stats().1, u64::from(dpr >= 1.0));
         assert_eq!(renderer.selection_range(), caret);
         let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
         let band_draws = pages[0].count(draws_text);
