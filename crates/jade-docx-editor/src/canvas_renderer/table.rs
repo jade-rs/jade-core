@@ -18723,6 +18723,59 @@ fn table_row_slot_scale(
     )
 }
 
+/// Exact-height merges wrap along their combined row height. Leave dynamic
+/// row heights to the normal row sizing path.
+fn exact_vertical_merge_height(
+    table: &Table,
+    row: &TableRow,
+    visible_index: usize,
+    column: usize,
+    span: usize,
+) -> Option<f64> {
+    let exact_height = |row: &TableRow| {
+        row.height
+            .filter(|height| {
+                row.height_rule == Some(TableRowHeightRule::Exact)
+                    && height.is_finite()
+                    && *height >= 0.0
+            })
+            .map(points_to_px)
+    };
+    let mut height = exact_height(row)?;
+    // The style row index omits hidden rows. Find the source row only when
+    // the visible index can no longer address it directly.
+    let index = if table
+        .rows
+        .get(visible_index)
+        .is_some_and(|candidate| std::ptr::eq(candidate, row))
+    {
+        visible_index
+    } else {
+        table
+            .rows
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, row))?
+    };
+    for following in &table.rows[index + 1..] {
+        let mut start = following.grid_before.unwrap_or(0) as usize;
+        let continues = following.cells.iter().any(|cell| {
+            let width = cell.span.unwrap_or(1).max(1) as usize;
+            let matches = start == column
+                && width == span
+                && cell.vertical_merge.as_deref() == Some("continue");
+            start += width;
+            matches
+        });
+        if !continues {
+            break;
+        }
+        if !table_row_is_hidden(following) {
+            height += exact_height(following)?;
+        }
+    }
+    height.is_finite().then_some(height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_row_cells<P: Painter<Error: PainterError>>(
     wrap_context: &TableLineWrapContext<'_, P>,
@@ -19037,15 +19090,22 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             // wrapping matches the same rectangle that will be painted.
             let available_width =
                 (cell_width - 2.0 * cell_spacing - border_inset - padding.horizontal()).max(1.0);
-            let text_direction_available_height = if cell
+            let vertical_text = cell
                 .text_direction
-                .is_some_and(direction_requires_vertical_stack)
+                .is_some_and(direction_requires_vertical_stack);
+            let cell_height_hint = if vertical_text
+                && cell.vertical_merge.as_deref() == Some("restart")
             {
+                exact_vertical_merge_height(table, row, row_index, start, span).or(row_height_hint)
+            } else {
+                row_height_hint
+            };
+            let text_direction_available_height = if vertical_text {
                 if windows_vertical_cell(cell.text_direction) {
-                    row_height_hint
+                    cell_height_hint
                         .map(|height| (height - 2.0 * cell_spacing - padding.vertical()).max(1.0))
                 } else {
-                    row_height_hint
+                    cell_height_hint
                 }
             } else {
                 content_height_hint
@@ -19132,7 +19192,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack)
                         {
-                            row_height_hint.map(|height| {
+                            cell_height_hint.map(|height| {
                                 (height - 2.0 * cell_spacing - padding.vertical()).max(1.0)
                             })
                         } else {
@@ -27874,6 +27934,92 @@ mod tests {
         assert!(!direction_uses_rotated_columns(TextDirection::TbRlV, false));
         assert_eq!(direction_rotation_angle(TextDirection::TbRl), 0.0);
         assert_eq!(direction_rotation_angle(TextDirection::TbRlV), FRAC_PI_2);
+    }
+
+    /// Splitting an exact-height vertical cell across merged rows keeps the
+    /// same line length in both body tables and nested tables.
+    #[test]
+    fn upright_vertical_merge_wraps_at_the_combined_exact_height() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        use jade_painter::recording::Op;
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        let text = "甲乙丙丁戊己";
+        let paragraph =
+            format!(r#"<w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#,);
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for nested in [false, true] {
+                let render = |merged| {
+                    let (height, owner, continuation) = if merged {
+                        (
+                            300,
+                            r#"<w:vMerge w:val="restart"/>"#,
+                            r#"<w:tr><w:trPr><w:trHeight w:val="1140" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"#,
+                        )
+                    } else {
+                        (1440, "", "")
+                    };
+                    let table = format!(
+                        r#"<w:tbl><w:tblPr><w:tblW w:w="1600" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="1600"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="{height}" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/>{owner}<w:textDirection w:val="tbRlV"/></w:tcPr>{paragraph}</w:tc></w:tr>{continuation}</w:tbl>"#,
+                    );
+                    let body = if nested {
+                        format!(
+                            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2300"/></w:tblGrid><w:tr><w:tc>{table}<w:p/></w:tc></w:tr></w:tbl>"#,
+                        )
+                    } else {
+                        table
+                    };
+                    let doc = cell_anchor_body_document(&body, 10000);
+                    let painter = RecordingPainter::with_width_per_char(10.0);
+                    let mut renderer = CanvasRenderer::with_host(
+                        Box::new(super::super::recording_host::RecordingHost {
+                            painter: painter.clone(),
+                        }),
+                        false,
+                    )
+                    .unwrap();
+                    renderer.render(&doc, &crate::Options::default()).unwrap();
+                    painter
+                        .ops()
+                        .into_iter()
+                        .filter_map(|op| match op {
+                            Op::FillText(glyph, x, y)
+                                if !glyph.is_empty() && text.contains(&glyph) =>
+                            {
+                                Some((glyph, x, y))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let control = render(false);
+                assert_eq!(control.len(), text.chars().count());
+                assert!(control.iter().all(|(_, x, _)| *x == control[0].1));
+                let merged = render(true);
+                assert_eq!(
+                    merged.len(),
+                    control.len(),
+                    "{platform:?}, nested: {nested}"
+                );
+                for ((text, x, y), (expected, expected_x, expected_y)) in
+                    merged.iter().zip(&control)
+                {
+                    assert_eq!(text, expected);
+                    assert!(
+                        (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
+                        "{platform:?}, nested: {nested}, glyph: {text}, ({x}, {y}) versus ({expected_x}, {expected_y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
