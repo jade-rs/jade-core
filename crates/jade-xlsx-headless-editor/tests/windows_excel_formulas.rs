@@ -1482,6 +1482,13 @@ fn windows_excel_factorial_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_combination_permutation_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-combination-permutation-limits.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

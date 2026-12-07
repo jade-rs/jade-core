@@ -1044,6 +1044,7 @@ impl<'a> Model<'a> {
         }
         self.map_scalar_arguments(args, cell, |model, values| {
             let n = match model.cast_to_number(values[0].clone(), cell) {
+                Ok(number) if repetitions => number.trunc(),
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -1058,10 +1059,11 @@ impl<'a> Model<'a> {
                     "Invalid or overflowing combination".into(),
                 )
             };
-            if !n.is_finite()
-                || !k.is_finite()
-                || n < 0.0
-                || k < 0.0
+            let total = if repetitions { n + k - 1.0 } else { n };
+            let limit = f64::from(i32::MAX);
+            if !(0.0..limit).contains(&n)
+                || !(0.0..limit).contains(&k)
+                || total >= limit
                 || (!repetitions && k > n)
                 || (repetitions && n == 0.0 && k > 0.0)
             {
@@ -1073,32 +1075,21 @@ impl<'a> Model<'a> {
             if k == 1.0 {
                 return CalcResult::Number(n);
             }
-            // Keep exactly representable integer inputs in integer arithmetic.
-            // For repetitions, form n+k-1 before converting back to f64.
-            let exact_total = if n <= 9_007_199_254_740_992.0 && k <= 9_007_199_254_740_992.0 {
-                Some(if repetitions {
-                    n as u128 + k as u128 - 1
-                } else {
-                    n as u128
-                })
+            let steps = if repetitions {
+                k.min(n - 1.0)
             } else {
-                None
-            };
-            let (total, steps) = if repetitions {
-                (n + k - 1.0, k.min(n - 1.0))
-            } else {
-                (n, k.min(n - k))
+                k.min(n - k)
             };
             // Symmetry makes steps <= total/2, so C(total, steps) >= 2^steps.
             // At 1024 steps even that lower bound exceeds finite f64 range.
-            if !total.is_finite() || steps >= 1024.0 {
+            if steps >= 1024.0 {
                 return invalid();
             }
             let mut result = 1.0;
-            let mut exact_result = exact_total.map(|_| 1_u128);
+            let mut exact_result = Some(1_u128);
             for index in 0..steps as usize {
-                let next_exact = exact_total.zip(exact_result).and_then(|(total, previous)| {
-                    let mut numerator = total - index as u128;
+                let next_exact = exact_result.and_then(|previous| {
+                    let mut numerator = total as u128 - index as u128;
                     let mut denominator = index as u128 + 1;
                     let (mut a, mut b) = (numerator, denominator);
                     while b != 0 {
