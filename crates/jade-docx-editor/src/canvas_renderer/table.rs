@@ -785,25 +785,22 @@ impl CellParagraph {
             )
     }
 
-    /// The same paragraph with only `columns` of its vertical columns, for
-    /// the part of it that fits on a page. Line indices are kept, so the
-    /// selection still finds every character where it is drawn.
-    pub(super) fn with_vertical_columns(
-        &self,
+    /// Keep the vertical columns placed in the current band. Keep the line
+    /// indices so selection still finds each character where it is drawn.
+    pub(super) fn select_vertical_columns(
+        &mut self,
         columns: Range<usize>,
         pitch: f64,
         exact_pitch: bool,
-    ) -> Self {
-        let mut part = self.clone();
-        if let Some(layout) = part.vertical_layout.as_mut() {
+    ) {
+        if let Some(layout) = self.vertical_layout.as_mut() {
             let end = columns.end.min(layout.column_ranges.len());
-            let start = columns.start.min(end);
-            layout.column_ranges = layout.column_ranges[start..end].to_vec();
+            layout.column_ranges.truncate(end);
+            layout.column_ranges.drain(..columns.start.min(end));
             layout.section_column_pitch = Some(pitch);
         }
-        part.exact_line_spacing = exact_pitch;
-        part.is_continuation = columns.start > 0;
-        part
+        self.exact_line_spacing = exact_pitch;
+        self.is_continuation = columns.start > 0;
     }
 
     #[cfg(all(debug_assertions, target_arch = "wasm32"))]

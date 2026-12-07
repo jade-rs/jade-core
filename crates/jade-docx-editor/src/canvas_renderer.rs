@@ -42472,7 +42472,7 @@ where
                 );
                 &adjusted_styles
             };
-            let paragraph_layout = match direction {
+            let mut paragraph_layout = match direction {
                 TextDirection::TbRl
                 | TextDirection::TbRlV
                 | TextDirection::BtLr
@@ -42513,7 +42513,7 @@ where
             if self.measuring_keep_next {
                 return Ok(());
             }
-            let pitch_for = |column| {
+            let pitch_for = |paragraph_layout: &table::CellParagraph, column| {
                 if exact_pitch {
                     line_height.max(1.0)
                 } else {
@@ -42528,9 +42528,11 @@ where
             let mut drawn = 0;
             while drawn < total {
                 // Batch consecutive lines at the same pitch until the current band fills.
-                let pitch = pitch_for(drawn);
+                let pitch = pitch_for(&paragraph_layout, drawn);
                 let same_pitch_count = (drawn + 1..total)
-                    .take_while(|&column| (pitch_for(column) - pitch).abs() < 1e-6)
+                    .take_while(|&column| {
+                        (pitch_for(&paragraph_layout, column) - pitch).abs() < 1e-6
+                    })
                     .count()
                     + 1;
                 let previous_band = (self.current_page_number, self.column_index);
@@ -42562,13 +42564,17 @@ where
                         commands_out,
                     )?;
                 }
-                let part = paragraph_layout.with_vertical_columns(
-                    drawn..drawn + count,
-                    pitch,
-                    exact_pitch,
-                );
+                let mut remaining;
+                let part = if drawn + count == total {
+                    // The last batch can reuse the layout's storage.
+                    &mut paragraph_layout
+                } else {
+                    remaining = paragraph_layout.clone();
+                    &mut remaining
+                };
+                part.select_vertical_columns(drawn..drawn + count, pitch, exact_pitch);
                 self.render_vertical_paragraph(
-                    &part,
+                    part,
                     paragraph_index,
                     direction,
                     align,
