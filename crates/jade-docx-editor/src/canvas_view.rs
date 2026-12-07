@@ -18,7 +18,7 @@ use web_sys::{
 };
 
 use crate::canvas_renderer::{
-    CanvasRenderer, FieldDateTime, TableResizeHandleKind, TableResizeMetadata,
+    CanvasRenderer, EditRenderKind, FieldDateTime, TableResizeHandleKind, TableResizeMetadata,
     TableRowResizeHandleKind,
 };
 use crate::commands::apply_underline::ApplyUnderlineCommand;
@@ -8973,7 +8973,13 @@ impl OffscreenDocumentView {
             // stops right after the edited paragraph, exactly like the lazy
             // stable edit: the band paints over the page's retained pixels, so
             // the caret page is as valid as any other band render.
-            Self::write_edit_render_metadata(&result, &renderer_ref)?;
+            Self::write_edit_render_metadata(
+                &result,
+                &renderer_ref,
+                caret_metrics
+                    .filter(|_| !preview_mode)
+                    .map(|caret| caret.absolute_top),
+            )?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
@@ -8983,16 +8989,27 @@ impl OffscreenDocumentView {
     fn write_edit_render_metadata(
         result: &Object,
         renderer: &CanvasRenderer,
+        caret_top: Option<f64>,
     ) -> Result<(), JsValue> {
-        let (page, kind) = renderer.last_edit_full_page_valid().map_or(
-            (JsValue::NULL, JsValue::NULL),
-            |(page, kind)| {
-                (
-                    JsValue::from_f64(page as f64),
-                    JsValue::from_str(kind.as_str()),
-                )
-            },
-        );
+        let render = renderer.last_edit_full_page_valid();
+        if let (Some((page, EditRenderKind::Band)), Some(top)) = (render, caret_top) {
+            // An affected paragraph may start on a different page from the
+            // caret after an edit. Only the actual caret and repainted page
+            // agreeing makes this a usable hint for the client.
+            if top.is_finite() && top >= 0.0 && renderer.page_for_y(top) == page {
+                Reflect::set(
+                    result,
+                    &JsValue::from_str("caretPageIndex"),
+                    &JsValue::from_f64(page as f64),
+                )?;
+            }
+        }
+        let (page, kind) = render.map_or((JsValue::NULL, JsValue::NULL), |(page, kind)| {
+            (
+                JsValue::from_f64(page as f64),
+                JsValue::from_str(kind.as_str()),
+            )
+        });
         Reflect::set(result, &JsValue::from_str("editRenderedPageIndex"), &page)?;
         Reflect::set(result, &JsValue::from_str("editRenderKind"), &kind)?;
         Ok(())
@@ -9890,7 +9907,13 @@ impl OffscreenDocumentView {
         }
         {
             let renderer_ref = self.renderer.borrow();
-            Self::write_edit_render_metadata(&result, &renderer_ref)?;
+            Self::write_edit_render_metadata(
+                &result,
+                &renderer_ref,
+                caret_metrics
+                    .filter(|_| !preview_mode)
+                    .map(|caret| caret.absolute_top),
+            )?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
@@ -12565,7 +12588,13 @@ impl OffscreenDocumentView {
         self.write_merge_state(&result)?;
         {
             let renderer_ref = self.renderer.borrow();
-            Self::write_edit_render_metadata(&result, &renderer_ref)?;
+            Self::write_edit_render_metadata(
+                &result,
+                &renderer_ref,
+                caret_metrics
+                    .filter(|_| !preview_mode)
+                    .map(|caret| caret.absolute_top),
+            )?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
@@ -17403,7 +17432,13 @@ impl OffscreenDocumentView {
         {
             let renderer_ref = self.renderer.borrow();
             if trailing_join {
-                Self::write_edit_render_metadata(&result, &renderer_ref)?;
+                Self::write_edit_render_metadata(
+                    &result,
+                    &renderer_ref,
+                    caret_metrics
+                        .filter(|_| !preview_mode)
+                        .map(|caret| caret.absolute_top),
+                )?;
             }
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
