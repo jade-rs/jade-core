@@ -1,138 +1,79 @@
 use crate::{
     calc_result::CalcResult,
-    expressions::{
-        parser::{ArrayNode, Node},
-        token::Error,
-        types::CellReferenceIndex,
-    },
+    expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    functions::lookup_and_reference::array_node_to_calc_result,
     model::Model,
 };
 
-fn log_factorial(n: u64) -> f64 {
-    (1..=n).map(|i| (i as f64).ln()).sum()
-}
-
 impl<'a> Model<'a> {
-    // ── MULTINOMIAL ───────────────────────────────────────────────────────────
-
-    /// `=MULTINOMIAL(number1, [number2], ...)`
-    ///
-    /// Returns `(n1 + n2 + ... + nk)! / (n1! * n2! * ... * nk!)`.
-    /// All arguments must be non-negative integers (or numbers truncated to int).
     pub(crate) fn fn_multinomial(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<u64> = Vec::new();
+        const MAX_TOTAL: u32 = 170;
+        let mut total = 0;
+        let mut result = 1.0;
+        let mut invalid = false;
+        let mut accept = |model: &mut Self, value| {
+            let number = model.cast_to_number_no_bools(value, cell)?;
+            if !number.is_finite() || number < 0.0 || number.trunc() > f64::from(MAX_TOTAL - total)
+            {
+                invalid = true;
+            } else if !invalid {
+                let part = number as u32;
+                // Adding one group multiplies by C(total + part, part).
+                for step in 1..=part {
+                    result *= f64::from(total + step) / f64::from(step);
+                }
+                total += part;
+            }
+            Ok(())
+        };
 
+        // Coercion and cell errors take precedence over an invalid numeric domain.
         for arg in args {
             match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(v) => {
-                    if v < 0.0 {
-                        return CalcResult::new_error(
-                            Error::NUM,
-                            cell,
-                            "MULTINOMIAL requires non-negative values".to_string(),
-                        );
-                    }
-                    values.push(v.trunc() as u64);
-                }
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return CalcResult::new_error(
                             Error::VALUE,
                             cell,
-                            "Ranges are in different sheets".to_string(),
+                            "Ranges are in different sheets".into(),
                         );
                     }
                     for row in left.row..=right.row {
                         for column in left.column..=right.column {
-                            match self.evaluate_cell(
-                                crate::expressions::types::CellReferenceIndex {
-                                    sheet: left.sheet,
-                                    row,
-                                    column,
-                                },
-                            ) {
-                                CalcResult::Number(v) => {
-                                    if v < 0.0 {
-                                        return CalcResult::new_error(
-                                            Error::NUM,
-                                            cell,
-                                            "MULTINOMIAL requires non-negative values".to_string(),
-                                        );
-                                    }
-                                    values.push(v.trunc() as u64);
-                                }
-                                CalcResult::EmptyCell | CalcResult::EmptyArg => values.push(0),
-                                err @ CalcResult::Error { .. } => return err,
-                                _ => {
-                                    return CalcResult::new_error(
-                                        Error::VALUE,
-                                        cell,
-                                        "MULTINOMIAL requires numeric values".to_string(),
-                                    )
-                                }
+                            let value = self.evaluate_cell(CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            });
+                            if let Err(error) = accept(self, value) {
+                                return error;
                             }
                         }
                     }
                 }
-                CalcResult::Array(arr) => {
-                    for row in arr {
-                        for node in row {
-                            match node {
-                                ArrayNode::Number(v) => {
-                                    if v < 0.0 {
-                                        return CalcResult::new_error(
-                                            Error::NUM,
-                                            cell,
-                                            "MULTINOMIAL requires non-negative values".to_string(),
-                                        );
-                                    }
-                                    values.push(v.trunc() as u64);
-                                }
-                                ArrayNode::Empty => values.push(0),
-                                ArrayNode::Error(e) => {
-                                    return CalcResult::Error {
-                                        error: e,
-                                        origin: cell,
-                                        message: String::new(),
-                                    }
-                                }
-                                _ => {
-                                    return CalcResult::new_error(
-                                        Error::VALUE,
-                                        cell,
-                                        "MULTINOMIAL requires numeric values".to_string(),
-                                    )
-                                }
-                            }
+                CalcResult::Array(rows) => {
+                    for value in rows.into_iter().flatten() {
+                        if let Err(error) = accept(self, array_node_to_calc_result(&value, cell)) {
+                            return error;
                         }
                     }
                 }
-                CalcResult::EmptyCell | CalcResult::EmptyArg => values.push(0),
-                err @ CalcResult::Error { .. } => return err,
-                _ => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "MULTINOMIAL requires numeric values".to_string(),
-                    )
+                value => {
+                    if let Err(error) = accept(self, value) {
+                        return error;
+                    }
                 }
             }
         }
-
-        // Compute (sum)! / (n1! * n2! * ... * nk!) using f64 to handle large values.
-        // Use the log-factorial approach for numerical stability.
-        let sum: u64 = values.iter().sum();
-        let log_result = log_factorial(sum) - values.iter().map(|&v| log_factorial(v)).sum::<f64>();
-        let result = log_result.exp();
-        if !result.is_finite() {
+        if invalid {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "MULTINOMIAL: result overflow".to_string(),
+                "MULTINOMIAL requires non-negative arguments totaling at most 170".into(),
             );
         }
         CalcResult::Number(result.round())
