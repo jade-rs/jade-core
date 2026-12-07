@@ -17647,9 +17647,6 @@ where
         }) {
             self.unanchored_footnote_body_count = Some((Rc::downgrade(document), count));
         }
-        if cache.no_behind_text_objects {
-            self.restore_no_behind_text_objects(document, paragraph);
-        }
         // The other body paragraphs and every note body are unchanged, so the
         // surface enumeration only moves if the edited paragraph gained a note
         // reference or a text box.
@@ -17659,20 +17656,63 @@ where
         {
             self.footnote_surface_layout_document = Rc::downgrade(document);
         }
+        self.restore_edit_feature_cache(cache, document, &[paragraph]);
+    }
+
+    /// Reuse feature scans when the command proved that only the last one or
+    /// two top-level body paragraphs changed, with every other story unchanged.
+    /// The caller takes the cache before the edit and supplies the first changed
+    /// surface after it. Absolute auxiliary and note surface indices can shift
+    /// after adding or removing a paragraph and must be recomputed.
+    pub(crate) fn restore_trailing_body_edit_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        model: &WordDocument,
+        first: usize,
+    ) {
+        let end = model.paragraph_count();
+        let Some(document) = model.document.as_ref() else {
+            return;
+        };
+        if !matches!(end.checked_sub(first), Some(1 | 2))
+            || !(first..end).all(|index| model.is_top_level_body_paragraph_surface(index))
+        {
+            return;
+        }
+        let Some(paragraph) = model.paragraph(first) else {
+            return;
+        };
+        if first + 1 == end {
+            self.restore_edit_feature_cache(cache, document, &[paragraph]);
+        } else if let Some(last) = model.paragraph(first + 1) {
+            self.restore_edit_feature_cache(cache, document, &[paragraph, last]);
+        }
+    }
+
+    fn restore_edit_feature_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        document: &Rc<Document>,
+        paragraphs: &[&Paragraph],
+    ) {
+        if cache.no_behind_text_objects {
+            self.restore_no_behind_text_objects(document, paragraphs);
+        }
         let same_header_footers = cache.header_footer_epoch == self.header_footer_epoch;
         let no_comment_anchors = same_header_footers
             && cache.no_comment_anchors
-            && !Self::paragraph_contains_comment_anchors(paragraph);
-        // Only the edited paragraph changed: a negative answer survives if it
-        // has no deleted run now. A positive one survives if its witness story
-        // still holds one in the edited stories.
+            && !paragraphs
+                .iter()
+                .any(|paragraph| Self::paragraph_contains_comment_anchors(paragraph));
         let deleted_runs_witness = cache
             .deleted_runs_witness
             .filter(|witness| self.deleted_runs_witness_holds(document, witness));
         let no_deleted_runs = deleted_runs_witness.is_none()
             && same_header_footers
             && cache.no_deleted_runs
-            && !Self::paragraph_contains_deleted_runs(paragraph);
+            && !paragraphs
+                .iter()
+                .any(|paragraph| Self::paragraph_contains_deleted_runs(paragraph));
         if no_comment_anchors || no_deleted_runs || deleted_runs_witness.is_some() {
             self.last_document_comment_anchors = no_comment_anchors.then_some(false);
             self.last_document_deleted_runs = (no_deleted_runs || deleted_runs_witness.is_some())
@@ -17688,7 +17728,10 @@ where
                 .is_some_and(body_element_has_horizontal_float_wrap)
         });
         if witness.is_some()
-            || (cache.no_horizontal_float_wrap && !paragraph_has_horizontal_float_wrap(paragraph))
+            || (cache.no_horizontal_float_wrap
+                && !paragraphs
+                    .iter()
+                    .any(|paragraph| paragraph_has_horizontal_float_wrap(paragraph)))
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
@@ -57322,6 +57365,86 @@ mod tests {
             .unwrap();
         assert_eq!(renderer.comment_anchor_document_scans.get(), scans);
         assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+    }
+
+    #[test]
+    fn trailing_body_edit_cache_reuses_prefix_facts_and_checks_the_new_last_paragraph() {
+        let options = Options {
+            render_comments: true,
+            render_changes: true,
+            ..Options::default()
+        };
+        for has_comment in [false, true] {
+            let (mut renderer, _) = recording_renderer();
+            let mut document = doc_with_paragraph_texts(&["prefix", "tail"]);
+            document.body.as_mut().unwrap().elements[0]
+                .as_paragraph_mut()
+                .unwrap()
+                .runs[0]
+                .revision = Some(RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: None,
+                author: None,
+                date: None,
+                date_utc: None,
+                insertion: None,
+            });
+            let before = WordDocument::from_document(document.clone());
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(before.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(renderer.last_document_comment_anchors, Some(false));
+            assert_eq!(renderer.comment_anchor_document_scans.get(), 1);
+            let cache = renderer.local_text_edit_cache();
+            renderer.drop_document_cache();
+
+            let mut last = note_test_paragraph("", None);
+            if has_comment {
+                last.comment_markers.push(CommentMarker {
+                    id: "1".into(),
+                    position: 0,
+                });
+            }
+            document
+                .body
+                .as_mut()
+                .unwrap()
+                .elements
+                .push(BodyElement::from_paragraph(last));
+            let after = WordDocument::from_document(document);
+            renderer.restore_trailing_body_edit_cache(cache, &after, 1);
+            assert_eq!(
+                renderer.last_document_deleted_runs_witness,
+                Some(DeletedRunsWitness::Body(0))
+            );
+            assert_eq!(
+                renderer.last_document_comment_anchors,
+                (!has_comment).then_some(false)
+            );
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(after.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(renderer.document_has_comments, has_comment);
+            assert_eq!(
+                renderer.comment_anchor_document_scans.get(),
+                1 + usize::from(has_comment)
+            );
+            assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+        }
     }
 
     #[test]

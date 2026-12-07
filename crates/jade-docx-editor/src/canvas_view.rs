@@ -9745,6 +9745,8 @@ impl OffscreenDocumentView {
                     }
                     if let Some(index) = retained_paragraph {
                         renderer.restore_local_text_edit_cache(edit_cache, word_doc, index);
+                    } else if let Some(index) = trailing_join {
+                        renderer.restore_trailing_body_edit_cache(edit_cache, word_doc, index);
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     let prior_layout_page_limit = renderer.layout_page_limit();
@@ -12075,7 +12077,27 @@ impl OffscreenDocumentView {
             }
         };
 
-        // Drop the renderer's document cache before mutating.
+        let tail_edit_cache = {
+            let state = self.state.borrow();
+            let potentially_trailing = state.lazy_mode
+                && use_single_break_optimizations
+                && selection_before.is_collapsed()
+                && split_at_end
+                && !edited_paragraph_in_table
+                && !edited_paragraph_numbered;
+            let splits_final_body_paragraph = potentially_trailing
+                && state.word_doc.as_ref().is_some_and(|word_doc| {
+                    let last = word_doc
+                        .document
+                        .as_ref()
+                        .and_then(|document| document.body.as_ref())
+                        .and_then(|body| body.elements.last())
+                        .and_then(|element| element.as_paragraph());
+                    last.zip(word_doc.paragraph(edited_paragraph_index))
+                        .is_some_and(|(last, edited)| std::ptr::eq(last, edited))
+                });
+            splits_final_body_paragraph.then(|| self.renderer.borrow().local_text_edit_cache())
+        };
         let _document_cache = self.drop_renderer_document_cache();
 
         let (
@@ -12362,6 +12384,13 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
+                    if let Some(cache) = tail_edit_cache {
+                        renderer.restore_trailing_body_edit_cache(
+                            cache,
+                            word_doc,
+                            edited_paragraph_index,
+                        );
+                    }
                     // Use _rc variant to avoid cloning the document.
                     renderer.render_with_numbering_rc(
                         Rc::clone(document),
@@ -16947,6 +16976,11 @@ impl OffscreenDocumentView {
             )
             .map(|(merged, removed)| merged + removed);
 
+        let tail_edit_cache = (selected_object.is_none()
+            && selection_before.is_collapsed()
+            && (will_merge_with_previous || direction == DeleteDirection::Forward)
+            && self.state.borrow().lazy_mode)
+            .then(|| self.renderer.borrow().local_text_edit_cache());
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
 
@@ -17192,6 +17226,9 @@ impl OffscreenDocumentView {
                     };
                     // Use _rc variant to avoid cloning the document.
                     renderer.prepare_wrap_cache_capacity(word_doc);
+                    if let Some(cache) = tail_edit_cache.filter(|_| trailing_join) {
+                        renderer.restore_trailing_body_edit_cache(cache, word_doc, dirty_from);
+                    }
                     renderer.render_with_numbering_rc(
                         Rc::clone(document),
                         &options,
