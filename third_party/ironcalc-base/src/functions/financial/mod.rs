@@ -22,32 +22,26 @@ use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compu
 // See:
 // https://github.com/apache/openoffice/blob/c014b5f2b55cff8d4b0c952d5c16d62ecde09ca1/main/scaddins/source/analysis/financial.cxx
 
-fn is_less_than_one_year(start_date: i64, end_date: i64) -> Result<bool, String> {
-    let end = from_excel_date(end_date)?;
-    let start = from_excel_date(start_date)?;
-    if end_date - start_date < 365 {
-        return Ok(true);
+fn tbill_days(settlement: i64, maturity: i64) -> Option<f64> {
+    let end = from_excel_date(maturity).ok()?;
+    let minimum = i64::from(crate::date_system::minimum_serial());
+    let mut start = from_excel_date(settlement.max(minimum)).ok()?;
+    let days = maturity - settlement;
+    if days <= 0 {
+        return None;
     }
-    let end_year = end.year();
-    let start_year = start.year();
-    if end_year == start_year {
-        return Ok(true);
+    if settlement < minimum {
+        // Serial zero is the day before the 1900 date system's first day.
+        start = start.pred_opt()?;
     }
-    if end_year != start_year + 1 {
-        return Ok(false);
-    }
-    let start_month = start.month();
-    let end_month = end.month();
-    if end_month < start_month {
-        return Ok(true);
-    }
-    if end_month > start_month {
-        return Ok(false);
-    }
-    // we are one year later same month
-    let start_day = start.day();
-    let end_day = end.day();
-    Ok(end_day <= start_day)
+    let leap_day = (start.month(), start.day()) == (2, 29)
+        || (!crate::date_system::is_1904() && settlement == 60);
+    let (month, day) = if leap_day {
+        (3, 1)
+    } else {
+        (start.month(), start.day())
+    };
+    ((end.year(), end.month(), end.day()) <= (start.year() + 1, month, day)).then_some(days as f64)
 }
 
 fn compute_payment(
@@ -1378,60 +1372,54 @@ impl<'a> Model<'a> {
     // $$ v = p\times \left(1+\frac{y}{2}\right)\left(1+d_e\times\frac{y}{365}\right) $$
     // Together with the previous relation of $p$ and $v$ gives us a quadratic equation for $y$.
 
+    fn get_tbill_arguments(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<(f64, f64), CalcResult> {
+        if args.len() != 3 {
+            return Err(CalcResult::new_args_number_error(cell));
+        }
+        let settlement = self.get_number_no_bools(&args[0], cell)?;
+        let maturity = self.get_number_no_bools(&args[1], cell)?;
+        let quote = self.get_number_no_bools(&args[2], cell)?;
+        let valid_date = 0.0..=f64::from(crate::date_system::maximum_serial());
+        if !valid_date.contains(&settlement) || !valid_date.contains(&maturity) || quote <= 0.0 {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Dates must be in range and the quote must be positive".to_string(),
+            ));
+        }
+        let days = tbill_days(settlement as i64, maturity as i64).ok_or_else(|| {
+            CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Maturity must follow settlement by at most one year".to_string(),
+            )
+        })?;
+        Ok((days, quote))
+    }
+
     // TBILLEQ(settlement, maturity, discount)
     pub(crate) fn fn_tbilleq(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let (d_m, discount) = match self.get_tbill_arguments(args, cell) {
+            Ok(arguments) => arguments,
+            Err(error) => return error,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let discount = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
-            Ok(f) => f,
-            Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
-        };
-        if settlement > maturity {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "settlement should be <= maturity".to_string(),
-            );
-        }
-        if !less_than_one_year {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "maturity <= settlement + year".to_string(),
-            );
-        }
-        if discount <= 0.0 {
-            return CalcResult::new_error(Error::NUM, cell, "discount should be >0".to_string());
-        }
-        // days to maturity
-        let d_m = maturity - settlement;
         let result = if d_m < 183.0 {
             365.0 * discount / (360.0 - discount * d_m)
         } else {
-            // Equation here is:
-            // (1-days*rate/360)*(1+y/2)*(1+d_extra*y/year)=1
             let year = if d_m == 366.0 { 366.0 } else { 365.0 };
-            let d_extra = d_m - year / 2.0;
-            let alpha = 1.0 - d_m * discount / 360.0;
-            let beta = 0.5 + d_extra / year;
-            // ay^2+by+c=0
-            let a = d_extra * alpha / (year * 2.0);
-            let b = alpha * beta;
-            let c = alpha - 1.0;
-            (-b + (b * b - 4.0 * a * c).sqrt()) / (2.0 * a)
+            let fraction = d_m / year;
+            let price = 100.0 * (1.0 - d_m * discount / 360.0);
+            if price <= 0.0 {
+                return CalcResult::new_error(Error::NUM, cell, "Invalid bill price".to_string());
+            }
+            // Solve the semiannual yield equation using the per-100 bill price.
+            let term = 2.0 * fraction - 1.0;
+            let discriminant = fraction * fraction - term * (1.0 - 100.0 / price);
+            2.0 * (discriminant.sqrt() - fraction) / term
         };
         if result.is_infinite() {
             return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
@@ -1445,44 +1433,10 @@ impl<'a> Model<'a> {
 
     // TBILLPRICE(settlement, maturity, discount)
     pub(crate) fn fn_tbillprice(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let (d_m, discount) = match self.get_tbill_arguments(args, cell) {
+            Ok(arguments) => arguments,
+            Err(error) => return error,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let discount = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
-            Ok(f) => f,
-            Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
-        };
-        if settlement > maturity {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "settlement should be <= maturity".to_string(),
-            );
-        }
-        if !less_than_one_year {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "maturity <= settlement + year".to_string(),
-            );
-        }
-        if discount <= 0.0 {
-            return CalcResult::new_error(Error::NUM, cell, "discount should be >0".to_string());
-        }
-        // days to maturity
-        let d_m = maturity - settlement;
         let result = 100.0 * (1.0 - discount * d_m / 360.0);
         if result.is_infinite() {
             return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
@@ -1496,43 +1450,10 @@ impl<'a> Model<'a> {
 
     // TBILLYIELD(settlement, maturity, pr)
     pub(crate) fn fn_tbillyield(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let (days, pr) = match self.get_tbill_arguments(args, cell) {
+            Ok(arguments) => arguments,
+            Err(error) => return error,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let pr = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
-            Ok(f) => f,
-            Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
-        };
-        if settlement > maturity {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "settlement should be <= maturity".to_string(),
-            );
-        }
-        if !less_than_one_year {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "maturity <= settlement + year".to_string(),
-            );
-        }
-        if pr <= 0.0 {
-            return CalcResult::new_error(Error::NUM, cell, "discount should be >0".to_string());
-        }
-        let days = maturity - settlement;
         let result = (100.0 - pr) * 360.0 / (pr * days);
 
         CalcResult::Number(result)
