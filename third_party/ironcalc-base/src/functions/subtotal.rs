@@ -79,37 +79,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    // FIXME(TD): This is too much
-    fn cell_is_subtotal(&self, sheet_index: u32, row: i32, column: i32) -> bool {
-        let row_data = match self.workbook.worksheets[sheet_index as usize]
-            .sheet_data
-            .get(&row)
-        {
-            Some(r) => r,
-            None => return false,
-        };
-        let cell = match row_data.get(&column) {
-            Some(c) => c,
-            None => {
-                return false;
-            }
-        };
-
-        match cell.get_formula() {
-            Some(f) => {
-                let node = &self.parsed_formulas[sheet_index as usize][f as usize].0;
-                matches!(
-                    node,
-                    Node::FunctionKind {
-                        kind: Function::Subtotal,
-                        args: _
-                    }
-                )
-            }
-            None => false,
-        }
-    }
-
     fn subtotal_get_values(
         &mut self,
         args: &[Node],
@@ -173,7 +142,7 @@ impl<'a> Model<'a> {
                                     continue;
                                 }
                                 for column in column1..=column2 {
-                                    if self.cell_is_subtotal(left.sheet, row, column) {
+                                    if self.cell_is_aggregate(left.sheet, row, column) {
                                         continue;
                                     }
                                     match self.evaluate_cell(CellReferenceIndex {
@@ -434,7 +403,7 @@ impl<'a> Model<'a> {
                                     continue;
                                 }
                                 for column in column1..=column2 {
-                                    if self.cell_is_subtotal(left.sheet, row, column) {
+                                    if self.cell_is_aggregate(left.sheet, row, column) {
                                         continue;
                                     }
                                     match self.evaluate_cell(CellReferenceIndex {
@@ -527,7 +496,7 @@ impl<'a> Model<'a> {
                                     continue;
                                 }
                                 for column in column1..=column2 {
-                                    if self.cell_is_subtotal(left.sheet, row, column) {
+                                    if self.cell_is_aggregate(left.sheet, row, column) {
                                         continue;
                                     }
                                     if let CalcResult::Number(_) =
@@ -604,11 +573,11 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let mut result = 1.0;
-        for value in values {
-            result *= value;
-        }
-        CalcResult::Number(result)
+        CalcResult::Number(if values.is_empty() {
+            0.0
+        } else {
+            values.iter().product()
+        })
     }
 
     fn subtotal_max(
