@@ -1835,6 +1835,13 @@ fn windows_excel_lookup_shapes() {
     ));
 }
 
+#[test]
+fn windows_excel_db_criteria_shape() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-criteria-shape.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
