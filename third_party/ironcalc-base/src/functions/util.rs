@@ -184,7 +184,11 @@ fn parse_criteria_number(text: &str, locale: &Locale) -> Option<f64> {
     })
 }
 
-fn result_is_equal_to_number(calc_result: &CalcResult, target: f64, locale: &Locale) -> bool {
+pub(super) fn result_is_equal_to_number(
+    calc_result: &CalcResult,
+    target: f64,
+    locale: &Locale,
+) -> bool {
     let value = match calc_result {
         CalcResult::Number(value) => *value,
         CalcResult::String(text) => match parse_criteria_number(text, locale) {
@@ -196,7 +200,7 @@ fn result_is_equal_to_number(calc_result: &CalcResult, target: f64, locale: &Loc
     compare_criteria_numbers(value, target) == Some(Ordering::Equal)
 }
 
-fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
+pub(super) fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
     !matches!(calc_result, CalcResult::Number(value)
         if compare_criteria_numbers(*value, target) == Some(Ordering::Equal))
 }
