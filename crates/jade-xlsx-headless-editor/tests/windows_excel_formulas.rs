@@ -1765,6 +1765,13 @@ fn windows_excel_normal_confidence() {
     ));
 }
 
+#[test]
+fn windows_excel_address_sheet_quotes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-sheet-quotes.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
