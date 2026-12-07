@@ -1316,6 +1316,13 @@ fn windows_excel_yearfrac_text_epoch() {
     ));
 }
 
+#[test]
+fn windows_excel_gamma_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-tails.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
