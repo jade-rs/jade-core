@@ -1,4 +1,4 @@
-use super::matrix::matrix_number;
+use super::matrix::matrix_numbers;
 use crate::{
     calc_result::CalcResult,
     expressions::{
@@ -32,6 +32,16 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
+        // Excel validates both arrays before checking their dimensions.
+        let a_num = match matrix_numbers(&a, cell) {
+            Ok(numbers) => numbers,
+            Err(error) => return error,
+        };
+        let b_num = match matrix_numbers(&b, cell) {
+            Ok(numbers) => numbers,
+            Err(error) => return error,
+        };
+
         if a.is_empty() || a[0].is_empty() || b.is_empty() || b[0].is_empty() {
             return CalcResult::new_error(
                 Error::VALUE,
@@ -53,52 +63,29 @@ impl<'a> Model<'a> {
             );
         }
 
-        // Pre-coerce both matrices so we fail fast and avoid repeated work.
-        let mut a_num = vec![vec![0.0f64; k]; m];
-        for i in 0..m {
-            if a[i].len() != k {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "MMULT array1 is not rectangular".to_string(),
-                );
-            }
-            for j in 0..k {
-                match matrix_number(&a[i][j], cell) {
-                    Ok(v) => a_num[i][j] = v,
-                    Err(e) => return e,
-                }
-            }
+        if a.iter().any(|row| row.len() != k) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "MMULT array1 is not rectangular".to_string(),
+            );
         }
-
-        let mut b_num = vec![vec![0.0f64; n]; k];
-        for i in 0..k {
-            if b[i].len() != n {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "MMULT array2 is not rectangular".to_string(),
-                );
-            }
-            for j in 0..n {
-                match matrix_number(&b[i][j], cell) {
-                    Ok(v) => b_num[i][j] = v,
-                    Err(e) => return e,
-                }
-            }
+        if b.iter().any(|row| row.len() != n) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "MMULT array2 is not rectangular".to_string(),
+            );
         }
 
         let mut result: Vec<Vec<ArrayNode>> = Vec::with_capacity(m);
         // Classic matrix multiplication: C[i][j] = sum over p of A[i][p] * B[p][j].
-        // Clippy can't see that i and j each address both matrices in the inner
-        // loop, so named indices stay clearer than iterator combinators here.
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..m {
+        for a_row in a_num.chunks_exact(k) {
             let mut row = Vec::with_capacity(n);
             for j in 0..n {
                 let mut s = 0.0f64;
-                for p in 0..k {
-                    s += a_num[i][p] * b_num[p][j];
+                for (p, a_entry) in a_row.iter().enumerate() {
+                    s += a_entry * b_num[p * n + j];
                 }
                 if s.is_infinite() || s.is_nan() {
                     return CalcResult::new_error(
