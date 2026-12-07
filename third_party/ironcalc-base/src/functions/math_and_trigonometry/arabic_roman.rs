@@ -159,80 +159,64 @@ fn to_roman_with_form(n: u32, form: i32) -> Result<String, String> {
 }
 
 impl<'a> Model<'a> {
-    fn roman_scalar_argument(&mut self, arg: &Node, cell: CellReferenceIndex) -> CalcResult {
-        match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
-            CalcResult::Range { .. } | CalcResult::Array(_) => CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Expected a scalar Roman numeral argument".into(),
-            ),
-            value => value,
-        }
-    }
-
     pub(crate) fn fn_roman(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() || args.len() > 2 {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let number = self.roman_scalar_argument(&args[0], cell);
-        let number = match self.cast_to_number(number, cell) {
-            Ok(number) => number.trunc(),
-            Err(error) => return error,
-        };
-        let form = args.get(1).map_or(CalcResult::EmptyArg, |arg| {
-            self.roman_scalar_argument(arg, cell)
-        });
-        let form = match form {
-            CalcResult::Boolean(true) => 0,
-            CalcResult::Boolean(false) => 4,
-            value => match self.cast_to_number(value, cell) {
-                Ok(value) => value.trunc() as i32,
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let number = match model.cast_to_number(values[0].clone(), cell) {
+                Ok(number) => number.trunc(),
                 Err(error) => return error,
-            },
-        };
+            };
+            let form = match values.get(1) {
+                None | Some(CalcResult::Boolean(true)) => 0,
+                Some(CalcResult::Boolean(false)) => 4,
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                    Ok(value) => value.trunc() as i32,
+                    Err(error) => return error,
+                },
+            };
 
-        if !(0.0..=3999.0).contains(&number) || !(0..=4).contains(&form) {
-            return CalcResult::new_error(Error::VALUE, cell, "Invalid ROMAN arguments".into());
-        }
-        if number == 0.0 {
-            return CalcResult::String(String::new());
-        }
-
-        let roman_numeral = match to_roman_with_form(number as u32, form) {
-            Ok(s) => s,
-            Err(e) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: format!("Could not convert to Roman numeral: {e}"),
-                }
+            if !(0.0..=3999.0).contains(&number) || !(0..=4).contains(&form) {
+                return CalcResult::new_error(Error::VALUE, cell, "Invalid ROMAN arguments".into());
             }
-        };
-        CalcResult::String(roman_numeral)
+            if number == 0.0 {
+                return CalcResult::String(String::new());
+            }
+
+            match to_roman_with_form(number as u32, form) {
+                Ok(roman_numeral) => CalcResult::String(roman_numeral),
+                Err(error) => CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    format!("Could not convert to Roman numeral: {error}"),
+                ),
+            }
+        })
     }
 
     pub(crate) fn fn_arabic(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = self.roman_scalar_argument(&args[0], cell);
-        let roman_numeral = match value {
-            CalcResult::String(text) => text,
-            CalcResult::EmptyCell => return CalcResult::Number(0.0),
-            error @ CalcResult::Error { .. } => return error,
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Argument must be a text string".into(),
-                );
+        self.map_scalar_arguments_with_references(args, cell, true, |_, values, _| {
+            let roman_numeral = match &values[0] {
+                CalcResult::String(text) => text,
+                CalcResult::EmptyCell => return CalcResult::Number(0.0),
+                error @ CalcResult::Error { .. } => return error.clone(),
+                _ => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Argument must be a text string".into(),
+                    );
+                }
+            };
+            match from_roman(roman_numeral) {
+                Ok(value) => CalcResult::Number(f64::from(value)),
+                Err(error) => CalcResult::new_error(error, cell, "Invalid Roman numeral".into()),
             }
-        };
-        match from_roman(&roman_numeral) {
-            Ok(value) => CalcResult::Number(f64::from(value)),
-            Err(error) => CalcResult::new_error(error, cell, "Invalid Roman numeral".into()),
-        }
+        })
     }
 }
