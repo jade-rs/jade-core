@@ -12,18 +12,30 @@ use super::transcendental::{bessel_i, bessel_j, bessel_k, bessel_y};
 // Notice that the parameters for Bessel functions in Excel and here have inverted order
 // EXCEL_BESSEL(x, n) => bessel(n, x)
 
+fn oscillatory_bessel_x_limit(order: i32) -> f64 {
+    use std::f64::consts::FRAC_PI_4;
+
+    const PHASE_LIMIT: f64 = 134_217_727.0;
+    let phase_shift = if order == 1 {
+        3.0 * FRAC_PI_4
+    } else {
+        FRAC_PI_4
+    };
+    PHASE_LIMIT + phase_shift
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_besseli(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.bessel_arguments(args, cell, bessel_i)
+        self.bessel_arguments(args, cell, bessel_i, |_| f64::INFINITY)
     }
     pub(crate) fn fn_besselj(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.bessel_arguments(args, cell, bessel_j)
+        self.bessel_arguments(args, cell, bessel_j, oscillatory_bessel_x_limit)
     }
     pub(crate) fn fn_besselk(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.bessel_arguments(args, cell, bessel_k)
+        self.bessel_arguments(args, cell, bessel_k, |_| f64::INFINITY)
     }
     pub(crate) fn fn_bessely(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.bessel_arguments(args, cell, bessel_y)
+        self.bessel_arguments(args, cell, bessel_y, oscillatory_bessel_x_limit)
     }
 
     fn bessel_arguments(
@@ -31,6 +43,7 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
         function: fn(i32, f64) -> f64,
+        x_limit: fn(i32) -> f64,
     ) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
@@ -44,11 +57,15 @@ impl<'a> Model<'a> {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            if !x.is_finite() || !order.is_finite() || order < 0.0 {
+            let truncated_order = order.trunc() as i32;
+            if !x.is_finite()
+                || !order.is_finite()
+                || order < 0.0
+                || x.abs() > x_limit(truncated_order)
+            {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid Bessel parameter".into());
             }
-            // Retain the existing order truncation and numerical routines.
-            let result = function(order.trunc() as i32, x);
+            let result = function(truncated_order, x);
             if result.is_finite() {
                 CalcResult::Number(result)
             } else {

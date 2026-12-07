@@ -1580,6 +1580,13 @@ fn windows_excel_error_function_precision() {
     ));
 }
 
+#[test]
+fn windows_excel_bessel_phase_limit() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bessel-phase-limit.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
