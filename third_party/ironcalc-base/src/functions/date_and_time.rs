@@ -136,6 +136,20 @@ fn serial_weekday(serial: i64) -> usize {
     (serial + offset).rem_euclid(7) as usize
 }
 
+fn iso_week_number(serial: i64) -> Result<f64, Error> {
+    if !is_valid_calendar_serial(serial) {
+        return Err(Error::NUM);
+    }
+    let date = if !crate::date_system::is_1904() && serial < 61 {
+        // ISO week boundaries follow the weekday sequence that includes serial 60.
+        let january_first = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).ok_or(Error::NUM)?;
+        january_first + chrono::Duration::days(serial - 2)
+    } else {
+        from_excel_date(serial).map_err(|_| Error::NUM)?
+    };
+    Ok(f64::from(date.iso_week().week()))
+}
+
 /// Maps a Monday-based weekday index to the requested WEEKDAY numbering.
 fn weekday_number(weekday: usize, return_type: i32) -> Result<f64, Error> {
     let num = match return_type {
@@ -1607,9 +1621,8 @@ impl<'a> Model<'a> {
                 }
                 Err(s) => return s,
             };
-            let date = match model.excel_date(serial, cell) {
-                Ok(d) => d,
-                Err(e) => return e,
+            let Some((year, _, _)) = excel_serial_to_ymd(serial) else {
+                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             };
             let return_type = if args.len() == 2 {
                 match model.cast_to_number(values[1].clone(), cell) {
@@ -1627,18 +1640,17 @@ impl<'a> Model<'a> {
                 1
             };
             if return_type == 21 {
-                let w = date.iso_week().week();
-                return CalcResult::Number(w as f64);
+                return match iso_week_number(serial) {
+                    Ok(week) => CalcResult::Number(week),
+                    Err(error) => {
+                        CalcResult::new_error(error, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
+                    }
+                };
             }
             let start_offset = match return_type {
-                1 => chrono::Weekday::Sun,
-                2 | 11 => chrono::Weekday::Mon,
-                12 => chrono::Weekday::Tue,
-                13 => chrono::Weekday::Wed,
-                14 => chrono::Weekday::Thu,
-                15 => chrono::Weekday::Fri,
-                16 => chrono::Weekday::Sat,
-                17 => chrono::Weekday::Sun,
+                1 => 6,
+                2 => 0,
+                11..=17 => i64::from(return_type - 11),
                 _ => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1647,20 +1659,18 @@ impl<'a> Model<'a> {
                     )
                 }
             };
-            let mut first = match chrono::NaiveDate::from_ymd_opt(date.year(), 1, 1) {
-                Some(d) => d,
-                None => {
+            let first = match date_to_serial_number(1, 1, year) {
+                Ok(value) => i64::from(value),
+                Err(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
                         cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.to_string(),
-                    );
+                        DATE_OUT_OF_RANGE_MESSAGE.into(),
+                    )
                 }
             };
-            while first.weekday() != start_offset {
-                first -= chrono::Duration::days(1);
-            }
-            let week = (date - first).num_days() / 7 + 1;
+            let offset = (serial_weekday(first) as i64 - start_offset).rem_euclid(7);
+            let week = (serial - first + offset).div_euclid(7) + 1;
             CalcResult::Number(week as f64)
         })
     }
@@ -1671,8 +1681,10 @@ impl<'a> Model<'a> {
         }
         // Broadcasts element-wise over a range/array date argument.
         self.apply_number_unary(&args[0], cell, |serial| {
-            let date = from_excel_date(serial.floor() as i64).map_err(|_| Error::NUM)?;
-            Ok(date.iso_week().week() as f64)
+            if !serial.is_finite() {
+                return Err(Error::NUM);
+            }
+            iso_week_number(serial.floor() as i64)
         })
     }
 
