@@ -56287,13 +56287,24 @@ mod tests {
     #[test]
     fn final_text_join_band_requires_recorded_visible_paragraph_marks() {
         let model = WordDocument::from_document(doc_with_paragraph_texts(&["Retained text", ""]));
-        let document = model.document.as_deref().unwrap();
-        let options = Options::default();
+        let document = model.document.as_ref().unwrap();
+        let options = Options {
+            render_changes: true,
+            ..Options::default()
+        };
         let (host, _) = PerPageRecordingHost::new(1);
         let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
-        renderer.set_band_redraw_enabled(false);
-        renderer.render(document, &options).unwrap();
         renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(Rc::clone(document), &options, None, None, None, None)
+            .unwrap();
+        assert!(renderer.trailing_join_band_candidate(&model, 0).is_some());
+        {
+            let mut cache = renderer.paragraph_layout_cache.borrow_mut();
+            let mut layout = cache.get_entry(0).unwrap().clone();
+            layout.control_mark_fonts = None;
+            cache.insert(0, layout);
+        }
         assert!(renderer.trailing_join_band_candidate(&model, 0).is_none());
     }
 
