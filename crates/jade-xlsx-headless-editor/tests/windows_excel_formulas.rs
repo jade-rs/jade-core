@@ -832,6 +832,20 @@ fn windows_excel_tbill_negative_price() {
     ));
 }
 
+#[test]
+fn windows_excel_vdb_schedule() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-schedule.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_options() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-options.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

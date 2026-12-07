@@ -17,57 +17,38 @@ use super::accrint::acc_days_between;
 // See https://github.com/fsprojects/ExcelFinancialFunctions
 // ---------------------------------------------------------------------------
 
-// `totalDepr`: cumulative depreciation between period 0 and `period`.
-//
-// Walks the declining-balance schedule one (integer) period at a time,
-// optionally switching to straight line when that yields a larger amount,
-// and prorates the contribution of the period that contains the fractional
-// part of `period`.
-fn vdb_total_depr(
+fn vdb_schedule(
     cost: f64,
     salvage: f64,
     life: f64,
     period: f64,
-    factor: f64,
+    rate: f64,
     straight_line: bool,
-) -> f64 {
-    let frac = period - period.trunc();
-    let int_period = period.trunc() as i64;
-    let int_life = life.trunc() as i64;
-
-    let ddb_formula = |tot: f64| ((cost - tot) * (factor / life)).min(cost - salvage - tot);
-    let sln_formula = |tot: f64, a_period: f64| (cost - tot - salvage) / (life - a_period);
-
-    let mut tot_depr = 0.0;
-    let mut per = 0.0_f64;
-    loop {
-        let ddb_depr = ddb_formula(tot_depr);
-        let sln_depr = sln_formula(tot_depr, per);
-        let is_sln = straight_line && ddb_depr < sln_depr;
-        let depr = if is_sln { sln_depr } else { ddb_depr };
-        let new_total = tot_depr + depr;
-
-        if int_period == 0 {
-            return new_total * frac;
-        } else if per.trunc() as i64 == int_period - 1 {
-            let ddb_next = ddb_formula(new_total);
-            let sln_next = sln_formula(new_total, per + 1.0);
-            let is_sln_next = straight_line && ddb_next < sln_next;
-            let depr_next = if is_sln_next {
-                if int_period == int_life {
-                    0.0
-                } else {
-                    sln_next
-                }
-            } else {
-                ddb_next
-            };
-            return new_total + depr_next * frac;
-        } else {
-            tot_depr = new_total;
-            per += 1.0;
+) -> (f64, f64) {
+    let mut book_value = cost;
+    let mut total = 0.0;
+    for index in 0..period.ceil() as i64 {
+        let start = index as f64;
+        let remaining = book_value - salvage;
+        if remaining <= 0.0 {
+            break;
         }
+
+        let declining = book_value * rate;
+        let linear = remaining / (life - start);
+        let depreciation = if straight_line && linear > declining {
+            linear
+        } else {
+            declining.min(remaining)
+        };
+        if depreciation == 0.0 {
+            break;
+        }
+        let amount = depreciation * (period - start).min(1.0);
+        book_value -= amount;
+        total += amount;
     }
+    (book_value, total)
 }
 
 fn vdb_depr_between(
@@ -79,8 +60,44 @@ fn vdb_depr_between(
     factor: f64,
     straight_line: bool,
 ) -> f64 {
-    vdb_total_depr(cost, salvage, life, end_period, factor, straight_line)
-        - vdb_total_depr(cost, salvage, life, start_period, factor, straight_line)
+    if cost < salvage {
+        return if straight_line {
+            (cost - salvage) * (end_period.min(1.0) - start_period.min(1.0))
+        } else {
+            0.0
+        };
+    }
+
+    let rate = (factor / life).min(1.0);
+    if !straight_line {
+        let (_, previous) = vdb_schedule(cost, salvage, life, start_period, rate, false);
+        let (_, through_end) = vdb_schedule(cost, salvage, life, end_period, rate, false);
+        return through_end - previous;
+    }
+
+    // The fractional part of the starting period precedes whole periods in the prefix.
+    // This can change the book value and remaining life at the straight-line switch.
+    let whole_periods = start_period.floor();
+    let fraction = start_period - whole_periods;
+    let initial_rate = (cost * rate).max((cost - salvage) / life);
+    let initial_depreciation = (initial_rate * fraction).min(cost - salvage);
+    let (book_at_start, _) = vdb_schedule(
+        cost - initial_depreciation,
+        salvage,
+        life - fraction,
+        whole_periods,
+        rate,
+        true,
+    );
+    let (_, depreciation) = vdb_schedule(
+        book_at_start,
+        salvage,
+        life - start_period,
+        end_period - start_period,
+        rate,
+        true,
+    );
+    depreciation
 }
 
 // `db`: fixed-declining-balance depreciation for a single `period`.
@@ -372,8 +389,8 @@ impl<'a> Model<'a> {
         };
         // no_switch defaults to FALSE => switch to straight line.
         let no_switch = if arg_count > 6 {
-            match self.get_number(&args[6], cell) {
-                Ok(f) => f != 0.0,
+            match self.get_boolean(&args[6], cell) {
+                Ok(value) => value,
                 Err(s) => return s,
             }
         } else {
@@ -381,19 +398,20 @@ impl<'a> Model<'a> {
         };
         if cost < 0.0
             || salvage < 0.0
-            || life <= 0.0
-            || factor <= 0.0
+            || life < 0.0
+            || factor < 0.0
             || start_period < 0.0
             || start_period > life
             || end_period > life
             || start_period > end_period
-            || end_period <= 0.0
         {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         }
-        // When switching to straight line, life, start and end cannot all coincide.
-        if !no_switch && life == start_period && start_period == end_period {
-            return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
+        if life == 0.0 {
+            return CalcResult::new_error(Error::DIV, cell, "Zero useful life".to_string());
+        }
+        if start_period == end_period {
+            return CalcResult::Number(0.0);
         }
         let straight_line = !no_switch;
         let result = vdb_depr_between(
