@@ -127,6 +127,24 @@ fn binomial_interval(dist: &Binomial, n: u64, p: f64, lower: u64, upper: u64) ->
 const BINOMIAL_TRIAL_LIMIT: f64 = i32::MAX as f64;
 
 impl<'a> Model<'a> {
+    fn get_binomial_trials(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, cell);
+        let is_text = matches!(value, CalcResult::String(_));
+        let trials = self.cast_to_number(value, cell)?;
+        if is_text && !trials.is_finite() {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting finite trial count text".into(),
+            ));
+        }
+        Ok(trials)
+    }
+
     pub(crate) fn fn_binom_dist(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
@@ -139,7 +157,7 @@ impl<'a> Model<'a> {
         };
 
         // trials
-        let trials = match self.get_number(&args[1], cell) {
+        let trials = match self.get_binomial_trials(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -226,7 +244,7 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_number(&args[0], cell) {
+        let trials = match self.get_binomial_trials(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -309,7 +327,7 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_number(&args[0], cell) {
+        let trials = match self.get_binomial_trials(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -326,8 +344,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if trials < 0.0
-            || trials >= BINOMIAL_TRIAL_LIMIT
+        if !(0.0..BINOMIAL_TRIAL_LIMIT).contains(&trials)
             || p.is_nan()
             || p <= 0.0
             || p >= 1.0
