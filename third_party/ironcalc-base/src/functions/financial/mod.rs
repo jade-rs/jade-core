@@ -203,14 +203,14 @@ fn compute_ppmt(
 impl<'a> Model<'a> {
     fn get_array_of_numbers_generic(
         &mut self,
-        arg: &Node,
+        value: CalcResult,
         cell: &CellReferenceIndex,
         accept_number_node: bool,
         handle_empty_cell: impl Fn() -> Result<Option<f64>, CalcResult>,
         handle_non_number_cell: impl Fn() -> Result<Option<f64>, CalcResult>,
     ) -> Result<Vec<f64>, CalcResult> {
         let mut values = Vec::new();
-        match self.evaluate_node_in_context(arg, *cell) {
+        match value {
             CalcResult::Number(value) if accept_number_node => values.push(value),
             CalcResult::Number(_) => {
                 return Err(CalcResult::new_error(
@@ -319,8 +319,9 @@ impl<'a> Model<'a> {
         arg: &Node,
         cell: &CellReferenceIndex,
     ) -> Result<Vec<f64>, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, *cell);
         self.get_array_of_numbers_generic(
-            arg,
+            value,
             cell,
             true,        // accept_number_node
             || Ok(None), // Ignore empty cells
@@ -334,8 +335,9 @@ impl<'a> Model<'a> {
         cell: &CellReferenceIndex,
         error: Error,
     ) -> Result<Vec<f64>, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, *cell);
         self.get_array_of_numbers_generic(
-            arg,
+            value,
             cell,
             true, // accept_number_node
             || {
@@ -360,8 +362,9 @@ impl<'a> Model<'a> {
         arg: &Node,
         cell: &CellReferenceIndex,
     ) -> Result<Vec<f64>, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, *cell);
         self.get_array_of_numbers_generic(
-            arg,
+            value,
             cell,
             false,            // Do not accept a single number node
             || Ok(Some(0.0)), // Treat empty cells as zero
@@ -778,75 +781,58 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+            Ok(rate) => rate,
+            Err(error) => return error,
         };
-        let mut values = Vec::new();
+
+        // Scalar coercion errors take precedence over errors inside ranges and arrays.
+        let mut cash_flows = Vec::with_capacity(arg_count - 1);
         for arg in &args[1..] {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => values.push(value),
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    let row1 = left.row;
-                    let mut row2 = right.row;
-                    let column1 = left.column;
-                    let mut column2 = right.column;
-                    if row1 == 1 && row2 == LAST_ROW {
-                        row2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_row,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    if column1 == 1 && column2 == LAST_COLUMN {
-                        column2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_column,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    for row in row1..row2 + 1 {
-                        for column in column1..(column2 + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    values.push(value);
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
+            let value = self.evaluate_node_with_reference(arg, cell);
+            let value = match value {
+                CalcResult::String(_) | CalcResult::Boolean(_) | CalcResult::EmptyArg => {
+                    match self.cast_to_number(value, cell) {
+                        Ok(value) => CalcResult::Number(value),
+                        Err(error) => return error,
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
+                value => value,
             };
+            cash_flows.push(value);
+        }
+
+        let mut values = Vec::new();
+        for value in cash_flows {
+            match value {
+                CalcResult::Number(value) => values.push(value),
+                CalcResult::Range { .. } | CalcResult::Array(_) => {
+                    match self.get_array_of_numbers_generic(
+                        value,
+                        &cell,
+                        true,
+                        || Ok(None),
+                        || Ok(None),
+                    ) {
+                        Ok(numbers) => values.extend(numbers),
+                        Err(error) => return error,
+                    }
+                }
+                _ => {}
+            }
+        }
+        if rate == -1.0 {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "A rate of -100% makes the discount factor zero".to_string(),
+            );
         }
         match compute_npv(rate, &values) {
-            Ok(f) => CalcResult::Number(f),
+            Ok(value) if value.is_finite() => CalcResult::Number(value),
+            Ok(_) => {
+                CalcResult::new_error(Error::NUM, cell, "NPV result is not finite".to_string())
+            }
             Err(error) => CalcResult::new_error(error.0, cell, error.1),
         }
     }

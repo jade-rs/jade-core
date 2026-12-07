@@ -679,8 +679,21 @@ fn windows_excel_groupby_sort_vectors() {
 #[test]
 fn windows_excel_regression_cse_options() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-regression-options.xlsx");
+    compare_cse_formulas(bytes, 2..=33, 3);
+}
+
+#[test]
+fn windows_excel_npv_cse() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-npv-cse.xlsx");
+    compare_cse_formulas(bytes, 2..=4, 5);
+}
+fn compare_cse_formulas(
+    bytes: &[u8],
+    rows: std::ops::RangeInclusive<usize>,
+    scalar_formulas: usize,
+) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel CSE capture");
-    let expected: Vec<_> = (2..=33)
+    let expected: Vec<_> = rows
         .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
         .collect();
     let formulas = workbook.workbook().sheets[0].array_formulas.clone();
@@ -694,7 +707,10 @@ fn windows_excel_regression_cse_options() {
         .recalculate()
         .expect("recalculate Excel CSE formulas");
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
-    assert_eq!(summary.refreshed + summary.unchanged, expected.len() + 3);
+    assert_eq!(
+        summary.refreshed + summary.unchanged,
+        expected.len() + scalar_formulas
+    );
     let reopened = compare_exported_formula_results(&workbook, &expected, 'B', |_| 0.0);
     assert_eq!(reopened.workbook().sheets[0].array_formulas, formulas);
 }
@@ -941,6 +957,20 @@ fn windows_excel_seriessum_controls() {
 fn windows_excel_seriessum_order() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-seriessum-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_npv() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-npv.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_npv_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-npv-overflow.xlsx"
     ));
 }
 
