@@ -2216,6 +2216,13 @@ fn windows_excel_sorted_subtotal() {
     ));
 }
 
+#[test]
+fn windows_excel_binomial_numeric_trials() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binomial-numeric-trials.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
