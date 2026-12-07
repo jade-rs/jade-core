@@ -9814,6 +9814,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut picture_tab_end_spaces = None;
+    let mut blank_picture_line: Option<usize> = None;
     let mut keep_picture_tab_spaces_on_wrap = false;
     let mut split_right_picture_tab_field = false;
     let mut signed_picture_field_before_tab = false;
@@ -10424,17 +10425,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         && (negative_right_indent || picture_field_has_break)
                         && fitting_width.is_some()
                         && !paragraph_style.tab_stops.is_empty()
-                        && {
-                            let (stop, alignment, _) = find_next_tab_stop(
-                                paragraph_style,
-                                frame_base_x,
-                                target_x,
-                                &paragraph_style.tab_stops,
-                            );
-                            alignment == TabAlignment::Left
-                                && stop >= line_origin + current_available
-                                && paragraph_style.is_authored_tab_target(frame_base_x, stop)
-                        };
+                        && (picture_field_has_break
+                            && paragraph_style
+                                .tab_stops
+                                .iter()
+                                .any(|stop| stop.alignment == TabAlignment::Center)
+                            || {
+                                let (stop, alignment, _) = find_next_tab_stop(
+                                    paragraph_style,
+                                    frame_base_x,
+                                    target_x,
+                                    &paragraph_style.tab_stops,
+                                );
+                                alignment == TabAlignment::Left
+                                    && stop >= line_origin + current_available
+                                    && paragraph_style.is_authored_tab_target(frame_base_x, stop)
+                            });
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -10722,6 +10728,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     {
                         gap_end = field_start;
                         desired_width = field_start - line_origin;
+                    }
+                }
+                if let Some(index) = blank_picture_line.take().filter(|&index| {
+                    picture_field_successor
+                        && authored_stop
+                        && alignment == TabAlignment::Center
+                        && lines.len() == index + 2
+                        && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
+                        && gap_end + visible_segment_width
+                            <= line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                }) {
+                    if let Some(tab) = lines[index].tab_stops.last_mut() {
+                        tab.wraps_authored_picture_field = true;
                     }
                 }
                 let gap_width = (desired_width - previous_width).max(0.0);
@@ -11304,11 +11323,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 {
                     if let Some(tab) = current_line_tab_stops.last_mut().filter(|_| {
                         wraps_picture_tab_thin_space
-                            && paragraph_style.right_indent > f64::EPSILON
                             && picture_tab_end_spaces
                                 .is_some_and(|(_, _, before_break)| before_break)
                     }) {
-                        tab.wraps_authored_picture_field = true;
+                        if paragraph_style.right_indent > f64::EPSILON {
+                            tab.wraps_authored_picture_field = true;
+                        } else {
+                            blank_picture_line = Some(lines.len());
+                        }
                     }
                     if !buffer.is_empty() {
                         let segment_text = std::mem::take(&mut buffer);
@@ -13277,10 +13299,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                     prefix.break_before_authored_tab = measured_object
                         && prefix.trims_space_at_paragraph_end
                         && !prefix.ends_at_tab
-                        && paragraph_style
-                            .tab_stops
-                            .iter()
-                            .any(|stop| stop.alignment == TabAlignment::Left)
+                        && paragraph_style.tab_stops.iter().any(|stop| {
+                            matches!(stop.alignment, TabAlignment::Left | TabAlignment::Center)
+                        })
                         && paragraph_style
                             .positional_tabs
                             .as_ref()
