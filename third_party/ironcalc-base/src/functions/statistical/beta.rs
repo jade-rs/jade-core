@@ -15,6 +15,12 @@ fn beta_cumulative(distribution: &Beta, x: f64) -> f64 {
         x.powf(a)
     } else if a == b && x == 0.5 {
         0.5
+    } else if a == b && symmetric_beta_has_bounded_sum(a) {
+        if x <= 0.5 {
+            beta_symmetric_lower(distribution, x)
+        } else {
+            1.0 - beta_symmetric_lower(distribution, 1.0 - x)
+        }
     } else if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && x <= 0.01 && b * x <= 0.5 {
         beta_tail(a, b, x)
     } else {
@@ -62,6 +68,63 @@ fn beta_density(distribution: &Beta, x: f64) -> f64 {
     distribution.pdf(x)
 }
 
+fn symmetric_beta_has_bounded_sum(shape: f64) -> bool {
+    // Keep the direct binomial tail bounded for very concentrated samples.
+    (32.0..=10_000_000.0).contains(&shape) && shape.fract() == 0.0
+}
+
+fn beta_symmetric_lower(distribution: &Beta, x: f64) -> f64 {
+    if x == 0.5 {
+        return 0.5;
+    }
+    let shape = distribution.shape_a();
+    // For integer shapes I_x(a,a) is the binomial upper tail on 2a-1 draws.
+    // The first mass is x/a times the stable beta density.
+    let base = beta_density(distribution, x) * (x / shape);
+    if base == 0.0 {
+        return 0.0;
+    }
+    let shape = shape as u64;
+    let draws = 2 * shape - 1;
+    let odds = x / (1.0 - x);
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut rounding = 0.0;
+    for count in shape..draws {
+        // Evaluate ratios close to one as a relative decrement so
+        // rounding in the odds does not accumulate near the center.
+        let relative = ((draws + 1) as f64 * (x - 0.5) - (count + 1 - shape) as f64)
+            / ((count + 1) as f64 * (1.0 - x));
+        if relative >= -0.25 {
+            term = relative.mul_add(term, term);
+        } else {
+            term *= odds * ((draws - count) as f64 / (count + 1) as f64);
+        }
+        if term <= -relative * sum * f64::EPSILON {
+            break;
+        }
+        let increment = term - rounding;
+        let next = sum + increment;
+        rounding = (next - sum) - increment;
+        sum = next;
+    }
+    base * sum
+}
+
+fn invert_beta_tail(probability: f64, limit: f64, cumulative: impl Fn(f64) -> f64) -> f64 {
+    let mut low = 0_u64;
+    let mut high = limit.to_bits();
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if cumulative(f64::from_bits(middle)) >= probability {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    f64::from_bits(high)
+}
+
 fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
     let a = distribution.shape_a();
     let b = distribution.shape_b();
@@ -78,20 +141,20 @@ fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
         return (std::f64::consts::FRAC_PI_2 * probability).sin().powi(2);
     }
 
+    if a == b && symmetric_beta_has_bounded_sum(a) {
+        if probability <= 0.5 {
+            return invert_beta_tail(probability, 0.5, |x| beta_symmetric_lower(distribution, x));
+        }
+        return 1.0
+            - invert_beta_tail(1.0 - probability, 0.5, |x| {
+                beta_symmetric_lower(distribution, x)
+            });
+    }
+
     // Keep the search in the stable beta-tail series for small quantiles.
     let limit = 0.01_f64.min(0.5 / b);
     if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && probability <= beta_tail(a, b, limit) {
-        let mut low = 0_u64;
-        let mut high = limit.to_bits();
-        while high - low > 1 {
-            let middle = low + (high - low) / 2;
-            if beta_tail(a, b, f64::from_bits(middle)) >= probability {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
-        return f64::from_bits(high);
+        return invert_beta_tail(probability, limit, |x| beta_tail(a, b, x));
     }
 
     distribution.inverse_cdf(probability)
