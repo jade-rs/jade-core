@@ -1577,36 +1577,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let date_arg = |model: &mut Self, value: &CalcResult| -> Result<f64, CalcResult> {
-                // Text follows DATEVALUE and discards its time component;
-                // numeric serials retain their fractional time for subtraction.
-                let number = match value {
-                    CalcResult::String(text) => parse_datevalue_text(text, model.locale)
-                        .map(f64::from)
-                        .map_err(|message| CalcResult::new_error(Error::VALUE, cell, message))?,
-                    value => model.cast_to_number(value.clone(), cell)?,
-                };
-                if !number.is_finite()
-                    || !(0.0..=crate::date_system::maximum_serial() as f64)
-                        .contains(&number.floor())
-                {
-                    return Err(CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    ));
-                }
-                Ok(number)
-            };
-            let end = match date_arg(model, &values[0]) {
-                Ok(number) => number,
+            let end = match model.cast_date_serial(values[0].clone(), cell) {
+                Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let start = match date_arg(model, &values[1]) {
-                Ok(number) => number,
+            let start = match model.cast_date_serial(values[1].clone(), cell) {
+                Ok(serial) => serial,
                 Err(error) => return error,
             };
-            CalcResult::Number(end - start)
+            CalcResult::Number((end - start) as f64)
         })
     }
 
