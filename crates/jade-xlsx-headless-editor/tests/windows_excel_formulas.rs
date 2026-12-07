@@ -1440,6 +1440,20 @@ fn windows_excel_gamma_scale() {
     ));
 }
 
+#[test]
+fn windows_excel_poisson() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-poisson.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_poisson_central() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-poisson-central.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
