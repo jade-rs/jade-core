@@ -10267,7 +10267,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         previous_width: None,
                         ends_at_tab: false,
                         ends_at_picture_break: false,
-                        nonbreaking_space_before_hard_break: false,
+                        retained_space_before_hard_break: false,
                         ideographic_space_before_hard_break: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
@@ -10774,7 +10774,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                     contains_ideographic_space: prefix
                                         .ideographic_space_before_hard_break,
                                 });
-                    } else if prefix.nonbreaking_space_before_hard_break
+                    } else if prefix.retained_space_before_hard_break
                         && fitting_width.is_some_and(|width| width > 0.0)
                     {
                         blank_picture_line = Some(lines.len());
@@ -11268,12 +11268,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .is_some_and(|cluster| is_arabic_letter_cluster(&cluster.text))
                     && next_grapheme.is_some_and(is_arabic_letter_cluster);
                 // A thin space can wrap after the visible right-aligned picture field.
-                // Figure and narrow no-break spaces can also wrap in an ideographic hard-break suffix.
                 let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
                     && picture_tab_end_spaces.is_some_and(|spaces| {
                         (grapheme == "\u{2009}"
                             || (spaces.contains_ideographic_space
-                                && matches!(grapheme, "\u{2007}" | "\u{202f}")))
+                                && wraps_in_ideographic_picture_suffix(grapheme)))
                             && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
@@ -13020,6 +13019,13 @@ struct PictureTabEndSpaces {
     contains_ideographic_space: bool,
 }
 
+fn wraps_in_ideographic_picture_suffix(grapheme: &str) -> bool {
+    matches!(
+        grapheme,
+        "\u{2000}" | "\u{2001}" | "\u{2004}" | "\u{2007}" | "\u{200a}" | "\u{202f}"
+    )
+}
+
 struct TabFieldPrefix {
     capacity: f64,
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
@@ -13028,7 +13034,7 @@ struct TabFieldPrefix {
     previous_width: Option<f64>,
     ends_at_tab: bool,
     ends_at_picture_break: bool,
-    nonbreaking_space_before_hard_break: bool,
+    retained_space_before_hard_break: bool,
     ideographic_space_before_hard_break: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
@@ -13179,7 +13185,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut picture_suffix_space = 0.0;
     let mut picture_suffix_space_start = None;
     let mut picture_suffix_has_ideographic_space = false;
-    let mut picture_tail_has_nonbreaking_space = false;
+    let mut picture_tail_has_retained_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
     let mut run_index = start_run_index;
@@ -13234,7 +13240,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             picture_suffix_space = 0.0;
             picture_suffix_space_start = None;
             picture_suffix_has_ideographic_space = false;
-            picture_tail_has_nonbreaking_space = false;
+            picture_tail_has_retained_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
             state = TextAdvanceState {
@@ -13361,8 +13367,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                     }
                     if prefix.ends_at_picture_break {
                         if grapheme == "\n" {
-                            prefix.nonbreaking_space_before_hard_break =
-                                picture_tail_has_nonbreaking_space;
+                            prefix.retained_space_before_hard_break =
+                                picture_tail_has_retained_space;
                             prefix.ideographic_space_before_hard_break =
                                 picture_suffix_has_ideographic_space;
                             prefix.paragraph_end_space_start =
@@ -13522,8 +13528,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     trailing_space = 0.0;
                 }
-                let paragraph_end_blank =
-                    trailing_blank || (measured_object && grapheme == "\u{2009}");
+                let paragraph_end_blank = trailing_blank
+                    || (measured_object && matches!(grapheme, "\u{2005}" | "\u{2009}"));
                 // Leading figure and narrow no-break spaces stay attached to the preceding text.
                 let extends_picture_suffix =
                     measured_object && picture_suffix_space_start.is_some();
@@ -13535,7 +13541,11 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     flow_break_space = 0.0;
                 }
-                if flow_break_blank || extends_picture_suffix && grapheme == "\u{202f}" {
+                if flow_break_blank
+                    || extends_picture_suffix && grapheme == "\u{202f}"
+                    || picture_suffix_has_ideographic_space
+                        && wraps_in_ideographic_picture_suffix(grapheme)
+                {
                     picture_suffix_space += space_width;
                     picture_suffix_space_start.get_or_insert(grapheme_start_abs);
                     picture_suffix_has_ideographic_space |= grapheme == "\u{3000}";
@@ -13562,9 +13572,10 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let right_picture_blank = prefix.right_position_tab
                     && measured_object
                     && grapheme.chars().all(char::is_whitespace);
-                picture_tail_has_nonbreaking_space = right_picture_blank
-                    && (picture_tail_has_nonbreaking_space
-                        || matches!(grapheme, "\u{00a0}" | "\u{2007}" | "\u{202f}"));
+                picture_tail_has_retained_space = right_picture_blank
+                    && (picture_tail_has_retained_space
+                        || grapheme == "\u{00a0}"
+                        || wraps_in_ideographic_picture_suffix(grapheme));
                 if !right_picture_blank
                     && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
                 {
