@@ -1587,6 +1587,13 @@ fn windows_excel_bessel_phase_limit() {
     ));
 }
 
+#[test]
+fn windows_excel_trig_argument_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-argument-limits.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
