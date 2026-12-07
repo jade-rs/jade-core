@@ -573,69 +573,54 @@ impl<'a> Model<'a> {
     // Uppercase and lowercase text are equivalent.
     // NOTE: Please read the caveat above in binary search
     pub(crate) fn fn_lookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 3 || args.len() < 2 {
+        if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let target = self.evaluate_node_in_context(&args[0], cell);
-        if target.is_error() {
-            return target;
-        }
-        // LOOKUP always assumes the values being searched are in ascending order.
-        let not_found = CalcResult::Error {
-            error: Error::NA,
-            origin: cell,
-            message: "Not found".to_string(),
+        let target = match self.evaluate_node_in_context(&args[0], cell) {
+            error @ CalcResult::Error { .. } => return error,
+            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
+            target => target,
         };
-
-        if args.len() == 3 {
-            // Vector form: search the lookup vector, return from the result
-            // vector at the same position.
-            let value = self.evaluate_node_in_context(&args[1], cell);
-            let lookup_vector = match self.as_vector(value, cell) {
-                Ok(values) => values,
-                Err(error) => return error,
-            };
-            let l = match lookup_approximate_index(&target, &lookup_vector) {
-                Some(l) => l,
-                None => return not_found,
-            };
-            let result = self.evaluate_node_in_context(&args[2], cell);
-            let result_vector = match self.as_vector(result, cell) {
-                Ok(values) => values,
-                Err(error) => return error,
-            };
-            return result_vector.into_iter().nth(l).unwrap_or(not_found);
-        }
-
-        // Array form (also covers a plain vector, where the first and last
-        // row/column coincide).
-        let value = self.evaluate_node_in_context(&args[1], cell);
-        let table = match value {
+        let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
+        let invalid = CalcResult::new_error(Error::VALUE, cell, "Invalid lookup argument".into());
+        let table = match self.evaluate_node_with_reference(&args[1], cell) {
             CalcResult::Range { left, right } => LookupTable::Range { left, right },
             CalcResult::Array(array) => LookupTable::Array(array),
+            CalcResult::Number(number) => LookupTable::Array(vec![vec![ArrayNode::Number(number)]]),
             error @ CalcResult::Error { .. } => return error,
-            _ => {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Invalid".to_string(),
+            _ => return invalid,
+        };
+        let horizontal = table.columns() > table.rows();
+        let keys = if horizontal {
+            table.first_row(self, cell)
+        } else {
+            table.first_column(self, cell)
+        };
+        let result = if let Some(argument) = args.get(2) {
+            let results = match self.evaluate_node_with_reference(argument, cell) {
+                value @ (CalcResult::Range { .. } | CalcResult::Array(_)) => {
+                    match self.as_vector(value, cell) {
+                        Ok(results) => results,
+                        Err(_) => return not_found,
+                    }
                 }
+                value @ CalcResult::Number(_) => vec![value],
+                error @ CalcResult::Error { .. } => return error,
+                _ => return invalid,
+            };
+            lookup_approximate_index(&target, &keys)
+                .and_then(|index| results.into_iter().nth(index))
+                .unwrap_or(not_found)
+        } else {
+            match lookup_approximate_index(&target, &keys) {
+                Some(index) if horizontal => table.get(self, table.rows() - 1, index as i32, cell),
+                Some(index) => table.get(self, index as i32, table.columns() - 1, cell),
+                None => not_found,
             }
         };
-        if table.columns() > table.rows() {
-            // Search the first row, return from the last row.
-            let search_vector = table.first_row(self, cell);
-            match lookup_approximate_index(&target, &search_vector) {
-                Some(column) => table.get(self, table.rows() - 1, column as i32, cell),
-                None => not_found,
-            }
-        } else {
-            // Search the first column, return from the last column.
-            let search_vector = table.first_column(self, cell);
-            match lookup_approximate_index(&target, &search_vector) {
-                Some(row) => table.get(self, row as i32, table.columns() - 1, cell),
-                None => not_found,
-            }
+        match result {
+            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
+            other => other,
         }
     }
 
