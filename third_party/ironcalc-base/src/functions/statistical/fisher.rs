@@ -1,5 +1,5 @@
 use statrs::distribution::{Continuous, ContinuousCDF, FisherSnedecor};
-use statrs::function::beta::{checked_beta_reg, inv_beta_reg};
+use statrs::function::beta::checked_beta_reg;
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::statistical::t_dist::sample_var;
@@ -42,9 +42,39 @@ fn f_right_tail(x: f64, df1: f64, df2: f64) -> f64 {
     beta_tail(df2 / 2.0, df1 / 2.0, scale / (x + scale))
 }
 
-fn f_right_tail_quantile(probability: f64, df1: f64, df2: f64) -> f64 {
-    let ratio = inv_beta_reg(df2 / 2.0, df1 / 2.0, probability);
-    (df2 / df1) * (1.0 - ratio) / ratio
+fn f_quantile(probability: f64, df1: f64, df2: f64, right_tail: bool) -> f64 {
+    let (probability, right_tail) = if probability > 0.5 {
+        (1.0 - probability, !right_tail)
+    } else {
+        (probability, right_tail)
+    };
+    if probability == 0.0 {
+        return if right_tail { f64::INFINITY } else { 0.0 };
+    }
+    let (a, b) = if right_tail {
+        (df2 / 2.0, df1 / 2.0)
+    } else {
+        (df1 / 2.0, df2 / 2.0)
+    };
+
+    // Search the smaller beta tail. Ordering the positive floats by their
+    // bits retains resolution even when the target ratio is very near zero.
+    let mut low = 0_u64;
+    let mut high = 1.0_f64.to_bits();
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if beta_tail(a, b, f64::from_bits(middle)) >= probability {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let ratio = f64::from_bits(high);
+    if right_tail {
+        (df2 / df1) * (1.0 - ratio) / ratio
+    } else {
+        (df2 / df1) * ratio / (1.0 - ratio)
+    }
 }
 
 impl<'a> Model<'a> {
@@ -248,18 +278,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        let x = f_quantile(p, df1, df2, false);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Invalid result for F.INV".to_string());
         }
@@ -303,23 +322,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        // p is right-tail: p = P(F > x) = 1 - CDF(x)
-        let x = if p <= 0.5 {
-            f_right_tail_quantile(p, df1, df2)
-        } else {
-            dist.inverse_cdf(1.0 - p)
-        };
+        let x = f_quantile(p, df1, df2, true);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
