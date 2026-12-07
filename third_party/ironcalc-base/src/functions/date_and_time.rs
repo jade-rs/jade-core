@@ -2184,23 +2184,34 @@ mod tests {
     }
 
     #[test]
-    fn test_is_feb29_between_consecutive_years() {
-        // Same leap year, spanning Feb 29.
-        let d1 = chrono::NaiveDate::from_ymd_opt(2020, 2, 28).unwrap();
-        let d2 = chrono::NaiveDate::from_ymd_opt(2020, 3, 1).unwrap();
-        assert!(is_feb29_between_consecutive_years(d1, d2));
-    }
-
-    #[test]
-    fn test_is_feb29_between_consecutive_years_false() {
-        // Non-leap year, no Feb 29 in range.
-        let d1 = chrono::NaiveDate::from_ymd_opt(2021, 2, 28).unwrap();
-        let d2 = chrono::NaiveDate::from_ymd_opt(2021, 3, 1).unwrap();
-        assert!(!is_feb29_between_consecutive_years(d1, d2));
-
-        // Leap year, but the period starts after Feb 29 (March).
-        let d3 = chrono::NaiveDate::from_ymd_opt(1992, 3, 4).unwrap();
-        let d4 = chrono::NaiveDate::from_ymd_opt(1993, 3, 1).unwrap();
-        assert!(!is_feb29_between_consecutive_years(d3, d4));
+    fn yearfrac_actual_actual_counts_leap_days() {
+        let mut model = crate::test::util::new_empty_model();
+        let cases = [
+            (
+                "A1",
+                "=YEARFRAC(DATE(2020,2,28),DATE(2020,3,1),1)",
+                2.0 / 366.0,
+            ),
+            (
+                "A2",
+                "=YEARFRAC(DATE(2021,2,28),DATE(2021,3,1),1)",
+                1.0 / 365.0,
+            ),
+            (
+                "A3",
+                "=YEARFRAC(DATE(1992,3,4),DATE(1993,3,1),1)",
+                362.0 / 365.0,
+            ),
+        ];
+        for (address, formula, _) in cases {
+            model._set(address, formula);
+        }
+        model.evaluate();
+        for (address, _, expected) in cases {
+            assert_eq!(
+                model.get_cell_value_by_ref(&format!("Sheet1!{address}")),
+                Ok(crate::cell::CellValue::Number(expected)),
+            );
+        }
     }
 }
