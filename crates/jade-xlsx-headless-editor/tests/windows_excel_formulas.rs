@@ -1412,6 +1412,20 @@ fn windows_excel_ft_high_df_density() {
     ));
 }
 
+#[test]
+fn windows_excel_t_near_origin() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-near-origin.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_t_origin_threshold() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-origin-threshold.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
