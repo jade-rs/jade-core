@@ -16513,7 +16513,12 @@ where
         change: TrailingBandChange,
     ) -> Option<TrailingJoinBandCandidate> {
         let options = self.last_options.as_ref()?;
+        let dpr = self.host.device_pixel_ratio();
+        // Neighbor checks use a one-pixel guard at a minimum DPR of 1.
+        // Below that scale the actual canvas clip can reach farther.
         if !self.band_redraw_enabled
+            || !dpr.is_finite()
+            || dpr < 1.0
             || self.pageless_mode
             || !self.last_layout_complete
             || !self.use_selection_overlay
@@ -16719,7 +16724,6 @@ where
             }
             let (_, survivor_bottom) =
                 self.trailing_band_line_bounds(edited, first_line, first, show_marks)?;
-            let dpr = self.host.device_pixel_ratio();
             if change == TrailingBandChange::Restore {
                 local_top = survivor_bottom + 2.0 / dpr;
             }
@@ -56540,12 +56544,17 @@ mod tests {
 
     #[test]
     fn final_empty_join_band_reuses_page_ink_and_matches_full_layout() {
-        assert_final_join_band_matches_full_layout("");
+        assert_final_join_band_matches_full_layout("", 1.0);
     }
 
     #[test]
     fn final_text_join_band_reuses_page_ink_and_matches_full_layout() {
-        assert_final_join_band_matches_full_layout("Retained text");
+        assert_final_join_band_matches_full_layout("Retained text", 1.0);
+    }
+
+    #[test]
+    fn final_join_band_falls_back_to_full_paint_below_one_dpr() {
+        assert_final_join_band_matches_full_layout("Retained text", 0.75);
     }
 
     #[test]
@@ -56718,14 +56727,15 @@ mod tests {
         }
     }
 
-    fn assert_final_join_band_matches_full_layout(survivor: &str) {
+    fn assert_final_join_band_matches_full_layout(survivor: &str, dpr: f64) {
         use jade_painter::recording::Op;
         let mut paragraphs = vec!["Unchanged text"; 12];
         paragraphs.extend([survivor, ""]);
         let mut model = WordDocument::from_document(doc_with_paragraph_texts(&paragraphs));
         let edited = paragraphs.len() - 2;
         let options = Options::default();
-        let (host, pages) = PerPageRecordingHost::new(1);
+        let (mut host, pages) = PerPageRecordingHost::new(1);
+        host.device_pixel_ratio = dpr;
         let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
         renderer.set_band_redraw_enabled(true);
         renderer.set_visible_page_range(Some(1..=1));
@@ -56738,9 +56748,8 @@ mod tests {
         assert!(renderer
             .trailing_join_band_candidate(&model, edited - 1)
             .is_none());
-        let band = renderer
-            .trailing_join_band_candidate(&model, edited)
-            .expect("final plain line and empty line on a retained page");
+        let band = renderer.trailing_join_band_candidate(&model, edited);
+        assert_eq!(band.is_some(), dpr >= 1.0);
         let original_lines = renderer
             .selection
             .paragraphs()
@@ -56766,31 +56775,38 @@ mod tests {
         renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 1);
         renderer.set_selection_range_for_render(caret);
         renderer.set_band_redraw_suppressed_for_structural_edit(true);
-        renderer.prefer_trailing_join_band_once(Some(band.clone()));
+        renderer.prefer_trailing_join_band_once(band.clone());
         renderer.render(document, &options).unwrap();
 
-        assert_eq!(
-            renderer.last_edit_full_page_valid(),
-            Some((0, EditRenderKind::Band))
-        );
+        let expected_kind = if dpr >= 1.0 {
+            EditRenderKind::Band
+        } else {
+            EditRenderKind::Full
+        };
+        assert_eq!(renderer.last_edit_full_page_valid(), Some((0, expected_kind)));
         assert_eq!(renderer.band_redraw_stats().1, 1);
         assert_eq!(renderer.selection_range(), caret);
         let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
         let band_draws = pages[0].count(draws_text);
-        assert!(pages[0].count(|op| matches!(op, Op::Clip)) >= 1);
-        assert!(pages[0]
-            .ops()
-            .iter()
-            .any(|op| matches!(op, Op::ClearRect(_, top, _, height)
-                if *top <= band.local_top && top + height >= band.local_bottom)));
+        if let Some(band) = &band {
+            assert!(pages[0].count(|op| matches!(op, Op::Clip)) >= 1);
+            assert!(pages[0]
+                .ops()
+                .iter()
+                .any(|op| matches!(op, Op::ClearRect(_, top, _, height)
+                    if *top <= band.local_top && top + height >= band.local_bottom)));
+        }
         assert_eq!(unbalanced_saves(&pages[0]), 0);
 
-        let (host, full_page) = PerPageRecordingHost::new(1);
+        let (mut host, full_page) = PerPageRecordingHost::new(1);
+        host.device_pixel_ratio = dpr;
         let mut full = CanvasRenderer::with_host(Box::new(host), false).unwrap();
         full.set_visible_page_range(Some(1..=1));
         full.set_selection_range_for_render(caret);
         full.render(document, &options).unwrap();
-        assert!(band_draws < full_page[0].count(draws_text));
+        if band.is_some() {
+            assert!(band_draws < full_page[0].count(draws_text));
+        }
         assert_eq!(
             renderer.paragraph_debug_texts(),
             full.paragraph_debug_texts()
@@ -57024,6 +57040,7 @@ mod tests {
     struct PerPageRecordingHost {
         cursor: usize,
         pages: Vec<jade_painter::recording::RecordingPainter>,
+        device_pixel_ratio: f64,
     }
 
     impl PerPageRecordingHost {
@@ -57035,6 +57052,7 @@ mod tests {
                 Self {
                     cursor: 0,
                     pages: pages.clone(),
+                    device_pixel_ratio: 1.0,
                 },
                 pages,
             )
@@ -57048,7 +57066,7 @@ mod tests {
             self.pages[self.cursor].clone()
         }
         fn device_pixel_ratio(&self) -> f64 {
-            1.0
+            self.device_pixel_ratio
         }
         fn update_device_pixel_ratio(&mut self) -> Result<bool, JsValue> {
             Ok(false)
