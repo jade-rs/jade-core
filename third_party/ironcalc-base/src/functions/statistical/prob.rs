@@ -1,112 +1,153 @@
-use crate::expressions::types::CellReferenceIndex;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
+    calc_result::CalcResult,
+    constants::EXCEL_PRECISION,
+    expressions::{
+        parser::{ArrayNode, Node},
+        token::Error,
+        types::CellReferenceIndex,
+    },
+    functions::lookup_and_reference::array_node_to_calc_result,
+    model::Model,
+    number_format::to_precision,
 };
 
+enum ProbabilityInput {
+    Number(f64),
+    Array(Vec<ArrayNode>),
+    Range {
+        first: CellReferenceIndex,
+        rows: usize,
+        columns: usize,
+    },
+}
+
+impl ProbabilityInput {
+    fn new(
+        value: CalcResult,
+        model: &mut Model<'_>,
+        cell: CellReferenceIndex,
+    ) -> Result<Self, CalcResult> {
+        let value = match value {
+            CalcResult::Range { left, right } if left == right => model.evaluate_cell(left),
+            value => value,
+        };
+        match value {
+            CalcResult::Number(value) => Ok(Self::Number(value)),
+            CalcResult::Array(value) => Ok(Self::Array(value.into_iter().flatten().collect())),
+            CalcResult::Range { left, right } if left.sheet == right.sheet => Ok(Self::Range {
+                first: left,
+                rows: (right.row - left.row + 1).max(0) as usize,
+                columns: (right.column - left.column + 1).max(0) as usize,
+            }),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a numeric scalar or range".to_string(),
+            )),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Number(_) => 1,
+            Self::Array(values) => values.len(),
+            Self::Range { rows, columns, .. } => rows.saturating_mul(*columns),
+        }
+    }
+
+    fn number_at(
+        &self,
+        index: usize,
+        model: &mut Model<'_>,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<f64>, CalcResult> {
+        let value = match self {
+            Self::Number(value) => return Ok(Some(*value)),
+            Self::Array(values) => array_node_to_calc_result(&values[index], cell),
+            Self::Range { first, columns, .. } => model.evaluate_cell(CellReferenceIndex {
+                sheet: first.sheet,
+                row: first.row + (index / columns) as i32,
+                column: first.column + (index % columns) as i32,
+            }),
+        };
+        match value {
+            CalcResult::Number(value) => Ok(Some(value)),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Ok(None),
+        }
+    }
+}
+
 impl<'a> Model<'a> {
-    // PROB(x_range, prob_range, lower_limit, [upper_limit])
-    // Returns the probability that values in x_range fall between lower_limit and upper_limit.
     pub(crate) fn fn_prob(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(3..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // Collect x values
-        let x_vals = match self.collect_numeric_flat(&args[0], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+        let calculate = |model: &mut Self| -> Result<f64, CalcResult> {
+            let samples = model.evaluate_node_in_context(&args[0], cell);
+            let samples = ProbabilityInput::new(samples, model, cell)?;
+            let weights = model.evaluate_node_in_context(&args[1], cell);
+            let weights = ProbabilityInput::new(weights, model, cell)?;
 
-        // Collect probability values
-        let prob_vals = match self.collect_numeric_flat(&args[1], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+            let lower = model.get_number(&args[2], cell)?;
+            let upper = match args.get(3) {
+                None | Some(Node::EmptyArgKind) => lower,
+                Some(arg) => model.get_number(arg, cell)?,
+            };
+            if samples.len() != weights.len() {
+                return Err(CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "PROB ranges must have the same number of cells".to_string(),
+                ));
+            }
 
-        if x_vals.len() != prob_vals.len() {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "PROB: x_range and prob_range must have the same size".to_string(),
-            );
-        }
+            // Excel reads sample errors before errors inside the weights.
+            let samples = (0..samples.len())
+                .map(|index| samples.number_at(index, model, cell))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut total = 0.0;
+            let mut selected = 0.0;
+            let mut has_samples = false;
+            let mut has_weights = false;
+            let mut invalid_sample = false;
+            for (index, sample) in samples.into_iter().enumerate() {
+                let weight = weights.number_at(index, model, cell)?;
+                has_samples |= sample.is_some();
+                has_weights |= weight.is_some();
+                let weight = weight.unwrap_or(0.0);
+                total += weight;
+                match sample {
+                    Some(value) if value >= lower && value <= upper => selected += weight,
+                    None if weight != 0.0 => invalid_sample = true,
+                    _ => {}
+                }
+            }
 
-        if x_vals.is_empty() {
-            return CalcResult::new_error(Error::DIV, cell, "PROB: empty ranges".to_string());
-        }
-
-        // Validate probabilities: each in (0, 1] (sum must = 1)
-        let prob_sum: f64 = prob_vals.iter().sum();
-        for &p in &prob_vals {
-            if !(0.0..=1.0).contains(&p) {
-                return CalcResult::new_error(
+            if !has_samples || !has_weights {
+                return Err(CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "PROB requires numeric data in both ranges".to_string(),
+                ));
+            }
+            if invalid_sample || to_precision(total, EXCEL_PRECISION) != 1.0 {
+                return Err(CalcResult::new_error(
                     Error::NUM,
                     cell,
-                    "PROB: all probabilities must be between 0 and 1".to_string(),
-                );
+                    "PROB requires numeric samples for nonzero weights and a total weight of one"
+                        .to_string(),
+                ));
             }
-        }
-        // Allow a small tolerance for floating-point imprecision
-        if (prob_sum - 1.0).abs() > 1e-14 {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "PROB: probabilities must sum to 1".to_string(),
-            );
-        }
 
-        let lower = match self.get_number(&args[2], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
+            Ok(selected)
         };
 
-        let upper = if args.len() == 4 {
-            match self.get_number(&args[3], cell) {
-                Ok(v) => v,
-                Err(e) => return e,
-            }
-        } else {
-            lower
-        };
-
-        if lower > upper {
-            return CalcResult::Number(0.0);
-        }
-
-        let result = x_vals
-            .iter()
-            .zip(prob_vals.iter())
-            .filter(|(&x, _)| x >= lower && x <= upper)
-            .map(|(_, &p)| p)
-            .sum();
-
-        CalcResult::Number(result)
-    }
-
-    pub(crate) fn collect_numeric_flat(
-        &mut self,
-        arg: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<Vec<f64>, CalcResult> {
-        match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => Ok(v.into_iter().flatten().collect()),
-                Err(e) => Err(e),
-            },
-            CalcResult::Array(arr) => match self.values_from_array(arr) {
-                Ok(v) => Ok(v.into_iter().flatten().collect()),
-                Err(e) => Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    format!("{:?}", e),
-                )),
-            },
-            CalcResult::Number(n) => Ok(vec![n]),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Expected numeric range".to_string(),
-            )),
+        match calculate(self) {
+            Ok(value) => CalcResult::from_number(value, cell),
+            Err(error) => error,
         }
     }
 }

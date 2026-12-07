@@ -790,6 +790,34 @@ fn windows_excel_lookup_duplicates() {
     ));
 }
 
+#[test]
+fn windows_excel_prob_pairs() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-prob-pairs.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_prob_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-prob-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_prob_precision() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-prob-precision.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_prob_singleton() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-prob-singleton.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
