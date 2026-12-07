@@ -10266,7 +10266,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         width: Some(0.0),
                         previous_width: None,
                         ends_at_tab: false,
-                        break_before_authored_tab: false,
+                        break_before_tab: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10370,7 +10370,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     signed_picture_field && fits_visible_field && fitting_width.is_none();
                 let picture_field_has_break = fitting_prefix
                     .as_ref()
-                    .is_some_and(|prefix| prefix.break_before_authored_tab);
+                    .is_some_and(|prefix| prefix.break_before_tab);
                 signed_picture_field_before_tab = signed_picture_field
                     && (picture_field_has_break
                         || fitting_prefix
@@ -10422,20 +10422,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let retain_picture_spaces_on_wrap = (split_picture_field_before_left_position
                     && !fits_visible_field)
                     || signed_picture_field_before_tab
-                        && (negative_right_indent || picture_field_has_break)
                         && fitting_width.is_some()
-                        && !paragraph_style.tab_stops.is_empty()
-                        && (picture_field_has_break || {
-                            let (stop, alignment, _) = find_next_tab_stop(
-                                paragraph_style,
-                                frame_base_x,
-                                target_x,
-                                &paragraph_style.tab_stops,
-                            );
-                            alignment == TabAlignment::Left
-                                && stop >= line_origin + current_available
-                                && paragraph_style.is_authored_tab_target(frame_base_x, stop)
-                        });
+                        && (picture_field_has_break
+                            || negative_right_indent && !paragraph_style.tab_stops.is_empty() && {
+                                let (stop, alignment, _) = find_next_tab_stop(
+                                    paragraph_style,
+                                    frame_base_x,
+                                    target_x,
+                                    &paragraph_style.tab_stops,
+                                );
+                                alignment == TabAlignment::Left
+                                    && stop >= line_origin + current_available
+                                    && paragraph_style.is_authored_tab_target(frame_base_x, stop)
+                            });
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -10727,7 +10726,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 }
                 if let Some(index) = blank_picture_line.take().filter(|&index| {
                     picture_field_successor
-                        && authored_stop
                         && alignment != TabAlignment::Bar
                         && lines.len() == index + 2
                         && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
@@ -12997,7 +12995,7 @@ struct TabFieldPrefix {
     width: Option<f64>,
     previous_width: Option<f64>,
     ends_at_tab: bool,
-    break_before_authored_tab: bool,
+    break_before_tab: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13291,13 +13289,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
                     prefix.ends_at_tab = grapheme == "\t";
                     let after_break = run_start_aligned + rel_offset + grapheme.len();
-                    prefix.break_before_authored_tab = measured_object
+                    prefix.break_before_tab = measured_object
                         && prefix.trims_space_at_paragraph_end
                         && !prefix.ends_at_tab
-                        && paragraph_style
-                            .tab_stops
-                            .iter()
-                            .any(|stop| stop.alignment != TabAlignment::Bar)
                         && paragraph_style
                             .positional_tabs
                             .as_ref()
@@ -13318,7 +13312,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                     if measured_object && grapheme != "\t" {
                         prefix.picture_break_trailing_space = trailing_space;
                     }
-                    if prefix.break_before_authored_tab {
+                    if prefix.break_before_tab {
                         prefix.picture_break_trailing_space = paragraph_end_space;
                         prefix.trailing_space_before_tab = paragraph_end_space;
                         if grapheme == "\n" {
