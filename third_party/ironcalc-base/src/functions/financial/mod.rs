@@ -989,10 +989,6 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let values = match self.get_array_of_numbers(&args[0], &cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
         let finance_rate = match self.get_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
@@ -1001,66 +997,46 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
+        let values = match self.get_array_of_numbers(&args[0], &cell) {
+            Ok(s) => s,
+            Err(error) => return error,
+        };
         let mut positive_values = Vec::new();
         let mut negative_values = Vec::new();
-        let mut last_negative_index = -1;
+        let mut last_negative_index = None;
         for (index, &value) in values.iter().enumerate() {
-            let (p, n) = if value >= 0.0 {
-                (value, 0.0)
-            } else {
-                last_negative_index = index as i32;
+            let (positive, negative) = if value < 0.0 {
+                last_negative_index = Some(index);
                 (0.0, value)
+            } else {
+                (value, 0.0)
             };
-            positive_values.push(p);
-            negative_values.push(n);
+            positive_values.push(positive);
+            negative_values.push(negative);
         }
-        if last_negative_index == -1 {
+        if values.len() < 2
+            || last_negative_index.is_none()
+            || reinvest_rate == -1.0
+            || (finance_rate == -1.0 && last_negative_index != Some(0))
+        {
             return CalcResult::new_error(
                 Error::DIV,
                 cell,
                 "Invalid data for MIRR function".to_string(),
             );
         }
-        // We do a bit of analysis if the rates are -1 as there are some cancellations
-        // It is probably not important.
         let years = values.len() as f64;
-        let top = if reinvest_rate == -1.0 {
-            // This is finite
-            match positive_values.last() {
-                Some(f) => *f,
-                None => 0.0,
-            }
-        } else {
-            match compute_npv(reinvest_rate, &positive_values) {
-                Ok(npv) => -npv * ((1.0 + reinvest_rate).powf(years)),
-                Err((error, message)) => {
-                    return CalcResult::Error {
-                        error,
-                        origin: cell,
-                        message,
-                    }
-                }
-            }
+        let top = match compute_npv(reinvest_rate, &positive_values) {
+            Ok(npv) => -npv * (1.0 + reinvest_rate).powf(years),
+            Err((error, message)) => return CalcResult::new_error(error, cell, message),
         };
         let bottom = if finance_rate == -1.0 {
-            if last_negative_index == 0 {
-                // This is still finite
-                negative_values[last_negative_index as usize]
-            } else {
-                // or -Infinity depending of the sign in the last_negative_index coef.
-                // But it is irrelevant for the calculation
-                f64::INFINITY
-            }
+            // The only outflow is at the start and does not need discounting.
+            negative_values[0]
         } else {
             match compute_npv(finance_rate, &negative_values) {
                 Ok(npv) => npv * (1.0 + finance_rate),
-                Err((error, message)) => {
-                    return CalcResult::Error {
-                        error,
-                        origin: cell,
-                        message,
-                    }
-                }
+                Err((error, message)) => return CalcResult::new_error(error, cell, message),
             }
         };
 

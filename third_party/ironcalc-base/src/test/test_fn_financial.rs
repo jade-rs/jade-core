@@ -130,7 +130,6 @@ fn fn_mirr() {
 
 #[test]
 fn fn_mirr_div_0() {
-    // This test produces #DIV/0! in Excel (but it is incorrect)
     let mut model = new_empty_model();
     model._set("A2", "-30");
     model._set("A3", "-20");
@@ -144,11 +143,7 @@ fn fn_mirr_div_0() {
     model._set("B1", "=MIRR(A2:A7, A8, A9)");
 
     model.evaluate();
-    assert_eq!(
-        model.get_cell_value_by_ref("Sheet1!B1"),
-        Ok(CellValue::Number(-1.0))
-    );
-    assert_eq!(model._get_text("B1"), "-100%");
+    assert_eq!(model._get_text("B1"), "#DIV/0!");
 }
 
 #[test]
