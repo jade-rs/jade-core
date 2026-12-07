@@ -10268,6 +10268,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         ends_at_tab: false,
                         ends_at_picture_break: false,
                         nonbreaking_space_before_hard_break: false,
+                        ideographic_space_before_hard_break: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10763,9 +10764,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
                     if complete_picture_field {
-                        picture_tab_end_spaces = prefix
-                            .paragraph_end_space_start
-                            .map(|start| (start, target_x, picture_field_has_break));
+                        picture_tab_end_spaces =
+                            prefix
+                                .paragraph_end_space_start
+                                .map(|start| PictureTabEndSpaces {
+                                    start,
+                                    right: target_x,
+                                    before_break: picture_field_has_break,
+                                    contains_ideographic_space: prefix
+                                        .ideographic_space_before_hard_break,
+                                });
                     } else if prefix.nonbreaking_space_before_hard_break
                         && fitting_width.is_some_and(|width| width > 0.0)
                     {
@@ -11259,17 +11267,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .last()
                         .is_some_and(|cluster| is_arabic_letter_cluster(&cluster.text))
                     && next_grapheme.is_some_and(is_arabic_letter_cluster);
-                // A terminal thin space can start a blank continuation
-                // after the visible right-aligned picture field.
-                let wraps_picture_tab_thin_space = grapheme == "\u{2009}"
-                    && !current_line_tab_stops.is_empty()
-                    && picture_tab_end_spaces.is_some_and(|(start, right, _)| {
-                        grapheme_start_abs >= start
+                // A thin space, or a figure space in an ideographic hard-break
+                // suffix, can wrap after the visible right-aligned picture field.
+                let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
+                    && picture_tab_end_spaces.is_some_and(|spaces| {
+                        (grapheme == "\u{2009}"
+                            || (spaces.contains_ideographic_space && grapheme == "\u{2007}"))
+                            && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
                                 + current_width
                                 + candidate_fit_width
-                                > right + WRAP_FIT_TOLERANCE_PX
+                                > spaces.right + WRAP_FIT_TOLERANCE_PX
                     });
                 let fits_with_windows_float_mark = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && current_line_tab_stops.is_empty()
@@ -11291,7 +11300,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 // Word for Mac can place an invisible break opportunity on
                 // its own line between overwide glyphs.
-                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_thin_space)
+                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_space)
                     && (current_width > 0.0
                         || empty_float_segment
                         || (current_line_clusters.last().is_some_and(|cluster| {
@@ -11310,7 +11319,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && (!is_whitespace
                         || wraps_arabic_space
                         || wraps_arabic_nbsp
-                        || wraps_picture_tab_thin_space)
+                        || wraps_picture_tab_space)
                     && !shaped_arabic.is_some_and(|(_, continuation)| continuation)
                     && (!zero_width_oracle_glyph
                         || (mac_overflow && is_word_mac_join_control(grapheme)))
@@ -11320,9 +11329,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !fits_with_windows_float_mark
                 {
                     if let Some(tab) = current_line_tab_stops.last_mut().filter(|_| {
-                        wraps_picture_tab_thin_space
-                            && picture_tab_end_spaces
-                                .is_some_and(|(_, _, before_break)| before_break)
+                        wraps_picture_tab_space
+                            && picture_tab_end_spaces.is_some_and(|spaces| spaces.before_break)
                     }) {
                         if paragraph_style.right_indent > f64::EPSILON {
                             tab.wraps_authored_picture_field = true;
@@ -13003,6 +13011,14 @@ fn find_next_tab_stop(
     (position, TabAlignment::Left, TabLeader::None)
 }
 
+#[derive(Clone, Copy)]
+struct PictureTabEndSpaces {
+    start: usize,
+    right: f64,
+    before_break: bool,
+    contains_ideographic_space: bool,
+}
+
 struct TabFieldPrefix {
     capacity: f64,
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
@@ -13012,6 +13028,7 @@ struct TabFieldPrefix {
     ends_at_tab: bool,
     ends_at_picture_break: bool,
     nonbreaking_space_before_hard_break: bool,
+    ideographic_space_before_hard_break: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13158,6 +13175,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut trailing_space = 0.0;
     let mut paragraph_end_space = 0.0;
     let mut flow_break_space = 0.0;
+    let mut flow_break_space_start = None;
+    let mut flow_break_has_ideographic_space = false;
     let mut picture_tail_has_nonbreaking_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
@@ -13210,6 +13229,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             }
             trailing_space = 0.0;
             flow_break_space = 0.0;
+            flow_break_space_start = None;
+            flow_break_has_ideographic_space = false;
             picture_tail_has_nonbreaking_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
@@ -13337,10 +13358,17 @@ fn measure_tab_segment<C: LineWrapContext>(
                     }
                     if prefix.ends_at_picture_break {
                         let break_space = if grapheme == "\n" {
-                            prefix.paragraph_end_space_start = paragraph_end_space_start;
                             prefix.nonbreaking_space_before_hard_break =
                                 picture_tail_has_nonbreaking_space;
-                            paragraph_end_space
+                            prefix.ideographic_space_before_hard_break =
+                                flow_break_has_ideographic_space;
+                            if flow_break_has_ideographic_space {
+                                prefix.paragraph_end_space_start = flow_break_space_start;
+                                flow_break_space
+                            } else {
+                                prefix.paragraph_end_space_start = paragraph_end_space_start;
+                                paragraph_end_space
+                            }
                         } else {
                             flow_break_space
                         };
@@ -13493,8 +13521,12 @@ fn measure_tab_segment<C: LineWrapContext>(
                     || measured_object && matches!(grapheme, "\u{2007}" | "\u{3000}")
                 {
                     flow_break_space += space_width;
+                    flow_break_space_start.get_or_insert(grapheme_start_abs);
+                    flow_break_has_ideographic_space |= grapheme == "\u{3000}";
                 } else {
                     flow_break_space = 0.0;
+                    flow_break_space_start = None;
+                    flow_break_has_ideographic_space = false;
                 }
                 if paragraph_end_blank {
                     paragraph_end_space += space_width;
