@@ -51,7 +51,8 @@ impl<'a> Model<'a> {
 
         let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
 
-        if !result.is_finite() {
+        let z = (x - mean) / std_dev;
+        if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -141,7 +142,7 @@ impl<'a> Model<'a> {
 
         let result = if cumulative { dist.cdf(z) } else { dist.pdf(z) };
 
-        if !result.is_finite() {
+        if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
