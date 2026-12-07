@@ -6,6 +6,18 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
+    fn beta_bound(
+        &mut self,
+        argument: Option<&Node>,
+        default: f64,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match argument {
+            None | Some(Node::EmptyArgKind) => Ok(default),
+            Some(node) => self.get_number(node, cell),
+        }
+    }
+
     // BETA.DIST(x, alpha, beta, cumulative, [A], [B])
     pub(crate) fn fn_beta_dist(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let arg_count = args.len();
@@ -13,15 +25,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number_no_bools(&args[1], cell) {
+        let alpha = match self.get_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number_no_bools(&args[2], cell) {
+        let beta_param = match self.get_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -55,23 +67,13 @@ impl<'a> Model<'a> {
             }
         };
 
-        // Optional A, B
-        let a = if arg_count >= 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(e) => return e,
-            }
-        } else {
-            0.0
+        let a = match self.beta_bound(args.get(4), 0.0, cell) {
+            Ok(number) => number,
+            Err(error) => return error,
         };
-
-        let b = if arg_count >= 6 {
-            match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f,
-                Err(e) => return e,
-            }
-        } else {
-            1.0
+        let b = match self.beta_bound(args.get(5), 1.0, cell) {
+            Ok(number) => number,
+            Err(error) => return error,
         };
 
         // Excel: alpha <= 0 or beta <= 0 → #NUM!
@@ -90,6 +92,18 @@ impl<'a> Model<'a> {
                 cell,
                 "x must be between A and B and A < B in BETA.DIST".to_string(),
             );
+        }
+
+        // Excel checks singular density parameters against the original x.
+        if !cumulative && ((x == 0.0 && alpha <= 1.0) || (x == 1.0 && beta_param <= 1.0)) {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid result for BETA.DIST".to_string(),
+            );
+        }
+        if x == a || x == b {
+            return CalcResult::Number(if cumulative && x == b { 1.0 } else { 0.0 });
         }
 
         // Transform to standard Beta(0,1)
@@ -131,35 +145,26 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number_no_bools(&args[1], cell) {
+        let alpha = match self.get_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number_no_bools(&args[2], cell) {
+        let beta_param = match self.get_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let a = if arg_count >= 4 {
-            match self.get_number_no_bools(&args[3], cell) {
-                Ok(f) => f,
-                Err(e) => return e,
-            }
-        } else {
-            0.0
+        let a = match self.beta_bound(args.get(3), 0.0, cell) {
+            Ok(number) => number,
+            Err(error) => return error,
         };
-
-        let b = if arg_count >= 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(e) => return e,
-            }
-        } else {
-            1.0
+        let b = match self.beta_bound(args.get(4), 1.0, cell) {
+            Ok(number) => number,
+            Err(error) => return error,
         };
 
         if alpha <= 0.0 || beta_param <= 0.0 {
@@ -170,8 +175,6 @@ impl<'a> Model<'a> {
             );
         }
 
-        // probability <= 0 or probability > 1 → #NUM!
-        // NB: p==0 or p==1 are actually valid inputs.
         if p <= 0.0 || p >= 1.0 {
             return CalcResult::new_error(
                 Error::NUM,

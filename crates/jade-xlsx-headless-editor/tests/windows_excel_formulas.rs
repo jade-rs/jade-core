@@ -1531,6 +1531,27 @@ fn windows_excel_hypgeom_bounds() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_density_endpoints() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-density-endpoints.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_literal_endpoints() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-literal-endpoints.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
